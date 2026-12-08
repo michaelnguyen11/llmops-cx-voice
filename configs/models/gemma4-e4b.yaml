@@ -1,6 +1,6 @@
 model:
   id: google/gemma-4-E4B-it
-  revision: null        # pin a commit in M0
+  revision: 4ecc2ba63bcac23ba4a767fc87025b1450f84c9c   # 2026-11-03, tokenizer.json glitch-token fix [0.2]
   chat_template: gemma-4   # non-thinking template for small Gemma 4 models
   thinking: false
   max_seq_len: 4096
