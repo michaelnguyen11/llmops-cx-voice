@@ -527,6 +527,77 @@ def test_obfuscated_email_and_short_links() -> None:
     assert "3xYzAbC" not in out3 and "u123" not in out3
 
 
+# --- review round 3 ----------------------------------------------------------------------------
+
+
+def test_slot_value_beats_partial_ner_span() -> None:
+    """NER finds only "joseph"; the action slot registers "joseph banter"; no surname leaks."""
+    action = {"name": "verify-identity", "values": ["joseph banter", "33186", "(116)-048-7515"]}
+    c = abcd_conv([("customer", "joseph banter here, i need help")], action, "Verifying.")
+    out = redact_conversation(
+        c, CFG, report=RedactReport(), analyzer=fake_analyzer({"joseph": R.PERSON}), seed=1
+    )
+    blob = all_text(out) + str(out.turns[-1].action)
+    assert "banter" not in blob and "joseph" not in blob
+    assert out.turns[0].text.removesuffix(" here, i need help") == out.turns[-1].action["values"][0]  # type: ignore[index]
+
+
+def test_enter_details_address_slot_and_lowercase_address() -> None:
+    addr = "2481 kennedy st monterey, wa 97444"
+    action = {"name": "enter-details", "values": [addr]}
+    c = abcd_conv([("customer", f"please ship to {addr}")], action, "Details entered.")
+    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer({}), seed=1)
+    blob = all_text(out) + str(out.turns[-1].action)
+    for secret in ("2481", "kennedy", "97444", "monterey"):
+        assert secret not in blob, secret
+    assert out.turns[-1].action is not None
+    assert out.turns[-1].action["values"][0] in out.turns[0].text
+
+
+def test_lowercase_street_and_state_zip_in_text() -> None:
+    out, _ = run_text("i live at 12 oak street and mail goes to austin, tx 78701")
+    assert "oak" not in out and "78701" not in out
+    out2, _ = run_text("is 3 days on the way ok? Order in me 12345")
+    assert out2.startswith("is 3 days on the way")  # "way" is not a lowercase street suffix
+
+
+def test_positional_slots_type_bare_digits_as_ids() -> None:
+    action = {"name": "verify-identity", "values": ["chloe zhang", "f5kcd5qpaw", "6820094438"]}
+    c = abcd_conv([("customer", "ids f5kcd5qpaw and 6820094438")], action, "ok")
+    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer({}), seed=1)
+    act = out.turns[-1].action
+    assert act is not None
+    new_id = act["values"][2]
+    assert len(new_id) == 10 and new_id.isdigit() and "555-01" not in new_id  # not a phone
+    assert act["values"][1] != "f5kcd5qpaw" and act["values"][1] in out.turns[0].text
+
+
+def test_validate_purchase_slots() -> None:
+    action = {
+        "name": "validate-purchase",
+        "values": ["cminh730", "cminh730@email.com", "3348917502"],
+    }
+    c = abcd_conv([("customer", "hi")], action, "ok")
+    rep = RedactReport()
+    out = redact_conversation(c, CFG, report=rep, analyzer=fake_analyzer({}), seed=1)
+    act = out.turns[-1].action
+    assert act is not None and all(
+        a != b for a, b in zip(act["values"], action["values"], strict=True)
+    )
+    assert act["values"][1].endswith(("example.com", "example.org", "example.net"))
+    assert act["values"][2].isdigit() and len(act["values"][2]) == 10
+
+
+def test_possessive_location_becomes_person() -> None:
+    text = "I see this is Crystal Minh's account"
+    span = text.index("Crystal")
+    ana = lambda t: [Span(R.LOCATION, span, len(text) - len(" account"), 0.85)]  # noqa: E731
+    rep = RedactReport()
+    out = redact_conversation(conv(("agent", text)), CFG, report=rep, analyzer=ana, seed=1)
+    assert out.turns[0].text.endswith("'s account") and "Crystal" not in out.turns[0].text
+    assert rep.entities[("twitter", R.PERSON)] == 1 and not rep.entities[("twitter", R.LOCATION)]
+
+
 # --- real Presidio + spaCy model -------------------------------------------------------------
 
 have_model = importlib.util.find_spec("en_core_web_lg") is not None

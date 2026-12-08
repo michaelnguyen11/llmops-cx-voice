@@ -172,6 +172,20 @@ _ADDRESS = re.compile(
     rf"\b\d{{1,5}}\s+(?:[A-Z][a-z]+\s+){{1,3}}{_STREET_SUFFIX}\b\.?"
     r"(?:,?\s+(?:Apt|Suite|Unit|#)\s*\w+)?"
 )
+_STREET_LOWER = (
+    r"(?:street|st|avenue|ave|road|rd|boulevard|blvd|lane|ln|drive|court|circle|highway|hwy)"
+)
+_STATES = (
+    "AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|"
+    "NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|DC"
+)
+# Lowercase street ("2481 kennedy st monterey, wa 97444"), optionally with "city, ST zip".
+_ADDRESS_LOWER = re.compile(
+    rf"\b\d{{1,5}}\s+(?:[a-z]+\s+){{1,3}}{_STREET_LOWER}\b\.?"
+    rf"(?:,?\s+[a-z]+(?:\s+[a-z]+)?,\s*(?:{_STATES})\s+\d{{5}}(?:-\d{{4}})?)?",
+    re.IGNORECASE,
+)
+_ZIP_STATE_LOWER = re.compile(rf",\s*(?i:{_STATES})\s+(?P<id>\d{{5}}(?:-\d{{4}})?)\b")
 _ADDRESS_FOREIGN = re.compile(
     r"\b\d{1,4},?\s+(?:bis\s+)?(?:Rue|Avenue|Boulevard|Via|Calle|Strasse|Straße|Platz)\s+"
     r"(?:(?:de|du|des|la|le|del|di|della)\s+)*[A-Z][\w'-]+(?:\s+[A-Z][\w'-]+)*"
@@ -238,7 +252,9 @@ def regex_spans(text: str) -> list[Span]:
     spans += _whole_spans(_EMAIL_RX, EMAIL, text, 0.95)
     spans += _whole_spans(_EMAIL_OBFUSCATED, EMAIL, text, 0.95)
     spans += _whole_spans(_HANDLE_RX, HANDLE, text, 0.9)
-    spans += _whole_spans(_ADDRESS, ADDRESS, text, 0.8)
+    spans += _whole_spans(_ADDRESS, ADDRESS, text, 0.9)
+    spans += _whole_spans(_ADDRESS_LOWER, ADDRESS, text, 0.9)
+    spans += _group_spans(_ZIP_STATE_LOWER, ZIP, text, 0.6)
     spans += _whole_spans(_ADDRESS_FOREIGN, ADDRESS, text, 0.75)
     spans += _whole_spans(_URL_RX, URL, text, 0.7)
     return spans
@@ -598,6 +614,33 @@ def _map_turn(turn: Turn, fn: StringFn) -> Turn:
     return turn.model_copy(update={"text": fn(turn.text, turn.role == "agent"), "action": action})
 
 
+LITERAL_SCORE = 0.9
+"""Score of a literal match of a collected original: above the detectors' 0.85, so the whole
+slot-derived value ("joseph banter") beats a partial NER span ("joseph")."""
+
+_POSSESSIVE_TARGETS = re.compile(
+    r"\s+(?:account|order|profile|ticket|case|refund|card|address|email|subscription|plan)\b",
+    re.IGNORECASE,
+)
+
+
+def _fix_possessive_location(text: str, spans: list[Span]) -> list[Span]:
+    """ "Crystal Minh's account": NER often tags the name as LOCATION, including the 's.
+    Keep the 's out of the span and, before account/order/..., call it a person."""
+    out = []
+    for s in spans:
+        if s.entity == LOCATION:
+            end = s.end
+            if text[end - 2 : end] in _POSSESSIVE:
+                end -= 2
+            if text[end : end + 2] in _POSSESSIVE and _POSSESSIVE_TARGETS.match(text, end + 2):
+                s = Span(PERSON, s.start, end, s.score)
+            elif end != s.end:
+                s = Span(LOCATION, s.start, end, s.score)
+        out.append(s)
+    return out
+
+
 class _Detector:
     """Cached detection: the analyzer runs once per distinct string."""
 
@@ -607,7 +650,8 @@ class _Detector:
 
     def spans(self, text: str) -> list[Span]:
         if text not in self._cache:
-            self._cache[text] = resolve(text, [*self._analyzer(text), *regex_spans(text)])
+            found = _fix_possessive_location(text, self._analyzer(text))
+            self._cache[text] = resolve(text, [*found, *regex_spans(text)])
         return self._cache[text]
 
 
@@ -630,18 +674,51 @@ _NAME_VALUE = re.compile(r"[A-Za-z][A-Za-z .'-]{1,60}")
 _ID_VALUE = re.compile(r"(?=[A-Za-z0-9-]*\d)[A-Za-z0-9][A-Za-z0-9-]{4,}")
 
 
+_ADDRESS_VALUE = re.compile(
+    rf"\d{{1,5}}\s+\S.*\s{_STREET_LOWER}\b.*|\d{{1,5}}\s+\S.*,\s*[A-Za-z]{{2}}\s+\d{{5}}(?:-\d{{4}})?",
+    re.IGNORECASE,
+)
+_FORMATTED_PHONE = re.compile(r"\+?\(?\d[\d ().-]{5,}\d")
+# Positional slots (ABCD v1.1 ontology, checked on the cached data): values carry no slot names.
+#   pull-up-account  [name]
+#   verify-identity  [name, account id | zip, phone | email | order id]
+#   validate-purchase [username, email, order id]
+_POSITIONAL: dict[str, tuple[str, ...]] = {
+    "pull-up-account": (PERSON,),
+    "verify-identity": (PERSON, "id_or_zip", "contact"),
+    "validate-purchase": (USERNAME, EMAIL, ORDER_ID),
+}
+
+
 def _slot_entity(value: str) -> str | None:
-    """Entity of an action value by shape (email, phone, zip, id), else None."""
+    """Entity of an action value by shape (address, email, zip, phone, id), else None.
+
+    A bare digit string is an id (ABCD order ids are 10 digits), a phone only when formatted.
+    """
     v = value.strip()
     if _EMAIL_RX.fullmatch(v):
         return EMAIL
+    if _ADDRESS_VALUE.fullmatch(v):
+        return ADDRESS
     if re.fullmatch(r"\d{5}(?:-\d{4})?", v):
         return ZIP
-    if re.fullmatch(r"[+(]?\d[\d ().-]{6,}\d", v) and 7 <= len(_digits(v)) <= 15:
+    if _FORMATTED_PHONE.fullmatch(v) and not v.isdigit() and 7 <= len(_digits(v)) <= 15:
         return PHONE
     if _ID_VALUE.fullmatch(v):
         return ORDER_ID
     return None
+
+
+def _positional_entity(kind: str, value: str) -> str | None:
+    v = value.strip()
+    shaped = _slot_entity(v)
+    if kind == PERSON:
+        return shaped or (PERSON if _NAME_VALUE.fullmatch(v) else None)
+    if kind == USERNAME:
+        return shaped or (USERNAME if re.fullmatch(r"[\w.@-]{3,}", v) else None)
+    if kind in (EMAIL, ORDER_ID):
+        return shaped or (kind if re.fullmatch(r"[\w.@+-]{4,}", v) else None)
+    return shaped  # "id_or_zip" and "contact": by shape, a bare plain word is not PII
 
 
 def action_originals(action: dict[str, Any] | None) -> list[tuple[str, str]]:
@@ -651,19 +728,12 @@ def action_originals(action: dict[str, Any] | None) -> list[tuple[str, str]]:
     values = action.get("values")
     if not isinstance(values, list):
         return []
-    name = action.get("name")
+    slots = _POSITIONAL.get(str(action.get("name")), ())
     out: list[tuple[str, str]] = []
-    first_name_done = False
-    for raw in values:
+    for i, raw in enumerate(values):
         if not isinstance(raw, str) or not raw.strip():
             continue
-        ent = _slot_entity(raw)
-        is_name_slot = name in _NAME_ACTIONS_ALL or (
-            name in _NAME_ACTIONS_FIRST and not first_name_done
-        )
-        if ent is None and is_name_slot and _NAME_VALUE.fullmatch(raw.strip()):
-            ent = PERSON
-            first_name_done = True
+        ent = _positional_entity(slots[i], raw) if i < len(slots) else _slot_entity(raw)
         if ent is not None:
             out.append((ent, raw.strip()))
     return out
@@ -770,7 +840,7 @@ class _Redactor:
             for m in self._literal.finditer(text):
                 ent = self._entity.get(_norm(m.group(0)))
                 if ent is not None:
-                    spans.append(Span(ent, m.start(), m.end(), 0.6))
+                    spans.append(Span(ent, m.start(), m.end(), LITERAL_SCORE))
         text = self._replace(text, resolve(text, spans), count=True)
         return self._sweep(text)
 

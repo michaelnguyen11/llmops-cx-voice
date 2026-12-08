@@ -28,7 +28,9 @@ Agent self-introductions ("this is Sarah", "Sarah here") become `AGENT_PERSONA_N
 
 ## ABCD action values
 
-ABCD `action` turns carry `{"name", "values"}` with positional values and no slot names. Pass 1 adds the values to the originals, so pass 2 replaces them in the tool text and the other turns too: `pull-up-account` values that are plain words are PERSON; `verify-identity` and `validate-purchase` treat the first plain-word value as PERSON; for every action, values shaped like an email, a 5-digit zip, a phone or an alphanumeric id (5+ characters with a digit) are typed by shape. Other plain values ("boots", "refund") are left alone. Lowercase action names under 4 characters match case-sensitively.
+ABCD `action` turns carry `{"name", "values"}` with positional values and no slot names. Pass 1 adds the values to the originals, so pass 2 replaces them in the tool text and the other turns too. Positions (ABCD v1.1 ontology, checked on the cached data): `pull-up-account` `[name]`; `verify-identity` `[name, account id or zip, phone, email or order id]`; `validate-purchase` `[username, email, order id]`. Other values, and positions past those, are typed by shape: address (a house number plus a street word, or ending in "ST zip"), email, 5-digit zip, formatted phone, alphanumeric id of 5+ characters with a digit. A bare digit string is an id, never a phone (ABCD order ids are 10 digits). Plain words ("boots", "refund") are left alone.
+
+A value found in an action beats a partial detector span: literal matches score 0.9 against the detectors' 0.85, so when NER finds only "joseph" and the slot says "joseph banter", the whole name is replaced. Values under 4 characters match case-sensitively.
 
 ## Phone and number sweep
 
@@ -44,4 +46,5 @@ Only an agent turn can trigger the persona mapping, and only in the agent's firs
 - False positives: countries and regions become random cities ("Europe"); product or bank names read as PERSON; `ABC-12345` style part numbers read as ids.
 - The English model is applied to every language.
 - The L1 PII-leak check with canaries is M4 (4.1), not here.
-- Detector confusions seen with the real model: "Crystal's", "I'm Crystal" and "Crystal Minh's account" are often tagged LOCATION (replaced by a city, still hidden but unnatural); `jane_doe(at)gmail.com` (only `(at)`/`[at]` with a TLD after a dot or `(dot)` is caught when written fully); a phone extension ("ext 23") is dropped with the number; the persona name is a module constant, to move to `resources/persona.md` or a config field in a contract PR.
+- Detector confusions seen with the real model: "Crystal's" and "I'm Crystal" are often tagged LOCATION (replaced by a city, still hidden but unnatural). A LOCATION span followed by `'s` and account/order/profile/ticket/... is re-typed PERSON ("Crystal Minh's account"), other possessives are not; `jane_doe(at)gmail.com` (only `(at)`/`[at]` with a TLD after a dot or `(dot)` is caught when written fully); a phone extension ("ext 23") is dropped with the number; the persona name is a module constant, to move to `resources/persona.md` or a config field in a contract PR.
+- Lowercase street addresses use one to three words plus a street suffix (street, st, ave, rd, blvd, lane, drive, court, circle, hwy; not way/dr/ct/pl), so "2 blocks from main street" is replaced too.
