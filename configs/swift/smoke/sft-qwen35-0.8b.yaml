@@ -21,3 +21,4 @@ logging_steps: 1                            # HF TrainingArguments
 save_steps: 10                              # HF TrainingArguments
 seed: 42                                    # base_args.py:139
 report_to: [mlflow]                         # swift/trainers/arguments.py:150
+external_plugins: [plugins/gb10_conv3d_no_cudnn.py]   # swift/arguments/base_args/base_args.py:128 (GB10 cuDNN Conv3d gap)
