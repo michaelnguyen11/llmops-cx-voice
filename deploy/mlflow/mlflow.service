@@ -9,14 +9,16 @@ Type=simple
 User=mlflow
 Group=mlflow
 WorkingDirectory=/srv/mlflow
-# Holds MLFLOW_BACKEND_URI, MLFLOW_FLASK_SERVER_SECRET_KEY, MLFLOW_ADMIN_PASSWORD (root:mlflow 0640).
+# Holds MLFLOW_FLASK_SERVER_SECRET_KEY and MLFLOW_AUTH_ADMIN_USERNAME/PASSWORD (root:mlflow 0640).
+# The database uses peer auth over the Unix socket (OS user mlflow = role mlflow): no password
+# in the unit, in `ps` or in `systemctl status`.
 EnvironmentFile=/etc/mlflow/mlflow.env
 Environment=MLFLOW_AUTH_CONFIG_PATH=/etc/mlflow/basic_auth.ini
 # CPU only: the GPU belongs to training jobs.
 Environment=CUDA_VISIBLE_DEVICES=
 # The bind address is rendered by host-setup.sh. Never 0.0.0.0 by default.
 ExecStart=/srv/mlflow/venv/bin/mlflow server \
-    --backend-store-uri ${MLFLOW_BACKEND_URI} \
+    --backend-store-uri postgresql://mlflow@/mlflow?host=/var/run/postgresql \
     --default-artifact-root mlflow-artifacts:/ \
     --artifacts-destination /srv/mlflow/artifacts \
     --serve-artifacts \

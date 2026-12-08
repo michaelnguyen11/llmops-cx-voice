@@ -1,0 +1,11 @@
+[Unit]
+Description=Record that %i failed
+
+[Service]
+Type=oneshot
+User=mlflow
+Group=mlflow
+StateDirectory=mlflow
+# Priority err in the journal: journalctl -t mlflow-backup -p err
+ExecStart=/usr/bin/systemd-cat -t mlflow-backup -p err echo "%i failed, see: journalctl -u %i"
+ExecStart=/usr/bin/touch /var/lib/mlflow/backup-failed

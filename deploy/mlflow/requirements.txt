@@ -1,4 +1,5 @@
 # MLflow tracking server venv (/srv/mlflow/venv). CPU only, no torch.
-# Pinned to exact versions after the smoke test in docs/runbooks/mlflow.md passes.
-mlflow>=3,<4
-psycopg2-binary
+# mlflow matches the client lock (uv.lock). Both pins get re-checked and re-pinned after the
+# smoke test on the GB10 (docs/runbooks/mlflow.md).
+mlflow==3.18.0
+psycopg2-binary==2.9.13
