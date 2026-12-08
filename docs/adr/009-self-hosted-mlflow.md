@@ -81,7 +81,7 @@ Replace W&B and Weave with a self-hosted MLflow 3 server on the GB10. MLflow is 
 
 ### WS-D Publish and serve
 
-- `cxv serve set-stage` moves `uat` / `champion` with `set_registered_model_alias` and recreates the Ollama model from the HF revision the alias points to. Rollback is moving the alias back.
+- `cxv serve set-stage` moves `uat` / `champion` with `set_registered_model_alias` and recreates the Ollama model from the `vK` artifacts (GGUF, Modelfile) found through the version's `hub_tag`. Rollback is moving the alias back.
 - No GGUF or merged weights are logged to MLflow; only references.
 
 ### WS-E UAT
