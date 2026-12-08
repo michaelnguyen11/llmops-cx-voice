@@ -37,10 +37,14 @@ def parse(path):
         if m:
             out[m.group(1).lower().replace("_", "-")] = m.group(2)
     return out
-keep = {l.split("==")[0].lower().replace("_", "-") for l in open("/opt/keep-constraints.txt")}
+keep = {l.split("==")[0].lower().replace("_", "-") for l in open("/opt/keep-constraints.txt") if l.strip()}
+assert keep and {"torch", "vllm", "transformers"} <= keep, f"keep list incomplete: {sorted(keep)}"
 before, after = parse("/opt/freeze-before.txt"), parse("/opt/freeze-after.txt")
 changed = sorted(k for k in keep if before.get(k) != after.get(k))
 assert not changed, f"protected packages changed: {changed}"
+protected = re.compile(r"^(torch|torchvision|torchaudio|vllm|flash[-_]attn|triton|xformers|transformers|nvidia-.*)$")
+new_pkgs = sorted(k for k in after.keys() - before.keys() if protected.match(k.replace("_", "-")))
+assert not new_pkgs, f"new protected-named packages installed: {new_pkgs}"
 print("protected packages unchanged:", len(keep))
 PY
 RUN pip check || echo "pip check reported conflicts (see above); install-ms-swift.sh verifies what matters"

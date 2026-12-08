@@ -25,8 +25,17 @@ _original_forward = nn.Conv3d.forward
 
 class _Conv3dNoCudnn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx: Any, x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None,
-                stride: Any, padding: Any, dilation: Any, groups: int) -> torch.Tensor:
+    @torch.amp.custom_fwd(device_type="cuda")
+    def forward(
+        ctx: Any,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        stride: Any,
+        padding: Any,
+        dilation: Any,
+        groups: int,
+    ) -> torch.Tensor:
         ctx.save_for_backward(x, weight)
         ctx.has_bias = bias is not None
         ctx.conf = (stride, padding, dilation, groups)
@@ -34,25 +43,36 @@ class _Conv3dNoCudnn(torch.autograd.Function):
             return torch.nn.functional.conv3d(x, weight, bias, stride, padding, dilation, groups)
 
     @staticmethod
+    @torch.amp.custom_bwd(device_type="cuda")
     def backward(ctx: Any, grad: torch.Tensor) -> tuple[Any, ...]:
         x, weight = ctx.saved_tensors
         stride, padding, dilation, groups = ctx.conf
         gx = gw = gb = None
         with torch.backends.cudnn.flags(enabled=False):
             if ctx.needs_input_grad[0]:
-                gx = torch.nn.grad.conv3d_input(x.shape, weight, grad, stride, padding, dilation, groups)
+                gx = torch.nn.grad.conv3d_input(
+                    x.shape, weight, grad, stride, padding, dilation, groups
+                )
             if ctx.needs_input_grad[1]:
-                gw = torch.nn.grad.conv3d_weight(x, weight.shape, grad, stride, padding, dilation, groups)
+                gw = torch.nn.grad.conv3d_weight(
+                    x, weight.shape, grad, stride, padding, dilation, groups
+                )
         if ctx.has_bias and ctx.needs_input_grad[2]:
             gb = grad.sum(dim=(0, 2, 3, 4))
         return gx, gw, gb, None, None, None, None
 
 
 def _forward_no_cudnn(self: nn.Conv3d, input: torch.Tensor) -> torch.Tensor:  # noqa: A002
-    if not input.is_cuda or self.padding_mode != "zeros":
+    if (
+        not input.is_cuda
+        or self.padding_mode != "zeros"
+        or isinstance(self.padding, str)
+        or input.dim() != 5
+    ):
         return _original_forward(self, input)
-    return _Conv3dNoCudnn.apply(input, self.weight, self.bias, self.stride, self.padding,
-                                self.dilation, self.groups)
+    return _Conv3dNoCudnn.apply(
+        input, self.weight, self.bias, self.stride, self.padding, self.dilation, self.groups
+    )
 
 
 if not getattr(nn.Conv3d.forward, "_cxv_no_cudnn", False):

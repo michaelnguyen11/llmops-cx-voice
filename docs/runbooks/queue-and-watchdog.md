@@ -13,7 +13,7 @@ For each queued job, oldest first:
 1. Marks the job `running`.
 2. Stops the serve project: `deploy/serve/ctl.sh down`. It then checks that no `cx-voice-serve`
    container is left.
-3. Checks that `127.0.0.1:8000` (the serve port) answers nothing. If serve still answers, the job
+3. Checks that `127.0.0.1:<port>` (the `port` in `configs/serve/serve.yaml`, 8000 by default) answers nothing. If serve still answers, the job
    is refused (exit 3, note `refused: ...`).
 4. Starts the job.
    - With `--image swift`: resolves the image id of `cx-voice-swift:latest` (refused if missing) and

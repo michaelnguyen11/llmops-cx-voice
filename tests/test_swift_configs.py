@@ -83,3 +83,17 @@ def test_placeholder_files_are_marked(path: Path) -> None:
 @pytest.mark.parametrize("path", RUNNABLE, ids=str)
 def test_runnable_files_are_not_placeholders(path: Path) -> None:
     assert not _is_placeholder(path)
+
+
+ALL_YAMLS = sorted(CONFIG_DIR.rglob("*.yaml"))
+PLUGIN = "plugins/gb10_conv3d_no_cudnn.py"
+
+
+@pytest.mark.parametrize("path", ALL_YAMLS, ids=lambda p: str(p.relative_to(CONFIG_DIR)))
+def test_gb10_plugin_convention(path: Path) -> None:
+    """Repository convention (spec 3.2): every config loads the GB10 Conv3d plugin."""
+    plugins = _load(path)["external_plugins"]
+    assert PLUGIN in plugins
+    for entry in plugins:
+        assert entry.startswith("plugins/"), entry
+        assert (CONFIG_DIR.parents[1] / entry).is_file(), entry

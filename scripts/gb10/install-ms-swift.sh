@@ -6,7 +6,11 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 IMAGE=${IMAGE:-cx-voice-swift:latest}
-VLLM_BASE=${VLLM_BASE:-nvcr.io/nvidia/vllm:26.09-py3@sha256:557747337846eecf34486866f3d992383c6f8af869fdb0e365b5093fcaee02c2}
+# Single source of truth for the base image: ARG VLLM_BASE in docker/swift.Dockerfile.
+VLLM_BASE=${VLLM_BASE:-$(sed -n 's/^ARG VLLM_BASE=//p' docker/swift.Dockerfile)}
+[[ -n "$VLLM_BASE" ]] || { echo "cannot read ARG VLLM_BASE from docker/swift.Dockerfile"; exit 1; }
+HF_CACHE=${HF_HOME:-$HOME/.cache/huggingface}
+mkdir -p "$HF_CACHE"
 
 [[ "$(uname -m)" == "aarch64" ]] || { echo "expected aarch64 (GB10), got $(uname -m)"; exit 1; }
 nvidia-smi --query-gpu=name,driver_version --format=csv,noheader
@@ -45,7 +49,7 @@ PY
 # vLLM smoke: tiny generation with Qwen3.5-0.8B (downloads ~2 GB into the HF cache).
 # Run as the invoking user so the shared HF cache stays user-owned (jobs run with --user too).
 docker run -i --rm --gpus all --ipc=host --user "$(id -u):$(id -g)" -e HOME=/tmp/home \
-  -e HF_HOME=/hf -v "${HF_HOME:-$HOME/.cache/huggingface}:/hf" \
+  -e HF_HOME=/hf -v "$HF_CACHE:/hf" \
   "$IMAGE" bash -c 'cat > /tmp/vllm_smoke.py && python /tmp/vllm_smoke.py' <<'PY'
 # Written to a file first: vLLM spawns its engine process, and spawn re-imports __main__ by path.
 from vllm import LLM, SamplingParams

@@ -75,8 +75,9 @@ The reply is in `choices[0].message.content`. If the request hangs, check `make 
 ## Settings
 
 Defaults are in `configs/serve/serve.yaml`: port 8000, `max_model_len` 8192,
-`gpu_memory_utilization` 0.6. Override with `CXV_SERVE_PORT`, `CXV_SERVE_MAX_MODEL_LEN`,
-`CXV_SERVE_GPU_MEM_UTIL`. The container memory cap is `CXV_SERVE_MEM_LIMIT_GB`, else
+`gpu_memory_utilization` 0.6. The port is the `port` in `configs/serve/serve.yaml` (8000 by
+default); there is no env override, because the queue worker checks that same port. Override
+`CXV_SERVE_MAX_MODEL_LEN` and `CXV_SERVE_GPU_MEM_UTIL` as needed. The container memory cap is `CXV_SERVE_MEM_LIMIT_GB`, else
 `CXV_JOB_MEM_LIMIT_GB`, else 100.
 
 The docker CLI follows `CXV_DOCKER_CMD`. If the session lacks the docker group, set

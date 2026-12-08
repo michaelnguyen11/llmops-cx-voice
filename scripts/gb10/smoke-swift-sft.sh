@@ -29,10 +29,32 @@ with open(sys.argv[1], "w") as f:
                "id": f"smoke:{i}", "source": "smoke", "license": "CC0-1.0"}
         f.write(json.dumps(row) + "\n")
 PY
-JOB=$(uv run cxv queue submit --image swift -- \
+echo "run: $RUN  output: $OUT"
+# `worker --once` drains the WHOLE queue, so refuse to start it if other jobs are waiting.
+# If the cxv-queue user service is running it picks the job up; we only poll.
+USE_SERVICE=0
+if systemctl --user is-active --quiet cxv-queue 2>/dev/null; then
+  USE_SERVICE=1
+else
+  OTHERS=$(uv run cxv queue list | python3 -c "import json,sys; print(sum(j['status'] in ('queued','running') for j in json.load(sys.stdin)['jobs']))")
+  [[ "$OTHERS" == "0" ]] || { echo "refusing: $OTHERS other job(s) queued/running; --once would run them all"; exit 2; }
+fi
+SUBMIT=$(uv run cxv queue submit --image swift -- \
   swift sft configs/swift/smoke/sft-qwen35-0.8b.yaml \
   --dataset "$OUT/data.jsonl" --output_dir "$OUT/out" --add_version false --run_name "$RUN")
-echo "$JOB"
-uv run cxv queue worker --once
-uv run cxv queue list | tail -1
-echo "run: $RUN  output: $OUT"
+JOB=$(printf '%s' "$SUBMIT" | python3 -c "import json,sys; print(json.load(sys.stdin)['job_id'])")
+echo "job: $JOB"
+if [[ "$USE_SERVICE" == 1 ]]; then
+  while :; do
+    ST=$(uv run cxv queue status "$JOB" | python3 -c "import json,sys; print(json.load(sys.stdin)['status'])")
+    case "$ST" in done|failed|cancelled) break ;; esac
+    sleep 10
+  done
+else
+  uv run cxv queue worker --once || true
+fi
+uv run cxv queue status "$JOB" | python3 -c "
+import json, sys
+j = json.load(sys.stdin)
+print(json.dumps({k: j.get(k) for k in ('status', 'exit_code', 'note', 'peak_used_gb')}))
+sys.exit(0 if j.get('status') == 'done' else 1)"
