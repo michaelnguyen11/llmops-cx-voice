@@ -172,12 +172,14 @@ def _worker_deps(settings: Settings) -> WorkerDeps:
     base = os.environ.get("CXV_BASE_NAME", DEFAULT_BASE_NAME)
     from cx_voice.common.tracking import Tracker  # mlflow is heavy: load it only for the worker
 
+    tracker = Tracker(settings)
     return WorkerDeps(
         settings=settings,
         base_env=base_env,
         serve=ComposeServe(repo, base_env, serve_cfg.port, serve_cfg.host),
-        uat_exists=lambda: Tracker(settings).alias_exists(base, "uat"),
+        uat_exists=lambda: tracker.alias_exists(base, "uat"),
         repo=repo,
+        fail_run=tracker.fail_run_if_running,
     )
 
 

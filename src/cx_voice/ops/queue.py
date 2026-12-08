@@ -131,6 +131,8 @@ class WorkerDeps:
     meminfo: Path = MEMINFO
     poll_ms: int = 500
     grace_s: float = GRACE_S
+    # Tracker.fail_run_if_running: ends the job's MLflow child run when the job did not succeed.
+    fail_run: Callable[[str], object] | None = None
 
 
 class JobQueue:
@@ -262,21 +264,37 @@ class JobQueue:
         try:
             deps.serve.stop()
         except Exception as exc:  # noqa: BLE001 - refuse rather than overlap with serve
-            return self._refuse(claimed, f"cannot stop {COMPOSE_PROJECT}: {exc}")
+            return self._refuse(claimed, f"cannot stop {COMPOSE_PROJECT}: {exc}", deps)
         if deps.serve.port_busy():
             return self._refuse(
-                claimed, f"serve port still answers after stopping {COMPOSE_PROJECT}"
+                claimed, f"serve port still answers after stopping {COMPOSE_PROJECT}", deps
             )
         try:
             self._execute(claimed, deps)
+            self._fail_run(claimed, deps)
         finally:
             self._restore_serve(claimed, deps)
         return self.status(claimed.job_id)
 
-    def _refuse(self, job: Job, why: str) -> Job:
+    def _refuse(self, job: Job, why: str, deps: WorkerDeps | None = None) -> Job:
         job.exit_code = EXIT_REFUSED
         self._finish(job, FAILED, f"{REFUSED_PREFIX} {why}")
+        if deps is not None:
+            self._fail_run(job, deps)
         return job
+
+    def _fail_run(self, job: Job, deps: WorkerDeps) -> None:
+        """Failed, killed or cancelled job with an MLflow child run: end the run FAILED.
+
+        The HF MLflow callback ends the run FINISHED only on success (Tracker.container_env).
+        """
+        run_id = job.env.get("MLFLOW_RUN_ID")
+        if not run_id or deps.fail_run is None or self.status(job.job_id).status == DONE:
+            return
+        try:
+            deps.fail_run(run_id)
+        except Exception as exc:  # noqa: BLE001 - MLflow may be down; say so in the record
+            self._add_note(job, f"mlflow run {run_id} not marked failed ({type(exc).__name__})")
 
     def _restore_serve(self, job: Job, deps: WorkerDeps) -> None:
         try:

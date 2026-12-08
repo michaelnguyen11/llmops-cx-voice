@@ -154,3 +154,12 @@ def test_docker_cmd_prefix_default_and_sg() -> None:
 def test_fractional_memory_limit(settings: Settings, docker_bin: Path, tmp_path: Path) -> None:
     small = settings.model_copy(update={"cxv_job_mem_limit_gb": 1.5})
     assert values(make_spec(small, docker_bin, tmp_path).argv, "--memory") == ["1536m"]
+
+
+def test_forwarded_tracking_vars_pass_by_name(
+    settings: Settings, docker_bin: Path, tmp_path: Path
+) -> None:
+    from cx_voice.common.tracking import FORWARD_ENV
+
+    names = values(make_spec(settings, docker_bin, tmp_path).argv, "-e")
+    assert set(FORWARD_ENV) <= set(names)

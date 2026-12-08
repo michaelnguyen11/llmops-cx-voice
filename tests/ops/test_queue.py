@@ -248,3 +248,34 @@ def test_run_ids_captured_at_submit_reach_the_job(
     queue.submit(sh(f"env > {dump}"), env={"CXV_PARENT_RUN_ID": "parent9"})
     queue.worker(make_deps(), once=True)
     assert "CXV_PARENT_RUN_ID=parent9" in dump.read_text()
+
+
+def test_failed_job_ends_its_mlflow_run(queue: JobQueue, make_deps: MakeDeps) -> None:
+    failed: list[str] = []
+    queue.submit(sh("exit 1"), env={"MLFLOW_RUN_ID": "run-bad"})
+    queue.submit(["true"], env={"MLFLOW_RUN_ID": "run-ok"})
+    queue.submit(["true"])  # no child run: nothing to end
+    queue.worker(make_deps(fail_run=failed.append), once=True)
+    assert failed == ["run-bad"]
+
+
+def test_watchdog_kill_and_refusal_end_the_mlflow_run(
+    queue: JobQueue, make_deps: MakeDeps, meminfo: Path, serve: FakeServe
+) -> None:
+    failed: list[str] = []
+    write_meminfo(meminfo, 2.0)
+    queue.submit(sh("sleep 30"), env={"MLFLOW_RUN_ID": "run-killed"})
+    queue.worker(make_deps(fail_run=failed.append), once=True)
+    serve.busy = True
+    queue.submit(["true"], env={"MLFLOW_RUN_ID": "run-refused"})
+    queue.worker(make_deps(fail_run=failed.append), once=True)
+    assert failed == ["run-killed", "run-refused"]
+
+
+def test_mlflow_failure_while_ending_run_is_noted(queue: JobQueue, make_deps: MakeDeps) -> None:
+    def boom(run_id: str) -> None:
+        raise RuntimeError("down")
+
+    job = queue.submit(sh("exit 1"), env={"MLFLOW_RUN_ID": "r"})
+    queue.worker(make_deps(fail_run=boom), once=True)
+    assert "not marked failed" in queue.status(job.job_id).note
