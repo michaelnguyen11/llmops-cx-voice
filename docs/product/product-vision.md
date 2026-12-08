@@ -50,7 +50,7 @@ We fine-tune a small open-weight model in two stages: SFT trains a **voice teach
 - **Human-like tone, never a claim to be human.** Ozzy always discloses that it is a bot.
 - **Behaviour from fine-tuning, facts from tools.** Product knowledge comes from retrieval and tools at inference time, not from model weights.
 - **Gates before people.** No model reaches reviewers or customers without passing automated, judge and human gates.
-- **Proven open source over custom code.** Unsloth, Hugging Face TRL, W&B and Ollama do the heavy lifting.
+- **Proven open source over custom code.** Unsloth, Hugging Face TRL, MLflow and Ollama do the heavy lifting.
 - **Start small, scale on evidence.** 4B first; larger models only when the 4B results justify them.
 
 ## Non-goals

@@ -17,7 +17,9 @@ htmlcov/
 # Local caches and outputs (data and weights live on the HF Hub, never in git)
 outputs/
 checkpoints/
-wandb/
+mlruns/
+mlartifacts/
+.claude/worktrees/
 .cache/
 *.safetensors
 *.gguf
