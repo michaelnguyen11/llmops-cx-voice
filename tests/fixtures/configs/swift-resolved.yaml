@@ -21,3 +21,4 @@ val_dataset: [/runs/r1/inputs/sft/dev.jsonl]
 output_dir: /runs/r1
 run_name: r1-sft
 logging_dir: /runs/r1/logs
+add_version: false
