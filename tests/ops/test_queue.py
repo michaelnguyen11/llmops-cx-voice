@@ -295,12 +295,16 @@ def test_leftover_children_killed_after_exit(tmp_path: Path) -> None:
     )
     assert q.status(jid).status == DONE
     child = int(pidfile.read_text())
-    wait_for(
-        lambda: (
-            not Path(f"/proc/{child}").exists()
-            or "Z" in Path(f"/proc/{child}/stat").read_text().rsplit(")", 1)[1][:3]
-        )
-    )
+    wait_for(lambda: _gone_or_zombie(child))
+
+
+def _gone_or_zombie(pid: int) -> bool:
+    """True once the process is gone or a zombie; tolerates it vanishing mid-read."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except FileNotFoundError:
+        return True
+    return "Z" in stat.rsplit(")", 1)[1][:3]
 
 
 def test_once_exits_3_when_refused(tmp_path: Path) -> None:
