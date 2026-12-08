@@ -1,0 +1,263 @@
+"""Cleaning rules over :class:`~cx_voice.common.schemas.Conversation` rows (task 1.2, FR-D2).
+
+Pure and deterministic: no I/O, no randomness. :func:`clean_conversation` returns the cleaned
+conversation or ``None`` (dropped). A :class:`CleanReport` passed in by the caller counts what
+happened, so the dataset build (1.7) can log it to MLflow.
+
+Rules, in order (each strip rule is switched by ``clean.strip``, promo by ``clean.drop_promo``):
+
+1. Per customer/agent turn: drop promo broadcast turns (agent only), strip URLs, @handles and
+   trailing agent sign-offs, normalise whitespace.
+2. Drop turns left empty (an agent turn that carries an ``action`` is kept).
+3. Merge consecutive same-role customer/agent turns (agent turns with an ``action`` stay apart).
+4. Drop the conversation if it has no customer turn or too few agent turns.
+
+Tool turns are never rewritten (their text is tool output: URLs and ids there are data).
+
+Source roles (spec 3.4, ``SourceRole``): ``voice`` sources get every rule. ``base`` (xLAM) and
+``negative`` (Bitext) rows are not human agent voice, so they skip the voice-only rules (promo,
+sign-offs, ``min_agent_turns``); handles/URLs are kept for ``base`` and for any conversation with
+an action turn (they must match the tool-call arguments). ``negative`` text still loses them.
+Both keep a customer turn and an agent turn as the minimum.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+
+from cx_voice.common.config import CleanConfig, SourceConfig, SourceRole
+from cx_voice.common.schemas import Conversation, Turn
+
+DROP_NO_CUSTOMER = "no_customer_turn"
+DROP_TOO_FEW_AGENT = "too_few_agent_turns"
+DROP_NO_AGENT = "no_agent_turn"
+CHANGE_PROMO = "promo_turn_dropped"
+CHANGE_EMPTY = "empty_turn_dropped"
+CHANGE_MERGED = "turns_merged"
+CHANGE_HANDLES = "handles_stripped"
+CHANGE_URLS = "urls_stripped"
+CHANGE_SIGNOFFS = "signoffs_stripped"
+CHANGE_WHITESPACE = "whitespace_normalised"
+
+
+@dataclass
+class CleanReport:
+    """Counters for one cleaning run. ``dropped`` is per conversation, ``changed`` per turn."""
+
+    seen: int = 0
+    kept: int = 0
+    dropped: Counter[str] = field(default_factory=Counter)
+    changed: Counter[str] = field(default_factory=Counter)
+
+    def as_metrics(self) -> dict[str, float]:
+        """Flat ``clean.*`` metrics for MLflow."""
+        out: dict[str, float] = {"clean.seen": self.seen, "clean.kept": self.kept}
+        out.update({f"clean.dropped.{k}": v for k, v in sorted(self.dropped.items())})
+        out.update({f"clean.changed.{k}": v for k, v in sorted(self.changed.items())})
+        return out
+
+
+# --- patterns --------------------------------------------------------------------------------
+
+# http(s)/www links, then well-known shorteners without a scheme. Trailing punctuation is kept.
+_END = r"[^\s<>\"'.,;:!?)\]]"
+_URL = re.compile(
+    rf"(?:https?://|\bwww\.)[^\s<>\"']*{_END}"
+    rf"|\b(?:t\.co|bit\.ly|goo\.gl|ow\.ly)/[^\s<>\"']*{_END}",
+    re.IGNORECASE,
+)
+# An @ not glued to a preceding word char (so a@b.com is untouched) and followed by a letter or
+# underscore (so "@5pm" is not a handle).
+_HANDLE = re.compile(r"(?<![\w+\-])@[A-Za-z_]\w{0,49}")
+
+# Trailing sign-offs, agent turns only; matched at the very end of the text.
+_SIGNOFF_CARET = re.compile(r"\s*\^\s*[A-Za-z]{1,4}\s*$")  # "^JD"
+# "-Ana", "~Ana", "-JD", "*TW", "/CK": a marker after whitespace, then a name or 2-3 initials.
+_SIGNOFF_DASH = re.compile(r"(?:^|(?<=\s))[-–—~*/]\s?(?:[A-Z][a-z]{1,11}|[A-Z]{2,3})\.?\s*$")
+_SIGNOFF_WORD = re.compile(
+    r"(?:^|(?<=[\s.!?]))(?i:best regards|kind regards|warm regards|regards|best wishes|"
+    r"thanks|thank you|cheers|sincerely|cordially)\s*,?\s+([A-Z][a-z]{1,11})\.?\s*$",
+)
+# Words that follow "Thanks" but are not a name ("Thank you Sir").
+_NOT_A_NAME = frozenset({"again", "everyone", "sir", "madam", "team", "much", "all", "you"})
+
+# Promo / marketing broadcasts (agent turns). Matched on the original text, case-insensitive.
+_PROMO = re.compile(
+    r"\bgive-?aways?\b|\bsweepstakes\b|\benter (?:to|for a chance to) win\b"
+    r"|\bpromo(?:tion(?:al)?)? code\b|\buse code\b|\bcoupon code\b"
+    r"|\blimited[- ]time (?:offer|deal)\b|\bsale ends\b"
+    r"|\bshop now\b|\bnew arrivals?\b|\bsubscribe to our newsletter\b"
+    r"|\bsign up for our newsletter\b|\bfollow us\b.*\b(?:win|giveaway)\b"
+    r"|\bretweet to win\b|\bcheck out our (?:new|latest)\b|\bdon'?t miss (?:out|our)\b",
+    re.IGNORECASE,
+)
+
+_SPACE_BEFORE_PUNCT = re.compile(r"[^\S\n]+(?=[,.;:!?](?:\s|$))")
+_HSPACE = re.compile(r"[^\S\n]+")
+_BLANKS = re.compile(r"\n{3,}")
+
+
+# --- turn-level rules ------------------------------------------------------------------------
+
+
+def is_promo(text: str) -> bool:
+    """True for marketing broadcast text.
+
+    False positives: a real agent quoting a promo code to a customer who asked for it ("use code
+    X at checkout") is dropped; accepted, such turns are rare and low value as voice targets.
+    """
+    return _PROMO.search(text) is not None
+
+
+def strip_signoff(text: str) -> str:
+    """Remove trailing sign-offs ("^JD", "-Ana", "Thanks, Mike"); "Thanks!" stays.
+
+    False positives: "Thank you Chase" (a bank name) loses its last word, and any trailing
+    " -Word" is read as a signature.
+    """
+    prev = None
+    while prev != text:  # repeat so that stacked sign-offs go in one call (idempotence)
+        prev = text
+        text = _strip_one_signoff(text)
+    return text
+
+
+def _strip_one_signoff(text: str) -> str:
+    for rx in (_SIGNOFF_CARET, _SIGNOFF_DASH):
+        new = rx.sub("", text)
+        if new != text:
+            return new.rstrip()
+    m = _SIGNOFF_WORD.search(text)
+    if m and m.group(1).lower() not in _NOT_A_NAME:
+        return text[: m.start()].rstrip()
+    return text
+
+
+def normalise_whitespace(text: str) -> str:
+    """Collapse runs of spaces/tabs, trim each line, cap blank lines at one, trim the text."""
+    lines = (_HSPACE.sub(" ", ln).strip() for ln in text.replace("\r\n", "\n").split("\n"))
+    return _BLANKS.sub("\n\n", "\n".join(lines)).strip()
+
+
+def _strip(text: str, rx: re.Pattern[str], key: str, report: CleanReport) -> str:
+    new = rx.sub("", text)
+    if new == text:
+        return text
+    report.changed[key] += 1
+    return _SPACE_BEFORE_PUNCT.sub("", new)  # "weather @x?" -> "weather?"
+
+
+def _clean_text(
+    turn: Turn, cfg: CleanConfig, voice: bool, keep_refs: bool, report: CleanReport
+) -> str:
+    text = turn.text
+    if "urls" in cfg.strip and not keep_refs:
+        text = _strip(text, _URL, CHANGE_URLS, report)
+    if "handles" in cfg.strip and not keep_refs:
+        text = _strip(text, _HANDLE, CHANGE_HANDLES, report)
+    text = normalise_whitespace(text)
+    if voice and turn.role == "agent" and "signoffs" in cfg.strip:
+        new = strip_signoff(text)
+        if new != text:
+            report.changed[CHANGE_SIGNOFFS] += 1
+        text = normalise_whitespace(new)
+    if normalise_whitespace(turn.text) != turn.text:
+        report.changed[CHANGE_WHITESPACE] += 1
+    return text
+
+
+def _clean_turns(
+    turns: list[Turn], cfg: CleanConfig, voice: bool, keep_refs: bool, report: CleanReport
+) -> list[Turn]:
+    out: list[Turn] = []
+    for turn in turns:
+        if turn.role == "tool":
+            out.append(turn)
+            continue
+        if voice and turn.role == "agent" and cfg.drop_promo and is_promo(turn.text):
+            report.changed[CHANGE_PROMO] += 1
+            continue
+        text = _clean_text(turn, cfg, voice, keep_refs, report)
+        if not text and turn.action is None:
+            report.changed[CHANGE_EMPTY] += 1
+            continue
+        out.append(turn.model_copy(update={"text": text}))
+    return out
+
+
+def _mergeable(a: Turn, b: Turn) -> bool:
+    return a.role == b.role and a.role != "tool" and a.action is None and b.action is None
+
+
+def _merge(turns: list[Turn], report: CleanReport) -> list[Turn]:
+    out: list[Turn] = []
+    for turn in turns:
+        if out and _mergeable(out[-1], turn):
+            prev = out[-1]
+            out[-1] = prev.model_copy(update={"text": f"{prev.text}\n{turn.text}"})
+            report.changed[CHANGE_MERGED] += 1
+        else:
+            out.append(turn)
+    return out
+
+
+# --- conversation level ----------------------------------------------------------------------
+
+
+def _drop_reason(turns: list[Turn], cfg: CleanConfig, voice: bool) -> str | None:
+    if not any(t.role == "customer" for t in turns):
+        return DROP_NO_CUSTOMER
+    agents = sum(1 for t in turns if t.role == "agent")
+    if voice and agents < cfg.min_agent_turns:
+        return DROP_TOO_FEW_AGENT
+    if agents < 1:
+        return DROP_NO_AGENT
+    return None
+
+
+def clean_conversation(
+    conv: Conversation,
+    cfg: CleanConfig,
+    *,
+    role: SourceRole = "voice",
+    report: CleanReport | None = None,
+) -> Conversation | None:
+    """Clean one conversation; ``None`` means dropped (reason counted in ``report``).
+
+    ``role`` is the source's role from the data config; only ``voice`` sources get the
+    voice-only rules (promo, sign-offs, ``min_agent_turns``).
+    """
+    rep = report if report is not None else CleanReport()
+    rep.seen += 1
+    voice = role == "voice"
+    # Handles and URLs in the request must match the tool-call arguments: keep them for base
+    # sources and for any conversation with an action turn.
+    keep_refs = role == "base" or any(t.action is not None for t in conv.turns)
+    turns = _merge(_clean_turns(conv.turns, cfg, voice, keep_refs, rep), rep)
+    reason = _drop_reason(turns, cfg, voice)
+    if reason is not None:
+        rep.dropped[reason] += 1
+        return None
+    rep.kept += 1
+    return conv.model_copy(update={"turns": turns})
+
+
+def roles_by_source(sources: Mapping[str, SourceConfig]) -> dict[str, SourceRole]:
+    """Source name to role, from ``DataConfig.sources``."""
+    return {name: src.role for name, src in sources.items()}
+
+
+def clean_all(
+    convs: Iterable[Conversation],
+    cfg: CleanConfig,
+    *,
+    roles: Mapping[str, SourceRole],
+    report: CleanReport | None = None,
+) -> list[Conversation]:
+    """Clean many conversations; ``roles`` maps source name to role (:func:`roles_by_source`)."""
+    rep = report if report is not None else CleanReport()
+    kept = (clean_conversation(c, cfg, role=roles[c.source], report=rep) for c in convs)
+    return [c for c in kept if c is not None]
