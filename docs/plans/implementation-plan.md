@@ -85,7 +85,7 @@ Owner decision (2026-12-08): remove everything from the previous setup and rebui
 |---|---|---|---|
 | 1.1 | Loaders: ABCD, Twitter, Ubuntu, xLAM, Bitext → Conversation | 3 | Not started |
 | 1.2 | Cleaning rules | 1 | Not started |
-| 1.3 | Presidio redaction with surrogates + entity report | 1.5 | PR open |
+| 1.3 | Presidio redaction with surrogates + entity report | 1.5 | Not started |
 | 1.4 | De-macro: template match + MinHash | 1 | Not started |
 | 1.5 | Scorer via the judge client (Claude by default) | 1 | Not started |
 | 1.6 | Format to ms-swift JSONL (sft, opsd/voice with `teacher_prompt`, opsd/base with `tools`, eval); split by conversation | 1.5 | Not started |
