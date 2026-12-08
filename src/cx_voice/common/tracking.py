@@ -35,7 +35,7 @@ from mlflow.entities.param import Param
 from mlflow.exceptions import MlflowException
 from pydantic import BaseModel
 
-from cx_voice.common.config import config_hash
+from cx_voice.common.config import resolve_config
 from cx_voice.common.env import Settings
 from cx_voice.common.hub import hf_reference
 from cx_voice.common.lineage import LineageRecord
@@ -256,9 +256,9 @@ class Tracker:
 
     def _log_config(self, run_id: str, config: Mapping[str, BaseModel]) -> None:
         items = list(flatten_params(config).items())
-        resolved = {k: m.model_dump(mode="json") for k, m in config.items()}
+        resolved = resolve_config(**config)
         with _guard("config logging"):
-            self.client.set_tag(run_id, "config_hash", config_hash(*config.values()))
+            self.client.set_tag(run_id, "config_hash", str(resolved["config_hash"]))
             for i in range(0, len(items), _BATCH):
                 chunk = [Param(k, v) for k, v in items[i : i + _BATCH]]
                 self.client.log_batch(run_id, params=chunk)

@@ -95,7 +95,39 @@ The eval set is frozen per version (`eval-vE`). New items create a new eval vers
 
 ## 3. Configuration
 
-Configs are YAML, validated by Pydantic. The resolved config is logged with every run.
+Configs are YAML, validated by the Pydantic models in `cx_voice.common.config` (contract module, [ADR 010](../adr/010-typed-configs.md)). The resolved config is logged to the MLflow run (`resolved_config.yaml` artifact, `config_hash` tag).
+
+### 3.1 Typed models
+
+| File | Section | Model | Loader |
+|---|---|---|---|
+| `configs/models/*.yaml` | `model` | `ModelConfig` | `load_section(path, "model", ModelConfig)` |
+| `configs/train/sft.yaml` | `sft` | `SFTConfig` (nested `LoraConfig`) | `load_section(path, "sft", SFTConfig)` |
+| `configs/train/opd.yaml` | `opd` | `OPDConfig` (nested `LoraConfig`, `TeacherConfig`) | `load_section(path, "opd", OPDConfig)` |
+| `configs/data/*.yaml` | `data` | `DataConfig` (nested `SourceConfig`, `CleanConfig`, `RedactConfig`, `DemacroConfig`, `ScoreConfig`, `MixConfig`, `SplitConfig`) | `load_section(path, "data", DataConfig)` |
+| `configs/gates/thresholds.yaml` | top level | `GateThresholds` (`l1`: `L1Thresholds`, `l2`: `L2Thresholds`) | `load_gates(path)` |
+
+### 3.2 Validation rules
+
+- **Unknown keys fail.** Every model sets `extra="forbid"`, so a typo (`max_seq_length`, `wieght`) is an error, not a silently ignored key.
+- **Fixed values are `Literal` types.** `sft.loss_on`: `completion_only`. `opd.trainer`: `DistillationTrainer` (ADR 008). Teacher keys in `opd.teachers`, `opd.prompt_mix` and `data.mix.opd_prompts`: `voice`, `base` (same enum as `teacher_id` in 2.3). Source `role`: `voice`, `base`, `negative`. `clean.strip` items: `handles`, `signoffs`, `urls`. `redact.engine`: `presidio`. `split.by`: `conversation`. Adding a value is a contract change.
+- **Thinking stays off.** `model.thinking: true` is rejected with an explicit error.
+- **Mixes sum to 1.** `opd.prompt_mix` and `data.mix.opd_prompts` must be non-empty, non-negative and sum to 1 (tolerance 1e-6); every `prompt_mix` key must have an entry in `opd.teachers`.
+- **Sources.** Each source has exactly one of `url` (http/https) or `hf_id`; `weight` ≥ 0 (default 1.0); `license` is optional, and when absent the loader must supply the row-level license (FR-D9).
+- **Ranges.** LoRA `r`, `alpha` > 0, `dropout` in [0, 1); `opd.beta` and `opd.on_policy` in [0, 1]; `kl_clip_per_token` > 0 or `null`; `demacro.minhash_threshold` in (0, 1]; `score.min_score` in [0, 1]; `split.dev + split.eval` < 1; `data.output_repo` has the form `<org>/<name>`.
+- **Gates.** Every threshold is required (no defaults). `l1.pii_leaks_max` and `l1.claims_human_max` must be 0 — hard limits (NFR-3) that a YAML edit cannot loosen. `l2.human_likeness_ci` in (0, 1), `l2.min_pairs` > 0.
+
+### 3.3 Environment expansion
+
+`load_yaml` (and so `load_section`, `load_gates`) replaces `${NAME}` in every string value with the environment variable `NAME` at load time. An unset or empty variable is an error naming the file and variable. Variables whose names contain `TOKEN`, `KEY`, `SECRET` or `PASSWORD` are refused, because resolved configs are logged (NFR-6). Only the braced form is expanded; a bare `$` is left as is. `load_yaml(path, expand=False)` returns the raw template.
+
+### 3.4 Resolved-config logging
+
+- `resolve_config(**named_configs) -> dict` returns `{<name>: <model_dump(mode="json")>, ..., "config_hash": <hash>}` in keyword order. `config_hash` is a reserved name.
+- `write_resolved(path, **named_configs)` writes the same dict as YAML (`.yaml`/`.yml`) or JSON (`.json`) and returns it. Every run stores it next to its outputs and logs it to the MLflow run (`resolved_config.yaml` artifact, `config_hash` tag).
+- `config_hash(*configs)` is the first 12 hex chars of SHA-256 over the JSON dumps of the configs, in argument order, with sorted keys. It is stable: the same configs in the same order always give the same hash, and the hash of existing configs did not change with task 0.3. Because `${VAR}` is expanded before validation, the resolved config and hash record the concrete value (for example the real dataset repo).
+
+### 3.5 Repository configs
 
 ```yaml
 # configs/models/gemma4-e4b.yaml
@@ -132,7 +164,8 @@ opd:
 
 # configs/gates/thresholds.yaml   (reviewed PR only)
 l1:
-  pii_leaks_max: 0
+  pii_leaks_max: 0                   # hard limit; must be 0
+  claims_human_max: 0                # hard limit; must be 0
   slop_rate_max_vs_champion: 1.0     # ratio; must not exceed champion
   tool_call_validity_min_vs_base: 1.0
   ifeval_drop_max: 0.02
@@ -140,6 +173,23 @@ l2:
   human_likeness_ci: 0.95            # interval must exclude zero gain
   correctness_drop_max: 0.0
   policy_drop_max: 0.0
+  min_pairs: 300                     # minimum judged pairs for a valid L2 report
+
+# configs/data/phase-minus-1.yaml
+data:
+  output_repo: "${HF_ORG}/cx-voice-data"     # expanded from the environment at load time
+  sources:
+    abcd:    {role: voice, url: "https://github.com/asappresearch/abcd", weight: 1.0}
+    twitter: {role: voice, hf_id: "TNE-AI/customer-support-on-twitter-conversation", weight: 0.5, license: "CC-BY-NC-SA-4.0"}
+    ubuntu:  {role: voice, hf_id: "ubuntu_dialogs_corpus", weight: 0.2}
+    xlam:    {role: base,  hf_id: "Salesforce/xlam-function-calling-60k", weight: 1.0, license: "CC-BY-4.0"}
+    bitext:  {role: negative, hf_id: "bitext/Bitext-customer-support-llm-chatbot-training-dataset", license: "CDLA-Sharing-1.0"}
+  clean:   {min_agent_turns: 2, strip: [handles, signoffs, urls], drop_promo: true}
+  redact:  {engine: presidio, surrogates: true}
+  demacro: {minhash_threshold: 0.85}
+  score:   {judge_model: "qwen4-judge", min_score: 0.6}
+  mix:     {opd_prompts: {voice: 0.7, base: 0.3}}
+  split:   {by: conversation, dev: 0.05, eval: 0.05, seed: 42}
 ```
 
 Values above are starting points; Phase −1 sets the real thresholds from the stock-model baseline.

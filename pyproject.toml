@@ -17,10 +17,25 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Pin exact versions in M0 task 0.2 after the GB10 smoke test.
+# sft and opd are pinned for the NGC 26.09 containers [0.2]; see docs/runbooks/gb10-notes.md.
 data = ["datasets", "presidio-analyzer", "presidio-anonymizer", "datasketch", "ollama"]
-sft = ["unsloth"]                       # sft container only; never install together with `opd`
-opd = ["trl", "peft", "transformers", "accelerate"]
+# sft container only; never install together with `opd` (see [tool.uv] conflicts).
+sft = [
+    "unsloth==2026.12.4",
+    "unsloth_zoo==2026.12.3",
+    "transformers==5.17.0",
+    "trl==1.15.0",                      # unsloth 2026.12.4 requires trl<=1.15.0
+    "peft==0.22.0",
+    "accelerate==1.16.0",
+    "datasets==4.8.5",                  # unsloth requires datasets<5
+]
+# opd container only: TRL DistillationTrainer with multi-teacher routing (trl>=1.19.0).
+opd = [
+    "trl==1.19.0",
+    "peft==0.22.0",
+    "transformers==5.17.0",
+    "accelerate==1.16.0",
+]
 eval = ["mlflow-skinny==3.18.0", "ollama", "jsonschema", "numpy", "scipy"]
 uat = ["fastapi", "uvicorn", "mlflow-skinny==3.18.0", "ollama", "jinja2"]
 dev = ["mlflow==3.18.0", "pytest", "pytest-cov", "ruff", "mypy", "pre-commit", "types-PyYAML"]
@@ -34,6 +49,10 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/cx_voice"]
+
+[tool.uv]
+# Unsloth patches TRL classes, and the two stacks pin different TRL versions.
+conflicts = [[{ extra = "sft" }, { extra = "opd" }]]
 
 [tool.ruff]
 line-length = 100

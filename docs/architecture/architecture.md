@@ -242,4 +242,5 @@ sequenceDiagram
 | 007 | Gate thresholds as reviewed config | Gates are code; no manual promotion |
 | 008 | Synchronous `DistillationTrainer` | Async trainers expect separate GPUs |
 | 009 | Self-hosted MLflow 3 for runs, registry, aliases and traces | Own hardware; one tool for runs, registry, traces and human feedback |
+| 010 | Strict typed configs (`extra="forbid"`, `Literal` values), `${VAR}` expansion at load, resolved config + `config_hash` logged per run | Typos and unsafe values fail before a run; reproducible lineage ([ADR 010](../adr/010-typed-configs.md)) |
 | 011 | Ollama as user-level Compose service; queue builds the GPU `docker run` (label, user, memory cap, env allowlist, image digest) | No sudo/polkit; killed jobs cannot leave containers or leak secrets (updates 006) |
