@@ -1,22 +1,31 @@
 """`cxv` command line (docs/specs/specification.md section 1).
 
 Exit codes: 0 success, 1 error, 2 gate failed, 3 refused (precondition not met).
-Every command is a stub until its task lands: it prints a JSON result naming the task and exits 1.
+Every command prints one JSON object to stdout. Commands whose task has not landed are stubs:
+they print a JSON result naming the task and exit 1.
 Training, export and serving are ms-swift commands in the swift image; this CLI never imports them.
 """
 
 from __future__ import annotations
 
 import json
+import os
+from dataclasses import asdict
 from enum import StrEnum
 from pathlib import Path
-from typing import Annotated, NoReturn
+from typing import Annotated, Any, NoReturn
 
 import typer
 
 from cx_voice import __version__
+from cx_voice.common.config import load_serve_config
+from cx_voice.common.env import Settings, SettingsError, load_settings
+from cx_voice.ops.launcher import capture_job_vars
+from cx_voice.ops.queue import Job, JobQueue, WorkerBusy, WorkerDeps
+from cx_voice.ops.serve import ComposeServe
 
 EXIT_OK, EXIT_ERROR, EXIT_GATE_FAILED, EXIT_REFUSED = 0, 1, 2, 3
+DEFAULT_BASE_NAME = "qwen35-4b"  # registered model cx-voice-<base>; override with CXV_BASE_NAME
 
 app = typer.Typer(
     help="CX Voice: data, gates, lineage and GPU ops around ms-swift", no_args_is_help=True
@@ -27,7 +36,7 @@ eval_app = typer.Typer(help="L1 checks, L2 judge, calibration (M4)", no_args_is_
 gate_app = typer.Typer(help="Promotion gate (M4)", no_args_is_help=True)
 serve_app = typer.Typer(help="Serving stages on cx-voice-serve (M5)", no_args_is_help=True)
 feedback_app = typer.Typer(help="UAT feedback (M6)", no_args_is_help=True)
-queue_app = typer.Typer(help="One-GPU job queue (R.6)", no_args_is_help=True)
+queue_app = typer.Typer(help="One-GPU job queue (ADR-011)", no_args_is_help=True)
 
 for sub, name in (
     (data_app, "data"),
@@ -135,37 +144,91 @@ def feedback_export(since: Annotated[str, typer.Option(help="ISO date")]) -> Non
     _todo("feedback export", "6.3")
 
 
+def _emit(payload: dict[str, Any], code: int = EXIT_OK) -> NoReturn:
+    typer.echo(json.dumps(payload))
+    raise typer.Exit(code)
+
+
+def _settings() -> Settings:
+    try:
+        return load_settings()
+    except SettingsError as exc:
+        _emit({"status": "error", "error": str(exc)}, EXIT_ERROR)
+
+
+def _queue(settings: Settings) -> JobQueue:
+    return JobQueue(settings.cxv_cache_dir)
+
+
+def _job_json(job: Job) -> dict[str, Any]:
+    return asdict(job)
+
+
+def _worker_deps(settings: Settings) -> WorkerDeps:
+    """Real worker dependencies: swift-serve compose control and the MLflow `uat` alias."""
+    repo = Path(__file__).resolve().parents[2]
+    base_env = dict(os.environ)
+    serve_cfg = load_serve_config(repo / "configs" / "serve" / "serve.yaml")
+    base = os.environ.get("CXV_BASE_NAME", DEFAULT_BASE_NAME)
+    from cx_voice.common.tracking import Tracker  # mlflow is heavy: load it only for the worker
+
+    return WorkerDeps(
+        settings=settings,
+        base_env=base_env,
+        serve=ComposeServe(repo, base_env, serve_cfg.port, serve_cfg.host),
+        uat_exists=lambda: Tracker(settings).alias_exists(base, "uat"),
+        repo=repo,
+    )
+
+
 @queue_app.command("submit")
 def queue_submit(
     command: Annotated[list[str], typer.Argument(help="Command; put `--` before it")],
     image: Annotated[Image | None, typer.Option(help="Run in the swift image")] = None,
 ) -> None:
     """Queue a GPU job; jobs run one at a time under the watchdog."""
-    _todo("queue submit", "R.6")
+    settings = _settings()
+    job = _queue(settings).submit(command, image, capture_job_vars(os.environ))
+    _emit({"job_id": job.job_id, "status": job.status, "image": job.image})
 
 
 @queue_app.command("status")
 def queue_status(job_id: str) -> None:
     """Show one job."""
-    _todo("queue status", "R.6")
+    try:
+        job = _queue(_settings()).status(job_id)
+    except KeyError as exc:
+        _emit({"status": "error", "error": str(exc.args[0])}, EXIT_ERROR)
+    _emit(_job_json(job))
 
 
 @queue_app.command("list")
 def queue_list() -> None:
     """List jobs, oldest first."""
-    _todo("queue list", "R.6")
+    _emit({"jobs": [_job_json(j) for j in _queue(_settings()).list()]})
 
 
 @queue_app.command("cancel")
 def queue_cancel(job_id: str) -> None:
     """Cancel a queued job or stop a running one."""
-    _todo("queue cancel", "R.6")
+    try:
+        job = _queue(_settings()).cancel(job_id)
+    except KeyError as exc:
+        _emit({"status": "error", "error": str(exc.args[0])}, EXIT_ERROR)
+    _emit(_job_json(job))
 
 
 @queue_app.command("worker")
-def queue_worker() -> None:
+def queue_worker(
+    once: Annotated[bool, typer.Option(help="Drain the queue, then exit")] = False,
+) -> None:
     """Run queued jobs FIFO; stop cx-voice-serve first, restart it if alias `uat` exists."""
-    _todo("queue worker", "R.6")
+    settings = _settings()
+    try:
+        code = _queue(settings).worker(_worker_deps(settings), once=once)
+    except WorkerBusy as exc:
+        _emit({"status": "refused", "error": str(exc)}, EXIT_REFUSED)
+    _emit({"status": "stopped" if code == EXIT_OK else "refused_jobs"}, code)
 
 
 if __name__ == "__main__":
