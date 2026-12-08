@@ -1,0 +1,19 @@
+# PLACEHOLDER: values set in M7 from the memory check (spec §3.4); do not train with this file
+# swift sft. Comments cite ms-swift at 93e0f54; MoE keys follow examples/models/qwen4_moe/fsdp2_sft.sh.
+model: Qwen/Qwen4-35B-A3B                   # swift/arguments/base_args/model_args.py:68
+model_revision: c93e56b88723044caa5fb44d752795e41f7a0cc8   # swift/arguments/base_args/model_args.py:71 (HfApi().model_info sha, 2026-12-08)
+use_hf: true                                # swift/arguments/base_args/base_args.py:151
+enable_thinking: false                      # swift/arguments/base_args/template_args.py:148
+torch_dtype: bfloat16                       # swift/arguments/base_args/model_args.py:74
+attn_impl: sdpa                             # swift/arguments/base_args/model_args.py:79
+tuner_type: lora                            # swift/arguments/base_args/base_args.py:126
+lora_rank: 16                               # swift/arguments/tuner_args.py:133 (spec: 8-16)
+lora_alpha: 32                              # swift/arguments/tuner_args.py:134
+target_modules: all-linear                  # swift/arguments/tuner_args.py:126
+experts_impl: grouped_mm                    # swift/arguments/base_args/model_args.py:80
+router_aux_loss_coef: 1.0e-3                # swift/trainers/arguments.py:140
+quant_method: bnb                           # swift/arguments/base_args/quant_args.py:37 (4-bit base; fp8 is the alternative)
+quant_bits: 4                               # swift/arguments/base_args/quant_args.py:40
+max_length: 4096                            # swift/arguments/base_args/template_args.py:131
+seed: 42                                    # swift/arguments/base_args/base_args.py:139
+report_to: [mlflow]                         # swift/trainers/arguments.py:150
