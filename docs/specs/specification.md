@@ -28,7 +28,7 @@ One entry point, `cxv`, built with Typer. Every command takes `--config` and wri
 | `cxv feedback export` | Export reviewed UAT feedback as a source dataset | date range | Feedback dataset on the Hub | FR-U4 |
 | `cxv queue submit <cmd>` | Queue any GPU command | command line | Job ID | FR-O1 |
 
-Preconditions enforced (exit 3): training on an unapproved dataset; publishing a run with no `candidate` alias; setting `uat` on a version without a model card.
+Preconditions enforced (exit 3): training on an unapproved dataset; publishing a run with no `candidate` alias; setting `uat` on a version without a model card; the MLflow tracking server is unreachable or rejects the login (checked before the job starts).
 
 ## 2. Data contracts
 
@@ -201,9 +201,11 @@ Values above are starting points; Phase −1 sets the real thresholds from the s
 | NFR-6 | Secrets | HF token and MLflow credentials in the gitignored repo `.env`; never logged |
 | NFR-7 | Licensing | Row-level license; model card lists licenses and marks internal-only |
 
+NFR-1 and NFR-2 on MLflow outages: if MLflow becomes unreachable mid-run, lineage writes (inputs, registry, aliases, traces) fail the job; per-step metrics may be buffered with MLflow async logging, and the run result must say so.
+
 ## 7. Acceptance criteria for Phase −1 (release R0)
 
-- [ ] `cxv data build` produces `cx-voice-data:v1` from all five sources, with a dataset card and a dataset input logged to MLflow.
+- [ ] `cxv data build` produces the Hub dataset `cx-voice-data` at tag `v1` from all five sources, with a dataset card, logged to MLflow as a dataset input.
 - [ ] `cxv train sft` and `cxv train opd` complete for Gemma 4 E4B on the GB10 with no OOM, logged to MLflow.
 - [ ] `cxv gate run` produces L1 and L2 reports against the stock-model baseline, with MLflow traces.
 - [ ] `cxv publish` pushes merged weights, GGUF and Modelfile to `cx-voice-gemma4-e4b:v1`.

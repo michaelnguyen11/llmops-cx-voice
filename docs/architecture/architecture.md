@@ -233,7 +233,7 @@ sequenceDiagram
 | 001 | SFT voice teacher, then on-policy distillation; no DPO | Dense, on-policy signal; protects capability; proven for human-like chat |
 | 002 | Unsloth for SFT and GGUF; TRL + PEFT for OPD; separate containers | Best speed on the GB10 for SFT; TRL holds the tested OPD trainer; Unsloth patches TRL |
 | 003 | Hugging Face Hub for datasets and models | Versioned by git tags, private repos, no server to run |
-| 004 | Superseded by ADR-009 | One hosted tool for tracking and stages; MLflow was more than we need now |
+| 004 | Superseded by ADR-009 | Superseded by ADR-009 |
 | 005 | Ollama for local serving of GGUF | Simple, one model per stage, also hosts the judge |
 | 006 | One-GPU FIFO queue + memory watchdog | Out-of-memory hangs the whole GB10 |
 | 007 | Gate thresholds as reviewed config | Gates are code; no manual promotion |

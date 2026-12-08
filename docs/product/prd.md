@@ -134,7 +134,7 @@ Priority: **M** = must for Phase −1, **S** = should, **C** = could.
 
 ## 9. Open questions
 
-- [ ] Whether real CX data may go to private HF Hub repos and MLflow traces, or must stay on the GB10.
+- [ ] Whether real CX data may go to private HF Hub repos, or must stay on the GB10.
 - [ ] Languages in real CX chats (English only, or also Vietnamese, Japanese and others).
 - [ ] Whether real transcripts record knowledge-base and CRM lookups.
 - [ ] Who from CX joins L3 review, and for how many hours a month.
