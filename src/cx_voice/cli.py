@@ -7,6 +7,7 @@ Commands are stubs until their milestone lands; each raises NotImplementedError 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Annotated
 
 import typer
 
@@ -35,7 +36,7 @@ def _todo(task: str) -> None:
 
 
 @data_app.command("build")
-def data_build(config: Path = typer.Option(..., exists=True)) -> None:
+def data_build(config: Annotated[Path, typer.Option(exists=True)]) -> None:
     """Load, clean, redact, de-macro, score, format, split, publish."""
     _todo("1.1-1.7")
 
@@ -48,9 +49,9 @@ def data_approve(version: str) -> None:
 
 @train_app.command("sft")
 def train_sft(
-    model: Path = typer.Option(..., exists=True),
-    config: Path = typer.Option(..., exists=True),
-    data: str = typer.Option("approved"),
+    model: Annotated[Path, typer.Option(exists=True)],
+    config: Annotated[Path, typer.Option(exists=True)],
+    data: Annotated[str, typer.Option()] = "approved",
 ) -> None:
     """Train the voice LoRA with Unsloth (sft container)."""
     _todo("2.1")
@@ -58,9 +59,9 @@ def train_sft(
 
 @train_app.command("opd")
 def train_opd(
-    model: Path = typer.Option(..., exists=True),
-    config: Path = typer.Option(..., exists=True),
-    data: str = typer.Option("approved"),
+    model: Annotated[Path, typer.Option(exists=True)],
+    config: Annotated[Path, typer.Option(exists=True)],
+    data: Annotated[str, typer.Option()] = "approved",
 ) -> None:
     """Train the student LoRA with TRL on-policy distillation (opd container)."""
     _todo("3.1")
@@ -79,22 +80,22 @@ def eval_l2(candidate: str, champion: str = "champion") -> None:
 
 
 @eval_app.command("calibrate")
-def eval_calibrate(labels: Path = typer.Option(..., exists=True)) -> None:
+def eval_calibrate(labels: Annotated[Path, typer.Option(exists=True)]) -> None:
     """Judge-human agreement and position-bias report."""
     _todo("4.3")
 
 
 @gate_app.command("run")
 def gate_run(
-    config: Path = typer.Option(Path("configs/gates/thresholds.yaml"), exists=True),
-    candidate: str = typer.Option("latest"),
+    config: Annotated[Path, typer.Option(exists=True)] = Path("configs/gates/thresholds.yaml"),
+    candidate: Annotated[str, typer.Option()] = "latest",
 ) -> None:
     """L1 -> L2 -> decision. Sets the `candidate` alias only on pass."""
     _todo("4.4")
 
 
 @app.command("publish")
-def publish(candidate: str = typer.Option("candidate")) -> None:
+def publish(candidate: Annotated[str, typer.Option()] = "candidate") -> None:
     """Merge LoRA, export GGUF + Modelfile, push a version tag to the Hub."""
     _todo("5.1-5.2")
 
@@ -106,7 +107,7 @@ def serve_set_stage(stage: str, version: str) -> None:
 
 
 @feedback_app.command("export")
-def feedback_export(since: str = typer.Option(...)) -> None:
+def feedback_export(since: Annotated[str, typer.Option()]) -> None:
     """Export reviewed UAT feedback as a Hub dataset."""
     _todo("6.3")
 

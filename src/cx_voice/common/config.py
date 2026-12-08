@@ -5,12 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 
 import yaml
 from pydantic import BaseModel, Field
-
-T = TypeVar("T", bound=BaseModel)
 
 
 class ModelConfig(BaseModel):
@@ -63,7 +61,7 @@ def load_yaml(path: str | Path) -> dict[str, Any]:
     return data
 
 
-def load_section(path: str | Path, section: str, model: type[T]) -> T:
+def load_section[T: BaseModel](path: str | Path, section: str, model: type[T]) -> T:
     """Load one top-level section of a YAML file into a typed model."""
     data = load_yaml(path)
     if section not in data:
