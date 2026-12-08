@@ -55,4 +55,5 @@ markers = [
     "gpu: needs the GB10 GPU",
     "smoke: end-to-end smoke test with a tiny model",
     "presidio: needs the spaCy model en_core_web_lg (extra `data`); skipped when absent",
+    "network: downloads real data (needs CXV_NETWORK_TESTS=1; skipped by default)",
 ]
