@@ -1,0 +1,36 @@
+{
+  "train": [
+    {
+      "convo_id": 3592,
+      "scenario": {"flow": "product_defect", "subflow": "return_size", "personal": {"customer_name": "crystal minh"}},
+      "original": [
+        ["agent", "Hi!"],
+        ["customer", "I need to return an item."],
+        ["action", "Account has been pulled up for Crystal Minh."],
+        ["agent", "Sure, I can help with that."]
+      ],
+      "delexed": [
+        {"speaker": "agent", "text": "hi!", "targets": ["return_size", "retrieve_utterance", null, [], 87]},
+        {"speaker": "customer", "text": "i need to return an item.", "targets": ["return_size", null, null, [], -1]},
+        {"speaker": "action", "text": "account has been pulled up for crystal minh.", "targets": ["return_size", "take_action", "pull-up-account", ["crystal minh"], -1]},
+        {"speaker": "agent", "text": "sure, i can help with that.", "targets": ["return_size", "retrieve_utterance", null, [], 12]}
+      ]
+    },
+    {
+      "convo_id": 77,
+      "scenario": {"flow": "storewide_query", "subflow": "timing"},
+      "original": [
+        ["customer", "When do you open?"],
+        ["agent", "We open at 9."]
+      ]
+    }
+  ],
+  "dev": [
+    {
+      "convo_id": 5,
+      "scenario": {"flow": "troubleshoot_site", "subflow": "credit_card"},
+      "original": [["customer", "My card fails."], ["agent", "Let me check."]]
+    }
+  ],
+  "test": []
+}
