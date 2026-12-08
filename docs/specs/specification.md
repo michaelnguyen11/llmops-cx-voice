@@ -195,7 +195,7 @@ Values above are starting points; Phase −1 sets the real thresholds from the s
 | NFR-3 | Safety | L1 PII and claims-to-be-human checks are hard limits |
 | NFR-4 | No OOM hangs | Watchdog + per-process memory cap on every GPU job |
 | NFR-5 | 4B cycle < 1 day | Packing, Unsloth kernels, flash-linear-attention for Qwen |
-| NFR-6 | Secrets | HF and W&B tokens in a root-only env file; never logged |
+| NFR-6 | Secrets | HF and W&B tokens in the gitignored repo `.env`; never logged |
 | NFR-7 | Licensing | Row-level license; model card lists licenses and marks internal-only |
 
 ## 7. Acceptance criteria for Phase −1 (release R0)

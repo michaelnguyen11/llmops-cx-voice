@@ -2,7 +2,7 @@
 
 ## Env file
 
-- Location on the GB10: `/etc/cx-voice/.env`, owned by root, `chmod 600`. Template: `.env.example`.
+- Location: `.env` at the repo root (found from the current directory by walking up to `pyproject.toml`). It is gitignored; `chmod 600`. Template: `.env.example`.
 - Override the path with `CXV_ENV_FILE=/path/to/file` (or `load_settings(env_file=...)`).
 - Process environment wins over the file; the file only fills gaps. A missing default file is fine, a missing explicit file is an error.
 - Required: `HF_TOKEN`, `HF_ORG`, `WANDB_API_KEY`, `WANDB_ENTITY`. Optional with defaults: `WANDB_PROJECT=cx-voice`, `OLLAMA_HOST`, `CXV_MEM_FLOOR_GB=18`, `CXV_CACHE_DIR`.
@@ -10,8 +10,7 @@
 - A group/world-readable file logs a warning (`chmod 600` to fix).
 
 ```bash
-sudo install -m 600 -o root -g root .env.example /etc/cx-voice/.env
-sudo chmod 600 /etc/cx-voice/.env && sudoedit /etc/cx-voice/.env
+cp .env.example .env && chmod 600 .env && $EDITOR .env
 ```
 
 ## Offline mode

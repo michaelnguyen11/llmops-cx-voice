@@ -218,7 +218,7 @@ sequenceDiagram
 
 ## 8. Security and privacy
 
-- HF repos are private; HF and W&B tokens sit in a root-only env file on the GB10.
+- HF repos are private; HF and W&B tokens sit in the gitignored repo `.env` (chmod 600) on the GB10.
 - Redaction runs on public data too, so the same path is proven before real data.
 - PII canaries are planted in training data and searched for in outputs (L1).
 - The UAT app is on the office network, behind login.

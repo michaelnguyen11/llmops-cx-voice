@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from cx_voice.common.env import Settings, SettingsError, load_settings
+from cx_voice.common.env import Settings, SettingsError, default_env_file, load_settings
 
 TOKEN = "hf_FAKE_TOKEN_do_not_leak"
 KEY = "wandb_FAKE_KEY_do_not_leak"
@@ -74,3 +74,35 @@ def test_open_permissions_warns_without_values(
     assert isinstance(s, Settings)
     assert "chmod 600" in caplog.text
     assert TOKEN not in caplog.text
+
+
+def test_default_env_file_walks_up_to_pyproject(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text("")
+    sub = tmp_path / "a" / "b"
+    sub.mkdir(parents=True)
+    assert default_env_file(sub) == tmp_path.resolve() / ".env"
+    assert default_env_file(tmp_path) == tmp_path.resolve() / ".env"
+
+
+def test_default_env_file_fallback_without_pyproject(tmp_path: Path) -> None:
+    found = default_env_file(tmp_path)
+    assert found.name == ".env"
+
+
+def test_default_file_is_used_from_repo_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "pyproject.toml").write_text("")
+    env = tmp_path / ".env"
+    env.write_text("\n".join(f"{k}={v}" for k, v in BASE.items()))
+    env.chmod(0o600)
+    sub = tmp_path / "src"
+    sub.mkdir()
+    monkeypatch.chdir(sub)
+    assert load_settings(environ={}).hf_org == "acme"
+
+
+def test_dotenv_is_gitignored() -> None:
+    root = default_env_file().parent
+    lines = (root / ".gitignore").read_text().splitlines()
+    assert ".env" in [line.strip() for line in lines]

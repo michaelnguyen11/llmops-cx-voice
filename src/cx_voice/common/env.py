@@ -1,4 +1,4 @@
-"""Typed settings from the process env, with an optional root-only env file (NFR-6).
+"""Typed settings from the process env, with an optional gitignored repo ``.env`` file (NFR-6).
 
 Tokens are ``SecretStr`` so they never show up in ``repr``, ``str`` or logs. Error messages
 name the variable only, never a value.
@@ -17,10 +17,19 @@ from pydantic import BaseModel, SecretStr
 
 log = logging.getLogger(__name__)
 
-DEFAULT_ENV_FILE = Path("/etc/cx-voice/.env")
 ENV_FILE_VAR = "CXV_ENV_FILE"
 
 REQUIRED = ("HF_TOKEN", "HF_ORG", "WANDB_API_KEY", "WANDB_ENTITY")
+
+
+def default_env_file(start: Path | None = None) -> Path:
+    """``.env`` in the repo root: the nearest dir at or above ``start`` (default cwd) that has
+    a ``pyproject.toml``; falls back to ``start/.env``."""
+    here = (start or Path.cwd()).resolve()
+    for d in (here, *here.parents):
+        if (d / "pyproject.toml").is_file():
+            return d / ".env"
+    return here / ".env"
 
 
 class SettingsError(RuntimeError):
@@ -61,7 +70,12 @@ def _warn_if_open(path: Path) -> None:
 
 def _read_file_values(env_file: Path | None, environ: Mapping[str, str]) -> dict[str, str]:
     explicit = env_file is not None or ENV_FILE_VAR in environ
-    path = env_file or Path(environ.get(ENV_FILE_VAR, str(DEFAULT_ENV_FILE)))
+    if env_file is not None:
+        path = env_file
+    elif ENV_FILE_VAR in environ:
+        path = Path(environ[ENV_FILE_VAR])
+    else:
+        path = default_env_file()
     if not path.is_file():
         if explicit:
             raise SettingsError(f"env file not found: {path}")
@@ -82,7 +96,7 @@ def load_settings(
 ) -> Settings:
     """Process env wins; the env file fills gaps.
 
-    The file is ``env_file``, else ``$CXV_ENV_FILE``, else ``/etc/cx-voice/.env`` (optional).
+    The file is ``env_file``, else ``$CXV_ENV_FILE``, else the repo-root ``.env`` (optional).
     """
     environ = os.environ if environ is None else environ
     merged = dict(_read_file_values(env_file, environ))
