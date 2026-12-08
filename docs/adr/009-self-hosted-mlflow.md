@@ -89,3 +89,15 @@ Replace W&B and Weave with a self-hosted MLflow 3 server on the GB10. MLflow is 
 - The UAT app writes one MLflow trace per reviewer decision and attaches the decision as human feedback (an assessment) on the trace.
 - `FeedbackRecord.trace_id` holds the MLflow trace ID. The schema is unchanged; only the docstring and the spec description change.
 - The UAT app needs its own MLflow credentials with the least permissions that allow writing traces and feedback.
+
+## Known limits and follow-ups
+
+- **Alias guard is client-side only.** Server-side enforcement comes from a separate release login that alone has EDIT on registered models, loaded only by `cxv gate` and `cxv serve`. This is a follow-up in tasks 0.7 and 4.4.
+- **Tracking API helpers come with their tasks:**
+  - Dataset build-run lookup by `vN` and `is_approved` (1.7).
+  - `MLflowCallback` with `HF_MLFLOW_LOG_ARTIFACTS` off and an explicit `report_to` (2.2, 3.5).
+  - Judged-pair trace carrying both orders, item ID, rubric scores and versions, linked to the gate run via `link_traces_to_run` (4.2).
+  - Gate report log with idempotent registration (4.4).
+  - `version_for_tag` and `resolve_alias` (5.3).
+  - UAT traces taking a `FeedbackRecord`, with the pseudonymize salt read from settings (6.2).
+- **Basic auth over HTTP is cleartext.** TLS must be on, and the default permission must not be `NO_PERMISSIONS`, before any real data is logged.
