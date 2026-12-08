@@ -41,4 +41,4 @@
   3. Tool and policy drift in the 35B run, handled the ms-swift way: dynamic self-teacher for voice rows, plus a fixed-teacher pass (`--teacher_model` = `--model`, base through `disable_adapter()`) and/or `--sft_alpha` on tool and policy rows. Choose from measured drift in tool and policy evals.
   4. **No per-token KL clip in ms-swift** (`gkd_loss.py` sums JSD). Measure the style-token spike first. If needed, add it through `--external_plugins`, or ask upstream for a flag.
   5. MLflow logging through `--report_to mlflow` (transformers callback), plus our parent/child run linking.
-- Spec 2.3 and `configs/train/opd.yaml` change (contract PR). The golden config hash moved from `5735eece37e5` to `3a9e3324c168` because `TeacherConfig` gained a field. No OPD runs exist yet, so lineage is unaffected.
+- Spec 2.3 changes (contract PR); training configs become `configs/swift/*.yaml` (ADR-013). The golden config hash moved from `5735eece37e5` to `3a9e3324c168` because `TeacherConfig` gained a field. No OPD runs exist yet, so lineage is unaffected.

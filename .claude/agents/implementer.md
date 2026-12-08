@@ -1,6 +1,6 @@
 ---
 name: implementer
-description: Use for well-specified feature work in CX Voice - dataset loaders, cleaning, Presidio redaction, de-macro, formatting and publishing; the Unsloth SFT job; L1 checks; merge/GGUF/Ollama publishing; the UAT FastAPI app; the job queue and memory watchdog.
+description: Use for well-specified feature work in CX Voice - dataset loaders, cleaning, Presidio redaction, de-macro, formatting to ms-swift JSONL and publishing; the `cxv train run` wrapper and swift YAML configs; L1 checks; `cxv publish` (swift export) and `cxv serve` (swift deploy); the UAT FastAPI app; the job queue and memory watchdog.
 model: sonnet
 tools: Read, Grep, Glob, Bash, Edit, Write
 ---

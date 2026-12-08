@@ -1,52 +1,55 @@
 # CLAUDE.md — llmops-cx-voice (CX Voice)
 
-CX Voice fine-tunes an open-weight 4B model on a Dell Pro Max GB10 so Ozzy replies like a skilled human CX agent. The loop: dataset pipeline → Unsloth SFT voice teacher → TRL on-policy distillation (OPD) → L1/L2/L3 gates → Hugging Face Hub + MLflow aliases → Ollama → UAT feedback. Current phase: **Phase −1, public-data dry run**.
+CX Voice fine-tunes an open-weight model on a Dell Pro Max GB10 so Ozzy replies like a skilled human CX agent. ms-swift does training, export and serving. This repo owns data, gates, lineage, operations and UAT (ADR-013). Models: Qwen3.5-4B (experiments) → Qwen4-35B-A3B (target). Current phase: **Phase −1, public-data dry run**.
 
 ## Read before coding
 
-1. `docs/product/prd.md` — requirements (FR-*, NFR-*)
-2. `docs/architecture/architecture.md` — components, flows, decisions
-3. `docs/specs/specification.md` — CLI, data contracts, configs, gates, acceptance criteria
-4. `docs/plans/implementation-plan.md` — milestones and task IDs
-5. `docs/plans/workstreams.md` — who works on what, owned paths, agent routing
+1. `docs/specs/specification.md`: CLI, data contracts, configs, gates, acceptance criteria
+2. `docs/architecture/architecture.md`: components, flows, decisions
+3. `docs/plans/implementation-plan.md`: milestones and task IDs
+4. `docs/plans/workstreams.md`: owned paths and agent routing
+5. `docs/adr/012-ms-swift-opsd.md`, `docs/adr/013-ms-swift-native-repo.md`: why ms-swift, what we keep
 
 Every change references a task ID (for example `1.3`) and the FR it serves.
 
 ## Hard rules
 
-- **Contracts are shared.** `src/cx_voice/common/schemas.py` and `common/config.py` are the interface between workstreams. Change them only in their own PR that also updates `docs/specs/specification.md`; announce it in the PR title (`contract:`).
-- **Never import `unsloth` and `trl` in the same process.** SFT runs in the `sft` container, OPD in the `opd` container.
-- **No data or weights in git.** Datasets and models live on the Hugging Face Hub (private repos, git tags `vN`/`vK`); runs, reports, aliases and traces live in the self-hosted MLflow server.
-- **One GPU, one job.** GPU work goes through `cxv queue`; never start training while Ollama serves, and keep the memory watchdog on. An out-of-memory hangs the whole GB10.
-- **Gates are code.** Thresholds live in `configs/gates/thresholds.yaml`; aliases (`candidate`, `uat`, `champion`) are set only by `cxv gate` / `cxv serve`.
+- **Use ms-swift, don't rebuild it.** Training, merge/export, push and serving are ms-swift commands driven by `configs/swift/*.yaml`. Do not write trainers, loss code or serving code. If ms-swift lacks something, use its `--external_plugins` hook, or stop and ask.
+- **ms-swift runs only in the `swift` image** (`docker/swift.Dockerfile`: NGC vLLM + ms-swift pinned commit). Host-side `cxv` code (data, eval, gates) never imports `swift`, `vllm`, `trl` or `unsloth`.
+- **`use_hf: true`** in every ms-swift config (ms-swift defaults to ModelScope).
+- **Contracts are shared.** `src/cx_voice/common/schemas.py` and `common/config.py` change only in their own `contract:` PR that also updates `docs/specs/specification.md`.
+- **No data or weights in git.** Datasets and models live in private Hugging Face Hub repos (tags `vN` / `vK`); runs, aliases, reports and traces live in the self-hosted MLflow server.
+- **One GPU, one job.** GPU work goes through `cxv queue`. The queue stops `cx-voice-serve` (vLLM) before a job. Keep the memory watchdog on: an out-of-memory hangs the whole GB10 (memory is unified).
+- **Gates are code.** Thresholds live in `configs/gates/thresholds.yaml`. Aliases (`candidate`, `uat`, `champion`) are set only by `cxv gate` / `cxv serve`.
 - **Thinking off** for training, eval and serving.
-- **Secrets** come from env (`.env.example`); never print or log tokens.
-- **The model never claims to be human.** Keep the L1 `claims_human` check a hard limit.
+- **Secrets** come from the gitignored `.env` (`.env.example`); never print or log tokens.
+- **The model never claims to be human.** The L1 `claims_human` check is a hard limit.
 
 ## Commands
 
 ```bash
-make setup      # uv sync --extra dev
-make lint       # ruff + mypy (strict)
-make test       # unit + contract tests, no GPU
-uv run pytest -m smoke   # tiny-model end-to-end on the GB10
+make setup                           # uv sync --extra dev
+make lint                            # ruff + mypy (strict)
+make test                            # CPU unit + contract tests
+scripts/gb10/install-ms-swift.sh     # build + verify the swift image (GB10)
+uv run pytest -m smoke               # tiny-model ms-swift run inside the swift image (GB10)
 ```
 
 ## Working style
 
-- Small PRs, one task ID each, tests included. Branch names: `ws/<letter>-<topic>/<task-id>`.
-- Commit messages: Conventional Commits (`feat(data): ... [1.3]`).
-- Prefer proven libraries (Unsloth, TRL, PEFT, datasets, Presidio, MLflow, Ollama) over custom code.
-- When a library does not support something on ARM64/sm_121, record it in `docs/runbooks/gb10-notes.md` and stop to ask rather than hacking around it.
+- Small PRs, one task ID each, tests included. Branches: `ws/<letter>-<topic>/<task-id>`. Commits: Conventional Commits (`feat(data): ... [1.3]`).
+- Check ms-swift behaviour in its source at the pinned commit (or `swift <cmd> --help` in the image) before relying on it, and cite the file in the PR.
+- ARM64/sm_121 problems go in `docs/runbooks/gb10-notes.md`. Stop and ask rather than hacking around them.
+- Ask before: contract changes, bumping the ms-swift commit or the NGC base, creating HF or MLflow resources, GPU jobs over 2 hours, deleting anything outside your task.
 
 ## Model routing for subagents
 
-Do not use one model for everything. The orchestrating session plans and delegates; subagents in `.claude/agents/` carry the model:
+The orchestrating session plans and delegates. Subagents in `.claude/agents/` carry the model:
 
 | Complexity | Agent | Model | Typical tasks |
 |---|---|---|---|
-| High: novel ML, statistics, cross-cutting design | `ml-engineer`, `architect` | Opus | OPD with two teachers and KL clipping (3.1–3.4), L2 judge statistics and calibration (4.2–4.3), contract changes, final reviews |
-| Medium: well-specified features | `implementer`, `verifier` | Sonnet | Loaders, cleaning, redaction, SFT job, L1 checks, publish/Ollama, UAT app, queue and watchdog, running tests and acceptance checks |
-| Low: mechanical work | `test-writer`, `chore` | Haiku | Fixtures and unit tests from a spec, configs, docstrings, runbooks, ADR files, lint fixes |
+| High: novel ML, statistics, cross-cutting design | `ml-engineer`, `architect` | Opus | OPSD recipe and drift control (3.x), Qwen4-35B memory fit, L2 judge statistics and calibration (4.2–4.3), contract changes, final reviews |
+| Medium: well-specified features | `implementer`, `verifier` | Sonnet | Loaders, cleaning, redaction, `cxv train run` wrapper, L1 checks, publish/serve, UAT app, queue changes, running tests and acceptance checks |
+| Low: mechanical work | `test-writer`, `chore` | Haiku | Fixtures and unit tests from a spec, YAML configs, docstrings, runbooks, ADR files, deletions, lint fixes |
 
 Escalate a task one level if a cheaper agent fails twice; note it in the PR.

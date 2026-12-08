@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Accepted |
+| Status | Accepted. Training config models (`ModelConfig`, `SFTConfig`, `OPDConfig`, `LoraConfig`, `TeacherConfig`) removed by ADR-013: training configs are ms-swift YAML |
 | Date | 2026-12-08 |
 | Task | 0.3 (contract change to `src/cx_voice/common/config.py`) |
 | Serves | NFR-1 (reproducible runs), NFR-2 (lineage), NFR-3 (safety), NFR-6 (secrets), FR-D1–D9, FR-E4 |

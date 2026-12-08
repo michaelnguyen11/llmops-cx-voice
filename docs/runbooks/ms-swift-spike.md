@@ -1,4 +1,6 @@
-# ms-swift spike on the GB10 (ADR-012)
+# ms-swift spike on the GB10 (ADR-012/013)
+
+These are the manual first runs. After MR, the same steps run as `cxv train run configs/swift/<file>.yaml --data vN` (spec §1). Keep the flags here in step with `configs/swift/`.
 
 Goal: prove ms-swift runs SFT and OPSD on the GB10 with Qwen3.5-4B, then check that Qwen4-35B-A3B loads and fits. Run each GPU step through `cxv queue` (one GPU job at a time). Log to MLflow. Ask before any step that runs longer than 2 h.
 

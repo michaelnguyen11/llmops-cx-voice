@@ -3,245 +3,254 @@
 | | |
 |---|---|
 | Owner | AI Platform team, OPSWAT |
-| Status | Draft for review |
+| Status | Draft for review (rewritten for ms-swift, ADR-012/013) |
 | Last updated | 2026-12-08 |
 | Related | [Product vision](../product/product-vision.md) · [PRD](../product/prd.md) · [Specification](../specs/specification.md) · [Implementation plan](../plans/implementation-plan.md) |
 
 ## 1. Overview
 
-CX Voice is one Python package (`cx_voice`, CLI `cxv`) that runs a five-step loop as queued jobs on one Dell Pro Max GB10:
+CX Voice is a five-step loop on one Dell Pro Max GB10. **ms-swift** does every model operation (train, merge, push, serve). The `cx_voice` package (CLI `cxv`) owns what ms-swift does not do: data, gates, lineage and operations.
 
-1. **Dataset pipeline** — public (later real) conversations → cleaned, redacted, versioned dataset on the Hugging Face Hub.
-2. **Fine-tuning** — Unsloth SFT trains a voice LoRA; TRL on-policy distillation trains the student.
-3. **Evaluation gates** — L1 automated checks, L2 calibrated LLM judge, L3 blind human review.
-4. **Publishing and serving** — merged weights and GGUF on the Hub; MLflow aliases mark stages; Ollama serves the `uat` model.
-5. **UAT and feedback** — reviewers rate and edit drafts; feedback flows into the next dataset version.
+| Step | Who does the work | Output |
+|---|---|---|
+| 1. Dataset | `cxv data build` (ours) | ms-swift JSONL at Hub tag `vN`, `approved` after review |
+| 2. Fine-tune | `swift sft`, then `swift rlhf --rlhf_type gkd` (OPSD), launched by `cxv train run` | Voice LoRA, then a student LoRA checkpoint |
+| 3. Gates | `cxv eval l1`, `cxv eval l2` (Claude judge), `cxv gate run` (ours) + `swift eval` (benchmarks) | Gate report; MLflow alias `candidate` |
+| 4. Publish + serve | `swift export` (merge, push) via `cxv publish`; `swift deploy` (vLLM) via `cxv serve` | Hub tag `vK`; alias `uat`; OpenAI-compatible endpoint |
+| 5. UAT + feedback | UAT app (ours) | Feedback traces → next dataset version |
 
-The repo stores code and config only. Data and weights live on the Hugging Face Hub; runs, gate reports, aliases and traces live on a self-hosted MLflow 3 server on the GB10 (Docker Compose, `deploy/mlflow/`).
+The repo stores code and config only. Data and weights live on the Hugging Face Hub; runs, reports, aliases and traces live on a self-hosted MLflow 3 server on the GB10.
 
 ## 2. System context
 
 ```mermaid
 flowchart LR
-    subgraph GB10["Dell Pro Max GB10 · 1 GPU · 128 GB unified memory"]
-        CLI["cxv CLI + job queue"]
-        OLL["Ollama"]
+    subgraph GB10["Dell Pro Max GB10 · ARM64 · 1 GPU · 128 GB unified memory"]
+        CLI["cxv CLI (host, uv)<br/>data · eval · gate · queue"]
+        SW["swift image<br/>NGC vLLM + ms-swift"]
+        SRV["cx-voice-serve<br/>swift deploy (vLLM)"]
         UAT["UAT app"]
-        WB["MLflow server<br/>runs · registry · traces"]
+        ML["MLflow server<br/>runs · registry · traces"]
     end
-    SRC["Public datasets<br/>(ABCD, Twitter, Ubuntu, xLAM, Bitext)"]
+    SRC["Public datasets<br/>ABCD, Twitter, Ubuntu, xLAM, Bitext"]
     HUB["Hugging Face Hub<br/>private dataset + model repos"]
+    CL["Claude API<br/>L2 judge, data scorer"]
     ENG["ML engineer"]
     REV["Reviewers"]
 
-    SRC -->|load| CLI
-    CLI <-->|push / pull versions| HUB
-    CLI -->|log runs, gates, aliases| WB
-    CLI -->|create model, judge calls| OLL
-    UAT -->|drafts| OLL
-    UAT -->|traces| WB
+    SRC --> CLI
+    CLI -->|queued GPU jobs| SW
+    SW <-->|pull data, push adapters/merged| HUB
+    CLI <-->|push dataset vN, tags| HUB
+    SW -->|report_to mlflow| ML
+    CLI -->|lineage, gates, aliases| ML
+    CLI -->|judge calls| CL
+    CLI -->|candidate replies| SRV
+    UAT -->|drafts| SRV
+    UAT -->|feedback traces| ML
     ENG --> CLI
     REV --> UAT
 ```
 
-## 3. Component architecture
+## 3. Components
 
 ```mermaid
 flowchart TB
-    subgraph data["cx_voice.data"]
-        L[loaders] --> C[clean] --> R[redact] --> D[demacro] --> S[score] --> F[format] --> SP[split] --> PB[publish]
+    subgraph ours["cx_voice (host)"]
+        D["data<br/>load → clean → redact → demacro → score → format → split → publish"]
+        T["train.run<br/>lineage wrapper"]
+        E["eval<br/>l1 · l2 · calibrate · gate"]
+        P["publish / serve<br/>aliases, model card"]
+        O["ops<br/>queue · watchdog · launcher"]
+        C["common<br/>config · schemas · hub · tracking · lineage"]
     end
-    subgraph train["cx_voice.train"]
-        SFT["sft (Unsloth)"] --> OPD["opd (TRL + PEFT)"]
+    subgraph swift["ms-swift (swift image)"]
+        SFT["swift sft"]
+        RL["swift rlhf --rlhf_type gkd (OPSD)"]
+        EX["swift export"]
+        DEP["swift deploy (vLLM)"]
+        EV["swift eval"]
     end
-    subgraph eval["cx_voice.eval"]
-        L1[l1 checks] --> L2[l2 judge] --> G[gate]
-        CAL[calibrate] -.-> L2
-    end
-    subgraph publish["cx_voice.publish"]
-        M[merge] --> GG[gguf] --> O[ollama]
-    end
-    subgraph ops["cx_voice.ops"]
-        Q[queue]
-        W[watchdog]
-    end
-    common["cx_voice.common<br/>config · hub · tracking · lineage"]
-    uat["uat app (FastAPI)"]
+    U["uat app (FastAPI)"]
 
-    PB --> SFT
-    OPD --> L1
-    G --> M
-    O --> uat
-    uat -->|feedback export| L
-    common -.-> data & train & eval & publish & uat
-    Q -.runs.-> data & train & eval & publish
+    D -->|JSONL vN| T
+    T -->|configs/swift/*.yaml| SFT --> RL
+    RL -->|checkpoint| E
+    E -->|benchmarks| EV
+    E -->|pass| P
+    P --> EX
+    P --> DEP
+    DEP --> U
+    U -->|feedback export| D
+    O -.runs GPU jobs.-> SFT & RL & EX & EV
+    C -.-> D & T & E & P & U
 ```
 
-| Package | Responsibility | Main libraries |
+| Package / tool | Responsibility | Main libraries |
 |---|---|---|
-| `common` | Pydantic config models, Hub client, MLflow client, lineage records, logging | pydantic, huggingface_hub, mlflow |
-| `data` | Loaders, cleaning, redaction, de-macro, scoring, formatting, splitting, publishing | datasets, presidio, datasketch |
-| `train` | SFT voice LoRA; OPD student with two teachers | unsloth (SFT), trl + peft (OPD) |
-| `eval` | L1 checks, L2 pairwise judge, judge calibration, gate decision | mlflow, ollama client |
-| `publish` | LoRA merge, GGUF export, Modelfile render, Ollama create, smoke test | unsloth / llama.cpp convert, ollama |
-| `ops` | One-GPU FIFO queue, memory watchdog | psutil, systemd |
-| `uat` | Blind review and draft editing, feedback capture | FastAPI, mlflow |
+| `common` | Typed configs (data, gates, serve), record schemas, Hub and MLflow clients, lineage | pydantic, huggingface_hub, mlflow |
+| `data` | Loaders, cleaning, Presidio redaction, de-macro, scoring, ms-swift formatting, splits, publish | datasets, presidio, datasketch |
+| `train` | `cxv train run`: approved-data check, inject run keys into a swift YAML, MLflow parent run, queue submit; `privileged.py` builds `teacher_prompt` | (calls ms-swift in the image) |
+| `eval` | L1 checks, L2 pairwise judge, calibration, gate decision | anthropic / openai client, mlflow, numpy, scipy |
+| `publish` | `cxv publish` (swift export + Hub tag + model card), `cxv serve` (aliases + serve restart) | huggingface_hub, mlflow |
+| `ops` | One-GPU FIFO queue, memory watchdog, `docker run` launcher | psutil, systemd (user) |
+| `uat` | Blind review and draft editing; feedback as MLflow traces | FastAPI, openai client, mlflow |
+| ms-swift | SFT, OPSD/GKD, export, deploy, benchmark eval | ms-swift (pinned commit), vLLM, transformers, peft |
 
 ## 4. Repository layout
 
 ```text
 llmops-cx-voice/
-├── pyproject.toml              # uv; extras: data, sft, opd, eval, uat
-├── Makefile                    # make data | sft | opd | gate | publish | serve | uat
-├── docker/
-│   ├── base.Dockerfile         # NGC PyTorch ARM64 + flash-linear-attention
-│   ├── sft.Dockerfile          # base + Unsloth
-│   └── opd.Dockerfile          # base + TRL + PEFT (no Unsloth)
+├── pyproject.toml            # uv; extras: data, eval, uat, dev (no training libs on the host)
+├── Makefile                  # setup lint test | data | sft opsd | gate publish serve | uat | mlflow-* | serve-*
+├── docker/swift.Dockerfile   # nvcr.io/nvidia/vllm:26.09-py3 + ms-swift@<commit>
+├── scripts/gb10/             # install-ms-swift.sh (build + verify)
 ├── configs/
+│   ├── swift/                # ms-swift argument files, one per stage x model
+│   │   ├── sft-qwen35-4b.yaml   opsd-qwen35-4b.yaml
+│   │   └── sft-qwen4-35b.yaml   opsd-qwen4-35b.yaml
 │   ├── data/phase-minus-1.yaml
-│   ├── models/gemma4-e4b.yaml, qwen35-4b.yaml
-│   ├── train/sft.yaml, opd.yaml
-│   ├── gates/thresholds.yaml   # changed only by reviewed PR
-│   └── serve/Modelfile.j2
-├── resources/                  # slop phrases, judge rubric, persona prompt, PII canaries
-├── src/cx_voice/
-│   ├── cli.py                  # `cxv` (Typer)
-│   ├── common/  data/  train/  eval/  publish/  ops/
-├── uat/                        # FastAPI app + static UI
-├── tests/                      # unit, contract, smoke (tiny model)
-└── docs/                       # product, architecture, specs, plans, adr, runbooks
+│   ├── gates/thresholds.yaml # reviewed PR only
+│   └── serve/serve.yaml      # swift deploy settings
+├── deploy/
+│   ├── mlflow/               # MLflow + PostgreSQL (Compose, user-level)
+│   ├── serve/                # cx-voice-serve (Compose, swift deploy)
+│   └── systemd/              # cxv-queue user unit
+├── resources/                # persona.md, slop_phrases.txt, judge_rubric.md, pii_canaries.txt
+├── src/cx_voice/{common,data,train,eval,publish,ops}/ , cli.py
+├── uat/                      # FastAPI app
+├── tests/                    # unit, contract (CPU); smoke (GB10, swift image)
+└── docs/
 ```
 
 ## 5. Runtime on the GB10
 
-- **One GPU, one job.** `cxv queue` runs jobs FIFO. Before a GPU job starts, the queue stops Ollama; after the job, it restarts Ollama only if a `uat` model exists.
-- **Two containers.** SFT runs in the Unsloth image; OPD runs in a TRL-only image, because importing Unsloth patches TRL classes. Both are pinned by digest.
-- **Memory safety.** The watchdog reads `MemAvailable` and kills the job below the floor (default 18 GB). Each job also caps PyTorch with `set_per_process_memory_fraction`.
-- **Synchronous OPD.** The GB10 has one GPU, so OPD uses TRL's synchronous `DistillationTrainer`, which loads the teacher in the same process.
-- **Services.** Ollama runs as a user-level Docker Compose service (`deploy/ollama/compose.yaml`, `restart: unless-stopped`); the queue runs as a `systemctl --user` unit with `KillMode=mixed`. Nothing needs root or /etc.
+- **Host vs image.** `cxv` runs on the host (uv venv, no GPU libraries). Every GPU step is `cxv queue submit --image swift -- swift <cmd> <config>`, run by the worker as a labelled, memory-capped `docker run` (ADR-011).
+- **One GPU, one job.** Before a job, the worker stops `cx-voice-serve`. Afterwards it restarts the service only if an alias `uat` exists. The watchdog kills a job when `MemAvailable` falls below the floor (default 18 GB).
+- **Unified memory.** CPU offload (for example ms-swift's PLE-table offload for Qwen4) does not free GPU memory on the GB10, so plan from real peaks. vLLM colocate rollouts use `vllm_gpu_memory_utilization` ≤ 0.5 and `sleep_level 1`.
+- **Services.** MLflow (`deploy/mlflow`) and `cx-voice-serve` (`deploy/serve`) are user-level Compose projects; the queue is a `systemctl --user` unit. Nothing needs root.
 
-## 6. Key flows
+## 6. Training recipe (ADR-012)
 
-### 6.1 Dataset version
+```mermaid
+flowchart LR
+    B["Base model<br/>Qwen3.5-4B / Qwen4-35B-A3B"] --> S["swift sft<br/>voice LoRA<br/>loss_scale: last_round"]
+    S --> O["swift rlhf --rlhf_type gkd<br/>lmbda 1 · beta 1 (reverse KL)<br/>student LoRA starts from voice LoRA<br/>dynamic self-teacher reads teacher_prompt"]
+    O --> A["anchor pass (if drift)<br/>fixed self-teacher = base via disable_adapter<br/>on tool/policy rows, or sft_alpha"]
+    A --> C["candidate checkpoint"]
+```
+
+- **Why self-distillation.** OPD needs a teacher with the student's tokenizer. For Qwen4-35B-A3B no other open model is known to share it, and a second copy (~114 GB BF16) does not fit. The student reading privileged context (persona plus agent exemplars) is the teacher, with one copy of the weights.
+- **Voice rows** carry `teacher_prompt`, which replaces the last user message for the teacher only. **Base rows** (tools, policy) carry none. In dynamic mode they give no signal, so drift is measured by L1 and a fixed-teacher anchor pass is run only if needed.
+- **4B vs 35B.** Same configs, different model and memory settings. The 35B uses FP8 or 4-bit base weights with LoRA, and FSDP2 or Megatron per ms-swift's `examples/models/qwen4_moe/`.
+
+## 7. Key flows
+
+### 7.1 Dataset version
 
 ```mermaid
 sequenceDiagram
     actor Eng as Engineer
-    participant Q as Job queue
-    participant P as cxv data
-    participant O as Ollama (scorer)
+    participant P as cxv data build
+    participant J as Claude (scorer)
     participant H as HF Hub
     participant W as MLflow
-    Eng->>Q: cxv data build --config data/phase-minus-1.yaml
-    Q->>P: run
+    Eng->>P: cxv data build --config configs/data/phase-minus-1.yaml
     P->>P: load → clean → redact → de-macro
-    P->>O: score agent turns
-    O-->>P: scores
-    P->>P: format → split
-    P->>H: push dataset, tag vN, dataset card
-    P->>W: log dataset input (Hub repo, tag vN)
+    P->>J: score agent turns
+    J-->>P: scores
+    P->>P: format (sft, opsd-voice, opsd-base, eval) → split
+    P->>H: push JSONL, tag vN, dataset card
+    P->>W: log dataset input (repo, vN)
     Eng->>W: review sample report
-    Eng->>H: tag vN approved (cxv data approve vN)
+    Eng->>P: cxv data approve vN
 ```
 
-### 6.2 Training run
+### 7.2 Training
 
 ```mermaid
 sequenceDiagram
     actor Eng as Engineer
-    participant Q as Job queue
-    participant S as cxv train sft (Unsloth)
-    participant D as cxv train opd (TRL)
+    participant T as cxv train run
+    participant Q as cxv queue worker
+    participant S as swift (image)
     participant H as HF Hub
     participant W as MLflow
-    Eng->>Q: cxv train sft + opd --model gemma4-e4b --data vN
-    Q->>S: run (Ollama stopped)
-    S->>H: pull dataset vN (must be approved)
-    S->>S: train voice LoRA
-    S->>H: push voice LoRA
-    S->>W: log child run (SFT), metrics, samples
-    Q->>D: run
-    D->>H: pull base, voice LoRA, OPD prompts
-    loop each OPD step
-        D->>D: student samples replies
-        D->>D: voice or base teacher scores tokens (by teacher_id)
-        D->>D: reverse-KL update of student LoRA
-        D->>D: L1 quick checks on checkpoints
-    end
-    D->>H: push student LoRA as candidate checkpoint
-    D->>W: log child run (OPD) under the parent run
+    Eng->>T: cxv train run configs/swift/sft-qwen35-4b.yaml --data v3
+    T->>W: check vN approved; open parent run; log resolved YAML + config_hash
+    T->>Q: submit swift sft <resolved.yaml>
+    Q->>Q: stop cx-voice-serve; start watchdog
+    Q->>S: docker run cx-voice-swift swift sft ...
+    S->>H: pull data vN
+    S->>W: report_to mlflow (child run)
+    S-->>T: voice LoRA in output_dir
+    T->>H: push adapter (revision recorded)
+    Eng->>T: cxv train run configs/swift/opsd-qwen35-4b.yaml --data v3 --adapter <voice ref>
+    T->>Q: submit swift rlhf --rlhf_type gkd ...
+    S-->>T: student checkpoint
+    T->>H: push checkpoint; tag run candidate-ready
 ```
 
-### 6.3 Gates, publishing and UAT
+### 7.3 Gates, publishing and UAT
 
 ```mermaid
 sequenceDiagram
     actor Eng as Engineer
-    participant G as cxv gate
-    participant O as Ollama
-    participant H as HF Hub
+    participant G as cxv gate run
+    participant J as Claude (judge)
     participant W as MLflow
     participant P as cxv publish
     participant S as cxv serve
+    participant D as cx-voice-serve (vLLM)
     participant U as UAT app
     actor R as Reviewer
-    Eng->>G: cxv gate run --candidate <run>
-    G->>G: L1 checks
-    G->>O: L2 judge pairs (both orders)
-    G->>W: gate report + MLflow traces
+    Eng->>G: cxv gate run --candidate <checkpoint>
+    G->>G: L1 checks (replies from swift infer)
+    G->>J: L2 pairs, both orders
+    G->>W: gate report + traces
     alt pass
-        G->>W: register version (Hub repo + commit SHA), alias candidate
-        Eng->>P: cxv publish (requires alias candidate)
-        P->>H: merge, push merged + GGUF + Modelfile, tag vK
-        P->>W: tag registered version hub_tag=vK
-        Eng->>S: cxv serve set-stage uat vK after review
-        S->>W: resolve vK to version, MLflow alias uat
-        S->>O: ollama create cx-voice:uat
-        U->>O: smoke test
+        G->>W: register version, alias candidate
+        Eng->>P: cxv publish
+        P->>P: swift export --merge_lora --push_to_hub; Hub tag vK; model card
+        Eng->>S: cxv serve set-stage uat vK
+        S->>W: alias uat → vK
+        S->>D: restart with merged weights @ vK; smoke test
     else fail
-        G->>W: failure report, back to training
+        G->>W: failure report
     end
     R->>U: review / edit drafts
-    U->>W: MLflow trace per decision (feedback)
-    U->>H: monthly feedback export → next dataset version
+    U->>D: generate
+    U->>W: trace + feedback per decision
 ```
 
-## 7. Configuration, naming and lineage
-
-- **Configs** are YAML files validated by Pydantic models in `cx_voice.common.config`. A run's full resolved config is logged to MLflow and stored with every output.
-- **Versions** are Hub git tags (`vN` for datasets, `vK` for models). MLflow dataset inputs and registry versions reference those revisions; MLflow aliases (`candidate`, `uat`, `champion`) mark stages, and `approved` is an MLflow tag on the dataset-build run plus the Hub tag.
-- **Lineage record** (written to every model card and MLflow run): dataset repo and revision, base model and revision, config hash, container digest, seed, parent run IDs, gate report ID.
+## 8. Naming, lineage and security
 
 | Thing | Name |
 |---|---|
-| Dataset repo | `<hf-org>/cx-voice-data` |
-| Model repo | `<hf-org>/cx-voice-<base>` e.g. `cx-voice-gemma4-e4b` |
-| MLflow experiment | `cx-voice` |
-| MLflow registered model | `cx-voice-<base>`, one per track; versions point at Hub `vK` |
-| Ollama model | `cx-voice:<stage>` e.g. `cx-voice:uat` |
+| Dataset repo / version | `<hf-org>/cx-voice-data` / tag `vN` (eval set `eval-vE`) |
+| Model repo / version | `<hf-org>/cx-voice-<base>` (for example `cx-voice-qwen35-4b`) / tag `vK` |
+| MLflow experiment / registered model | `cx-voice` / `cx-voice-<base>` |
+| Aliases | `candidate`, `uat`, `champion` |
+| Serve | `cx-voice-serve`, OpenAI-compatible on `127.0.0.1:8000`, served model name `cx-voice-<stage>` |
 
-## 8. Security and privacy
+The lineage record goes in every model card and MLflow run: dataset repo and revision, base model and revision, ms-swift commit, image digest, resolved swift YAML and `config_hash`, seed, parent run IDs, gate report ID.
 
-- HF repos are private; HF tokens and MLflow credentials sit in the gitignored repo `.env` (chmod 600) on the GB10. The MLflow server is self-hosted on the GB10 as a user-level Docker Compose stack (MLflow + PostgreSQL, memory-limited, no GPU) behind basic auth, published on 127.0.0.1 only (ADR-009).
-- Redaction runs on public data too, so the same path is proven before real data.
-- PII canaries are planted in training data and searched for in outputs (L1).
-- The UAT app is on the office network, behind login.
-- Model cards record dataset licenses; models trained on non-commercial data are internal-only.
-- Open question: whether real CX data may go to HF Hub, or must stay on the GB10.
+Security: private HF repos. Tokens (`HF_TOKEN`, MLflow, `ANTHROPIC_API_KEY`) live in the gitignored `.env` (mode 600). MLflow and the serve endpoint bind to 127.0.0.1; the UAT app sits behind login. Redaction runs on public data too. PII canaries are planted and searched for in outputs. Open: whether real CX data may go to the HF Hub or the Claude API.
 
 ## 9. Architecture decisions
 
-| ADR | Decision | Why |
+| ADR | Decision | Status |
 |---|---|---|
-| 001 | SFT voice teacher, then on-policy distillation; no DPO | Dense, on-policy signal; protects capability; proven for human-like chat |
-| 002 | Unsloth for SFT and GGUF; TRL + PEFT for OPD; separate containers | Best speed on the GB10 for SFT; TRL holds the tested OPD trainer; Unsloth patches TRL |
-| 003 | Hugging Face Hub for datasets and models | Versioned by git tags, private repos, no server to run |
-| 004 | Superseded by ADR-009 | Superseded by ADR-009 |
-| 005 | Ollama for local serving of GGUF | Simple, one model per stage, also hosts the judge |
-| 006 | One-GPU FIFO queue + memory watchdog | Out-of-memory hangs the whole GB10 |
-| 007 | Gate thresholds as reviewed config | Gates are code; no manual promotion |
-| 008 | Synchronous `DistillationTrainer` | Async trainers expect separate GPUs |
-| 009 | Self-hosted MLflow 3 for runs, registry, aliases and traces | Own hardware; one tool for runs, registry, traces and human feedback |
-| 010 | Strict typed configs (`extra="forbid"`, `Literal` values), `${VAR}` expansion at load, resolved config + `config_hash` logged per run | Typos and unsafe values fail before a run; reproducible lineage ([ADR 010](../adr/010-typed-configs.md)) |
-| 011 | Ollama as user-level Compose service; queue builds the GPU `docker run` (label, user, memory cap, env allowlist, image digest) | No sudo/polkit; killed jobs cannot leave containers or leak secrets (updates 006) |
-| 012 | ms-swift for SFT and OPSD (supersedes 002 and 008) | Self-teacher with privileged prompt, one weight copy, fits the Qwen4-35B-A3B target; see `docs/adr/012-ms-swift-opsd.md` |
+| 001 | SFT voice model, then on-policy distillation; no DPO | Accepted |
+| 002 | Unsloth SFT + TRL OPD in separate containers | Superseded by 012 |
+| 003 | Hugging Face Hub for datasets and models | Accepted |
+| 004 | W&B | Superseded by 009 |
+| 005 | Ollama for local serving | Superseded by 013 |
+| 006 | One-GPU FIFO queue + memory watchdog | Accepted (updated by 011, 013) |
+| 007 | Gate thresholds as reviewed config | Accepted |
+| 008 | Synchronous TRL `DistillationTrainer` | Superseded by 012 |
+| [009](../adr/009-self-hosted-mlflow.md) | Self-hosted MLflow 3 for runs, registry, traces, feedback | Accepted |
+| [010](../adr/010-typed-configs.md) | Strict typed configs, `${VAR}` expansion, resolved-config logging | Accepted (training models removed by 013) |
+| [011](../adr/011-ollama-compose-and-gpu-launcher.md) | User-level Compose services; queue-built GPU `docker run` | Accepted (Ollama parts superseded by 013) |
+| [012](../adr/012-ms-swift-opsd.md) | ms-swift for SFT and OPSD; Qwen4-35B-A3B self-teacher | Accepted |
+| [013](../adr/013-ms-swift-native-repo.md) | ms-swift-native repo: keep data, gates, lineage, ops, UAT only | Accepted |
