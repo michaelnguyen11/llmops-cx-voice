@@ -61,3 +61,8 @@ Get or re-check a digest without pulling: `docker buildx imagetools inspect nvcr
 ## Unverified reports
 
 - Triton crashes and GDN compile errors on DGX Spark (NVIDIA forum topic 380704).
+
+## Memory caps on unified memory (ADR-011)
+
+- On the GB10 the GPU allocates from the same unified memory as the CPU, and those allocations may not be charged to the container cgroup. `--memory` / `--memory-swap` may therefore not cap vLLM or training. [unverified: measure with a deliberate over-allocation before relying on it]
+- The `cx-voice-serve` container is not watched by the watchdog (it runs only while no job runs). The `MemAvailable` floor kill during jobs is the real guard.

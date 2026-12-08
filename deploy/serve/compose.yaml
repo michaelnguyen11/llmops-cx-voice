@@ -1,0 +1,92 @@
+# cx-voice-serve: `swift deploy` (vLLM) on the merged weights at Hub tag vK (R.3, ADR-011/013).
+# Start and stop with deploy/serve/ctl.sh (`make serve-up|serve-down|serve-logs`); the GPU queue
+# worker stops it before every GPU job and starts it again if the MLflow alias `uat` exists.
+# User-level Docker: no sudo. Secrets come from the repo .env by name; none are written here.
+#
+# Variables (deploy/serve/ctl.sh fills them from configs/serve/serve.yaml and, for the model,
+# from <CXV_CACHE_DIR>/serve/serve.env, which `cxv serve set-stage uat vK` writes):
+#   CXV_SERVE_MODEL     Hub model repo, <HF_ORG>/cx-voice-<base>
+#   CXV_SERVE_REVISION  Hub tag vK
+#   CXV_SERVE_PORT, CXV_SERVE_MAX_MODEL_LEN, CXV_SERVE_GPU_MEM_UTIL  (defaults = serve.yaml)
+#   CXV_SERVE_MEM_LIMIT_GB (default: CXV_JOB_MEM_LIMIT_GB, else 100): --memory and --memory-swap
+#
+# swift deploy arguments, ms-swift 93e0f54:
+#   --model (:68), --model_revision (:71)  swift/arguments/base_args/model_args.py
+#                              (ms-swift has no option
+#                              to serve a sub-folder such as merged/ of a repo: see the runbook)
+#   --use_hf                   swift/arguments/base_args/base_args.py:151 (default false)
+#   --infer_backend            swift/arguments/infer_args.py:152
+#   --vllm_gpu_memory_utilization, --vllm_max_model_len  swift/rlhf_trainers/args_mixin.py:37,42
+#                              (VllmArguments, inherited by InferArguments, infer_args.py:128)
+#   --enable_thinking          swift/arguments/base_args/template_args.py:148 (thinking off)
+#   --host, --port, --served_model_name  swift/arguments/deploy_args.py:37,38,44
+name: cx-voice-serve
+
+services:
+  serve:
+    image: cx-voice-swift:latest # built by `make swift-image`; never pulled
+    pull_policy: never
+    command:
+      - swift
+      - deploy
+      - --model
+      - ${CXV_SERVE_MODEL:?set by cxv serve set-stage}
+      - --model_revision
+      - ${CXV_SERVE_REVISION:?set by cxv serve set-stage}
+      - --use_hf
+      - "true"
+      - --infer_backend
+      - vllm
+      - --vllm_gpu_memory_utilization
+      - "${CXV_SERVE_GPU_MEM_UTIL:-0.6}"
+      - --vllm_max_model_len
+      - "${CXV_SERVE_MAX_MODEL_LEN:-8192}"
+      - --enable_thinking
+      - "false"
+      - --host
+      - 0.0.0.0 # inside the container; the port is published on loopback only
+      - --port
+      - "8000"
+      - --served_model_name
+      - cx-voice-uat
+    ports:
+      - "127.0.0.1:${CXV_SERVE_PORT:-8000}:8000"
+    user: "${CXV_UID:-1000}:${CXV_GID:-1000}"
+    environment:
+      HF_TOKEN: ${HF_TOKEN:?set HF_TOKEN in .env}
+      HF_HOME: /hf-cache
+      USE_HF: "1"
+      HOME: /tmp/home
+      XDG_CACHE_HOME: /tmp/xdg
+      TRITON_CACHE_DIR: /tmp/triton
+      TORCHINDUCTOR_CACHE_DIR: /tmp/inductor
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - ${HF_HOME:-${HOME}/.cache/huggingface}:/hf-cache
+    tmpfs:
+      - /tmp
+    ipc: host
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    # Unified memory: cap the container so a runaway cannot starve the host (NFR-4).
+    mem_limit: ${CXV_SERVE_MEM_LIMIT_GB:-${CXV_JOB_MEM_LIMIT_GB:-100}}g
+    memswap_limit: ${CXV_SERVE_MEM_LIMIT_GB:-${CXV_JOB_MEM_LIMIT_GB:-100}}g
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request as u; u.urlopen('http://127.0.0.1:8000/v1/models', timeout=5)
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 300s # model download and vLLM warm-up
+    stop_grace_period: 30s
+    restart: unless-stopped

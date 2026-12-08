@@ -1,0 +1,195 @@
+"""Launcher: docker run argv, env allowlist, image id (ADR-011, NFR-6)."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+from fakes import FAKE_IMAGE_ID, SECRET_VALUES
+
+from cx_voice.common.env import Settings
+from cx_voice.ops.launcher import (
+    LaunchError,
+    LaunchSpec,
+    docker_argv,
+    docker_prefix,
+    job_env,
+    launch_spec,
+)
+
+BASE = {
+    "PATH": "/usr/bin",
+    "HOME": "/home/u",
+    "POSTGRES_PASSWORD": "pg",
+    "MLFLOW_AUTH_ADMIN_PASSWORD": "a",
+}
+EXTRA = {"CXV_PARENT_RUN_ID": "parent123", "EVIL": "x"}
+
+
+def make_spec(settings: Settings, docker_bin: Path, tmp_path: Path) -> LaunchSpec:
+    base = {**BASE, "CXV_DOCKER_CMD": str(docker_bin), "HF_HOME": str(tmp_path / "hf")}
+    return launch_spec(
+        settings=settings,
+        base=base,
+        image="swift",
+        job_id="job1",
+        command=["swift", "sft", "configs/swift/x.yaml"],
+        repo=tmp_path / "repo",
+        extra=EXTRA,
+    )
+
+
+def values(argv: list[str], flag: str) -> list[str]:
+    return [argv[i + 1] for i, a in enumerate(argv) if a == flag]
+
+
+def test_argv_has_label_memory_cap_gpu_ipc(
+    settings: Settings, docker_bin: Path, tmp_path: Path
+) -> None:
+    s = make_spec(settings, docker_bin, tmp_path)
+    argv = s.argv
+    assert argv[0] == str(docker_bin) and argv[1] == "run" and "--rm" in argv
+    assert values(argv, "--label") == ["cxv.job=job1"]
+    assert values(argv, "--memory") == ["100g"]
+    assert values(argv, "--memory-swap") == ["100g"]
+    assert values(argv, "--gpus") == ["all"] and "--ipc=host" in argv
+    assert values(argv, "--user") == [f"{os.getuid()}:{os.getgid()}"]
+    assert argv[-4:] == ["cx-voice-swift:latest", "swift", "sft", "configs/swift/x.yaml"]
+    assert s.image_id == FAKE_IMAGE_ID
+    assert "CXV_CONTAINER_DIGEST=" + FAKE_IMAGE_ID in values(argv, "-e")
+
+
+def test_mounts_runs_dir_same_path_and_configs_read_only(
+    settings: Settings, docker_bin: Path, tmp_path: Path
+) -> None:
+    argv = make_spec(settings, docker_bin, tmp_path).argv
+    mounts = values(argv, "-v")
+    runs = settings.cxv_runs_dir
+    assert f"{runs}:{runs}" in mounts and runs.is_dir()
+    assert f"{tmp_path / 'repo' / 'configs'}:/workspace/configs:ro" in mounts
+    assert f"{tmp_path / 'hf'}:/hf-cache" in mounts
+    assert f"{settings.cxv_cache_dir / 'container'}:/cx-cache" in mounts
+    assert f"CXV_RUNS_DIR={runs}" in values(argv, "-e")
+    assert "USE_HF=1" in values(argv, "-e")
+
+
+def test_secret_values_never_in_argv_only_names(
+    settings: Settings, docker_bin: Path, tmp_path: Path
+) -> None:
+    argv = make_spec(settings, docker_bin, tmp_path).argv
+    flat = "\n".join(argv)
+    for value in SECRET_VALUES.values():
+        assert value not in flat
+    names = values(argv, "-e")
+    for name in (
+        "HF_TOKEN",
+        "MLFLOW_TRACKING_PASSWORD",
+        "MLFLOW_TRACKING_USERNAME",
+        "HF_ORG",
+        "MLFLOW_TRACKING_URI",
+        "MLFLOW_EXPERIMENT_NAME",
+        "CXV_PARENT_RUN_ID",
+    ):
+        assert name in names
+    for name in ("CXV_PSEUDONYM_SALT", "POSTGRES_PASSWORD", "EVIL", "MLFLOW_AUTH_ADMIN_PASSWORD"):
+        assert name not in names
+
+
+def test_job_env_is_an_allowlist(settings: Settings) -> None:
+    env = job_env(settings, BASE, "j1", EXTRA)
+    assert env["HF_TOKEN"] == SECRET_VALUES["HF_TOKEN"] and env["CXV_JOB_ID"] == "j1"
+    assert env["CXV_PARENT_RUN_ID"] == "parent123" and env["PATH"] == "/usr/bin"
+    for leaked in ("POSTGRES_PASSWORD", "MLFLOW_AUTH_ADMIN_PASSWORD", "CXV_PSEUDONYM_SALT", "EVIL"):
+        assert leaked not in env
+
+
+def test_plain_job_has_no_image_and_no_docker(settings: Settings, tmp_path: Path) -> None:
+    s = launch_spec(
+        settings=settings,
+        base=BASE,
+        image=None,
+        command=["nvidia-smi"],
+        job_id="j",
+        repo=tmp_path,
+    )
+    assert s.argv == ["nvidia-smi"] and s.image_id is None
+
+
+def test_unresolvable_image_is_refused(
+    settings: Settings, docker_bin: Path, docker_dir: Path, tmp_path: Path
+) -> None:
+    (docker_dir / "no_image").touch()
+    with pytest.raises(LaunchError, match="cannot resolve image"):
+        make_spec(settings, docker_bin, tmp_path)
+
+
+def test_missing_docker_binary_is_refused(settings: Settings, tmp_path: Path) -> None:
+    with pytest.raises(LaunchError):
+        launch_spec(
+            settings=settings,
+            base={**BASE, "CXV_DOCKER_CMD": str(tmp_path / "nope")},
+            image="swift",
+            command=["x"],
+            job_id="j",
+            repo=tmp_path,
+        )
+
+
+def test_only_swift_image_allowed(settings: Settings, tmp_path: Path) -> None:
+    with pytest.raises(LaunchError, match="unknown image"):
+        launch_spec(
+            settings=settings, base=BASE, image="sft", command=["x"], job_id="j", repo=tmp_path
+        )
+
+
+def test_docker_cmd_prefix_default_and_sg() -> None:
+    assert docker_prefix({}) == ["docker"]
+    assert docker_argv(["docker"], ["ps", "-q"]) == ["docker", "ps", "-q"]
+    prefix = docker_prefix({"CXV_DOCKER_CMD": "sg docker -c"})
+    argv = docker_argv(prefix, ["run", "-e", "A=b c", "img"])
+    assert argv == ["sg", "docker", "-c", "docker run -e 'A=b c' img"]
+
+
+def test_fractional_memory_limit(settings: Settings, docker_bin: Path, tmp_path: Path) -> None:
+    small = settings.model_copy(update={"cxv_job_mem_limit_gb": 1.5})
+    assert values(make_spec(small, docker_bin, tmp_path).argv, "--memory") == ["1536m"]
+
+
+def test_forwarded_tracking_vars_pass_by_name(
+    settings: Settings, docker_bin: Path, tmp_path: Path
+) -> None:
+    from cx_voice.common.tracking import FORWARD_ENV
+
+    names = values(make_spec(settings, docker_bin, tmp_path).argv, "-e")
+    assert set(FORWARD_ENV) <= set(names)
+
+
+def test_env_files_are_masked_in_the_container(
+    settings: Settings, docker_bin: Path, tmp_path: Path
+) -> None:
+    from cx_voice.ops.launcher import launch_spec as spec_for
+
+    repo = tmp_path / "repo"
+    (repo / "secrets").mkdir(parents=True)
+    (repo / "secrets" / "my.env").write_text("x")
+    base = {
+        **BASE,
+        "CXV_DOCKER_CMD": str(docker_bin),
+        "CXV_ENV_FILE": str(repo / "secrets" / "my.env"),
+    }
+    argv = spec_for(
+        settings=settings, base=base, image="swift", command=["x"], job_id="j", repo=repo
+    ).argv
+    mounts = values(argv, "-v")
+    assert "/dev/null:/workspace/.env:ro" in mounts
+    assert "/dev/null:/workspace/secrets/my.env:ro" in mounts
+
+
+def test_sg_prefix_names_the_docker_binary(
+    settings: Settings, docker_bin: Path, tmp_path: Path
+) -> None:
+    from cx_voice.ops.launcher import docker_argv, docker_prefix
+
+    argv = docker_argv(docker_prefix({"CXV_DOCKER_CMD": "sg docker -c"}), ["ps", "-aq"])
+    assert argv == ["sg", "docker", "-c", "docker ps -aq"]

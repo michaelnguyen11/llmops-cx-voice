@@ -80,6 +80,8 @@ def parse_env_file(path: Path) -> dict[str, str]:
 
 
 def _read_file(env_file: Path | None, environ: Mapping[str, str]) -> dict[str, str]:
+    if environ.get("CXV_JOB_ID"):
+        return {}  # inside a queue job: settings come from the allowlisted env, never a .env
     explicit = env_file or (Path(environ[ENV_FILE_VAR]) if environ.get(ENV_FILE_VAR) else None)
     path = explicit or find_env_file()
     if not path.is_file():

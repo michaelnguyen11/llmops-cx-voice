@@ -12,6 +12,7 @@ from cx_voice.cli import app
 
 runner = CliRunner()
 
+# Queue commands are implemented (tests/ops/test_cli_queue.py); the rest are stubs.
 SPEC_COMMANDS = [
     ["data", "build", "--config", "x.yaml"],
     ["data", "approve", "v1"],
@@ -23,13 +24,7 @@ SPEC_COMMANDS = [
     ["publish"],
     ["serve", "set-stage", "uat", "v1"],
     ["feedback", "export", "--since", "2026-12-01"],
-    ["queue", "submit", "--image", "swift", "--", "swift", "sft", "x.yaml"],
     ["train", "run", "x.yaml", "--data", "v1", "--adapter", "r", "--dry-run"],
-    ["queue", "submit", "--", "nvidia-smi"],
-    ["queue", "status", "j1"],
-    ["queue", "list"],
-    ["queue", "cancel", "j1"],
-    ["queue", "worker"],
 ]
 
 
@@ -37,6 +32,11 @@ def test_version() -> None:
     result = runner.invoke(app, ["--version"])
     assert result.exit_code == 0
     assert result.stdout.strip() == __version__
+
+
+def test_queue_commands_exist() -> None:
+    for name in ("submit", "status", "list", "cancel", "worker"):
+        assert runner.invoke(app, ["queue", name, "--help"]).exit_code == 0
 
 
 @pytest.mark.parametrize("argv", SPEC_COMMANDS, ids=lambda a: " ".join(a[:2]))

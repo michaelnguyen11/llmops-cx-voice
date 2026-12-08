@@ -1,0 +1,447 @@
+"""One-GPU FIFO job queue with a file spool (FR-O1, ADR-011).
+
+Layout under ``CXV_CACHE_DIR/queue``: ``queue.lock`` (short flock around state changes),
+``worker.lock`` (one worker at a time) and ``jobs/<job_id>/{job.json,output.log,cancel}``.
+``job.json`` is written atomically. Job ids start with a zero-padded nanosecond timestamp, so
+sorting ids gives FIFO order. A running job is cancelled with the ``cancel`` marker; only the
+worker that owns the process sends signals.
+
+Around every job the worker stops the ``cx-voice-serve`` project, checks that its port is free
+(else the job is refused, exit 3), runs the job under the memory watchdog, and starts serve again
+only if the MLflow alias ``uat`` exists. If MLflow cannot be asked, serve stays stopped and the
+job note says so.
+"""
+
+from __future__ import annotations
+
+import builtins
+import fcntl
+import json
+import logging
+import os
+import signal
+import subprocess
+import threading
+import time
+import uuid
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, suppress
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
+
+from cx_voice.common.env import Settings
+from cx_voice.ops.launcher import (
+    IMAGES,
+    JOB_LABEL,
+    LaunchError,
+    Runner,
+    docker_argv,
+    docker_prefix,
+    launch_spec,
+)
+from cx_voice.ops.serve import COMPOSE_PROJECT, ServeControl
+from cx_voice.ops.watchdog import MEMINFO, MemoryWatchdog
+
+log = logging.getLogger("cx_voice.ops.queue")
+
+QUEUED, RUNNING, DONE, FAILED, CANCELLED = "queued", "running", "done", "failed", "cancelled"
+EXIT_REFUSED = 3
+REFUSED_PREFIX = "refused:"
+POLL_S = 0.2
+GRACE_S = 10.0
+
+
+class WorkerBusy(RuntimeError):
+    """Another queue worker holds the lock."""
+
+
+def proc_start_ticks(pid: int) -> str | None:
+    """Start time of ``pid`` from /proc/<pid>/stat (field 22); detects pid reuse."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    return stat.rsplit(")", 1)[1].split()[19]
+
+
+@dataclass
+class Job:
+    job_id: str
+    command: list[str]
+    image: str | None = None  # "swift": the launcher builds the docker run
+    env: dict[str, str] = field(default_factory=dict)  # non-secret per-job vars (run ids)
+    status: str = QUEUED
+    submitted_at: float = field(default_factory=time.time)
+    started_at: float | None = None
+    finished_at: float | None = None
+    exit_code: int | None = None
+    image_id: str | None = None  # image id resolved at launch
+    note: str = ""
+    peak_used_gb: float | None = None  # MemTotal minus the lowest MemAvailable seen
+    min_available_gb: float | None = None
+    killed_by_watchdog: bool = False
+    pid: int | None = None
+    proc_start: str | None = None
+
+    @classmethod
+    def from_json(cls, raw: str) -> Job:
+        data = json.loads(raw)
+        known = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in data.items() if k in known})
+
+
+def kill_job_containers(prefix: list[str], job_id: str, run: Runner = subprocess.run) -> list[str]:
+    """``docker kill`` every container labelled ``cxv.job=<job_id>``; best effort, never raises.
+
+    Killing the ``docker run`` client does not stop its container.
+    """
+    flt = f"label={JOB_LABEL}={job_id}"
+    try:
+        listed = run(
+            docker_argv(prefix, ["ps", "-aq", "--filter", flt]),
+            capture_output=True, text=True, check=True, timeout=30,
+        ).stdout  # fmt: skip
+        ids = str(listed).split()
+        if ids:
+            run(
+                docker_argv(prefix, ["kill", *ids]),
+                capture_output=True, text=True, check=False, timeout=30,
+            )  # fmt: skip
+    except (OSError, subprocess.SubprocessError):
+        log.warning("could not list or kill containers of job %s", job_id)
+        return []
+    return ids
+
+
+def _signal_group(pgid: int, sig: int) -> None:
+    with suppress(ProcessLookupError):
+        os.killpg(pgid, sig)
+
+
+@dataclass
+class WorkerDeps:
+    """Everything the worker needs from the outside (all fakeable in tests)."""
+
+    settings: Settings
+    base_env: Mapping[str, str]
+    serve: ServeControl
+    uat_exists: Callable[[], bool]
+    repo: Path
+    runner: Runner = subprocess.run
+    meminfo: Path = MEMINFO
+    poll_ms: int = 500
+    grace_s: float = GRACE_S
+    # Tracker.fail_run_if_running: ends the job's MLflow child run when the job did not succeed.
+    fail_run: Callable[[str], object] | None = None
+
+
+class JobQueue:
+    def __init__(self, root: Path) -> None:
+        self.root = root / "queue"
+        self.jobs_dir = self.root / "jobs"
+        self.jobs_dir.mkdir(parents=True, exist_ok=True)
+        self._shutdown = threading.Event()
+        self._term_sent = False  # we SIGTERMed the job for cancel or shutdown
+        self.unreadable: builtins.list[str] = []
+
+    # --- spool ---
+    def _job_dir(self, job_id: str) -> Path:
+        return self.jobs_dir / job_id
+
+    def log_path(self, job_id: str) -> Path:
+        return self._job_dir(job_id) / "output.log"
+
+    def _cancel_path(self, job_id: str) -> Path:
+        return self._job_dir(job_id) / "cancel"
+
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        with (self.root / "queue.lock").open("w") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+
+    def _save(self, job: Job) -> None:
+        path = self._job_dir(job.job_id) / "job.json"
+        tmp = path.with_suffix(".tmp")
+        with tmp.open("w") as fh:
+            fh.write(json.dumps(asdict(job), indent=2))
+            fh.flush()
+            os.fsync(fh.fileno())
+        tmp.replace(path)
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+    def status(self, job_id: str) -> Job:
+        path = self._job_dir(job_id) / "job.json"
+        if not path.is_file():
+            raise KeyError(f"unknown job {job_id}")
+        return Job.from_json(path.read_text())
+
+    def list(self) -> builtins.list[Job]:
+        """Jobs oldest first. Unreadable job files are skipped and named in ``unreadable``."""
+        ids = sorted(p.name for p in self.jobs_dir.iterdir() if (p / "job.json").is_file())
+        jobs: builtins.list[Job] = []
+        self.unreadable = []
+        for job_id in ids:
+            try:
+                jobs.append(self.status(job_id))
+            except (OSError, ValueError, TypeError, KeyError):
+                log.error("unreadable job file for %s; skipped", job_id)
+                self.unreadable.append(job_id)
+        return jobs
+
+    def submit(
+        self,
+        command: builtins.list[str],
+        image: str | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> Job:
+        if not command:
+            raise ValueError("empty command")
+        if image is not None and image not in IMAGES:
+            raise ValueError(f"unknown image {image!r}; choose one of {', '.join(IMAGES)}")
+        job = Job(
+            job_id=f"{time.time_ns():020d}-{uuid.uuid4().hex[:6]}",
+            command=list(command),
+            image=image,
+            env=dict(env or {}),
+        )
+        with self._locked():
+            self._job_dir(job.job_id).mkdir()
+            self._save(job)
+        return job
+
+    def cancel(self, job_id: str) -> Job:
+        """Queued: mark cancelled. Running: leave the marker; the worker stops the process."""
+        with self._locked():
+            job = self.status(job_id)
+            if job.status == QUEUED:
+                job.status, job.finished_at = CANCELLED, time.time()
+                job.note = "cancelled while queued"
+                self._save(job)
+            elif job.status == RUNNING:
+                self._cancel_path(job_id).touch()
+                job.note = job.note or "cancel requested"
+            return job
+
+    def _claim_next(self) -> Job | None:
+        """Mark the oldest queued job running (under the lock, so cancel cannot race it)."""
+        with self._locked():
+            for job in self.list():
+                if job.status == QUEUED:
+                    job.status, job.started_at = RUNNING, time.time()
+                    self._save(job)
+                    return job
+        return None
+
+    def _finish(self, job: Job, status: str, note: str = "") -> None:
+        job.status, job.finished_at = status, time.time()
+        if note:
+            job.note = note
+        job.pid = job.proc_start = None
+        self._save(job)
+
+    def _add_note(self, job: Job, note: str) -> None:
+        job = self.status(job.job_id)
+        job.note = "; ".join(p for p in (job.note, note) if p)
+        self._save(job)
+
+    # --- worker ---
+    @contextmanager
+    def worker_lock(self) -> Iterator[None]:
+        with (self.root / "worker.lock").open("w") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise WorkerBusy("another queue worker holds the lock") from exc
+            try:
+                yield
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+
+    def reconcile(self, deps: WorkerDeps) -> None:
+        """Holding the worker lock: no job can really be running; fail leftovers."""
+        for job in self.list():
+            if job.status != RUNNING:
+                continue
+            if job.pid is not None and proc_start_ticks(job.pid) == job.proc_start:
+                _signal_group(job.pid, signal.SIGKILL)
+            kill_job_containers(docker_prefix(deps.base_env), job.job_id, deps.runner)
+            self._finish(job, FAILED, "worker died")
+
+    def run_next(self, deps: WorkerDeps) -> Job | None:
+        """Run the oldest queued job. The caller holds the worker lock."""
+        claimed = self._claim_next()
+        if claimed is None:
+            return None
+        try:
+            deps.serve.stop()
+        except Exception as exc:  # noqa: BLE001 - refuse rather than overlap with serve
+            return self._refuse(claimed, f"cannot stop {COMPOSE_PROJECT}: {exc}", deps)
+        if deps.serve.port_busy():
+            return self._refuse(
+                claimed, f"serve port still answers after stopping {COMPOSE_PROJECT}", deps
+            )
+        try:
+            self._execute(claimed, deps)
+            self._fail_run(claimed, deps)
+        finally:
+            self._restore_serve(claimed, deps)
+        return self.status(claimed.job_id)
+
+    def _refuse(self, job: Job, why: str, deps: WorkerDeps | None = None) -> Job:
+        job.exit_code = EXIT_REFUSED
+        self._finish(job, FAILED, f"{REFUSED_PREFIX} {why}")
+        if deps is not None:
+            self._fail_run(job, deps)
+        return job
+
+    def _fail_run(self, job: Job, deps: WorkerDeps) -> None:
+        """Failed, killed or cancelled job with an MLflow child run: end the run FAILED.
+
+        The HF MLflow callback ends the run FINISHED only on success (Tracker.container_env).
+        """
+        run_id = job.env.get("MLFLOW_RUN_ID")
+        if not run_id or deps.fail_run is None or self.status(job.job_id).status == DONE:
+            return
+        try:
+            deps.fail_run(run_id)
+        except Exception as exc:  # noqa: BLE001 - MLflow may be down; say so in the record
+            self._add_note(job, f"mlflow run {run_id} not marked failed ({type(exc).__name__})")
+
+    def _restore_serve(self, job: Job, deps: WorkerDeps) -> None:
+        if self._shutdown.is_set():
+            return  # worker is stopping: do not start a model on the way out
+        try:
+            wanted = deps.uat_exists()
+        except Exception as exc:  # noqa: BLE001 - MLflow down: stay stopped, say why
+            self._add_note(
+                job, f"serve left stopped: cannot check alias uat ({type(exc).__name__})"
+            )
+            return
+        if not wanted:
+            return
+        try:
+            deps.serve.start()
+        except Exception as exc:  # noqa: BLE001
+            log.exception("could not restart %s", COMPOSE_PROJECT)
+            self._add_note(job, f"serve restart failed: {exc}")
+
+    def _execute(self, job: Job, deps: WorkerDeps) -> None:
+        if self._cancel_path(job.job_id).exists() or self._shutdown.is_set():
+            self._finish(job, CANCELLED, "cancelled before start")
+            return
+        try:
+            spec = launch_spec(
+                settings=deps.settings, base=deps.base_env, image=job.image,
+                command=job.command, job_id=job.job_id, repo=deps.repo,
+                extra=job.env, run=deps.runner,
+            )  # fmt: skip
+        except LaunchError as exc:
+            self._refuse(job, str(exc))
+            return
+        job.image_id = spec.image_id
+        self._save(job)
+        with self.log_path(job.job_id).open("wb") as out:
+            try:
+                proc = subprocess.Popen(
+                    spec.argv, stdout=out, stderr=subprocess.STDOUT,
+                    start_new_session=True, env=spec.env,
+                )  # fmt: skip
+            except OSError as exc:
+                job.exit_code = 127
+                self._finish(job, FAILED, f"cannot start: {exc}")
+                return
+            self._supervise(job, proc, deps)
+
+    def _supervise(self, job: Job, proc: subprocess.Popen[bytes], deps: WorkerDeps) -> None:
+        job.pid, job.proc_start = proc.pid, proc_start_ticks(proc.pid)
+        self._save(job)
+        prefix = docker_prefix(deps.base_env)
+        dog = MemoryWatchdog(
+            proc.pid,
+            floor_gb=deps.settings.cxv_mem_floor_gb,
+            max_read_failures=deps.settings.cxv_watchdog_max_read_failures,
+            poll_ms=deps.poll_ms,
+            meminfo=deps.meminfo,
+            on_kill=lambda: kill_job_containers(prefix, job.job_id, deps.runner),
+        )
+        dog.start()
+        try:
+            job.exit_code = self._wait(proc, job.job_id, deps.grace_s)
+        finally:
+            dog.stop()
+            _signal_group(proc.pid, signal.SIGKILL)  # nothing may outlive its job
+            # A docker client that exits (any reason) does not prove its container is gone.
+            if job.image is not None or dog.triggered or dog.error or self._stopped(job.job_id):
+                kill_job_containers(prefix, job.job_id, deps.runner)
+        job.killed_by_watchdog = dog.triggered
+        job.peak_used_gb, job.min_available_gb = dog.peak_used_gb, dog.min_available_gb
+        self._finalize(job, dog)
+
+    def _stopped(self, job_id: str) -> bool:
+        return self._shutdown.is_set() or self._cancel_path(job_id).exists()
+
+    def _wait(self, proc: subprocess.Popen[bytes], job_id: str, grace_s: float) -> int:
+        """Wait; on cancel or shutdown SIGTERM the group, SIGKILL after the grace period."""
+        term_at: float | None = None
+        self._term_sent = False
+        while True:
+            try:
+                return proc.wait(timeout=POLL_S)
+            except subprocess.TimeoutExpired:
+                pass
+            if term_at is None:
+                if self._stopped(job_id):
+                    term_at = time.monotonic()
+                    self._term_sent = True
+                    _signal_group(proc.pid, signal.SIGTERM)
+            elif time.monotonic() - term_at > grace_s:
+                _signal_group(proc.pid, signal.SIGKILL)
+
+    def _finalize(self, job: Job, dog: MemoryWatchdog) -> None:
+        if dog.triggered:
+            at = f" at {dog.reading_gb:.2f} GiB available" if dog.reading_gb is not None else ""
+            self._finish(job, FAILED, "killed by memory watchdog" + at)
+        elif dog.error:
+            blind = "watchdog blind: meminfo unreadable"
+            self._finish(job, FAILED, blind if dog.blind else "watchdog error")
+        elif self._term_sent and self._cancel_path(job.job_id).exists():
+            self._finish(job, CANCELLED, "cancelled while running")
+        elif self._term_sent and self._shutdown.is_set():
+            self._finish(job, FAILED, "interrupted by worker shutdown")
+        else:
+            self._finish(job, DONE if job.exit_code == 0 else FAILED)
+
+    def request_shutdown(self) -> None:
+        self._shutdown.set()
+
+    def worker(self, deps: WorkerDeps, poll_s: float = 2.0, once: bool = False) -> int:
+        """Process jobs FIFO. ``once`` drains the queue and returns 3 if a job was refused."""
+        self._shutdown.clear()
+        previous = {
+            sig: signal.signal(sig, lambda *_: self._shutdown.set())
+            for sig in (signal.SIGTERM, signal.SIGINT)
+        }
+        refused = False
+        try:
+            with self.worker_lock():
+                self.reconcile(deps)
+                while not self._shutdown.is_set():
+                    job = self.run_next(deps)
+                    if job is None:
+                        if once:
+                            break
+                        self._shutdown.wait(poll_s)
+                    elif job.note.startswith(REFUSED_PREFIX):
+                        refused = True
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+        return EXIT_REFUSED if refused and once else 0
