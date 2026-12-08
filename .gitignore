@@ -32,3 +32,5 @@ data/work/
 .vscode/
 .idea/
 .DS_Store
+# Unsloth writes compiled kernels into the cwd; the launcher points it at CXV_CACHE_DIR
+unsloth_compiled_cache/

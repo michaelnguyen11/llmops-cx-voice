@@ -101,4 +101,4 @@ Replace W&B and Weave with a self-hosted MLflow 3 server on the GB10. MLflow is 
   - Gate report log with idempotent registration (4.4).
   - `version_for_tag` and `resolve_alias` (5.3).
   - UAT traces taking a `FeedbackRecord`, with the pseudonymize salt read from settings (6.2).
-- **Basic auth over HTTP is cleartext.** TLS must be on, and the default permission must not be `NO_PERMISSIONS`, before any real data is logged.
+- **Basic auth over HTTP is cleartext.** Before any real data is logged, TLS must be on and the default permission must be `NO_PERMISSIONS` (new users see nothing until granted).

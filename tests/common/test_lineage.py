@@ -95,3 +95,12 @@ def test_to_markdown() -> None:
     assert "acme/cx-voice-data" in md and "abc123" in md and "r1, r2" in md
     assert "(dirty)" not in md
     assert "| Gate report | none |" in md
+
+
+def test_git_state_prefers_launcher_env(monkeypatch: pytest.MonkeyPatch) -> None:
+
+    monkeypatch.setenv("CXV_GIT_COMMIT", "abc123")
+    monkeypatch.setenv("CXV_GIT_DIRTY", "0")
+    assert git_state() == ("abc123", False)
+    monkeypatch.setenv("CXV_GIT_DIRTY", "maybe")  # invalid: fall back to git
+    assert git_state()[0] != "abc123"

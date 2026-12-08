@@ -64,7 +64,14 @@ def git_state(cwd: Path | None = None) -> tuple[str, bool]:
     """(commit, dirty). Unknown state is reported as dirty so release runs fail closed.
 
     Untracked files count as dirty: they are source that the commit does not describe.
+    Inside a GPU container git may be unusable (worktree ``.git`` outside the mount, or
+    "dubious ownership"), so the host launcher passes ``CXV_GIT_COMMIT`` and
+    ``CXV_GIT_DIRTY`` (``0``/``1``); when both are set they win.
     """
+    env_commit = os.environ.get("CXV_GIT_COMMIT", "")
+    env_dirty = os.environ.get("CXV_GIT_DIRTY", "")
+    if env_commit and env_dirty in ("0", "1"):
+        return env_commit, env_dirty == "1"
     commit = _git(["rev-parse", "HEAD"], cwd)
     status = _git(["status", "--porcelain"], cwd)
     if not commit or status is None:
