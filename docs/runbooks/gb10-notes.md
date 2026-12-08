@@ -104,6 +104,26 @@ Gaps against `docs/specs/specification.md`, each needing an M3 design decision:
 Memory: each teacher is a separate copy of the base weights (about 8B parameters each for
 E4B). Measure peaks in the smoke test before the first full run.
 
+## Smoke test peaks (2026-12-08)
+
+`pytest -m smoke` runs inside each image through `cxv queue` (the images set `CXV_IMAGE`).
+Tiny models only (`trl-internal-testing/tiny-Qwen2ForCausalLM-2.5` at its pinned revision,
+random Gemma 4 text config), so these are floors, not training budgets. CUDA peak, GB.
+
+| Image (id) | Test | max allocated | max reserved |
+|---|---|---|---|
+| sft `4aac10e31c53` | FLA gated delta rule | 0.282 | 0.295 |
+| sft | Gemma 4 tiny logits parity | 0.067 | 0.084 |
+| sft | Unsloth LoRA + SFTTrainer, 3 steps | 0.123 | 0.141 |
+| opd `e6fd326fbb98` | FLA gated delta rule | 0.282 | 0.283 |
+| opd | Gemma 4 tiny logits parity | 0.036 | 0.037 |
+| opd | two-teacher DistillationTrainer, 3 steps | 0.095 | 0.104 |
+
+Host MemAvailable stays near 106-110 GB. Notes: trl 1.15.0 (sft) already contains
+`trl.trainer.distillation_trainer` and unsloth imports it, so the no-mixing guard compares
+the trl version (1.15.0 = sft pin) instead of module names. The tiny SFT losses are flat
+(about 11.93) because the model is random; the test checks finiteness only.
+
 ## Unverified reports
 
 - Gemma 4 system freeze on DGX Spark at high utilisation (NVIDIA forum topic 366060; could

@@ -10,3 +10,6 @@ RUN cxv-guarded-install uv pip install -e ".[data,eval,sft]"
 
 RUN python -c "import importlib.util, sys; \
 sys.exit('xformers must not be installed in the sft image') if importlib.util.find_spec('xformers') else None"
+
+# Tells tests/smoke which image they run in.
+ENV CXV_IMAGE=sft

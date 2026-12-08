@@ -34,6 +34,9 @@ RUN cxv-guarded-install pip install uv==0.13.13
 RUN cxv-guarded-install uv pip install \
     flash-linear-attention==0.6.1 fla-core==0.6.1 transformers==5.17.0
 
+# Test runner for `pytest -m smoke` inside the images (same versions as uv.lock).
+RUN cxv-guarded-install uv pip install pytest==9.2.0 psutil==7.2.2
+
 WORKDIR /workspace
 COPY pyproject.toml README.md ./
 COPY src ./src

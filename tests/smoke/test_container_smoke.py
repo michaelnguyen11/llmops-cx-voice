@@ -1,4 +1,7 @@
-"""Container smoke tests for the pinned 0.2 stack (run inside the `opd` image).
+"""Container smoke tests for the pinned 0.2 stack (run inside the `sft` or `opd` image).
+
+Each image sets ``CXV_IMAGE`` (`sft` or `opd`). Tests for the other image are skipped, and
+unsloth and trl's DistillationTrainer are never imported in the same process (CLAUDE.md).
 
 Run on the GB10 through the queue, never directly while Ollama serves:
 
@@ -16,6 +19,7 @@ import importlib.util
 import json
 import math
 import os
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -28,11 +32,37 @@ torch = pytest.importorskip("torch")
 if not torch.cuda.is_available():
     pytest.skip("needs a CUDA GPU (the GB10)", allow_module_level=True)
 
+CXV_IMAGE = os.environ.get("CXV_IMAGE", "")
+if CXV_IMAGE == "sft":
+    import unsloth  # noqa: F401  must come before transformers, peft and trl
+
 ROOT = Path(__file__).resolve().parents[2]
 TINY_MODEL = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
 TINY_MODEL_REVISION = "edca82771e1fad8f0b7ce110ffe770c682043fec"
 # Cap this process so a runaway kernel cannot take the whole unified memory (CLAUDE.md).
 MEMORY_FRACTION = 0.5
+
+
+only_opd = pytest.mark.skipif(CXV_IMAGE != "opd", reason="OPD test: needs CXV_IMAGE=opd")
+only_sft = pytest.mark.skipif(CXV_IMAGE != "sft", reason="SFT test: needs CXV_IMAGE=sft")
+
+
+@pytest.fixture(autouse=True)
+def _never_mix_unsloth_and_opd_trl() -> Iterator[None]:
+    """Fail if unsloth is imported next to the OPD trl (the one with DistillationTrainer).
+
+    trl 1.15.0 (sft pin) already ships a `trl.trainer.distillation_trainer` module that
+    unsloth itself imports, so the module name cannot be the guard; the trl version is.
+    """
+
+    def mixed() -> bool:
+        trl = sys.modules.get("trl")
+        opd_trl = trl is not None and getattr(trl, "__version__", "") != "1.15.0"
+        return "unsloth" in sys.modules and opd_trl
+
+    assert not mixed(), "unsloth and the opd trl (DistillationTrainer) in one process"
+    yield
+    assert not mixed(), "unsloth and the opd trl (DistillationTrainer) in one process"
 
 
 def _mem_available_gb() -> float:
@@ -140,6 +170,7 @@ def test_gemma4_kv_shared_logits_use_cache_on_off(memory_peaks: dict[str, Any]) 
     assert max_diff < 1e-4
 
 
+@only_opd
 @pytest.mark.skipif(
     os.environ.get("CXV_SMOKE_REAL_GEMMA") != "1", reason="set CXV_SMOKE_REAL_GEMMA=1"
 )
@@ -169,6 +200,7 @@ def test_gemma4_e4b_pinned_logits_use_cache_on_off(memory_peaks: dict[str, Any])
     assert max_diff < 0.1  # bf16 tolerance; garbage logits differ by orders of magnitude
 
 
+@only_opd
 def test_two_teacher_distillation_three_steps(memory_peaks: dict[str, Any], tmp_path: Path) -> None:
     """Synchronous DistillationTrainer: PEFT student, two teachers routed by `teacher_id`."""
     assert importlib.util.find_spec("unsloth") is None, "unsloth must not be in the opd image"
@@ -234,3 +266,69 @@ def test_two_teacher_distillation_three_steps(memory_peaks: dict[str, Any], tmp_
     assert trainer.state.global_step == 3
     assert losses and all(math.isfinite(x) for x in losses)
     assert {"teacher/voice/jsd", "teacher/base/jsd"} <= keys, sorted(keys)
+
+
+@only_sft
+def test_unsloth_lora_sft_three_steps(memory_peaks: dict[str, Any], tmp_path: Path) -> None:
+    """Unsloth FastLanguageModel + LoRA + TRL SFTTrainer (the sft-pinned trl), thinking off."""
+    from importlib.metadata import version
+
+    assert version("trl") == "1.15.0", "sft image must carry the unsloth-compatible trl"
+    assert "unsloth" in sys.modules
+    from datasets import Dataset
+    from trl import SFTConfig, SFTTrainer
+    from unsloth import FastLanguageModel
+
+    model, tokenizer = FastLanguageModel.from_pretrained(
+        TINY_MODEL,
+        revision=TINY_MODEL_REVISION,
+        max_seq_length=128,
+        dtype=torch.bfloat16,
+        load_in_4bit=False,
+    )
+    model = FastLanguageModel.get_peft_model(
+        model, r=8, lora_alpha=16, target_modules=["q_proj", "k_proj", "v_proj", "o_proj"]
+    )
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    if not tokenizer.chat_template:
+        tokenizer.chat_template = (
+            "{% for m in messages %}{{ m['role'] }}: {{ m['content'] }}\n{% endfor %}"
+        )
+
+    # Thinking off: render with enable_thinking=False; a plain text column avoids template drift.
+    rows = [
+        [
+            {"role": "user", "content": f"Where is my order #{i}?"},
+            {"role": "assistant", "content": f"Order #{i} ships tomorrow. Anything else?"},
+        ]
+        for i in range(16)
+    ]
+    texts = [tokenizer.apply_chat_template(m, tokenize=False, enable_thinking=False) for m in rows]
+    args = SFTConfig(
+        output_dir=str(tmp_path / "sft"),
+        max_steps=3,
+        per_device_train_batch_size=2,
+        gradient_accumulation_steps=1,
+        learning_rate=2e-4,
+        max_length=128,
+        dataset_text_field="text",
+        logging_steps=1,
+        save_strategy="no",
+        report_to="none",
+        bf16=True,
+        seed=42,
+    )
+    trainer = SFTTrainer(
+        model=model,
+        args=args,
+        train_dataset=Dataset.from_dict({"text": texts}),
+        processing_class=tokenizer,
+    )
+    trainer.train()
+
+    losses = [e["loss"] for e in trainer.state.log_history if "loss" in e]
+    memory_peaks["sft_steps"] = trainer.state.global_step
+    memory_peaks["sft_losses"] = losses
+    assert trainer.state.global_step == 3
+    assert losses and all(math.isfinite(x) for x in losses)

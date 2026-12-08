@@ -9,3 +9,6 @@ RUN cxv-guarded-install uv pip install -e ".[data,eval,opd]"
 RUN python -c "import importlib.util, sys; \
 found = [m for m in ('unsloth', 'unsloth_zoo') if importlib.util.find_spec(m)]; \
 sys.exit(f'unsloth must not be installed in the opd image: {found}') if found else None"
+
+# Tells tests/smoke which image they run in.
+ENV CXV_IMAGE=opd
