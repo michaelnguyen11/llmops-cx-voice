@@ -145,7 +145,7 @@ Values above are starting points; Phase −1 sets the real thresholds from the s
 
 | Thing | Pattern | Example |
 |---|---|---|
-| Dataset repo | `<hf-org>/cx-voice-data` | |
+| Dataset repo | `<hf-org>/cx-voice-data` (`<hf-org>` is an organization or a personal username, `HF_ORG`) | |
 | Dataset version | git tag `vN` | `v3` |
 | Eval set version | git tag `eval-vE` in the dataset repo | `eval-v1` |
 | Model repo | `<hf-org>/cx-voice-<base>` | `cx-voice-gemma4-e4b` |
