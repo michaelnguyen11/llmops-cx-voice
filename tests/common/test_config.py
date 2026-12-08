@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from pathlib import Path
 from typing import Any
 
@@ -23,9 +22,10 @@ from cx_voice.common.config import (
     load_serve_config,
     load_yaml,
     resolve_config,
+    run_config_hash,
     write_resolved,
 )
-from cx_voice.common.swift_config import check_swift_config
+from cx_voice.common.swift_config import INJECTED_SWIFT_KEYS, check_swift_config
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "tests" / "fixtures" / "configs"
@@ -33,7 +33,8 @@ ENV = {"HF_ORG": "acme", "CXV_JUDGE_MODEL": "claude-judge"}
 
 # Pinned: SHA-256 of the fixture swift dict + data + gates. A change means every lineage
 # hash changes; update only with a contract PR that says so.
-GOLDEN_HASH = "cba830fab5a3"
+GOLDEN_HASH = "ddd71c1b776e"
+RAW_GOLDEN_HASH = "5589b775d85f"
 
 
 def _write(tmp_path: Path, data: Any, name: str = "c.yaml") -> Path:
@@ -74,6 +75,12 @@ def test_judge_base_url_iff_openai_compatible() -> None:
         JudgeConfig(backend="anthropic", model="m", base_url="http://h/v1")
     with pytest.raises(ValidationError):
         JudgeConfig.model_validate({"backend": "ollama", "model": "m"})
+
+
+@pytest.mark.parametrize("url", ["http://user:pw@h:1/v1", "https://tok@h/v1"])
+def test_judge_base_url_rejects_userinfo(url: str) -> None:
+    with pytest.raises(ValidationError, match="credentials"):
+        JudgeConfig(backend="openai_compatible", model="m", base_url=url)
 
 
 # --- data -----------------------------------------------------------------------------------
@@ -173,7 +180,17 @@ def test_expand_env_recurses() -> None:
 
 
 @pytest.mark.parametrize(
-    "name", ["HF_TOKEN", "ANTHROPIC_API_KEY", "MLFLOW_TRACKING_PASSWORD", "X_SECRET", "hf_token"]
+    "name",
+    [
+        "HF_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "MLFLOW_TRACKING_PASSWORD",
+        "X_SECRET",
+        "hf_token",
+        "DB_PASS",
+        "DB_PASSWD",
+        "GCP_CREDENTIALS",
+    ],
 )
 def test_expand_env_refuses_secret_names(name: str) -> None:
     with pytest.raises(ValueError, match="secret-like"):
@@ -225,7 +242,9 @@ def test_load_section_rejects_extra_top_level(tmp_path: Path) -> None:
 
 def _golden_parts() -> tuple[dict[str, Any], DataConfig, GateThresholds]:
     swift = load_yaml(FIXTURES / "swift-resolved.yaml", env=ENV)
-    assert check_swift_config({k: v for k, v in swift.items() if k not in _INJECTED}) == []
+    checked_in = {k: v for k, v in swift.items() if k not in INJECTED_SWIFT_KEYS}
+    assert check_swift_config(checked_in) == []
+    assert set(swift) - set(checked_in) == set(INJECTED_SWIFT_KEYS) - {"adapters"}
     return (
         swift,
         load_data_config(FIXTURES / "data.yaml", env=ENV),
@@ -233,19 +252,25 @@ def _golden_parts() -> tuple[dict[str, Any], DataConfig, GateThresholds]:
     )
 
 
-_INJECTED = {"dataset", "val_dataset", "output_dir", "run_name", "logging_dir"}
-
-
-def test_config_hash_golden() -> None:
+def test_run_config_hash_golden() -> None:
+    assert run_config_hash(*_golden_parts()) == GOLDEN_HASH
     assert config_hash(*_golden_parts()) == GOLDEN_HASH
 
 
-def test_config_hash_algorithm() -> None:
-    swift, data, gates = _golden_parts()
-    payload = json.dumps(
-        [swift, data.model_dump(mode="json"), gates.model_dump(mode="json")], sort_keys=True
-    )
-    assert config_hash(swift, data, gates) == hashlib.sha256(payload.encode()).hexdigest()[:12]
+def test_config_hash_raw_golden() -> None:
+    """Pins the wire format: canonical JSON, sorted keys, integral floats as ints."""
+    raw = '[{"a": 2, "b": [1, "x", 0.5, true]}]'
+    assert hashlib.sha256(raw.encode()).hexdigest()[:12] == RAW_GOLDEN_HASH
+    assert config_hash({"b": [1.0, "x", 0.5, True], "a": 2.0}) == RAW_GOLDEN_HASH
+
+
+def test_config_hash_number_normalisation() -> None:
+    assert config_hash({"lr": 1}) == config_hash({"lr": 1.0})
+    assert config_hash({"flag": True}) != config_hash({"flag": 1})
+    with pytest.raises(ValueError):
+        config_hash({"lr": float("nan")})
+    with pytest.raises(ValueError):
+        config_hash({"lr": float("inf")})
 
 
 def test_config_hash_key_order_free_but_part_order_sensitive() -> None:

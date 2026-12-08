@@ -21,6 +21,7 @@ import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
@@ -63,6 +64,13 @@ class JudgeConfig(ConfigModel):
     backend: JudgeBackend
     model: str = Field(min_length=1)
     base_url: str | None = Field(default=None, pattern=r"^https?://\S+$")
+
+    @field_validator("base_url")
+    @classmethod
+    def _no_userinfo(cls, v: str | None) -> str | None:
+        if v is not None and "@" in urlsplit(v).netloc:
+            raise ValueError("judge.base_url must not embed credentials (user:pass@host)")
+        return v
 
     @model_validator(mode="after")
     def _base_url_iff_openai_compatible(self) -> JudgeConfig:
@@ -228,7 +236,8 @@ class ServeConfig(ConfigModel):
 # --- loading --------------------------------------------------------------------------------
 
 _ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
-_SECRET_NAME = re.compile(r"TOKEN|KEY|SECRET|PASSWORD", re.IGNORECASE)
+_SECRET_NAME = re.compile(r"TOKEN|KEY|SECRET|PASS|CREDENTIAL", re.IGNORECASE)
+"""``PASS`` also covers ``PASSWORD``/``PASSWD``; false positives are refused, which is safe."""
 
 
 def expand_env(value: Any, env: Mapping[str, str] | None = None) -> Any:
@@ -326,6 +335,23 @@ def load_serve_config(path: str | Path, *, env: Mapping[str, str] | None = None)
 ConfigPart = Mapping[str, Any] | BaseModel
 
 
+def _canonical(value: Any) -> Any:
+    """Normalise a JSON-able value for hashing: integral floats become ints.
+
+    ``learning_rate: 1`` and ``1.0`` then hash the same. Strings are left alone: PyYAML reads
+    ``1e-4`` as a string, so configs write ``1.0e-4`` (spec 3.4).
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, Mapping):
+        return {str(k): _canonical(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [_canonical(v) for v in value]
+    return value
+
+
 def _dump(part: ConfigPart) -> Any:
     if isinstance(part, BaseModel):
         return part.model_dump(mode="json")
@@ -333,16 +359,26 @@ def _dump(part: ConfigPart) -> Any:
 
 
 def config_hash(*parts: ConfigPart) -> str:
-    """First 12 hex chars of SHA-256 over the sorted-key JSON of ``parts`` (spec 3.3).
+    """First 12 hex chars of SHA-256 over the canonical sorted-key JSON of ``parts``.
 
-    For a training run the parts are, in order: the resolved ms-swift YAML dict (after key
-    injection), the data config and the gate config. Order-sensitive and name-free.
-    Non-JSON values raise ``TypeError`` rather than being hashed through ``str()``.
+    Models are dumped with ``model_dump(mode="json")``, mappings as-is; integral floats are
+    normalised to ints; NaN/inf and non-JSON values raise. Order-sensitive and name-free.
+    A training run uses :func:`run_config_hash`.
     """
     if not parts:
         raise ValueError("config_hash needs at least one config")
-    payload = json.dumps([_dump(p) for p in parts], sort_keys=True)
+    payload = json.dumps([_canonical(_dump(p)) for p in parts], sort_keys=True, allow_nan=False)
     return hashlib.sha256(payload.encode()).hexdigest()[:12]
+
+
+def run_config_hash(swift: Mapping[str, Any], data: DataConfig, gates: GateThresholds) -> str:
+    """The training-run ``config_hash`` of spec 3.3.
+
+    ``swift`` is the ms-swift YAML as returned by :func:`load_yaml` (``${VAR}`` expanded)
+    after ``cxv train run`` injected its keys; ``data`` and ``gates`` are the validated models,
+    so defaults are part of the hash.
+    """
+    return config_hash(swift, data, gates)
 
 
 def resolve_config(**named: ConfigPart) -> dict[str, Any]:
