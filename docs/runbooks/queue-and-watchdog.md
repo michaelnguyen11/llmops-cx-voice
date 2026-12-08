@@ -15,7 +15,7 @@ deploy/systemd/install.sh                 # optional args: [REPO_PATH] [USER]
 
 `install.sh` renders `deploy/systemd/cxv-queue.service` (substituting `@REPO@`, default the checkout path, and `@USER@`, default the current user) to `/tmp/cxv-queue.service`, prints it, then prints the `sudo` commands. Review and run them yourself. They copy the unit, install the Ollama `KillMode=mixed` drop-in, reload systemd, restart Ollama and enable the queue. Afterwards `systemctl show ollama cxv-queue -p KillMode` must print `KillMode=mixed` twice.
 
-The queue state lives in `~/.cache/cx-voice` (override with `CXV_CACHE_DIR`; `~` is expanded by the code), so no root-owned paths are needed. The only privilege the worker user needs is to run `systemctl stop/start ollama` (a polkit rule or sudoers entry, or run the unit as root).
+The queue state lives in `~/.cache/cx-voice` (override with `CXV_CACHE_DIR`; `~` is expanded by the code), so no root-owned paths are needed. The only privilege the worker user needs is to run `systemctl stop/start ollama`; `deploy/host-setup.sh` (step f) installs the polkit rule for `ollama.service`, so run it once per host instead of adding a sudoers entry. `install.sh` only installs the queue unit.
 
 ## Submit and inspect a job
 
