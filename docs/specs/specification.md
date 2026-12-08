@@ -134,6 +134,8 @@ The resolved file goes to `$CXV_RUNS_DIR/<run_id>/resolved.yaml` and is logged a
 | Drop if no customer turn | yes | yes | yes |
 | `min_agent_turns` | yes | no, needs at least 1 agent turn | no, needs at least 1 agent turn |
 
+De-macro (`cx_voice.data.demacro`, FR-D4, runs after redaction): `voice` gets template/seed-phrase macro marking (`meta.macro_turns`), `dialogue_key` collapse and MinHash near-duplicate removal at `demacro.minhash_threshold`; `base` gets exact-duplicate removal only; `negative` is untouched (the rows are the slop examples used in eval).
+
 URL/handle stripping is also skipped for any conversation that has an `action` turn. Turns with an `action` are never merged.
 
 
