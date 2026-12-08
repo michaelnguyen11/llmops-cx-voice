@@ -5,8 +5,11 @@ unsloth and trl's DistillationTrainer are never imported in the same process (CL
 
 Run on the GB10 through the queue, never directly while Ollama serves:
 
-    cxv queue submit -- docker run --rm --gpus all -v "$PWD:/workspace" cx-voice-opd:latest \
-        python -m pytest -m smoke -s tests/smoke
+    cxv queue submit --image opd -- python -m pytest -m smoke -s -p no:cacheprovider tests/smoke
+    cxv queue submit --image sft -- python -m pytest -m smoke -s -p no:cacheprovider tests/smoke
+
+The ``--image`` launcher (ADR-011) adds the job label, runs as your uid, caps memory,
+passes only allowlisted env and sets ``CXV_CONTAINER_DIGEST`` to the image id.
 
 Peaks are written as JSON lines to ``$CXV_SMOKE_REPORT`` (default: the test's tmp dir) and
 printed. Set ``CXV_SMOKE_REAL_GEMMA=1`` to also run the logits check on the pinned
