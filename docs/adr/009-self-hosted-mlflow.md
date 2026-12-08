@@ -25,7 +25,7 @@ Replace W&B and Weave with a self-hosted MLflow 3 server on the GB10. MLflow is 
 |---|---|
 | W&B run | MLflow run. SFT and OPD are **child runs** of one parent run per training cycle. Experiment name: `cx-voice`. |
 | W&B dataset artifact `cx-voice-data:vN` | `mlflow.log_input` with the HF dataset repo + tag `vN` as source. The `approved` state is an MLflow tag on the dataset-build run **plus** the existing Hub tag. |
-| W&B model artifacts and aliases | MLflow Model Registry: one registered model per track, `cx-voice-<base>`. Each version stores a small lineage manifest + model card pointing at the HF repo@`vK`. Weights stay on the Hub and never go in MLflow. Aliases `candidate`, `uat`, `champion` are set via `set_registered_model_alias`, and only `cxv gate` and `cxv serve` set them. |
+| W&B model artifacts and aliases | MLflow Model Registry: one registered model per track, `cx-voice-<base>`. Each version stores a small lineage manifest + model card pointing at the candidate checkpoint's HF repo + commit SHA; `cxv publish` later adds the version tag `hub_tag=vK`. Weights stay on the Hub and never go in MLflow. Aliases are set via `set_registered_model_alias`: `cxv gate` sets only `candidate`, `cxv serve` only `uat` / `champion` (client-enforced). |
 | Weave traces | MLflow Tracing: one trace per L2 judged pair and per UAT decision. Reviewer decisions are attached as human feedback (assessments) on the trace. `FeedbackRecord.trace_id` is now the MLflow trace ID (docstring change only, no schema change). |
 | Weave evaluations (L2 judge) | The L2 judge may use `mlflow.genai.evaluate` with custom scorers, as long as both-order pairing and bootstrap intervals from the spec stay. |
 
@@ -76,7 +76,7 @@ Replace W&B and Weave with a self-hosted MLflow 3 server on the GB10. MLflow is 
 ### WS-C Evaluation
 
 - L2 logs one MLflow trace per judged pair (inputs, both-order verdicts, rationale). Using `mlflow.genai.evaluate` with custom scorers is allowed, but the both-order pairing, tie rule and 95% bootstrap interval are computed as the spec defines, not replaced by MLflow aggregates.
-- `cxv gate` registers a new model version (lineage manifest + model card → HF repo@`vK`) and sets the `candidate` alias on pass. It is one of only two commands allowed to set aliases.
+- `cxv gate` registers a model version (lineage manifest + model card → the candidate checkpoint's HF repo + commit SHA, idempotent per SHA) and sets the `candidate` alias on pass. It may set only `candidate`; `cxv publish` tags that same version `hub_tag=vK` after creating the Hub tag.
 - Gate reports are logged as run artifacts (small JSON/Markdown only).
 
 ### WS-D Publish and serve

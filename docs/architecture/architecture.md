@@ -182,6 +182,7 @@ sequenceDiagram
     participant H as HF Hub
     participant W as MLflow
     participant P as cxv publish
+    participant S as cxv serve
     participant U as UAT app
     actor R as Reviewer
     Eng->>G: cxv gate run --candidate <run>
@@ -189,11 +190,13 @@ sequenceDiagram
     G->>O: L2 judge pairs (both orders)
     G->>W: gate report + MLflow traces
     alt pass
-        G->>P: merge + GGUF
-        P->>H: push merged + GGUF + Modelfile, tag vK
-        G->>W: MLflow alias candidate → vK
-        Eng->>W: cxv serve set-stage uat vK after review (MLflow alias uat)
-        P->>O: ollama create cx-voice:uat
+        G->>W: register version (Hub repo + commit SHA), alias candidate
+        Eng->>P: cxv publish (requires alias candidate)
+        P->>H: merge, push merged + GGUF + Modelfile, tag vK
+        P->>W: tag registered version hub_tag=vK
+        Eng->>S: cxv serve set-stage uat vK after review
+        S->>W: resolve vK to version, MLflow alias uat
+        S->>O: ollama create cx-voice:uat
         U->>O: smoke test
     else fail
         G->>W: failure report, back to training
