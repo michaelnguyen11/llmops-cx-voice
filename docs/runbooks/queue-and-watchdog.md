@@ -1,0 +1,133 @@
+# One-GPU queue and memory watchdog (ADR-011)
+
+Every GPU job runs through `cxv queue`. One worker runs one job at a time, stops `cx-voice-serve`
+before the job, and kills the job if host memory gets too low. Read ADR-011 for the reasons.
+
+Defaults: `CXV_MEM_FLOOR_GB=18`, `CXV_JOB_MEM_LIMIT_GB=100`, `CXV_WATCHDOG_MAX_READ_FAILURES=5`.
+State and logs live under `CXV_CACHE_DIR` (default `~/.cache/cx-voice`).
+
+## What the worker does per job
+
+For each queued job, oldest first:
+
+1. Marks the job `running`.
+2. Stops the serve project: `deploy/serve/ctl.sh down`. It then checks that no `cx-voice-serve`
+   container is left.
+3. Checks that `127.0.0.1:8000` (the serve port) answers nothing. If serve still answers, the job
+   is refused (exit 3, note `refused: ...`).
+4. Starts the job.
+   - With `--image swift`: resolves the image id of `cx-voice-swift:latest` (refused if missing) and
+     runs `docker run --rm --gpus all --ipc=host --network host` with:
+     - label `cxv.job=<job_id>`;
+     - `--user` of the worker user;
+     - `--memory` and `--memory-swap` set to `CXV_JOB_MEM_LIMIT_GB`;
+     - the repo at `/workspace`, caches under `/cx-cache`, the Hugging Face cache at `/hf-cache`;
+     - the repo `.env` masked inside the container (`/dev/null` over it).
+   - Secrets go in by name (`-e NAME`), taken from the worker's environment. Nothing is printed.
+   - Without an image: the job runs on the host.
+   - Only allowlisted variables reach the job (`src/cx_voice/ops/launcher.py`). Server-side secrets
+     such as `POSTGRES_PASSWORD` and `CXV_PSEUDONYM_SALT` are not passed.
+5. Watches host `MemAvailable` every 0.5 s. If it drops below `CXV_MEM_FLOOR_GB`, the watchdog
+   sends SIGKILL to the job and `docker kill`s its labelled containers. It fails closed: if
+   `/proc/meminfo` cannot be read 5 polls in a row, the job is killed and the note says
+   `watchdog blind: meminfo unreadable`.
+6. After the job ends, for any container job, the worker runs `docker kill` on all containers
+   labelled `cxv.job=<job_id>`. A `docker run` client that exits does not prove its container is gone.
+7. Restarts serve (`ctl.sh up`) only if the MLflow alias `uat` exists.
+   - If MLflow cannot be asked, serve stays stopped and the job note says
+     `serve left stopped: cannot check alias uat`. Start it by hand with `make serve-up` once MLflow
+     is back.
+   - If the job had an MLflow child run and did not succeed, the run is marked FAILED.
+
+Cancel: a queued job is marked `cancelled`. A running job gets SIGTERM, then SIGKILL after a
+10 s grace. Stopping the worker (`systemctl --user stop cxv-queue`) also stops the running job and
+does not restart serve.
+
+## Install the worker
+
+Needs `make setup` (so `.venv/bin/cxv` exists) and a `.env` (mode 600).
+
+```bash
+deploy/systemd/install.sh            # installs and starts the user unit cxv-queue
+systemctl --user status cxv-queue
+journalctl --user -u cxv-queue -n 50
+```
+
+The unit uses `EnvironmentFile=.env`; the worker filters the environment before each job.
+Running after logout or at boot needs linger, once (may need sudo):
+
+```bash
+loginctl enable-linger "$USER"
+```
+
+## Submit and manage jobs
+
+```bash
+uv run cxv queue submit --image swift -- swift sft configs/swift/smoke/sft-qwen35-0.8b.yaml --dataset <file>
+uv run cxv queue list
+uv run cxv queue status <job_id>
+uv run cxv queue cancel <job_id>
+```
+
+`submit` prints the job id as JSON. The worker picks the job up on its own when it runs as a
+service. To drain the queue in the foreground instead (the smoke test does this):
+
+```bash
+uv run cxv queue worker --once
+```
+
+`--once` exits 0 when the queue is drained, or 3 if any job was refused. A second worker exits 3
+(another worker holds `worker.lock`).
+
+Plain jobs (no `--image`) run on the host. If such a job starts its own container, it must add
+`--label cxv.job="$CXV_JOB_ID"` itself.
+
+## Where state and logs live
+
+```text
+~/.cache/cx-voice/queue/
+  queue.lock          short lock around state changes
+  worker.lock         one worker at a time
+  jobs/<job_id>/job.json     state, exit code, note, image id, memory peak
+  jobs/<job_id>/output.log   stdout and stderr of the job
+  jobs/<job_id>/cancel       cancel marker (only while running)
+```
+
+Job ids start with a nanosecond timestamp, so sorting them gives FIFO order.
+
+```bash
+tail -f ~/.cache/cx-voice/queue/jobs/<job_id>/output.log
+```
+
+## Docker group not active in the session
+
+`docker` may fail with a permission error when your login session was opened before you were
+added to the `docker` group (group changes apply at login). Run docker through `sg` instead:
+
+```bash
+# in .env (the worker, serve and the smoke script all read it)
+CXV_DOCKER_CMD="sg docker -c"
+```
+
+or export it for one command: `CXV_DOCKER_CMD="sg docker -c" uv run cxv queue worker --once`.
+Log out and back in to remove the need.
+
+## Stale job files
+
+Job folders from before the re-scaffold (the previous setup) may still be in
+`~/.cache/cx-voice/queue/jobs/`. The worker skips files it cannot read and names them in its log.
+They are safe to archive. Stop the worker first, then move them out of `jobs/`:
+
+```bash
+systemctl --user stop cxv-queue
+mkdir -p ~/.cache/cx-voice/queue-archive
+mv ~/.cache/cx-voice/queue/jobs/<old_job_id> ~/.cache/cx-voice/queue-archive/
+systemctl --user start cxv-queue
+```
+
+## Checks
+
+- A running job never overlaps serve: `deploy/serve/ctl.sh status` shows no containers during a job.
+- `nvidia-smi` and `free -g` during a job show the memory in use. If `MemAvailable` nears the floor,
+  the watchdog kills the job; the job record then says `killed by memory watchdog at ... GiB`.
+- Memory caps on unified memory are not verified (see `gb10-notes.md`). The watchdog is the real guard.
