@@ -1,0 +1,11 @@
+[Unit]
+Description=MLflow backup (pg_dump + rsync off box)
+After=postgresql.service
+
+[Service]
+Type=oneshot
+User=mlflow
+Group=mlflow
+EnvironmentFile=/etc/mlflow/mlflow.env
+EnvironmentFile=/etc/mlflow/backup.env
+ExecStart=/srv/mlflow/bin/mlflow-backup.sh

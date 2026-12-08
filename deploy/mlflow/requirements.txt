@@ -1,0 +1,4 @@
+# MLflow tracking server venv (/srv/mlflow/venv). CPU only, no torch.
+# Pinned to exact versions after the smoke test in docs/runbooks/mlflow.md passes.
+mlflow>=3,<4
+psycopg2-binary
