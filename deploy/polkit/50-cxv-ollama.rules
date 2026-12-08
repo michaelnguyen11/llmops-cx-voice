@@ -1,0 +1,12 @@
+// Task 0.5: lets `cxv queue` stop/start ollama.service without a password.
+// Install (needs sudo, once; replace the placeholder with your login):
+//   sed "s/__USER__/$USER/" deploy/polkit/50-cxv-ollama.rules | \
+//     sudo tee /etc/polkit-1/rules.d/50-cxv-ollama.rules >/dev/null
+polkit.addRule(function(action, subject) {
+  if (action.id == "org.freedesktop.systemd1.manage-units" &&
+      action.lookup("unit") == "ollama.service" &&
+      ["start", "stop", "restart"].indexOf(action.lookup("verb")) >= 0 &&
+      subject.user == "__USER__") {
+    return polkit.Result.YES;
+  }
+});
