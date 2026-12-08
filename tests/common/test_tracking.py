@@ -51,7 +51,7 @@ def test_run_logs_config_lineage_and_finishes(tracker: Tracker, lineage: Lineage
     assert run.info.status == "FINISHED"
     assert run.data.params["lora.rank"] == "16"
     assert run.data.params["lineage.seed"] == "42"
-    assert len(run.data.tags["config_hash"]) == 16
+    assert len(run.data.tags["config_hash"]) == 12
     names = {a.path for a in tracker.client.list_artifacts(rid)}
     assert {"resolved.yaml", "lineage.json", "lineage.md"} <= names
 

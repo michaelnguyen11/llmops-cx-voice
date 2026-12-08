@@ -29,8 +29,9 @@ from mlflow.entities import RunStatus
 from mlflow.entities.param import Param
 from mlflow.exceptions import MlflowException
 
+from cx_voice.common.config import config_hash
 from cx_voice.common.env import Settings
-from cx_voice.common.lineage import LineageRecord, config_hash
+from cx_voice.common.lineage import LineageRecord
 
 PARENT_RUN_ENV = "CXV_PARENT_RUN_ID"
 PARENT_TAG = "mlflow.parentRunId"

@@ -2,20 +2,9 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
-from collections.abc import Mapping
-from typing import Any
-
 from pydantic import BaseModel
 
 UNKNOWN = "unknown"
-
-
-def config_hash(config: Mapping[str, Any]) -> str:
-    """sha256 (first 16 hex) of the canonical JSON of the resolved swift YAML mapping."""
-    blob = json.dumps(config, sort_keys=True, default=str, separators=(",", ":"))
-    return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
 class LineageRecord(BaseModel, frozen=True):

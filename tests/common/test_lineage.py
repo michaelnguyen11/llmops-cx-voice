@@ -1,10 +1,12 @@
 from __future__ import annotations
 
-from cx_voice.common.lineage import LineageRecord, config_hash
+from cx_voice.common.config import config_hash
+from cx_voice.common.lineage import LineageRecord
 
 
 def test_config_hash_is_order_independent_and_sensitive() -> None:
     assert config_hash({"a": 1, "b": {"c": 2}}) == config_hash({"b": {"c": 2}, "a": 1})
+    assert len(config_hash({"a": 1})) == 12
     assert config_hash({"a": 1}) != config_hash({"a": 2})
 
 
