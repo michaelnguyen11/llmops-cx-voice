@@ -13,9 +13,10 @@ Code: `src/cx_voice/common/{env,tracking,hub,lineage}.py`.
 
 - `Tracker(settings).check_server()` first in every job: raises `TrackingServerError` (CLI exit 3) if MLflow is unreachable or rejects the login. Later failures raise `TrackingError`; lineage is never skipped silently.
 - Local dev needs no server: `MLFLOW_TRACKING_URI=sqlite:///$HOME/.cache/cx-voice/mlflow.db` (needs the `dev` extra's full `mlflow`; skinny cannot open sqlite). Registry and aliases need a database store, not `file:`.
-- `start_cycle(name)` creates the parent run. `run(name, config, lineage, parent_run_id=...)` is a context manager: it logs the config as params, `resolved.yaml`, tag `config_hash` (`common.config.config_hash`) and the lineage, and marks the run FAILED if the body raises.
+- `start_cycle(name)` creates the parent run. `run(name, config, config_hash, lineage, parent_run_id=...)` is a context manager: it logs the config as params and `resolved.yaml`, tags the run with the precomputed `config_hash` (`common.config.run_config_hash`, spec 3.3; never recomputed, must equal `lineage.config_hash`) and logs the lineage, and marks the run FAILED if the body raises.
 - Parent selection: `parent_run_id=` argument, else env `CXV_PARENT_RUN_ID` (set by the launcher, not by hand), else top-level. An unknown parent raises.
-- Containerised `swift` runs (`report_to mlflow`): the host pre-creates the child with `create_child_run(name, parent)` and passes `child_env(run_id)` to the container (`MLFLOW_RUN_ID`, `MLFLOW_EXPERIMENT_NAME`, plus the tracking URI and login) so the HF MLflow callback logs into that run.
+- Containerised `swift` runs (`report_to mlflow`): the host pre-creates the child with `create_child_run(name, parent)` and starts the container with `container_env(run_id)` (`MLFLOW_RUN_ID`, `MLFLOW_EXPERIMENT_NAME`) plus the values of `FORWARD_ENV` (tracking URI and login) from `credential_env()`, put straight into the container env, never logged. The HF callback ends the run FINISHED only on success, so if the container dies the host must call `fail_run_if_running(run_id)`.
+- Credentials are put into `os.environ` only while an MLflow call runs. `MLFLOW_TRACKING_URI` must not contain `user:pass@` (rejected); error messages carry the exception type only, never the URI.
 
 ## Registry and aliases
 
@@ -25,7 +26,7 @@ Code: `src/cx_voice/common/{env,tracking,hub,lineage}.py`.
 
 ## Hub (`hub.py`)
 
-`HubClient(token)`: `ensure_repo` (private, `exist_ok`), `upload_folder(..., path_in_repo=)`, `create_tag` (`vN` or `eval-vN`), `resolve_revision` (tag to commit SHA), `download_snapshot(repo, type, revision, local_dir)`. ms-swift cannot pin Hub revisions, so `cxv train run` downloads at the pinned SHA and injects local paths. Creating Hub resources needs user approval.
+`HubClient(token)`: `ensure_repo` (private only, `exist_ok`), `upload_folder(..., path_in_repo=)`, `create_tag` (`vN` or `eval-vN`), `resolve_revision` (tag to commit SHA), `download_snapshot(repo, type, revision, local_dir)`. ms-swift cannot pin Hub revisions, so `cxv train run` downloads at the pinned SHA and injects local paths. Creating Hub resources needs user approval.
 
 ## Lineage (`lineage.py`)
 

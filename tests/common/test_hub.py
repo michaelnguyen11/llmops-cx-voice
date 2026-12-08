@@ -58,3 +58,10 @@ def test_download_snapshot_pins_revision(tmp_path: Path) -> None:
 
 def test_token_not_in_repr() -> None:
     assert "supersecret" not in repr(HubClient("supersecret", MagicMock()))
+
+
+def test_ensure_repo_refuses_public() -> None:
+    api = MagicMock()
+    with pytest.raises(ValueError):
+        HubClient("tok", api).ensure_repo("acme/x", "model", private=False)
+    api.create_repo.assert_not_called()

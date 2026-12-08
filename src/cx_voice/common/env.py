@@ -10,6 +10,7 @@ import os
 import stat
 from collections.abc import Mapping
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, SecretStr
 
@@ -97,6 +98,17 @@ def _number(name: str, raw: str, kind: type[float] | type[int]) -> float:
         raise SettingsError(f"{name} must be a {kind.__name__}") from None
 
 
+def _check_uri(uri: str) -> None:
+    """Credentials belong in MLFLOW_TRACKING_USERNAME/PASSWORD, not in the URI."""
+    try:
+        parts = urlsplit(uri)
+        bad = bool(parts.username or parts.password or "@" in parts.netloc)
+    except ValueError:
+        bad = True
+    if bad:
+        raise SettingsError("MLFLOW_TRACKING_URI must not contain user:pass@ or be malformed")
+
+
 def load_settings(
     env_file: Path | None = None, environ: Mapping[str, str] | None = None
 ) -> Settings:
@@ -107,6 +119,7 @@ def load_settings(
     missing = [n for n in REQUIRED if not merged.get(n)]
     if missing:
         raise SettingsError(f"missing required setting(s): {', '.join(missing)}")
+    _check_uri(merged["MLFLOW_TRACKING_URI"])
     kw: dict[str, object] = {
         "hf_org": merged["HF_ORG"],
         "mlflow_tracking_uri": merged["MLFLOW_TRACKING_URI"],
