@@ -1,6 +1,6 @@
 """Launcher smoke test (task 0.5). Run inside a container job on the GB10:
 
-    cxv queue submit --image opd -- python -m pytest -m smoke -s -p no:cacheprovider tests/smoke
+cxv queue submit --image opd -- python -m pytest -m smoke -s -p no:cacheprovider tests/smoke
 """
 
 import os
