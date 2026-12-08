@@ -19,7 +19,7 @@ log = logging.getLogger(__name__)
 
 ENV_FILE_VAR = "CXV_ENV_FILE"
 
-REQUIRED = ("HF_TOKEN", "HF_ORG", "WANDB_API_KEY", "WANDB_ENTITY")
+REQUIRED = ("HF_TOKEN", "HF_ORG", "MLFLOW_TRACKING_URI")
 
 
 def default_env_file(start: Path | None = None) -> Path:
@@ -39,12 +39,13 @@ class SettingsError(RuntimeError):
 class Settings(BaseModel, frozen=True):
     hf_token: SecretStr
     hf_org: str
-    wandb_api_key: SecretStr
-    wandb_entity: str
-    wandb_project: str = "cx-voice"
+    mlflow_tracking_uri: str
+    mlflow_tracking_username: SecretStr | None = None
+    mlflow_tracking_password: SecretStr | None = None
+    mlflow_experiment_name: str = "cx-voice"
     ollama_host: str = "http://127.0.0.1:11434"
     cxv_mem_floor_gb: float = 18.0
-    cxv_cache_dir: Path = Path("/var/cache/cx-voice")
+    cxv_cache_dir: Path = Path("~/.cache/cx-voice").expanduser()
 
 
 def parse_env_file(path: Path) -> dict[str, str]:
@@ -105,18 +106,20 @@ def load_settings(
     if missing:
         raise SettingsError(f"missing required setting(s): {', '.join(missing)}")
     optional: dict[str, Any] = {}
-    if "WANDB_PROJECT" in merged:
-        optional["wandb_project"] = merged["WANDB_PROJECT"]
+    if "MLFLOW_EXPERIMENT_NAME" in merged:
+        optional["mlflow_experiment_name"] = merged["MLFLOW_EXPERIMENT_NAME"]
     if "OLLAMA_HOST" in merged:
         optional["ollama_host"] = merged["OLLAMA_HOST"]
     if "CXV_MEM_FLOOR_GB" in merged:
         optional["cxv_mem_floor_gb"] = _float("CXV_MEM_FLOOR_GB", merged["CXV_MEM_FLOOR_GB"])
     if "CXV_CACHE_DIR" in merged:
-        optional["cxv_cache_dir"] = Path(merged["CXV_CACHE_DIR"])
+        optional["cxv_cache_dir"] = Path(merged["CXV_CACHE_DIR"]).expanduser()
+    for var in ("MLFLOW_TRACKING_USERNAME", "MLFLOW_TRACKING_PASSWORD"):
+        if merged.get(var):
+            optional[var.lower()] = SecretStr(merged[var])
     return Settings(
         hf_token=SecretStr(merged["HF_TOKEN"]),
         hf_org=merged["HF_ORG"],
-        wandb_api_key=SecretStr(merged["WANDB_API_KEY"]),
-        wandb_entity=merged["WANDB_ENTITY"],
+        mlflow_tracking_uri=merged["MLFLOW_TRACKING_URI"],
         **optional,
     )
