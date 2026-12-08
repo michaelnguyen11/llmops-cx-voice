@@ -1,0 +1,11 @@
+# One regex per line, case-insensitive. Extend from reviewer flags.
+great question
+i'?d be (happy|glad) to help
+i hope this helps
+let me know if (you have|there'?s) any (other|more|further)
+rest assured
+i understand your frustration
+as an ai( language model)?
+feel free to reach out
+certainly!
+absolutely!
