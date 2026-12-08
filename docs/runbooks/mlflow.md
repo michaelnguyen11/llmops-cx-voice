@@ -1,43 +1,41 @@
 # Self-hosted MLflow server (task 0.7, ADR-009)
 
-MLflow 3 tracking server on the GB10: PostgreSQL backend store, local artifact root `/srv/mlflow/artifacts` served through the server (`--serve-artifacts`), basic-auth, CPU only. Files: `deploy/host-setup.sh`, `deploy/mlflow/`.
+MLflow 3.18 tracking server on the GB10 as a **user-level Docker Compose stack**: no sudo, no files in `/etc`, everything in the repo and the gitignored `.env`. Files: `deploy/mlflow/` (`compose.yaml`, `Dockerfile`, `entrypoint.sh`, `backup.sh`, `ctl.sh`, `initdb/`, `requirements.txt`), driven by `make mlflow-up|mlflow-down|mlflow-logs|mlflow-backup`.
 
-Layout on the host:
+| Service | Image | Notes |
+|---|---|---|
+| `postgres` | `postgres:17` | databases `mlflow` and `mlflow_auth`; no host port, internal network only; `mem_limit` 2g |
+| `mlflow` | built from `deploy/mlflow/Dockerfile` (python:3.12-slim, `mlflow[auth]==3.18.0`, `psycopg2-binary==2.9.13`) | non-root, published on `127.0.0.1:5000` only, basic auth, CPU only (`CUDA_VISIBLE_DEVICES=""`), `mem_limit` 4g |
+| `backup` | `postgres:17` | profile `backup`, run on demand by `make mlflow-backup` |
+
+The GB10 shares 128 GB between CPU and GPU and an out-of-memory hangs the machine, so every container has a memory limit and none gets a GPU. Containers run as your uid, so bind-mounted data stays yours.
+
+Data (created by `make mlflow-up`, mode 0700), default `~/.local/share/cx-voice/mlflow` (override with `CXV_MLFLOW_DATA_DIR`, absolute path, no `~`):
 
 | Path | Purpose |
 |---|---|
-| `/srv/mlflow/venv` | server venv (from `deploy/mlflow/requirements.txt`) |
-| `/srv/mlflow/artifacts` | artifact root |
-| `/srv/mlflow/backups` | local staging of nightly dumps |
-| `/etc/mlflow` | config dir (root:mlflow 0750; the service user must be able to read it) |
-| `/etc/mlflow/mlflow.env` | Flask secret key, `MLFLOW_AUTH_ADMIN_USERNAME` / `MLFLOW_AUTH_ADMIN_PASSWORD` (root:mlflow 0640) |
-| `/etc/mlflow/basic_auth.ini` | basic-auth config, no credentials (rendered, root:mlflow 0640) |
-| `/etc/mlflow/backup.env` | `MLFLOW_BACKUP_DEST`, `MLFLOW_BACKUP_RETENTION_DAYS` |
-| `/var/lib/mlflow/backup-failed` | marker file, present when the last nightly backup failed |
-
-Database access uses PostgreSQL peer auth over the Unix socket: OS user `mlflow` logs in as role `mlflow` (no password), with URIs `postgresql://mlflow@/mlflow?host=/var/run/postgresql` and `postgresql://mlflow@/mlflow_auth?host=/var/run/postgresql`. No database password exists, so none can show in `ps` or `systemctl status`. The role is created with `LOGIN` only. `host-setup.sh` checks `pg_hba_file_rules` and stops if the first local rule matching role `mlflow` is not `peer`. Ubuntu's default `local all all peer` satisfies this; to verify by hand: `sudo -u postgres psql -c "select line_number, database, user_name, auth_method from pg_hba_file_rules where type='local'"`. If you tightened it, add `local all mlflow peer` above other local rules and `sudo systemctl reload postgresql`.
-
-Security notes for Phase -1: HTTP basic auth is cleartext; bound to 127.0.0.1 it never leaves the host. Put TLS in front (reverse proxy) before binding a LAN address. Also re-run `host-setup.sh --default-permission NO_PERMISSIONS` before real data, so new users see nothing until granted.
+| `<data>/pg` | PostgreSQL data directory |
+| `<data>/artifacts` | artifact root, served through the server (`--serve-artifacts`) |
+| `<data>/backups` | default backup destination (see `MLFLOW_BACKUP_DEST`) |
 
 ## Install
 
-The script needs sudo, so a human reviews and runs it. Agents must not run it.
+1. Copy `.env.example` to `.env` if you have not, `chmod 600 .env`, and fill the server-side variables (they are read only by compose, not by `cxv`):
+   - `POSTGRES_PASSWORD`, `MLFLOW_AUTH_ADMIN_PASSWORD`, `MLFLOW_FLASK_SERVER_SECRET_KEY`: generate each with `openssl rand -hex 32` and paste into `.env` (do not echo them into chat or tickets).
+   - `MLFLOW_AUTH_ADMIN_USERNAME=admin`, `MLFLOW_DEFAULT_PERMISSION=READ` (or `NO_PERMISSIONS`; use that before real data), optional `CXV_MLFLOW_DATA_DIR`, `MLFLOW_BACKUP_DEST`.
+2. `make mlflow-up`. It refuses to run if `.env` is missing or is accessible by group or others (same rule as `src/cx_voice/common/env.py`), creates the data dirs, builds the image and starts the stack. First start takes a few minutes (image build, database init).
+3. Check: `make mlflow-logs` (Ctrl-C to leave), then the health checks below.
+4. Create the `cx-voice` user (next section) and put its login into `.env` as `MLFLOW_TRACKING_USERNAME` / `MLFLOW_TRACKING_PASSWORD`, with `MLFLOW_TRACKING_URI=http://127.0.0.1:5000`.
 
-```bash
-bash deploy/host-setup.sh --dry-run   # review the plan
-sudo bash deploy/host-setup.sh
-```
+`make mlflow-down` stops the stack and keeps the data. `restart: unless-stopped` brings it back after a reboot or a Docker restart. The admin account is created on first start from `MLFLOW_AUTH_ADMIN_USERNAME` / `MLFLOW_AUTH_ADMIN_PASSWORD`; later changes of those variables do not change an existing admin (rotate through the API).
 
-- `--bind-address` defaults to `127.0.0.1`: only programs on the GB10 can reach MLflow. Containers use `--network host`. From a laptop, open the UI through a tunnel: `ssh -L 5000:127.0.0.1:5000 <gb10>`, then browse `http://localhost:5000`. `0.0.0.0` is refused unless `--allow-any`; add TLS before binding any LAN address. Other flags: `--port` (5000), `--user`, `--default-permission READ|NO_PERMISSIONS`.
-- It is idempotent. Re-running keeps `/etc/mlflow/mlflow.env` and `/etc/mlflow/backup.env`, and re-renders the units and `basic_auth.ini`.
-- `--user` must be an existing login; the script exits before changing anything otherwise.
-- Steps, in this order: (a) docker group (makes the user root-equivalent; with (f) the polkit rule this serves tasks 0.2 and 0.5, bundled here for one-time convenience), (b) `mlflow` user then `/etc/mlflow` as root:mlflow 0750, (c) PostgreSQL with passwordless role `mlflow`, databases `mlflow` and `mlflow_auth`, the pg_hba check and `mlflow.env`, (d) venv, (e) units, backup timer and failure unit, (f) polkit rule for `systemctl start|stop|restart ollama.service`, (g) it prints the URL and next steps.
-- Log out and in again so the docker group applies.
-- Edit `/etc/mlflow/backup.env` and set `MLFLOW_BACKUP_DEST` (see Backup).
+### Variables MLflow 3.18 reads (checked in the installed package)
+
+From `mlflow/environment_variables.py` and `mlflow/server/auth/config.py` (3.18.0): `MLFLOW_AUTH_ADMIN_USERNAME`, `MLFLOW_AUTH_ADMIN_PASSWORD` (admin bootstrap on first start; no default password exists and the server refuses to start without one), `MLFLOW_FLASK_SERVER_SECRET_KEY`, `MLFLOW_AUTH_CONFIG_PATH` (path of the ini file). The ini holds `default_permission`, `database_uri` and `authorization_function`; `entrypoint.sh` renders it inside the container at `/tmp/basic_auth.ini` (mode 0600) from `MLFLOW_DEFAULT_PERMISSION` and `POSTGRES_PASSWORD`, so no credential is in the repo, the compose file or a command line. The backend store URI is passed through `MLFLOW_BACKEND_STORE_URI` for the same reason. URIs use `postgresql+psycopg2://` explicitly because SQLAlchemy 2.1 would otherwise pick the psycopg v3 driver, which the image does not have. The basic-auth app also needs the `mlflow[auth]` extra (Flask-WTF).
 
 ## Creating users
 
-The admin login is in `/etc/mlflow/mlflow.env` (`MLFLOW_AUTH_ADMIN_USERNAME`, `MLFLOW_AUTH_ADMIN_PASSWORD`; MLflow 3.18 reads these env vars, and `basic_auth.ini` holds no credentials). Never paste the password into chat, tickets, git or a command line: use `curl -u admin` (curl prompts for it) or a netrc file (`chmod 600`, `curl --netrc-file`). New passwords go on stdin, not in `-d '...'`.
+Never paste the admin password into chat, tickets, git or a command line: `curl -u admin` prompts for it (admin password = `MLFLOW_AUTH_ADMIN_PASSWORD` in `.env`), or use a netrc file (`chmod 600`, `curl --netrc-file`). New passwords go on stdin, not in `-d '...'`.
 
 ```bash
 URL=http://127.0.0.1:5000
@@ -46,99 +44,108 @@ jq -n --arg p "$NEWPW" '{username: "cx-voice", password: $p}' | \
   curl -u admin -X POST $URL/api/2.0/mlflow/users/create \
        -H 'Content-Type: application/json' -d @-
 unset NEWPW
-# write access to the CX Voice experiments (default permission for new users is READ):
-curl -u admin -X POST $URL/api/2.0/mlflow/experiments/permissions/create \
+# create the experiment once (prints its id), then give cx-voice MANAGE on it
+# (default permission for new users is READ). MLflow 3.18 grants through the v3 API;
+# the old /api/2.0/mlflow/experiments/permissions/create path returns 404.
+curl -u admin -X POST $URL/api/2.0/mlflow/experiments/create \
+     -H 'Content-Type: application/json' -d '{"name":"cx-voice"}'
+curl -u admin -X POST $URL/api/3.0/mlflow/users/permissions/grant \
      -H 'Content-Type: application/json' \
-     -d '{"experiment_id":"<id>","username":"cx-voice","permission":"MANAGE"}'
+     -d '{"username":"cx-voice","resource_type":"experiment","resource_id":"<id>","permission":"MANAGE"}'
 ```
 
-Rotate the admin password: change it through the API (`PATCH $URL/api/2.0/mlflow/users/update-password`, body on stdin as above), then update `MLFLOW_AUTH_ADMIN_PASSWORD` in `/etc/mlflow/mlflow.env` (`sudoedit`) and `sudo systemctl restart mlflow`. Verify these endpoints against the pinned version's auth REST docs.
+Rotate the admin password: change it through the API (`PATCH $URL/api/2.0/mlflow/users/update-password`, body on stdin as above), then update `MLFLOW_AUTH_ADMIN_PASSWORD` in `.env` to match and run `make mlflow-up`. Verify these endpoints against the pinned version's auth REST docs.
 
-Client side, in the repo `.env` (chmod 600): `MLFLOW_TRACKING_URI`, `MLFLOW_TRACKING_USERNAME`, `MLFLOW_TRACKING_PASSWORD`.
+## Reaching the UI from a laptop
 
-## Upgrading MLflow
-
-1. Run a backup first: `sudo systemctl start mlflow-backup.service` and check `journalctl -u mlflow-backup`.
-2. Stop the server and upgrade in the venv:
-   ```bash
-   sudo systemctl stop mlflow
-   sudo -u mlflow /srv/mlflow/venv/bin/pip install -U -r /srv/mlflow/requirements.txt
-   sudo -u mlflow /srv/mlflow/venv/bin/mlflow db upgrade 'postgresql://mlflow@/mlflow?host=/var/run/postgresql'
-   sudo systemctl start mlflow
-   ```
-3. Run the smoke test below. If it fails, restore (see Restore) and reinstall the previous pinned version.
-4. Pin: `sudo -u mlflow /srv/mlflow/venv/bin/pip freeze | grep -iE '^(mlflow|psycopg2)'` into `deploy/mlflow/requirements.txt`. Keep the client version in `pyproject.toml` compatible (same major).
-
-The auth database is migrated by the server on start; check `journalctl -u mlflow` for migration errors.
-
-## Backup
-
-`mlflow-backup.timer` runs nightly at 02:30 (randomised by up to 10 minutes, `Persistent=true`). It runs `deploy/mlflow/mlflow-backup.sh` as user `mlflow`:
-
-- `pg_dump --format=custom` (as OS user `mlflow` over the Unix socket, peer auth, no password) of `mlflow` and `mlflow_auth` into `/srv/mlflow/backups`, deleting dumps older than `MLFLOW_BACKUP_RETENTION_DAYS` (default 14).
-- `rsync` of the dumps (mirrored, so the destination keeps the same window) and of `/srv/mlflow/artifacts` (append-only, no `--delete`) to `$MLFLOW_BACKUP_DEST` (rsync syntax, off the box, for example `backup@nas.office:/backups/cx-voice-mlflow`).
-- The `mlflow` user needs passwordless SSH to the destination: create a key in `/srv/mlflow/.ssh` and add it to the destination host.
+The server listens on `127.0.0.1:5000` of the GB10 only. From the laptop:
 
 ```bash
-systemctl list-timers mlflow-backup.timer     # next run
-sudo systemctl start mlflow-backup.service    # run now
-journalctl -u mlflow-backup -n 50
+ssh -L 5000:127.0.0.1:5000 <gb10>      # then browse http://localhost:5000
 ```
-
-Failure alert: `mlflow-backup.service` has `OnFailure=mlflow-backup-failed@%n.service`. On failure that unit logs at priority err to the journal and touches `/var/lib/mlflow/backup-failed`; a successful run removes the marker. Check it (for example from a login banner or monitoring):
-
-```bash
-ls -l /var/lib/mlflow/backup-failed        # exists = the last backup failed
-journalctl -t mlflow-backup -p err -n 20   # the failure records
-journalctl -u mlflow-backup -n 50          # the cause
-```
-
-Also keep `/etc/mlflow/mlflow.env` in the team password manager: without it, the admin login of a restored auth database is unknown.
-
-## Restore
-
-> **Open acceptance step: the tested restore has NOT been done yet.** Before relying on the backups, restore the newest dump pair onto a scratch database or clean host, start the server against it, and confirm a known run and one artifact. Record the date here when done.
-
-Use a clean host or the same host after `host-setup.sh`. `<DEST>` is the backup destination.
-
-1. Stop the server: `sudo systemctl stop mlflow`.
-2. Fetch the backup (pick the newest dump pair):
-   ```bash
-   sudo -u mlflow rsync -a <DEST>/dumps/ /srv/mlflow/backups/
-   sudo -u mlflow rsync -a <DEST>/artifacts/ /srv/mlflow/artifacts/
-   ls -1t /srv/mlflow/backups/*.dump | head
-   ```
-3. Recreate the databases and load the dumps (as root; the `mlflow` role must exist, `host-setup.sh` creates it):
-   ```bash
-   for db in mlflow mlflow_auth; do
-     sudo -u postgres dropdb --if-exists "$db"
-     sudo -u postgres createdb -O mlflow "$db"
-   done
-   sudo -u postgres pg_restore --no-owner --role=mlflow -d mlflow      /srv/mlflow/backups/mlflow-<STAMP>.dump
-   sudo -u postgres pg_restore --no-owner --role=mlflow -d mlflow_auth /srv/mlflow/backups/mlflow_auth-<STAMP>.dump
-   ```
-4. If the host is new, `host-setup.sh` generates a new `/etc/mlflow/mlflow.env`; restore the old one from the password manager if you need the previous admin login and Flask secret. There is no database password to sync (peer auth).
-5. `sudo systemctl start mlflow`, then run the health checks.
-6. Check a known run: open it in the UI and download one artifact.
 
 ## Health checks
 
 ```bash
-systemctl status mlflow postgresql --no-pager
-journalctl -u mlflow -n 50 --no-pager
-curl -fsS http://127.0.0.1:5000/health            # prints OK
+docker compose --env-file .env -f deploy/mlflow/compose.yaml ps      # both services "healthy"
+curl -fsS http://127.0.0.1:5000/health                               # prints OK
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:5000/api/2.0/mlflow/experiments/search   # 401 without credentials
-ss -ltnp | grep 5000                                # bound to 127.0.0.1, not 0.0.0.0
-df -h /srv/mlflow
+ss -ltnp | grep 5000                                                 # must show 127.0.0.1:5000, not 0.0.0.0 or *
+docker stats --no-stream                                             # memory under the limits
 ```
 
-The server is CPU only and must not use GPU memory: `nvidia-smi` shows no `mlflow` process.
+The server is CPU only: `nvidia-smi` must show no `mlflow` or `postgres` process. If clients get 403 for a host name other than localhost, the MLflow security middleware rejects the Host header: add `--allowed-hosts` to `command` in `deploy/mlflow/compose.yaml`.
 
-If clients get 403 on a host name that differs from the bind IP, the MLflow security middleware is rejecting the Host header; check the pinned version's `--allowed-hosts` option and add it to `ExecStart` in `deploy/mlflow/mlflow.service`.
+## Backup
+
+`make mlflow-backup` starts the `backup` container, which writes into `MLFLOW_BACKUP_DEST` (a local directory; default `<data>/backups`; point it at a mounted off-box location for real protection):
+
+- `mlflow-<UTC stamp>.dump` and `mlflow_auth-<UTC stamp>.dump` (`pg_dump --format=custom`, each checked with `pg_restore --list`),
+- `artifacts-<UTC stamp>.tar.gz`,
+- afterwards the newest `MLFLOW_BACKUP_KEEP` (default 14) of each kind are kept.
+
+Any failure exits non-zero and removes the partial files of that run; old backups are pruned only after a complete success.
+
+Nightly run with a user crontab (no sudo). `crontab -e`, then add (replace `<repo>`):
+
+```cron
+0 3 * * * cd <repo> && make mlflow-backup >> $HOME/.local/share/cx-voice/mlflow/backup.log 2>&1
+```
+
+Seeing failures: the log holds each run's output; a failed run ends with `backup FAILED (exit N)` and cron mails nothing by default, so check it:
+
+```bash
+tail -n 30 ~/.local/share/cx-voice/mlflow/backup.log
+grep -c 'backup FAILED' ~/.local/share/cx-voice/mlflow/backup.log      # any count above the last good run needs a look
+ls -lt "${MLFLOW_BACKUP_DEST:-$HOME/.local/share/cx-voice/mlflow/backups}" | head   # newest files should be from last night
+```
+
+Keep `.env` (it has `MLFLOW_AUTH_ADMIN_PASSWORD`, `POSTGRES_PASSWORD`, the Flask key) in the team password manager: a restored auth database keeps its old admin password.
+
+## Restore (into a fresh data dir)
+
+> **Open acceptance step: the full restore has NOT been done on the GB10 yet.** The `pg_restore --clean --if-exists --no-owner` step was checked on a scratch PostgreSQL 17 container (a dump restored over a changed table). Before relying on the backups, run the procedure below once with a real backup, confirm a known run and one artifact, and record the date here.
+
+`D` is the data dir, `B` the backup dir, `STAMP` the timestamp of the newest dump pair, for example `20261208T030001Z`.
+
+```bash
+D=$HOME/.local/share/cx-voice/mlflow            # or your CXV_MLFLOW_DATA_DIR
+B=$D/backups                                    # or your MLFLOW_BACKUP_DEST
+STAMP=<STAMP>
+make mlflow-down
+mv "$D" "$D.old"                                # keep the broken data until the restore is proven
+mkdir -p "$D" && mv "$D.old/backups" "$D/backups" 2>/dev/null || true   # only if backups lived in the data dir
+deploy/mlflow/ctl.sh compose up -d --wait postgres     # creates fresh pg/ and artifacts/, empty databases
+for db in mlflow mlflow_auth; do
+  deploy/mlflow/ctl.sh compose exec -T postgres \
+    pg_restore --clean --if-exists --no-owner -U mlflow -d "$db" < "$B/$db-$STAMP.dump"
+done
+tar -C "$D/artifacts" -xzf "$B/artifacts-$STAMP.tar.gz"
+make mlflow-up
+```
+
+Then run the health checks, open a known run in the UI and download one artifact. If it is wrong, `make mlflow-down` and put `$D.old` back. The admin login is the one stored in the restored auth database (use the old `.env` if you rebuilt the host).
+
+## Upgrading MLflow
+
+1. Back up first: `make mlflow-backup`, and check the log.
+2. Edit the pins in `deploy/mlflow/requirements.txt` (`mlflow[auth]==X`, keep the client version in `pyproject.toml` on the same major) and run `make mlflow-up`: it rebuilds the image and recreates the container. The server migrates both databases on start; read `make mlflow-logs` for migration errors.
+3. Run the smoke test below. If it fails, `make mlflow-down`, restore (see Restore) and revert the pins.
+4. After the smoke test passes on the GB10, pin PostgreSQL by digest in `deploy/mlflow/compose.yaml` (the `TODO` next to `image: postgres:17`; `docker image inspect postgres:17 --format '{{index .RepoDigests 0}}'`), and re-check the two pins in `requirements.txt` against `pip freeze` inside the image (`docker run --rm --entrypoint pip cx-voice/mlflow:3.18.0 freeze | grep -iE '^(mlflow|psycopg2|sqlalchemy)'`).
+
+A major PostgreSQL upgrade (17 to 18) is not an image bump: dump with a backup, start a new data dir with the new image and restore into it.
+
+## Security notes
+
+- Basic auth over HTTP is cleartext. On `127.0.0.1` (and through the SSH tunnel, which encrypts the laptop leg) that is acceptable. **Put TLS in front (reverse proxy) before changing the published port to a LAN address**, and do not log real data before that.
+- Use `MLFLOW_DEFAULT_PERMISSION=NO_PERMISSIONS` before real data, so new users see nothing until granted.
+- PostgreSQL is not published to the host. Only the `mlflow` and `backup` containers reach it, over an internal Docker network.
+- Docker group membership is root-equivalent on the host; keep it to people who already have root. `.env` stays mode 600 and out of git; do not print its values.
+- The containers drop all capabilities and set `no-new-privileges`.
 
 ## Smoke test (used to pin the version)
 
-Run from the repo with `.env` set (`MLFLOW_TRACKING_*`), after install or upgrade. All must pass before changing `requirements.txt`.
+Run from the repo with `.env` set (`MLFLOW_TRACKING_*`), after install or upgrade. All must pass before changing the pins.
 
 ```bash
 uv run python - <<'PY'
@@ -160,4 +167,14 @@ print("smoke ok", mlflow.__version__, run.info.run_id)
 PY
 ```
 
-Then check: an unauthenticated request is rejected (401), a user with only default `READ` cannot log a run, the backup service completes, and `sudo systemctl restart mlflow` brings the run back. Record the `mlflow` and `psycopg2-binary` versions that passed in `deploy/mlflow/requirements.txt`.
+Then check: an unauthenticated request is rejected (401), a user with only default `READ` cannot log a run, `make mlflow-backup` completes, and `make mlflow-down && make mlflow-up` brings the run back.
+
+## Ollama polkit rule (task 0.5, one-time, needs sudo)
+
+`cxv queue` stops and starts `ollama.service` around training. Allow that without a password for your login:
+
+```bash
+sed "s/__USER__/$USER/" deploy/polkit/50-cxv-ollama.rules | sudo tee /etc/polkit-1/rules.d/50-cxv-ollama.rules >/dev/null
+```
+
+Polkit picks the rule up without a restart. It lives here only because the old host script installed it; MLflow does not need it.

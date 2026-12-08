@@ -17,7 +17,7 @@ CX Voice is one Python package (`cx_voice`, CLI `cxv`) that runs a five-step loo
 4. **Publishing and serving** — merged weights and GGUF on the Hub; MLflow aliases mark stages; Ollama serves the `uat` model.
 5. **UAT and feedback** — reviewers rate and edit drafts; feedback flows into the next dataset version.
 
-The repo stores code and config only. Data and weights live on the Hugging Face Hub; runs, gate reports, aliases and traces live on a self-hosted MLflow 3 server on the GB10.
+The repo stores code and config only. Data and weights live on the Hugging Face Hub; runs, gate reports, aliases and traces live on a self-hosted MLflow 3 server on the GB10 (Docker Compose, `deploy/mlflow/`).
 
 ## 2. System context
 
@@ -222,7 +222,7 @@ sequenceDiagram
 
 ## 8. Security and privacy
 
-- HF repos are private; HF tokens and MLflow credentials sit in the gitignored repo `.env` (chmod 600) on the GB10. The MLflow server is self-hosted on the GB10 behind basic auth.
+- HF repos are private; HF tokens and MLflow credentials sit in the gitignored repo `.env` (chmod 600) on the GB10. The MLflow server is self-hosted on the GB10 as a user-level Docker Compose stack (MLflow + PostgreSQL, memory-limited, no GPU) behind basic auth, published on 127.0.0.1 only (ADR-009).
 - Redaction runs on public data too, so the same path is proven before real data.
 - PII canaries are planted in training data and searched for in outputs (L1).
 - The UAT app is on the office network, behind login.

@@ -1,4 +1,4 @@
-.PHONY: setup lint test data sft opd gate publish serve uat
+.PHONY: setup lint test data sft opd gate publish serve uat mlflow-up mlflow-down mlflow-logs mlflow-backup
 
 setup:            ## Create the dev environment
 	uv sync --extra dev
@@ -31,3 +31,17 @@ serve:            ## Point Ollama at the uat model
 
 uat:              ## Run the UAT app
 	uv run uvicorn uat.app:app --host 0.0.0.0 --port 8080
+
+# MLflow stack (task 0.7, ADR-009). deploy/mlflow/ctl.sh refuses to run if .env is missing or
+# not mode 600, then calls `docker compose --env-file .env -f deploy/mlflow/compose.yaml ...`.
+mlflow-up:        ## Create data dirs (0700) and start MLflow + Postgres (127.0.0.1:5000)
+	deploy/mlflow/ctl.sh up
+
+mlflow-down:      ## Stop the MLflow stack (data is kept)
+	deploy/mlflow/ctl.sh down
+
+mlflow-logs:      ## Follow MLflow + Postgres logs
+	deploy/mlflow/ctl.sh logs
+
+mlflow-backup:    ## pg_dump both DBs + artifacts tar into MLFLOW_BACKUP_DEST
+	deploy/mlflow/ctl.sh backup

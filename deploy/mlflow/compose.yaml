@@ -1,0 +1,114 @@
+# MLflow tracking server stack (task 0.7, ADR-009). User-level: no sudo, nothing outside the repo
+# and the data dir. Start with `make mlflow-up` (checks .env, creates data dirs).
+# GB10 has 128 GB unified memory shared with the GPU: every container has a memory limit and
+# none gets a GPU. Secrets come from the repo .env via --env-file; none are written here.
+name: cx-voice-mlflow
+
+networks:
+  backend:
+    internal: true # postgres, mlflow and backup talk here; no route to the outside
+  frontend: {} # only mlflow, to publish 127.0.0.1:5000
+
+services:
+  postgres:
+    # TODO: pin the digest (postgres:17@sha256:...) after the smoke test on the GB10.
+    image: postgres:17
+    user: "${CXV_UID:-1000}:${CXV_GID:-1000}" # data dir is owned by the host user
+    environment:
+      POSTGRES_USER: mlflow
+      POSTGRES_DB: mlflow
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - ${CXV_MLFLOW_DATA_DIR:-${HOME}/.local/share/cx-voice/mlflow}/pg:/var/lib/postgresql/data
+      - ./initdb:/docker-entrypoint-initdb.d:ro
+      - /etc/passwd:/etc/passwd:ro # postgres needs the uid to resolve to a name
+    networks: [backend]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mlflow -d mlflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    mem_limit: 2g
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  mlflow:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: cx-voice/mlflow:3.18.0
+    user: "${CXV_UID:-1000}:${CXV_GID:-1000}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # Auth URIs are built from env in entrypoint.sh, so no password shows in `ps`.
+    command:
+      - mlflow
+      - server
+      - --host
+      - 0.0.0.0
+      - --port
+      - "5000"
+      - --workers
+      - "2"
+      - --artifacts-destination
+      - /mlartifacts
+      - --serve-artifacts
+      - --default-artifact-root
+      - mlflow-artifacts:/
+      - --app-name
+      - basic-auth
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      MLFLOW_AUTH_ADMIN_USERNAME: ${MLFLOW_AUTH_ADMIN_USERNAME:-admin}
+      MLFLOW_AUTH_ADMIN_PASSWORD: ${MLFLOW_AUTH_ADMIN_PASSWORD:?set MLFLOW_AUTH_ADMIN_PASSWORD in .env}
+      MLFLOW_FLASK_SERVER_SECRET_KEY: ${MLFLOW_FLASK_SERVER_SECRET_KEY:?set MLFLOW_FLASK_SERVER_SECRET_KEY in .env}
+      MLFLOW_DEFAULT_PERMISSION: ${MLFLOW_DEFAULT_PERMISSION:-READ}
+      CUDA_VISIBLE_DEVICES: ""
+      HOME: /tmp
+    volumes:
+      - ${CXV_MLFLOW_DATA_DIR:-${HOME}/.local/share/cx-voice/mlflow}/artifacts:/mlartifacts
+    networks: [backend, frontend]
+    ports:
+      - "127.0.0.1:5000:5000" # localhost only; laptop: ssh -L 5000:127.0.0.1:5000 <gb10>
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request as u; u.urlopen('http://127.0.0.1:5000/health', timeout=4)"
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 40s
+    mem_limit: 4g
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  # On demand: `make mlflow-backup`. pg_dump of both databases + tar of the artifacts.
+  backup:
+    profiles: [backup]
+    image: postgres:17 # TODO: same digest pin as the postgres service
+    user: "${CXV_UID:-1000}:${CXV_GID:-1000}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "/backup.sh"]
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      PGHOST: postgres
+      PGUSER: mlflow
+      MLFLOW_BACKUP_KEEP: ${MLFLOW_BACKUP_KEEP:-14}
+    volumes:
+      - ./backup.sh:/backup.sh:ro
+      - ${CXV_MLFLOW_DATA_DIR:-${HOME}/.local/share/cx-voice/mlflow}/artifacts:/mlartifacts:ro
+      - ${MLFLOW_BACKUP_DEST:-${CXV_MLFLOW_DATA_DIR:-${HOME}/.local/share/cx-voice/mlflow}/backups}:/backup
+    networks: [backend]
+    mem_limit: 1g
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
