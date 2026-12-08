@@ -6,7 +6,6 @@ name the variable only, never a value.
 
 from __future__ import annotations
 
-import logging
 import os
 import stat
 from collections.abc import Mapping
@@ -14,8 +13,6 @@ from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, SecretStr
-
-log = logging.getLogger(__name__)
 
 ENV_FILE_VAR = "CXV_ENV_FILE"
 
@@ -42,6 +39,7 @@ class Settings(BaseModel, frozen=True):
     mlflow_tracking_uri: str
     mlflow_tracking_username: SecretStr | None = None
     mlflow_tracking_password: SecretStr | None = None
+    cxv_pseudonym_salt: SecretStr | None = None
     mlflow_experiment_name: str = "cx-voice"
     ollama_host: str = "http://127.0.0.1:11434"
     cxv_mem_floor_gb: float = 18.0
@@ -64,9 +62,12 @@ def parse_env_file(path: Path) -> dict[str, str]:
     return values
 
 
-def _warn_if_open(path: Path) -> None:
+def _refuse_if_open(path: Path) -> None:
+    """NFR-6: never load secrets from a file that group or others can access."""
     if path.stat().st_mode & (stat.S_IRWXG | stat.S_IRWXO):
-        log.warning("env file %s is readable by group/others; run chmod 600", path)
+        raise SettingsError(
+            f"env file {path} is accessible by group or others; run: chmod 600 {path}"
+        )
 
 
 def _read_file_values(env_file: Path | None, environ: Mapping[str, str]) -> dict[str, str]:
@@ -81,7 +82,7 @@ def _read_file_values(env_file: Path | None, environ: Mapping[str, str]) -> dict
         if explicit:
             raise SettingsError(f"env file not found: {path}")
         return {}
-    _warn_if_open(path)
+    _refuse_if_open(path)
     return parse_env_file(path)
 
 
@@ -114,7 +115,7 @@ def load_settings(
         optional["cxv_mem_floor_gb"] = _float("CXV_MEM_FLOOR_GB", merged["CXV_MEM_FLOOR_GB"])
     if "CXV_CACHE_DIR" in merged:
         optional["cxv_cache_dir"] = Path(merged["CXV_CACHE_DIR"]).expanduser()
-    for var in ("MLFLOW_TRACKING_USERNAME", "MLFLOW_TRACKING_PASSWORD"):
+    for var in ("MLFLOW_TRACKING_USERNAME", "MLFLOW_TRACKING_PASSWORD", "CXV_PSEUDONYM_SALT"):
         if merged.get(var):
             optional[var.lower()] = SecretStr(merged[var])
     return Settings(

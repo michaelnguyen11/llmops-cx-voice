@@ -69,17 +69,24 @@ def test_tokens_never_appear_in_repr_str_or_logs(caplog: pytest.LogCaptureFixtur
         assert KEY not in out
 
 
-def test_open_permissions_warns_without_values(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_open_permissions_refused_without_values(tmp_path: Path) -> None:
     f = tmp_path / ".env"
     f.write_text("\n".join(f"{k}={v}" for k, v in BASE.items()))
     f.chmod(0o644)
-    with caplog.at_level(logging.WARNING):
-        s = load_settings(env_file=f, environ={})
-    assert isinstance(s, Settings)
-    assert "chmod 600" in caplog.text
-    assert TOKEN not in caplog.text
+    with pytest.raises(SettingsError) as exc:
+        load_settings(env_file=f, environ={})
+    assert f"chmod 600 {f}" in str(exc.value)
+    assert TOKEN not in str(exc.value)
+    f.chmod(0o600)
+    assert isinstance(load_settings(env_file=f, environ={}), Settings)
+
+
+def test_pseudonym_salt_is_secret_and_optional() -> None:
+    assert load_settings(environ=dict(BASE)).cxv_pseudonym_salt is None
+    s = load_settings(environ={**BASE, "CXV_PSEUDONYM_SALT": "pepper"})
+    assert s.cxv_pseudonym_salt is not None
+    assert s.cxv_pseudonym_salt.get_secret_value() == "pepper"
+    assert "pepper" not in repr(s)
 
 
 def test_default_env_file_walks_up_to_pyproject(tmp_path: Path) -> None:

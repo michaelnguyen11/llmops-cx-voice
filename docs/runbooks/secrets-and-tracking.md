@@ -5,9 +5,9 @@
 - Location: `.env` at the repo root (found from the current directory by walking up to `pyproject.toml`). It is gitignored; `chmod 600`. Template: `.env.example`.
 - Override the path with `CXV_ENV_FILE=/path/to/file` (or `load_settings(env_file=...)`).
 - Process environment wins over the file; the file only fills gaps. A missing default file is fine, a missing explicit file is an error.
-- Required: `HF_TOKEN`, `HF_ORG`, `MLFLOW_TRACKING_URI`. Optional: `MLFLOW_TRACKING_USERNAME`, `MLFLOW_TRACKING_PASSWORD` (basic auth), `MLFLOW_EXPERIMENT_NAME=cx-voice`, `OLLAMA_HOST`, `CXV_MEM_FLOOR_GB=18`, `CXV_CACHE_DIR=~/.cache/cx-voice`.
+- Required: `HF_TOKEN`, `HF_ORG`, `MLFLOW_TRACKING_URI`. Optional: `MLFLOW_TRACKING_USERNAME`, `MLFLOW_TRACKING_PASSWORD` (basic auth), `MLFLOW_EXPERIMENT_NAME=cx-voice`, `OLLAMA_HOST`, `CXV_MEM_FLOOR_GB=18`, `CXV_CACHE_DIR=~/.cache/cx-voice`, `CXV_PSEUDONYM_SALT` (secret; salt for `pseudonymize`).
 - A missing variable error names the variable only. Tokens and the MLflow credentials are `SecretStr`; never call `get_secret_value()` into a log line.
-- A group/world-readable file logs a warning (`chmod 600` to fix).
+- A file readable by group or others is refused (NFR-6): `load_settings` raises with `chmod 600 <path>`; values are never printed.
 
 ```bash
 cp .env.example .env && chmod 600 .env && $EDITOR .env
@@ -37,9 +37,18 @@ Use `sqlite:///` rather than a plain `file:` store: the model registry, aliases 
 
 ## Registry and aliases
 
-- One registered model per track: `cx-voice-<base>`. A version stores only `manifest/lineage.json` and `manifest/MODEL_CARD.md` (plain run artifacts) plus tags `hub_repo`, `hub_tag`, `hub_revision`, `config_hash`. Weights stay on the Hub at tag `vK`.
-- Aliases `candidate`, `uat`, `champion` are set only through `set_alias(..., caller="gate" | "serve")`; any other caller raises. Do not set them by hand in the MLflow UI.
+- One registered model per track: `cx-voice-<base>`. A version stores only `manifest/lineage.json` and `manifest/MODEL_CARD.md` (plain run artifacts) plus tags `hub_repo`, `hub_revision`, `config_hash` and, once published, `hub_tag`. Weights stay on the Hub.
+- Registration happens at the checkpoint: `cxv gate` calls `register_model_version(track_base, hub_repo, revision, lineage, model_card_md, hub_tag=None)` with the candidate checkpoint's commit SHA and sets `candidate`. It is idempotent on `hub_revision`: a second call with the same SHA returns the existing version.
+- `cxv publish` later calls `tag_published(track_base, version, "vK")` on that same version (`vK` must match `v<digits>` and be unused by another version). `version_for_tag(track_base, "vK")` finds it; `set_version_tags` sets arbitrary tags.
+- `resolve_alias(track_base, alias)` returns a `ResolvedVersion` (version, Hub repo, revision, tag) read from the version's manifest tags. `serve` uses it to recreate the Ollama model.
+- Aliases are set only through `set_alias(track_base, alias, version, caller=...)`: `gate` may set `candidate`; `serve` may set `uat` and `champion`. Any other caller or alias raises. A unit test scans `src/` and fails if `set_registered_model_alias` appears outside `common/tracking.py`, or `set_alias(` outside it, `eval/gate*` and `publish/serve*`. Do not set aliases by hand in the MLflow UI.
 - MLflow 3.18 returns model versions as ints; compare with `int(...)`.
+
+## MLflow packages
+
+Core and the `eval`/`uat` extras use `mlflow-skinny==3.18.0` (client only: tracking, tracing, `log_feedback`, entities, `HuggingFaceDatasetSource` and the registry client all work against an HTTP server). Skinny cannot open a `sqlite:///` store (it lacks SQLAlchemy/alembic), so the `dev` extra carries full `mlflow==3.18.0` for the tests and for running a local server.
+
+`check_server` sets `MLFLOW_HTTP_REQUEST_MAX_RETRIES=0` and a short timeout only while it runs and restores the previous values afterwards, so later calls keep MLflow's normal retries. All other MLflow failures (any exception type) are raised as `TrackingError`, chained to the original.
 
 ## Traces and feedback
 
