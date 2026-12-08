@@ -43,7 +43,9 @@ print("bf16 matmul ok:", float((x @ x).float().abs().mean()) > 0)
 PY
 
 # vLLM smoke: tiny generation with Qwen3.5-0.8B (downloads ~2 GB into the HF cache).
-docker run -i --rm --gpus all --ipc=host -v "${HF_HOME:-$HOME/.cache/huggingface}:/root/.cache/huggingface" \
+# Run as the invoking user so the shared HF cache stays user-owned (jobs run with --user too).
+docker run -i --rm --gpus all --ipc=host --user "$(id -u):$(id -g)" -e HOME=/tmp/home \
+  -e HF_HOME=/hf -v "${HF_HOME:-$HOME/.cache/huggingface}:/hf" \
   "$IMAGE" bash -c 'cat > /tmp/vllm_smoke.py && python /tmp/vllm_smoke.py' <<'PY'
 # Written to a file first: vLLM spawns its engine process, and spawn re-imports __main__ by path.
 from vllm import LLM, SamplingParams
