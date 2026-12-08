@@ -37,7 +37,7 @@ Architecture §7 says every config is validated by Pydantic and the full resolve
 
 | Workstream | Consequence |
 |---|---|
-| WS-0 Foundations | `common/tracking.py` (0.4) can replace its inline dict with `resolve_config(**config)`; the output is identical (same keys, same order, same hash). `common/lineage.py` keeps calling `config_hash(*configs)` unchanged. CLI commands should call `write_resolved(<run dir>/resolved_config.yaml, ...)` for every run. |
+| WS-0 Foundations | `common/tracking.py` (0.4) uses `resolve_config(**config)` (done in this change); the hash is unchanged, and the logged `resolved_config.yaml` gains a `config_hash` key. `common/lineage.py` keeps calling `config_hash(*configs)` unchanged. CLI commands should call `write_resolved(<run dir>/resolved_config.yaml, ...)` for every run. |
 | WS-A Data | Load with `load_section(path, "data", DataConfig)`; `HF_ORG` must be set or loading fails. Use the typed fields (`sources[name].role`, `clean.strip`, `split.dev`) instead of raw dicts. Sources without `license` (currently `abcd`, `ubuntu`) must get their row-level license from the loader (FR-D9); consider adding it to the YAML. A new `clean.strip` target, redaction engine or source role needs a `contract:` PR. |
 | WS-B Training | `teachers` and `prompt_mix` keys are typed `TeacherId`; a third teacher or a different trainer needs a contract PR. `prompt_mix` must sum to 1. Unknown keys in `sft.yaml`/`opd.yaml`/`models/*.yaml` now fail, so new hyperparameters must be added to the model first. |
 | WS-C Evaluation | Load thresholds with `load_gates(path)`; all fields are required. `claims_human_max` and `pii_leaks_max` are pinned at 0 by validation. `l2.min_pairs` is the minimum pair count for a valid L2 report. |
