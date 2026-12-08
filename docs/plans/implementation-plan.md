@@ -51,13 +51,13 @@ Owners are placeholders until the team assigns them. Estimates are engineer-days
 ### M0 Foundations
 | # | Task | Est. | Owner | Status |
 |---|---|---|---|---|
-| 0.1 | Repo skeleton: `pyproject.toml` (uv), `src/cx_voice`, Typer CLI, Makefile, pre-commit (ruff, mypy) | 1 | TBD | In review (PR #1) |
-| 0.2 | `base`, `sft` and `opd` Dockerfiles on NGC PyTorch ARM64; flash-linear-attention; pin digests | 1.5 | TBD | Pins approved; build blocked on host setup |
-| 0.3 | Pydantic config models + YAML loading; resolved-config logging | 1 | TBD | Built; rebase onto MLflow PR pending |
-| 0.4 | Hub and MLflow clients in `common`; lineage record; secrets env file | 1 | TBD | In review (MLflow PR) |
-| 0.5 | `ops.queue` FIFO runner + `ops.watchdog` (MemAvailable); systemd units for queue and Ollama | 1.5 | TBD | Built; rebase onto MLflow PR pending |
-| 0.6 | CI: lint, type-check, unit tests on push | 0.5 | TBD | Done (CI already matched; PR #1) |
-| 0.7 | Self-hosted MLflow 3 server: PostgreSQL backend, served artifacts, basic auth, Docker Compose (user-level), nightly backup via cron; pin version after GB10 smoke test | 1 | TBD | In review (MLflow PR); version pin after GB10 smoke test |
+| 0.1 | Repo skeleton: `pyproject.toml` (uv), `src/cx_voice`, Typer CLI, Makefile, pre-commit (ruff, mypy) | 1 | TBD | In review (PR #1); merge = Done |
+| 0.2 | `base`, `sft` and `opd` Dockerfiles on NGC PyTorch ARM64; flash-linear-attention; pin digests | 1.5 | TBD | In review (PR #5): images build, GB10 smoke passes in sft and opd via the queue launcher; open: real-Gemma logits check (16 GB) |
+| 0.3 | Pydantic config models + YAML loading; resolved-config logging | 1 | TBD | In review (PR #3) |
+| 0.4 | Hub and MLflow clients in `common`; lineage record; secrets env file | 1 | TBD | In review (PR #2); private HF repos exist |
+| 0.5 | `ops.queue` FIFO runner + `ops.watchdog` (MemAvailable); user-level queue unit; Ollama as a Compose service (ADR-011) | 1.5 | TBD | In review (PR #4): Ollama via Compose, launcher, env allowlist, immediate kill on breach; open: OOM drill on hardware |
+| 0.6 | CI: lint, type-check, unit tests on push | 0.5 | TBD | Done (CI green on all PRs) |
+| 0.7 | Self-hosted MLflow 3 server: PostgreSQL backend, served artifacts, basic auth, Docker Compose (user-level), nightly backup via cron; pin version after GB10 smoke test | 1 | TBD | In review (PR #2): Compose stack on the GB10, smoke passed, PG 19 + MLflow 3.18 pinned, backup cron + restore tested |
 
 ### M1 Dataset pipeline
 | # | Task | Est. | Owner | Status |
