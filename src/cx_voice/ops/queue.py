@@ -1,6 +1,8 @@
 """Single-host FIFO job queue with a file spool (FR-O1, ADR-006).
 
-Layout under CXV_CACHE_DIR/queue/: worker.lock and jobs/<job_id>/{job.json,output.log}.
+Layout under CXV_CACHE_DIR/queue/: worker.lock and jobs/<job_id>/{job.json,output.log,claim,cancel}.
+`claim` (created O_EXCL) decides who owns a queued job: the worker that runs it, or `cancel`.
+`cancel` is a marker file, so a cancel never rewrites job.json and cannot race the worker.
 Job ids start with a zero-padded nanosecond timestamp, so sorting ids gives FIFO order.
 """
 
@@ -13,6 +15,7 @@ import logging
 import os
 import signal
 import subprocess
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
@@ -22,7 +25,7 @@ from pathlib import Path
 from typing import Protocol
 
 from cx_voice.common.env import cache_dir
-from cx_voice.ops.watchdog import MemoryWatchdog
+from cx_voice.ops.watchdog import DEFAULT_GRACE_S, MemoryWatchdog
 
 log = logging.getLogger("cx_voice.ops.queue")
 
@@ -31,6 +34,8 @@ UAT_MODEL = "cx-voice:uat"
 
 QUEUED, RUNNING, DONE, FAILED, CANCELLED = "queued", "running", "done", "failed", "cancelled"
 EXIT_REFUSED = 3
+REFUSED_PREFIX = "refused:"
+POLL_S = 0.2
 
 
 class ServiceControl(Protocol):
@@ -57,6 +62,15 @@ def ollama_has_uat_model() -> bool:
     return any(line.split()[:1] == [UAT_MODEL] for line in out.splitlines())
 
 
+def proc_start_ticks(pid: int) -> str | None:
+    """Start time of `pid` from /proc/<pid>/stat (field 22), or None if it does not exist."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    return stat.rsplit(")", 1)[1].split()[19]
+
+
 @dataclass
 class Job:
     job_id: str
@@ -66,17 +80,35 @@ class Job:
     started_at: float | None = None
     finished_at: float | None = None
     exit_code: int | None = None
+    pid: int | None = None
     pgid: int | None = None
+    proc_start: str | None = None  # /proc start ticks of pid, to detect pid reuse
     killed_by_watchdog: bool = False
     cancel_requested: bool = False
     note: str = ""
 
+    def owns_process(self) -> bool:
+        """True if the recorded pid is still the process this job started."""
+        return (
+            self.pid is not None
+            and self.pgid == self.pid
+            and self.proc_start is not None
+            and proc_start_ticks(self.pid) == self.proc_start
+        )
+
+
+def _signal_group(pgid: int, sig: int) -> None:
+    with suppress(ProcessLookupError):
+        os.killpg(pgid, sig)
+
 
 class JobQueue:
-    def __init__(self, root: Path | None = None) -> None:
+    def __init__(self, root: Path | None = None, grace_s: float = DEFAULT_GRACE_S) -> None:
         self.root = (root or cache_dir()) / "queue"
         self.jobs_dir = self.root / "jobs"
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
+        self.grace_s = grace_s
+        self._shutdown = threading.Event()
 
     # --- spool ---
     def _job_dir(self, job_id: str) -> Path:
@@ -84,6 +116,20 @@ class JobQueue:
 
     def log_path(self, job_id: str) -> Path:
         return self._job_dir(job_id) / "output.log"
+
+    def _claim_path(self, job_id: str) -> Path:
+        return self._job_dir(job_id) / "claim"
+
+    def _cancel_path(self, job_id: str) -> Path:
+        return self._job_dir(job_id) / "cancel"
+
+    def _try_claim(self, job_id: str) -> bool:
+        """Atomically take ownership of a queued job. Exactly one caller wins."""
+        try:
+            os.close(os.open(self._claim_path(job_id), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        except FileExistsError:
+            return False
+        return True
 
     def _save(self, job: Job) -> None:
         path = self._job_dir(job.job_id) / "job.json"
@@ -95,7 +141,9 @@ class JobQueue:
         path = self._job_dir(job_id) / "job.json"
         if not path.exists():
             raise KeyError(f"unknown job {job_id}")
-        return Job(**json.loads(path.read_text()))
+        job = Job(**json.loads(path.read_text()))
+        job.cancel_requested = self._cancel_path(job_id).exists()
+        return job
 
     def list(self) -> builtins.list[Job]:
         ids = sorted(p.name for p in self.jobs_dir.iterdir() if (p / "job.json").exists())
@@ -110,24 +158,31 @@ class JobQueue:
         return job_id
 
     def cancel(self, job_id: str) -> Job:
-        """Queued: mark cancelled. Running: SIGTERM its process group. Finished: no-op."""
+        """Queued: mark cancelled. Running: request cancel and SIGTERM its group if it is ours."""
         job = self.status(job_id)
-        if job.status == QUEUED:
-            job.status, job.finished_at, job.note = CANCELLED, time.time(), "cancelled while queued"
-        elif job.status == RUNNING:
-            job.cancel_requested = True
-            if job.pgid is not None:
-                with suppress(ProcessLookupError):
-                    os.killpg(job.pgid, signal.SIGTERM)
-        else:
+        if job.status not in (QUEUED, RUNNING):
             return job
-        self._save(job)
+        if job.status == QUEUED and self._try_claim(job_id):
+            job.status, job.finished_at = CANCELLED, time.time()
+            job.note = "cancelled while queued"
+            self._save(job)
+            return self.status(job_id)
+        # Claimed by the worker (starting or running): the marker is checked before launch
+        # and on every worker poll; signal directly only if the pgid is verifiably the job's.
+        self._cancel_path(job_id).touch()
+        job = self.status(job_id)
+        if job.status == RUNNING and job.pgid is not None and job.owns_process():
+            _signal_group(job.pgid, signal.SIGTERM)
         return job
 
-    def _next_queued(self) -> Job | None:
+    def _claim_next(self) -> Job | None:
+        """Claim the oldest queued job, re-reading job.json under the claim."""
         for job in self.list():
-            if job.status == QUEUED:
-                return job
+            if job.status != QUEUED or not self._try_claim(job.job_id):
+                continue
+            fresh = self.status(job.job_id)
+            if fresh.status == QUEUED:
+                return fresh
         return None
 
     # --- worker ---
@@ -144,6 +199,18 @@ class JobQueue:
             finally:
                 fcntl.flock(fh, fcntl.LOCK_UN)
 
+    def reconcile(self) -> None:
+        """After taking the lock: no job can really be running, so fix up leftovers."""
+        for job in self.list():
+            if job.status == RUNNING:
+                if job.pgid is not None and job.owns_process():
+                    _signal_group(job.pgid, signal.SIGKILL)
+                job.status, job.finished_at, job.note = FAILED, time.time(), "worker died"
+                job.pid = job.pgid = job.proc_start = None
+                self._save(job)
+            elif job.status == QUEUED and self._claim_path(job.job_id).exists():
+                self._claim_path(job.job_id).unlink()  # claimed but never started: requeue
+
     def run_next(
         self,
         services: ServiceControl,
@@ -151,15 +218,14 @@ class JobQueue:
         watchdog_factory: Callable[[int], MemoryWatchdog] = MemoryWatchdog,
     ) -> Job | None:
         """Run the oldest queued job. Caller must hold the worker lock."""
-        job = self._next_queued()
+        job = self._claim_next()
         if job is None:
             return None
         try:
             services.stop(OLLAMA_SERVICE)
         except Exception as exc:  # noqa: BLE001 - refuse rather than risk overlap with Ollama
-            job.status, job.exit_code, job.finished_at = FAILED, EXIT_REFUSED, time.time()
-            job.note = f"refused: cannot stop {OLLAMA_SERVICE}: {exc}"
-            self._save(job)
+            job.exit_code = EXIT_REFUSED
+            self._finish(job, FAILED, f"{REFUSED_PREFIX} cannot stop {OLLAMA_SERVICE}: {exc}")
             return job
         try:
             self._execute(job, watchdog_factory)
@@ -167,37 +233,69 @@ class JobQueue:
             self._restore_ollama(services, uat_exists)
         return job
 
+    def _finish(self, job: Job, status: str, note: str = "") -> None:
+        job.status, job.finished_at, job.note = status, time.time(), note
+        job.pid = job.pgid = job.proc_start = None
+        self._save(job)
+
     def _execute(self, job: Job, watchdog_factory: Callable[[int], MemoryWatchdog]) -> None:
+        if self._cancel_path(job.job_id).exists() or self._shutdown.is_set():
+            self._finish(job, CANCELLED, "cancelled before start")
+            return
         job.status, job.started_at = RUNNING, time.time()
+        self._save(job)
         with self.log_path(job.job_id).open("wb") as out:
             try:
                 proc = subprocess.Popen(
                     job.command, stdout=out, stderr=subprocess.STDOUT, start_new_session=True
                 )
             except OSError as exc:
-                job.status, job.exit_code, job.finished_at = FAILED, 127, time.time()
-                job.note = f"cannot start: {exc}"
-                self._save(job)
+                job.exit_code = 127
+                self._finish(job, FAILED, f"cannot start: {exc}")
                 return
-            job.pgid = proc.pid  # new session: pgid == pid
+            job.pid = job.pgid = proc.pid  # new session: pgid == pid
+            job.proc_start = proc_start_ticks(proc.pid)
             self._save(job)
             dog = watchdog_factory(proc.pid)
             dog.start()
             try:
-                job.exit_code = proc.wait()
+                job.exit_code = self._wait(proc, job.job_id)
             finally:
                 dog.stop()
+                _signal_group(proc.pid, signal.SIGKILL)  # nothing may outlive its job
         job.killed_by_watchdog = dog.triggered
-        # Reload: a cancel may have been requested while the job ran.
-        job.cancel_requested = self.status(job.job_id).cancel_requested
-        job.finished_at = time.time()
-        if job.cancel_requested:
-            job.status = CANCELLED
+        self._finalize(job, dog)
+
+    def _wait(self, proc: subprocess.Popen[bytes], job_id: str) -> int:
+        """Wait for the job; on cancel or worker shutdown SIGTERM its group, SIGKILL after grace."""
+        term_at: float | None = None
+        while True:
+            try:
+                return proc.wait(timeout=POLL_S)
+            except subprocess.TimeoutExpired:
+                pass
+            if term_at is None:
+                if self._shutdown.is_set() or self._cancel_path(job_id).exists():
+                    term_at = time.monotonic()
+                    _signal_group(proc.pid, signal.SIGTERM)
+            elif time.monotonic() - term_at > self.grace_s:
+                _signal_group(proc.pid, signal.SIGKILL)
+
+    def _finalize(self, job: Job, dog: MemoryWatchdog) -> None:
+        if dog.triggered:
+            gb = dog.reading_gb
+            note = "killed by memory watchdog" + (f" at {gb:.2f} GiB available" if gb else "")
+            if dog.error:
+                note += "; watchdog error"
+            self._finish(job, FAILED, note)
+        elif dog.error:
+            self._finish(job, FAILED, "watchdog error")
+        elif self._cancel_path(job.job_id).exists():
+            self._finish(job, CANCELLED, "cancelled while running")
+        elif self._shutdown.is_set():
+            self._finish(job, FAILED, "interrupted by worker shutdown")
         else:
-            job.status = DONE if job.exit_code == 0 else FAILED
-        if dog.triggered and dog.reading_gb is not None:
-            job.note = f"killed by memory watchdog at {dog.reading_gb:.2f} GiB available"
-        self._save(job)
+            self._finish(job, DONE if job.exit_code == 0 else FAILED)
 
     def _restore_ollama(self, services: ServiceControl, uat_exists: Callable[[], bool]) -> None:
         try:
@@ -213,12 +311,31 @@ class JobQueue:
         poll_s: float = 2.0,
         once: bool = False,
         watchdog_factory: Callable[[int], MemoryWatchdog] = MemoryWatchdog,
-    ) -> None:
-        """Process jobs FIFO. With once=True, drain the queue and return."""
-        with self.worker_lock():
-            while True:
-                job = self.run_next(services, uat_exists, watchdog_factory)
-                if job is None:
-                    if once:
-                        return
-                    time.sleep(poll_s)
+    ) -> int:
+        """Process jobs FIFO. With once=True, drain the queue and return.
+
+        Returns 3 if a job was refused (Ollama could not be stopped) during a --once run,
+        else 0. SIGTERM/SIGINT stop the current job's group, restore Ollama, release the
+        lock and return.
+        """
+        self._shutdown.clear()
+        previous = {
+            sig: signal.signal(sig, lambda *_: self._shutdown.set())
+            for sig in (signal.SIGTERM, signal.SIGINT)
+        }
+        refused = False
+        try:
+            with self.worker_lock():
+                self.reconcile()
+                while not self._shutdown.is_set():
+                    job = self.run_next(services, uat_exists, watchdog_factory)
+                    if job is None:
+                        if once:
+                            break
+                        self._shutdown.wait(poll_s)
+                    elif job.note.startswith(REFUSED_PREFIX):
+                        refused = True
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+        return EXIT_REFUSED if refused and once else 0

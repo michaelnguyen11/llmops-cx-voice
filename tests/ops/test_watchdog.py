@@ -106,3 +106,49 @@ def test_cap_gpu_memory_uses_torch(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "torch", FakeTorch)  # type: ignore[arg-type]
     assert cap_gpu_memory(0.5) == 0.5
     assert calls == [(0.5, 0)]
+
+
+def test_watchdog_survives_kill_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    f = tmp_path / "meminfo"
+    write_meminfo(f, 1)
+
+    def boom(pgid: int, grace_s: float) -> bool:
+        raise PermissionError("nope")
+
+    monkeypatch.setattr("cx_voice.ops.watchdog.kill_process_group", boom)
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True
+    )
+    dog = MemoryWatchdog(pgid=proc.pid, floor_gb=18, poll_ms=20, meminfo=f)
+    dog.start()
+    try:
+        assert proc.wait(timeout=10) == -9  # fallback SIGKILL
+    finally:
+        dog.stop()
+        if proc.poll() is None:
+            proc.kill()
+    assert dog.triggered and dog.error
+
+
+def test_watchdog_loop_crash_falls_back_to_sigkill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    f = tmp_path / "meminfo"
+    write_meminfo(f, 40)
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True
+    )
+    dog = MemoryWatchdog(pgid=proc.pid, floor_gb=18, poll_ms=20, meminfo=f)
+
+    def crash() -> bool:
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr(dog, "check_once", crash)
+    dog.start()
+    try:
+        assert proc.wait(timeout=10) == -9
+    finally:
+        dog.stop()
+        if proc.poll() is None:
+            proc.kill()
+    assert dog.error and "loop crashed" in caplog.text

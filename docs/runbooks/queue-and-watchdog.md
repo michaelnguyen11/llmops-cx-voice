@@ -13,7 +13,7 @@ uv sync                                   # creates .venv with the cxv entry poi
 deploy/systemd/install.sh                 # optional args: [REPO_PATH] [USER]
 ```
 
-`install.sh` renders `deploy/systemd/cxv-queue.service` (substituting `@REPO@`, default the checkout path, and `@USER@`, default the current user) to `/tmp/cxv-queue.service`, prints it, then prints the `sudo` commands. Review and run them yourself. They copy the unit, install the Ollama `KillMode=mixed` drop-in, reload systemd, restart Ollama and enable the queue. Afterwards `systemctl show ollama cxv-queue -p KillMode` must print `KillMode=mixed` twice.
+`install.sh` renders `deploy/systemd/cxv-queue.service` (substituting `@REPO@`, default the checkout path, and `@USER@`, default the current user) to a fresh `mktemp` file (or the optional third argument, an output path), prints it, then prints the `sudo` commands. Review and run them yourself. They copy the unit, install the Ollama `KillMode=mixed` drop-in, reload systemd, restart Ollama and enable the queue. Afterwards `systemctl show ollama cxv-queue -p KillMode` must print `KillMode=mixed` twice.
 
 The queue state lives in `~/.cache/cx-voice` (override with `CXV_CACHE_DIR`; `~` is expanded by the code), so no root-owned paths are needed. The only privilege the worker user needs is to run `systemctl stop/start ollama`; `deploy/host-setup.sh` (step f) installs the polkit rule for `ollama.service`, so run it once per host instead of adding a sudoers entry. `install.sh` only installs the queue unit.
 
@@ -27,7 +27,7 @@ uv run cxv queue cancel <job_id>     # queued: cancelled; running: SIGTERM to it
 tail -f ~/.cache/cx-voice/queue/jobs/<job_id>/output.log
 ```
 
-Always put `--` before the command. Without a systemd worker, run `uv run cxv queue worker --once` to drain the queue in the foreground. A second worker exits with code 3 (lock held).
+Always put `--` before the command. Without a systemd worker, run `uv run cxv queue worker --once` to drain the queue in the foreground. A second worker exits with code 3 (lock held). `--once` exits 3 if a job was refused because Ollama could not be stopped. On start the worker marks any job left `running` by a dead worker as `failed` ("worker died"). SIGTERM/SIGINT to the worker stops the current job (SIGTERM, then SIGKILL after the grace period), restores Ollama per the usual rule and exits.
 
 Inside a GPU job, call `cx_voice.ops.watchdog.cap_gpu_memory()` once at start. It sets `torch.cuda.set_per_process_memory_fraction` from `CXV_GPU_MEM_FRACTION` (default 0.85).
 

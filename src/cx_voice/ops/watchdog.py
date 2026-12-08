@@ -80,6 +80,7 @@ class MemoryWatchdog:
         self.grace_s = grace_s
         self.meminfo = meminfo
         self.triggered = False
+        self.error = False  # watchdog itself failed; the queue marks the job failed
         self.reading_gb: float | None = None
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="cxv-watchdog", daemon=True)
@@ -109,15 +110,33 @@ class MemoryWatchdog:
             self.floor_gb,
             self.pgid,
         )
-        if kill_process_group(self.pgid, self.grace_s):
-            log.error("watchdog: group %d ignored SIGTERM, sent SIGKILL", self.pgid)
+        try:
+            if kill_process_group(self.pgid, self.grace_s):
+                log.error("watchdog: group %d ignored SIGTERM, sent SIGKILL", self.pgid)
+        except Exception:  # noqa: BLE001 - last resort must not be skipped
+            log.exception("watchdog: SIGTERM path failed for group %d", self.pgid)
+            self._fallback_kill()
         return True
 
+    def _fallback_kill(self) -> None:
+        """Mark the watchdog as failed and SIGKILL the group, ignoring further errors."""
+        self.error = True
+        try:
+            os.killpg(self.pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except Exception:  # noqa: BLE001
+            log.exception("watchdog: fallback SIGKILL failed for group %d", self.pgid)
+
     def _run(self) -> None:
-        while not self._stop.is_set():
-            if self.check_once():
-                return
-            self._stop.wait(self.poll_s)
+        try:
+            while not self._stop.is_set():
+                if self.check_once():
+                    return
+                self._stop.wait(self.poll_s)
+        except Exception:  # noqa: BLE001 - the thread must never die silently
+            log.exception("watchdog: loop crashed; killing process group %d", self.pgid)
+            self._fallback_kill()
 
 
 def cap_gpu_memory(fraction: float | None = None, device: int = 0) -> float:

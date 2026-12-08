@@ -1,4 +1,9 @@
+import os
+import signal
+import subprocess
 import sys
+import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -7,7 +12,15 @@ from typer.testing import CliRunner
 
 from cx_voice.cli import app
 from cx_voice.common.env import cache_dir
-from cx_voice.ops.queue import CANCELLED, DONE, FAILED, QUEUED, JobQueue
+from cx_voice.ops.queue import (
+    CANCELLED,
+    DONE,
+    FAILED,
+    QUEUED,
+    RUNNING,
+    JobQueue,
+    proc_start_ticks,
+)
 from cx_voice.ops.watchdog import MemoryWatchdog
 
 
@@ -140,3 +153,174 @@ def test_cache_dir_default_is_user_home(monkeypatch: pytest.MonkeyPatch, tmp_pat
     assert cache_dir() == tmp_path / ".cache" / "cx-voice"
     monkeypatch.setenv("CXV_CACHE_DIR", "~/x")
     assert cache_dir() == tmp_path / "x"
+
+
+def run_in_thread(fn: Callable[[], object]) -> threading.Thread:
+    t = threading.Thread(target=fn)
+    t.start()
+    return t
+
+
+def wait_for(cond: Callable[[], bool], timeout: float = 10) -> None:
+    deadline = time.monotonic() + timeout
+    while not cond():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.02)
+
+
+def test_cancel_running_job(tmp_path: Path) -> None:
+    q = JobQueue(tmp_path, grace_s=2)
+    jid = q.submit(py("import time; time.sleep(60)"))
+    svc = FakeServices()
+    t = run_in_thread(lambda: q.run_next(svc, lambda: False, factory(healthy_meminfo(tmp_path))))
+    wait_for(lambda: q.status(jid).pid is not None)
+    assert q.status(jid).owns_process()
+    assert q.cancel(jid).cancel_requested
+    t.join(15)
+    job = q.status(jid)
+    assert job.status == CANCELLED and job.pgid is None
+    assert svc.calls == [("stop", "ollama")]
+
+
+def test_cancel_does_not_signal_unowned_pgid(tmp_path: Path) -> None:
+    """A recorded pgid whose process start time differs (pid reuse) must not be signalled."""
+    q = JobQueue(tmp_path)
+    victim = subprocess.Popen(py("import time; time.sleep(60)"), start_new_session=True)
+    try:
+        jid = q.submit(py("pass"))
+        job = q.status(jid)
+        job.status, job.pid, job.pgid, job.proc_start = RUNNING, victim.pid, victim.pid, "1"
+        q._save(job)
+        (q._claim_path(jid)).touch()
+        q.cancel(jid)
+        time.sleep(0.2)
+        assert victim.poll() is None
+    finally:
+        victim.kill()
+        victim.wait()
+
+
+def test_reconcile_stale_running_job(tmp_path: Path) -> None:
+    q = JobQueue(tmp_path)
+    orphan = subprocess.Popen(py("import time; time.sleep(60)"), start_new_session=True)
+    try:
+        stale = q.submit(py("pass"))
+        job = q.status(stale)
+        job.status, job.pid, job.pgid = RUNNING, orphan.pid, orphan.pid
+        job.proc_start = proc_start_ticks(orphan.pid)
+        q._save(job)
+        q._claim_path(stale).touch()
+        nxt = q.submit(py("pass"))
+        q.worker(
+            FakeServices(),
+            lambda: False,
+            once=True,
+            watchdog_factory=factory(healthy_meminfo(tmp_path)),
+        )
+        j = q.status(stale)
+        assert j.status == FAILED and j.note == "worker died" and j.pgid is None
+        assert orphan.wait(timeout=10) == -9  # orphaned group was killed
+        assert q.status(nxt).status == DONE
+    finally:
+        if orphan.poll() is None:
+            orphan.kill()
+
+
+def test_worker_sigterm_stops_job_and_restores_ollama(tmp_path: Path) -> None:
+    q = JobQueue(tmp_path, grace_s=2)
+    jid = q.submit(py("import time; time.sleep(60)"))
+    svc = FakeServices()
+
+    def kill_when_running() -> None:
+        wait_for(lambda: q.status(jid).pid is not None)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    t = run_in_thread(kill_when_running)
+    q.worker(svc, lambda: True, poll_s=0.05, watchdog_factory=factory(healthy_meminfo(tmp_path)))
+    t.join(15)
+    job = q.status(jid)
+    assert job.status == FAILED and "shutdown" in job.note
+    assert svc.calls == [("stop", "ollama"), ("start", "ollama")]
+    JobQueue(tmp_path).worker(FakeServices(), lambda: False, once=True)  # lock was released
+
+
+def test_claim_race_cancel_wins(tmp_path: Path) -> None:
+    q = JobQueue(tmp_path)
+    jid = q.submit(py("pass"))
+    assert q._try_claim(jid)  # worker claims...
+    assert not q._try_claim(jid)  # ...nobody else can
+    q._cancel_path(jid).touch()  # cancel arrives between claim and RUNNING
+    job = q._claim_next()
+    assert job is None
+    # worker that already holds the claim must honour the marker
+    marker = tmp_path / "ran"
+    jid2 = q.submit(py(f"open({str(marker)!r}, 'w')"))
+    claimed = q._claim_next()
+    assert claimed is not None and claimed.job_id == jid2
+    q._cancel_path(jid2).touch()
+    q._execute(claimed, factory(healthy_meminfo(tmp_path)))
+    assert q.status(jid2).status == CANCELLED and not marker.exists()
+
+
+def test_cancel_loses_to_claimed_job(tmp_path: Path) -> None:
+    q = JobQueue(tmp_path)
+    jid = q.submit(py("pass"))
+    assert q._claim_next() is not None
+    job = q.cancel(jid)
+    assert job.status == QUEUED and job.cancel_requested  # not overwritten to cancelled
+
+
+def test_leftover_children_killed_after_exit(tmp_path: Path) -> None:
+    q = JobQueue(tmp_path)
+    pidfile = tmp_path / "child.pid"
+    code = (
+        "import subprocess,sys;"
+        f"p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']);"
+        f"open({str(pidfile)!r},'w').write(str(p.pid))"
+    )
+    jid = q.submit(py(code))
+    q.worker(
+        FakeServices(),
+        lambda: False,
+        once=True,
+        watchdog_factory=factory(healthy_meminfo(tmp_path)),
+    )
+    assert q.status(jid).status == DONE
+    child = int(pidfile.read_text())
+    wait_for(
+        lambda: (
+            not Path(f"/proc/{child}").exists()
+            or "Z" in Path(f"/proc/{child}/stat").read_text().rsplit(")", 1)[1][:3]
+        )
+    )
+
+
+def test_once_exits_3_when_refused(tmp_path: Path) -> None:
+    q = JobQueue(tmp_path)
+    q.submit(py("pass"))
+    assert q.worker(FakeServices(fail_stop=True), lambda: False, once=True) == 3
+    q.submit(py("pass"))
+    assert (
+        q.worker(
+            FakeServices(),
+            lambda: False,
+            once=True,
+            watchdog_factory=factory(healthy_meminfo(tmp_path)),
+        )
+        == 0
+    )
+
+
+def test_watchdog_error_marks_job_failed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    low = tmp_path / "meminfo"
+    low.write_text("MemAvailable: 1048576 kB\n")
+
+    def boom(pgid: int, grace_s: float) -> bool:
+        raise OSError("killpg broke")
+
+    monkeypatch.setattr("cx_voice.ops.watchdog.kill_process_group", boom)
+    q = JobQueue(tmp_path)
+    jid = q.submit(py("import time; time.sleep(60)"))
+    q.worker(FakeServices(), lambda: False, once=True, watchdog_factory=factory(low))
+    job = q.status(jid)
+    assert job.status == FAILED and "watchdog error" in job.note  # fallback SIGKILL ended it

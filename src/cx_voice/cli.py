@@ -18,7 +18,7 @@ eval_app = typer.Typer(help="Evaluation (M4)", no_args_is_help=True)
 gate_app = typer.Typer(help="Gates (M4)", no_args_is_help=True)
 serve_app = typer.Typer(help="Serving stages (M5)", no_args_is_help=True)
 feedback_app = typer.Typer(help="UAT feedback (M6)", no_args_is_help=True)
-queue_app = typer.Typer(help="One-GPU job queue (M0)", no_args_is_help=True)
+queue_app = typer.Typer(help="One-GPU job queue", no_args_is_help=True)
 
 app.add_typer(data_app, name="data")
 app.add_typer(train_app, name="train")
@@ -173,10 +173,12 @@ def queue_worker(
     from cx_voice.ops.queue import JobQueue, SystemctlControl
 
     try:
-        JobQueue().worker(SystemctlControl(), poll_s=poll_s, once=once)
+        code = JobQueue().worker(SystemctlControl(), poll_s=poll_s, once=once)
     except RuntimeError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(EXIT_REFUSED) from exc
+    if code:
+        raise typer.Exit(code)
 
 
 if __name__ == "__main__":
