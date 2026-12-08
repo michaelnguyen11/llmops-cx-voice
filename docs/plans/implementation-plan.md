@@ -70,15 +70,15 @@ Owner decision (2026-12-08): remove everything from the previous setup and rebui
 | # | Task | Est. | Agent | Status |
 |---|---|---|---|---|
 | R.1 | Apply ADR-012/013, inventory | 0.5 | architect | Done (PR #7) |
-| R.2 | Remove previous setup: delete `src/`, `tests/`, `configs/`, old docker images (all but `docker/swift.Dockerfile`), `deploy/` except `deploy/mlflow/`, `uat/`; purge docs; bootstrap package skeleton (`cxv` CLI stubs per spec §1) | 1 | chore, architect (docs), implementer (skeleton) | In review (PR #8) |
-| R.3 | `cx-voice-serve`: `deploy/serve/` (Compose, `swift deploy`, 127.0.0.1:8000) + `ctl.sh` | 1 | implementer | In review (PR #12) |
-| R.4 | `contract:` `schemas.py` + `config.py` (`DataConfig`, `GateThresholds` with `l2.judge` `JudgeConfig`, `ServeConfig`, `config_hash` over dicts) + `configs/data`, `configs/gates`, `configs/serve` | 1 | architect | In review (PR #9) |
-| R.5 | `configs/swift/*.yaml` + key test (cite ms-swift source) + `train/privileged.py` | 0.5 | implementer | In review (PR #11) |
-| R.6 | GPU ops rebuilt: queue, watchdog, launcher (`swift` only), systemd user unit (ADR-011) | 1.5 | implementer | In review (PR #12) |
-| R.7 | Makefile for the new targets | 0.25 | chore | In review (PR #8) |
-| R.8 | GB10: `install-ms-swift.sh` (fixed: `docker run -i`), digest pin, smoke via queue | 1 | verifier (GPU) | In review (PR #13) |
-| R.9 | Runbooks: `queue-and-watchdog.md`, `serve.md`, `gb10-notes.md` | 0.5 | chore | In review (PR #13) |
-| R.10 | `common` clients rebuilt: env settings, MLflow tracking, Hub, lineage (ADR-009) | 1.5 | implementer, test-writer | In review (PR #10) |
+| R.2 | Remove previous setup: delete `src/`, `tests/`, `configs/`, old docker images (all but `docker/swift.Dockerfile`), `deploy/` except `deploy/mlflow/`, `uat/`; purge docs; bootstrap package skeleton (`cxv` CLI stubs per spec §1) | 1 | chore, architect (docs), implementer (skeleton) | Done (PR #8) |
+| R.3 | `cx-voice-serve`: `deploy/serve/` (Compose, `swift deploy`, 127.0.0.1:8000) + `ctl.sh` | 1 | implementer | Done (PR #12) |
+| R.4 | `contract:` `schemas.py` + `config.py` (`DataConfig`, `GateThresholds` with `l2.judge` `JudgeConfig`, `ServeConfig`, `config_hash` over dicts) + `configs/data`, `configs/gates`, `configs/serve` | 1 | architect | Done (PR #9) |
+| R.5 | `configs/swift/*.yaml` + key test (cite ms-swift source) + `train/privileged.py` | 0.5 | implementer | Done (PR #11) |
+| R.6 | GPU ops rebuilt: queue, watchdog, launcher (`swift` only), systemd user unit (ADR-011) | 1.5 | implementer | Done (PR #12) |
+| R.7 | Makefile for the new targets | 0.25 | chore | Done (PR #8) |
+| R.8 | GB10: `install-ms-swift.sh` (fixed: `docker run -i`), digest pin, smoke via queue | 1 | verifier (GPU) | Done (PR #13) |
+| R.9 | Runbooks: `queue-and-watchdog.md`, `serve.md`, `gb10-notes.md` | 0.5 | chore | Done (PR #13) |
+| R.10 | `common` clients rebuilt: env settings, MLflow tracking, Hub, lineage (ADR-009) | 1.5 | implementer, test-writer | Done (PR #10) |
 
 ### M1 Dataset pipeline
 | # | Task | Est. | Status |
