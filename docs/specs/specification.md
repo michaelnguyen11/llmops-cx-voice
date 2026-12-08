@@ -153,7 +153,8 @@ Values above are starting points; Phase −1 sets the real thresholds from the s
 | MLflow experiment | `cx-voice` | |
 | MLflow dataset input | HF dataset repo + tag `vN`, via `mlflow.log_input` | `cx-voice-data` `v3` |
 | MLflow registered model | `cx-voice-<base>`, one version per `vK` (lineage manifest + model card; weights stay on the Hub) | `cx-voice-gemma4-e4b` version 2 |
-| MLflow aliases | `approved` (data; MLflow tag plus Hub tag), `candidate`, `uat`, `champion` (model) | |
+| MLflow registry aliases | `candidate`, `uat`, `champion` (model; set only by `cxv gate` and `cxv serve`) | `cx-voice-gemma4-e4b@uat` |
+| Dataset approval | `approved`: MLflow tag on the dataset-build run plus the Hub tag (not an alias) | |
 | Ollama model | `cx-voice:<stage>` | `cx-voice:uat` |
 
 ## 5. Evaluation gates
