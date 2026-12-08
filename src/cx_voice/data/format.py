@@ -1,0 +1,585 @@
+"""Format cleaned conversations into ms-swift JSONL, split by conversation (task 1.6, FR-D5/D8).
+
+Pipeline position: load -> clean -> redact -> de-macro -> score -> **format + split** -> publish
+(1.7). Input is ``Conversation`` rows; output is a directory::
+
+    sft/train.jsonl  sft/dev.jsonl        voice SFT rows (SFTRow)
+    opsd/voice.jsonl opsd/base.jsonl      OPSD prompt rows (OPSDRow), train split only
+    eval/eval-v<N>.jsonl                  frozen eval items (EvalItem)
+    manifest.json                         counts, seed, config hash, file hashes
+
+Split (first, by conversation)
+------------------------------
+``sha256("<seed>:<key>")`` mapped to [0, 1): below ``eval`` -> eval, below ``eval + dev`` -> dev,
+else train. The key is the ``conversation_id``, or ``<source>:dialogue:<dialogue_key>`` when the
+conversation has ``meta.dialogue_key``, so overlapping windows of one dialogue never straddle
+splits. Hash-based, so the result does not depend on input order and fractions are approximate.
+OPSD prompts come from the train split only (the dev and eval conversations stay unseen).
+
+SFT rows (``voice`` sources)
+----------------------------
+One row per eligible agent turn (per-turn rows, not one multi-round row per conversation): the
+spec's SFT row ends with the target turn and the config trains the last assistant turn only
+(``loss_scale: last_round``, ms-swift ``swift/loss_scale/base.py:29``), so a multi-round row would
+train one target per conversation, while per-turn rows train every target with the full history
+as context. Targets skipped: ``meta.macro_turns`` (they stay in the context), empty text
+(action-only turns), and turns whose history does not end on a customer message. Tool turns and
+turns without text are not context. History always starts with a customer message (ms-swift pairs
+``messages[2i]`` with ``messages[2i + 1]``, ``swift/loss_scale/base.py:100``), so leading agent
+turns are dropped from it. No reasoning fields (thinking off).
+
+The student system message is a short neutral prompt (:data:`STUDENT_SYSTEM`), not
+``resources/persona.md``: that file is the teacher-only hidden prompt (ADR-012); putting it in the
+student view would stop OPSD from moving the voice into the weights.
+
+OPSD rows
+---------
+``voice``: customer-side prompt (same student view as SFT, ending on a customer turn) plus
+``teacher_prompt = build_teacher_prompt(messages, persona)``: persona notes and the customer turn,
+never the gold reply. ``base`` (xLAM): ``messages = [user query]`` and ``tools`` in the OpenAI
+function format that ms-swift wraps to (``swift/agent_template/base.py:254-258``;
+``swift/dataset/preprocessor/core.py:128-152`` normalises the column); no gold answers. The mix
+samples both files seeded to ``mix.opd_prompts``: the largest total N such that
+``round(w_t * N)`` fits in what is available per ``teacher_id``; actual counts go to the manifest.
+
+Eval items
+----------
+``voice`` items from eval-split voice conversations (context up to an agent turn, real reply as
+reference); ``tool`` items from eval-split xLAM rows (reference = the gold calls as JSON,
+``expected_tool_call = {"calls": ..., "tools": ...}``); ``slop_negative`` items from eval-split
+Bitext rows (templated reply as reference). Bitext never reaches ``sft/`` or ``opsd/``.
+
+Extra columns (``teacher_prompt``, ``teacher_id``, lineage): ``teacher_prompt`` is an ms-swift
+standard key and survives; the rest survive only with ``remove_unused_columns: false``
+(``swift/dataset/loader.py:68``, ``:138``; ``swift/arguments/base_args/data_args.py:106``).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import random
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+from cx_voice.common.config import DataConfig, SourceRole, SplitConfig
+from cx_voice.common.schemas import (
+    Conversation,
+    EvalItem,
+    Message,
+    MessageRole,
+    OPSDRow,
+    SFTRow,
+    TeacherId,
+    Turn,
+)
+from cx_voice.train.privileged import build_teacher_prompt
+
+Split = Literal["train", "dev", "eval"]
+SPLITS: tuple[Split, ...] = ("train", "dev", "eval")
+Row = SFTRow | OPSDRow | EvalItem
+
+STUDENT_SYSTEM = "You are a customer support agent chatting with a customer."
+"""System message of the student view (SFT, OPSD voice, eval). Never the hidden persona."""
+
+_ROLE: dict[str, MessageRole] = {"customer": "user", "agent": "assistant"}
+_JSON_TYPES = {
+    "str": "string",
+    "string": "string",
+    "int": "integer",
+    "integer": "integer",
+    "float": "number",
+    "number": "number",
+    "bool": "boolean",
+    "boolean": "boolean",
+    "list": "array",
+    "dict": "object",
+}
+
+SFT_TRAIN = "sft/train.jsonl"
+SFT_DEV = "sft/dev.jsonl"
+OPSD_VOICE = "opsd/voice.jsonl"
+OPSD_BASE = "opsd/base.jsonl"
+MANIFEST = "manifest.json"
+
+
+def eval_path(eval_version: int) -> str:
+    return f"eval/eval-v{eval_version}.jsonl"
+
+
+class FrozenEvalError(RuntimeError):
+    """An eval file for this version already exists with different content (spec 4: frozen)."""
+
+
+# --- split -----------------------------------------------------------------------------------
+
+
+def split_key(conv: Conversation) -> str:
+    """Grouping key: conversations sharing a ``dialogue_key`` are one unit."""
+    dk = (conv.meta or {}).get("dialogue_key")
+    return f"{conv.source}:dialogue:{dk}" if dk is not None else conv.conversation_id
+
+
+def split_of(conv: Conversation, cfg: SplitConfig) -> Split:
+    """Deterministic split of one conversation (see module docstring)."""
+    digest = hashlib.sha256(f"{cfg.seed}:{split_key(conv)}".encode()).digest()
+    u = int.from_bytes(digest[:8], "big") / 2**64
+    if u < cfg.eval:
+        return "eval"
+    if u < cfg.eval + cfg.dev:
+        return "dev"
+    return "train"
+
+
+# --- message building ------------------------------------------------------------------------
+
+
+def _macro_turns(conv: Conversation) -> frozenset[int]:
+    raw = (conv.meta or {}).get("macro_turns") or []
+    return frozenset(int(i) for i in raw)
+
+
+def history_messages(turns: Sequence[Turn], system: str | None = STUDENT_SYSTEM) -> list[Message]:
+    """Chat messages for ``turns``: tool and empty turns dropped, same-role turns merged.
+
+    The history starts with a customer message (leading agent turns are dropped).
+    """
+    merged: list[tuple[MessageRole, str]] = []
+    for t in turns:
+        role = _ROLE.get(t.role)
+        text = t.text.strip()
+        if role is None or not text:
+            continue
+        if merged and merged[-1][0] == role:
+            merged[-1] = (role, merged[-1][1] + "\n" + text)
+        elif merged or role == "user":
+            merged.append((role, text))
+    out = [Message(role=r, content=c) for r, c in merged]
+    return [Message(role="system", content=system), *out] if system else out
+
+
+def _ends_on_user(msgs: Sequence[Message]) -> bool:
+    return bool(msgs) and msgs[-1].role == "user"
+
+
+def _score(conv: Conversation) -> float | None:
+    s = (conv.meta or {}).get("score")
+    return float(s) if isinstance(s, (int, float)) and 0.0 <= s <= 1.0 else None
+
+
+# --- report ----------------------------------------------------------------------------------
+
+
+@dataclass
+class FormatReport:
+    """Counters for one format run, logged to MLflow by the dataset build (1.7)."""
+
+    seen: int = 0
+    conversations: Counter[str] = field(default_factory=Counter)
+    """Per split."""
+    rows: Counter[str] = field(default_factory=Counter)
+    """Per output file."""
+    skipped: Counter[str] = field(default_factory=Counter)
+    excluded: Counter[str] = field(default_factory=Counter)
+    """Conversations that feed no file in their split, by reason."""
+
+    def as_metrics(self) -> dict[str, float]:
+        """Flat ``format.*`` metrics for MLflow."""
+        out: dict[str, float] = {"format.seen": self.seen}
+        out.update({f"format.conversations.{k}": v for k, v in sorted(self.conversations.items())})
+        out.update({f"format.rows.{k}": v for k, v in sorted(self.rows.items())})
+        out.update({f"format.skipped.{k}": v for k, v in sorted(self.skipped.items())})
+        out.update({f"format.excluded.{k}": v for k, v in sorted(self.excluded.items())})
+        return out
+
+
+@dataclass
+class FormattedDataset:
+    """All rows, validated, plus the data the manifest needs."""
+
+    eval_version: int
+    seed: int
+    config_hash: str
+    sft_train: list[SFTRow] = field(default_factory=list)
+    sft_dev: list[SFTRow] = field(default_factory=list)
+    opsd_voice: list[OPSDRow] = field(default_factory=list)
+    opsd_base: list[OPSDRow] = field(default_factory=list)
+    eval_items: list[EvalItem] = field(default_factory=list)
+    mix: dict[str, Any] = field(default_factory=dict)
+    split_counts: dict[str, dict[str, int]] = field(default_factory=dict)
+    """``<split>`` -> ``<source>`` -> conversations."""
+    licenses: dict[str, list[str]] = field(default_factory=dict)
+    roles: dict[str, str] = field(default_factory=dict)
+
+
+# --- SFT / eval voice ------------------------------------------------------------------------
+
+
+def _voice_contexts(conv: Conversation, report: FormatReport) -> list[tuple[int, list[Message]]]:
+    """``(target turn index, student-view history)`` for each usable agent target."""
+    macros = _macro_turns(conv)
+    out: list[tuple[int, list[Message]]] = []
+    for i, t in enumerate(conv.turns):
+        if t.role != "agent":
+            continue
+        if i in macros:
+            report.skipped["macro_target"] += 1
+        elif not t.text.strip():
+            report.skipped["empty_target"] += 1
+        else:
+            ctx = history_messages(conv.turns[:i])
+            if _ends_on_user(ctx):
+                out.append((i, ctx))
+            else:
+                report.skipped["history_not_user"] += 1
+    return out
+
+
+def sft_rows(conv: Conversation, report: FormatReport) -> list[SFTRow]:
+    """One SFT row per usable agent turn of a voice conversation."""
+    score = _score(conv)
+    return [
+        SFTRow(
+            id=f"{conv.conversation_id}#{i}",
+            source=conv.source,
+            license=conv.license,
+            messages=[*ctx, Message(role="assistant", content=conv.turns[i].text.strip())],
+            score=score,
+        )
+        for i, ctx in _voice_contexts(conv, report)
+    ]
+
+
+def voice_eval_items(conv: Conversation, report: FormatReport) -> list[EvalItem]:
+    return [
+        EvalItem(
+            id=f"{conv.conversation_id}#{i}",
+            context=ctx,
+            reference=conv.turns[i].text.strip(),
+            kind="voice",
+        )
+        for i, ctx in _voice_contexts(conv, report)
+    ]
+
+
+# --- OPSD voice ------------------------------------------------------------------------------
+
+
+def opsd_voice_rows(conv: Conversation, persona: str, report: FormatReport) -> list[OPSDRow]:
+    """Prompts ending on a customer turn that an agent answered; no gold reply in the row."""
+    out: list[OPSDRow] = []
+    for i, t in enumerate(conv.turns):
+        if t.role != "customer" or not t.text.strip():
+            continue
+        if i + 1 >= len(conv.turns) or conv.turns[i + 1].role != "agent":
+            continue
+        msgs = history_messages(conv.turns[: i + 1])
+        if not _ends_on_user(msgs):
+            report.skipped["prompt_not_user"] += 1
+            continue
+        out.append(
+            OPSDRow(
+                id=f"{conv.conversation_id}#{i}",
+                source=conv.source,
+                license=conv.license,
+                messages=msgs,
+                teacher_prompt=build_teacher_prompt([m.model_dump() for m in msgs], persona),
+                teacher_id="voice",
+            )
+        )
+    return out
+
+
+# --- xLAM (base) -----------------------------------------------------------------------------
+
+
+def _schema_type(spec: Any) -> Any:
+    """Map an xLAM python-ish type name (``str``, ``List[int]``) to a JSON-schema type."""
+    if not isinstance(spec, dict) or not isinstance(spec.get("type"), str):
+        return spec
+    raw = spec["type"].strip().lower()
+    base = raw.split("[", 1)[0].split(",", 1)[0].strip()
+    mapped = _JSON_TYPES.get(base) or _JSON_TYPES.get(raw)
+    return {**spec, "type": mapped} if mapped else spec
+
+
+def to_swift_tool(tool: Mapping[str, Any]) -> dict[str, Any]:
+    """xLAM tool -> OpenAI function schema (``type: function``), as ms-swift wraps bare tools.
+
+    xLAM ``parameters`` is ``{arg: {type, description, default?}}``; it becomes a JSON-schema
+    object whose ``required`` lists the arguments without a ``default``.
+    """
+    params = tool.get("parameters") or {}
+    if not isinstance(params, dict):
+        raise ValueError("tool parameters must be an object")
+    props = {k: _schema_type(v) for k, v in params.items()}
+    required = [k for k, v in params.items() if not (isinstance(v, dict) and "default" in v)]
+    fn: dict[str, Any] = {
+        "name": tool["name"],
+        "description": tool.get("description", ""),
+        "parameters": {"type": "object", "properties": props, "required": required},
+    }
+    return {"type": "function", "function": fn}
+
+
+def _xlam_parts(conv: Conversation) -> tuple[str, list[dict[str, Any]], Any] | None:
+    meta = conv.meta or {}
+    query = conv.turns[0].text.strip() if conv.turns[0].role == "customer" else ""
+    tools, answers = meta.get("tools"), meta.get("answers")
+    if not query or not isinstance(tools, list) or not tools:
+        return None
+    try:
+        return query, [to_swift_tool(t) for t in tools], answers
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def opsd_base_row(conv: Conversation, report: FormatReport) -> OPSDRow | None:
+    parts = _xlam_parts(conv)
+    if parts is None:
+        report.skipped["bad_tools"] += 1
+        return None
+    query, tools, _ = parts
+    return OPSDRow(
+        id=conv.conversation_id,
+        source=conv.source,
+        license=conv.license,
+        messages=[Message(role="user", content=query)],
+        teacher_id="base",
+        tools=tools,
+    )
+
+
+def tool_eval_item(conv: Conversation, report: FormatReport) -> EvalItem | None:
+    parts = _xlam_parts(conv)
+    if parts is None or not parts[2]:
+        report.skipped["bad_tools"] += 1
+        return None
+    query, tools, answers = parts
+    return EvalItem(
+        id=conv.conversation_id,
+        context=[Message(role="user", content=query)],
+        reference=json.dumps(answers, sort_keys=True, ensure_ascii=False),
+        kind="tool",
+        expected_tool_call={"calls": answers, "tools": tools},
+    )
+
+
+# --- bitext (negative) -----------------------------------------------------------------------
+
+
+def slop_eval_items(conv: Conversation, report: FormatReport) -> list[EvalItem]:
+    """Templated Bitext replies as ``slop_negative`` eval items."""
+    out: list[EvalItem] = []
+    for i, ctx in _voice_contexts(conv, report):
+        out.append(
+            EvalItem(
+                id=f"{conv.conversation_id}#{i}",
+                context=ctx,
+                reference=conv.turns[i].text.strip(),
+                kind="slop_negative",
+            )
+        )
+    return out
+
+
+# --- mix -------------------------------------------------------------------------------------
+
+
+def mix_counts(available: Mapping[str, int], weights: Mapping[str, float]) -> dict[str, int]:
+    """Largest total N whose per-id share ``round(w * N)`` fits in ``available``."""
+    active = {k: w for k, w in weights.items() if w > 0}
+    if not active:
+        return {k: 0 for k in weights}
+    total = int(min(available.get(k, 0) / w for k, w in active.items()))
+    return {k: min(available.get(k, 0), round(w * total)) for k, w in weights.items()}
+
+
+def _sample(rows: list[OPSDRow], n: int, seed: int, teacher_id: TeacherId) -> list[OPSDRow]:
+    if n >= len(rows):
+        return rows
+    rng = random.Random(f"{seed}:opsd:{teacher_id}")
+    keep = sorted(rng.sample(range(len(rows)), n))
+    return [rows[i] for i in keep]
+
+
+# --- entry point -----------------------------------------------------------------------------
+
+
+def data_config_hash(cfg: DataConfig) -> str:
+    """First 12 hex chars of SHA-256 over the validated config (``run_config_hash`` convention)."""
+    blob = json.dumps(cfg.model_dump(mode="json"), sort_keys=True, allow_nan=False)
+    return hashlib.sha256(blob.encode()).hexdigest()[:12]
+
+
+def load_persona(path: Path) -> str:
+    """The teacher persona text, without the leading HTML comment line."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return "\n".join(ln for ln in lines if not ln.lstrip().startswith("<!--")).strip()
+
+
+def _roles(cfg: DataConfig, convs: Sequence[Conversation]) -> dict[str, SourceRole]:
+    unknown = sorted({c.source for c in convs if c.source not in cfg.sources})
+    if unknown:
+        raise ValueError(f"sources not in the data config: {unknown}")
+    return {name: s.role for name, s in cfg.sources.items()}
+
+
+def format_dataset(
+    convs: Sequence[Conversation],
+    cfg: DataConfig,
+    *,
+    eval_version: int,
+    persona: str,
+    report: FormatReport | None = None,
+) -> FormattedDataset:
+    """Split by conversation, then build every file's rows. Deterministic, input-order free."""
+    rep = report if report is not None else FormatReport()
+    ordered = sorted(convs, key=lambda c: c.conversation_id)
+    roles = _roles(cfg, ordered)
+    ds = FormattedDataset(eval_version, cfg.split.seed, data_config_hash(cfg))
+    ds.roles = dict(sorted(roles.items()))
+    ds.split_counts = {s: {} for s in SPLITS}
+    licenses: dict[str, set[str]] = {}
+    voice_prompts: list[OPSDRow] = []
+    base_prompts: list[OPSDRow] = []
+    for conv in ordered:
+        rep.seen += 1
+        split = split_of(conv, cfg.split)
+        rep.conversations[split] += 1
+        counts = ds.split_counts[split]
+        counts[conv.source] = counts.get(conv.source, 0) + 1
+        licenses.setdefault(conv.source, set()).add(conv.license)
+        role = roles[conv.source]
+        if role == "voice":
+            if split == "train":
+                ds.sft_train += sft_rows(conv, rep)
+                voice_prompts += opsd_voice_rows(conv, persona, rep)
+            elif split == "dev":
+                ds.sft_dev += sft_rows(conv, rep)
+            else:
+                ds.eval_items += voice_eval_items(conv, rep)
+        elif role == "base":
+            if split == "train":
+                row = opsd_base_row(conv, rep)
+                base_prompts += [row] if row else []
+            elif split == "eval":
+                item = tool_eval_item(conv, rep)
+                ds.eval_items += [item] if item else []
+            else:
+                rep.excluded["base_dev"] += 1
+        elif split == "eval":
+            ds.eval_items += slop_eval_items(conv, rep)
+        else:
+            rep.excluded[f"negative_{split}"] += 1
+    _apply_mix(ds, cfg, voice_prompts, base_prompts)
+    ds.licenses = {k: sorted(v) for k, v in sorted(licenses.items())}
+    _count_rows(ds, rep)
+    return ds
+
+
+def _apply_mix(
+    ds: FormattedDataset, cfg: DataConfig, voice: list[OPSDRow], base: list[OPSDRow]
+) -> None:
+    weights: dict[str, float] = {k: float(v) for k, v in cfg.mix.opd_prompts.items()}
+    available = {"voice": len(voice), "base": len(base)}
+    target = mix_counts(available, weights)
+    ds.opsd_voice = _sample(voice, target.get("voice", 0), cfg.split.seed, "voice")
+    ds.opsd_base = _sample(base, target.get("base", 0), cfg.split.seed, "base")
+    ds.mix = {
+        "weights": dict(sorted(weights.items())),
+        "available": available,
+        "actual": {"voice": len(ds.opsd_voice), "base": len(ds.opsd_base)},
+    }
+
+
+def _count_rows(ds: FormattedDataset, rep: FormatReport) -> None:
+    files = _files(ds)
+    for name, rows in files.items():
+        rep.rows[name] = len(rows)
+
+
+# --- writer ----------------------------------------------------------------------------------
+
+
+def _files(ds: FormattedDataset) -> dict[str, Sequence[Row]]:
+    return {
+        SFT_TRAIN: ds.sft_train,
+        SFT_DEV: ds.sft_dev,
+        OPSD_VOICE: ds.opsd_voice,
+        OPSD_BASE: ds.opsd_base,
+        eval_path(ds.eval_version): ds.eval_items,
+    }
+
+
+def _jsonl(rows: Sequence[Row]) -> bytes:
+    lines = (
+        json.dumps(r.model_dump(mode="json", exclude_none=True), ensure_ascii=False) for r in rows
+    )
+    return "".join(f"{ln}\n" for ln in lines).encode("utf-8")
+
+
+def _source_of(row: Row) -> str:
+    if isinstance(row, EvalItem):
+        return row.id.split(":", 1)[0]
+    return row.source
+
+
+def build_manifest(ds: FormattedDataset, blobs: Mapping[str, bytes]) -> dict[str, Any]:
+    """Manifest content: no timestamps, so identical input gives identical bytes."""
+    files: dict[str, Any] = {}
+    for name, rows in _files(ds).items():
+        entry: dict[str, Any] = {
+            "rows": len(rows),
+            "by_source": dict(sorted(Counter(_source_of(r) for r in rows).items())),
+            "sha256": hashlib.sha256(blobs[name]).hexdigest(),
+        }
+        if name.startswith("eval/"):
+            entry["by_kind"] = dict(
+                sorted(Counter(r.kind for r in rows if isinstance(r, EvalItem)).items())
+            )
+        files[name] = entry
+    by_role: dict[str, dict[str, int]] = {}
+    for split, per_source in ds.split_counts.items():
+        for source, n in per_source.items():
+            role = ds.roles[source]
+            by_role.setdefault(split, {})
+            by_role[split][role] = by_role[split].get(role, 0) + n
+    return {
+        "seed": ds.seed,
+        "config_hash": ds.config_hash,
+        "eval_version": ds.eval_version,
+        "split_by": "conversation",
+        "conversations": {
+            "by_split_source": {s: dict(sorted(v.items())) for s, v in ds.split_counts.items()},
+            "by_split_role": {s: dict(sorted(v.items())) for s, v in by_role.items()},
+        },
+        "files": files,
+        "mix": ds.mix,
+        "roles": ds.roles,
+        "licenses": ds.licenses,
+    }
+
+
+def write_dataset(ds: FormattedDataset, out_dir: Path) -> dict[str, Any]:
+    """Write the layout and ``manifest.json``; returns the manifest.
+
+    Rows were validated when built (pydantic). An existing eval file of this version with
+    different content is an error: eval sets are frozen (spec 4).
+    """
+    blobs = {name: _jsonl(rows) for name, rows in _files(ds).items()}
+    frozen = out_dir / eval_path(ds.eval_version)
+    if frozen.exists() and frozen.read_bytes() != blobs[eval_path(ds.eval_version)]:
+        raise FrozenEvalError(f"{frozen} exists with different content; bump the eval version")
+    for name, blob in blobs.items():
+        path = out_dir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(blob)
+    manifest = build_manifest(ds, blobs)
+    (out_dir / MANIFEST).write_text(
+        json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    return manifest

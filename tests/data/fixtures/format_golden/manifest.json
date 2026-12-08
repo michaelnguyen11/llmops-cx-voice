@@ -1,0 +1,136 @@
+{
+  "config_hash": "e44ef26facf5",
+  "conversations": {
+    "by_split_role": {
+      "dev": {
+        "base": 3,
+        "negative": 3,
+        "voice": 5
+      },
+      "eval": {
+        "base": 5,
+        "negative": 3,
+        "voice": 4
+      },
+      "train": {
+        "base": 8,
+        "negative": 6,
+        "voice": 5
+      }
+    },
+    "by_split_source": {
+      "dev": {
+        "abcd": 2,
+        "bitext": 3,
+        "twitter": 1,
+        "ubuntu": 2,
+        "xlam": 3
+      },
+      "eval": {
+        "abcd": 3,
+        "bitext": 3,
+        "twitter": 1,
+        "xlam": 5
+      },
+      "train": {
+        "abcd": 1,
+        "bitext": 6,
+        "twitter": 2,
+        "ubuntu": 2,
+        "xlam": 8
+      }
+    }
+  },
+  "eval_version": 1,
+  "files": {
+    "eval/eval-v1.jsonl": {
+      "by_kind": {
+        "slop_negative": 3,
+        "tool": 5,
+        "voice": 7
+      },
+      "by_source": {
+        "abcd": 5,
+        "bitext": 3,
+        "twitter": 2,
+        "xlam": 5
+      },
+      "rows": 15,
+      "sha256": "27d3d18dc1a3af4a0b7eaced4bc09386a3e58bfde6d4dc8ebece86b07759157b"
+    },
+    "opsd/base.jsonl": {
+      "by_source": {
+        "xlam": 4
+      },
+      "rows": 4,
+      "sha256": "0d6ee915f9e06a76873f93054c3426d8bcc8ae8d79ed66b2e6a8cd958388eb10"
+    },
+    "opsd/voice.jsonl": {
+      "by_source": {
+        "abcd": 2,
+        "twitter": 4,
+        "ubuntu": 4
+      },
+      "rows": 10,
+      "sha256": "b6ce69a2c272932165fd29fab810516a163f2811a6f2b0511055a0eea8899dce"
+    },
+    "sft/dev.jsonl": {
+      "by_source": {
+        "abcd": 4,
+        "twitter": 2,
+        "ubuntu": 4
+      },
+      "rows": 10,
+      "sha256": "e1c268d664fb058f8304a40df15b150d2fd2225d995a4594178bdd08b62c4a3b"
+    },
+    "sft/train.jsonl": {
+      "by_source": {
+        "abcd": 2,
+        "twitter": 4,
+        "ubuntu": 4
+      },
+      "rows": 10,
+      "sha256": "687ce5053f316be79b5a871416da30337718bcf2dae1413afa823288cf7ab853"
+    }
+  },
+  "licenses": {
+    "abcd": [
+      "MIT"
+    ],
+    "bitext": [
+      "CDLA-Sharing-1.0"
+    ],
+    "twitter": [
+      "CC-BY-NC-SA-4.0"
+    ],
+    "ubuntu": [
+      "unknown"
+    ],
+    "xlam": [
+      "CC-BY-4.0"
+    ]
+  },
+  "mix": {
+    "actual": {
+      "base": 4,
+      "voice": 10
+    },
+    "available": {
+      "base": 8,
+      "voice": 10
+    },
+    "weights": {
+      "base": 0.3,
+      "voice": 0.7
+    }
+  },
+  "roles": {
+    "abcd": "voice",
+    "bitext": "negative",
+    "twitter": "voice",
+    "ubuntu": "voice",
+    "xlam": "base"
+  },
+  "seed": 42,
+  "split_by": "conversation"
+}
