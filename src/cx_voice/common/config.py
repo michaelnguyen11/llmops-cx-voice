@@ -100,6 +100,9 @@ class SFTConfig(ConfigModel):
 class TeacherConfig(ConfigModel):
     adapter: str | None = None
     hidden_system_prompt: str | None = None
+    """Privileged persona text file; prepended to this teacher's ``teacher_prompt`` (ADR 012)."""
+    shares_weights_with: TeacherId | None = None
+    """Reuse the named teacher's model with its adapter off: one weight copy in memory (ADR 012)."""
 
 
 class OPDConfig(ConfigModel):
@@ -119,6 +122,26 @@ class OPDConfig(ConfigModel):
     def _mix_sums_to_one(cls, v: dict[TeacherId, float]) -> dict[TeacherId, float]:
         _check_mix(v, "opd.prompt_mix")
         return v
+
+    @model_validator(mode="after")
+    def _shared_weights_valid(self) -> OPDConfig:
+        for tid, teacher in self.teachers.items():
+            target = teacher.shares_weights_with
+            if target is None:
+                continue
+            if target == tid or target not in self.teachers:
+                raise ValueError(
+                    f"opd.teachers.{tid}.shares_weights_with must name another teacher"
+                )
+            if teacher.adapter is not None:
+                raise ValueError(
+                    f"opd.teachers.{tid}: a weight-sharing teacher runs without an adapter"
+                )
+            if self.teachers[target].adapter is None:
+                raise ValueError(
+                    f"opd.teachers.{tid}: shares_weights_with needs a teacher that has an adapter"
+                )
+        return self
 
     @model_validator(mode="after")
     def _mix_has_teachers(self) -> OPDConfig:

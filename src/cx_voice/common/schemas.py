@@ -101,10 +101,16 @@ class SFTRecord(BaseModel):
 
 
 class OPDPrompt(BaseModel):
-    """Spec 2.3. The prompt ends with a customer (user) turn."""
+    """Spec 2.3. The prompt ends with a customer (user) turn.
+
+    ``teacher_prompt`` is the privileged OPSD view (ADR 012), in the ms-swift convention: it
+    replaces the content of the last user message for the teacher only (persona + the customer
+    turn). ``None`` means the teacher reads ``prompt`` unchanged.
+    """
 
     id: str
     prompt: list[ChatMessage] = Field(min_length=1)
+    teacher_prompt: str | None = Field(default=None, min_length=1)
     teacher_id: TeacherId
     tools: list[dict[str, Any]] | None = None
     source: Source
@@ -114,6 +120,8 @@ class OPDPrompt(BaseModel):
     def _ends_with_user(self) -> OPDPrompt:
         if self.prompt[-1].role != "user":
             raise ValueError("OPD prompt must end with a user message")
+        if self.teacher_prompt is not None and self.prompt[-1].content not in self.teacher_prompt:
+            raise ValueError("teacher_prompt must contain the customer turn it replaces")
         return self
 
 

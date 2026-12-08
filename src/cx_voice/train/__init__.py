@@ -1,1 +1,1 @@
-"""Fine-tuning: sft.py (Unsloth, M2) and opd.py (TRL, M3). Never import both in one process."""
+"""Fine-tuning with ms-swift (ADR-012). Helpers here never import trl or unsloth."""

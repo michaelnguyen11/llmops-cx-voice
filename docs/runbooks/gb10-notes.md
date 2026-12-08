@@ -86,7 +86,7 @@ teacher by its `teacher_id` column when `teacher_model` is a dict (added in TRL 
 #7215). A `PeftModel` teacher keeps its adapter active. TRL only checks that teacher and
 student `vocab_size` match, so our same-tokenizer rule needs its own check. [verified: source]
 
-Gaps against `docs/specs/specification.md`, each needing an M3 design decision:
+Gaps against `docs/specs/specification.md`. **Superseded by ADR-012:** training moves to ms-swift, which has privileged-context OPSD and self-teacher modes. Kept for history. Spike: `docs/runbooks/ms-swift-spike.md`.
 
 1. **Per-token KL clip (`kl_clip_per_token`)** is not supported. `_chunked_divergence_loss`
    computes `per_token_divergence` before summing it, which is where a clamp belongs. That

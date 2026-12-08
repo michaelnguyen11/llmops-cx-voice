@@ -66,6 +66,7 @@ All records are JSONL rows in Hugging Face `datasets` format. Fields marked * ar
 | `id`* | string | |
 | `prompt`* | list | Chat messages ending with a customer turn |
 | `teacher_id`* | enum | `voice` (chat turns) or `base` (tools, policy, instructions) |
+| `teacher_prompt` | string | Privileged OPSD view (ADR 012): replaces the last user message for the teacher only. Hidden persona plus that customer turn; must contain the turn. Voice rows only |
 | `tools` | list | Tool schemas for `base` prompts (xLAM) |
 | `source`*, `license`* | | |
 
@@ -156,7 +157,7 @@ opd:
   student_lora: {r: 64, alpha: 128}
   teachers:
     voice: {adapter: <hub ref to voice LoRA>, hidden_system_prompt: resources/persona.md}
-    base:  {adapter: null}
+    base:  {adapter: null, shares_weights_with: voice}   # voice model, adapter off (ADR 012)
   prompt_mix: {voice: 0.7, base: 0.3}
   max_new_tokens: 256
   temperature: 1.0

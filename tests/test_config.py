@@ -286,7 +286,7 @@ def test_config_hash_golden_values() -> None:
     Reads tests/fixtures/configs, not configs/, so editing the real configs does not move the pin.
     """
     model, sft, opd = _fixture_train_configs()
-    assert config_hash(model, sft, opd) == "5735eece37e5"
+    assert config_hash(model, sft, opd) == "3a9e3324c168"
     assert config_hash(LoraConfig()) == "6c6b0b1638ab"
 
 
@@ -313,7 +313,7 @@ def test_resolve_config_matches_tracker_contract() -> None:
     model, sft, opd = _fixture_train_configs()
     resolved = resolve_config(model=model, sft=sft, opd=opd)
     assert list(resolved) == ["model", "sft", "opd", "config_hash"]
-    assert resolved["config_hash"] == config_hash(model, sft, opd) == "5735eece37e5"
+    assert resolved["config_hash"] == config_hash(model, sft, opd) == "3a9e3324c168"
     assert resolved["sft"] == sft.model_dump(mode="json")
 
 
@@ -350,3 +350,30 @@ def test_write_resolved_round_trips(tmp_path: Path, suffix: str) -> None:
 def test_write_resolved_rejects_unknown_suffix(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match=".yaml, .yml or .json"):
         write_resolved(tmp_path / "resolved.txt", sft=SFTConfig())
+
+
+# --- shared-weight teachers (ADR 012) -----------------------------------------------------
+
+
+def test_shared_weights_teacher_valid(raw: dict[str, Any]) -> None:
+    raw["opd"]["teachers"]["base"] = {"adapter": None, "shares_weights_with": "voice"}
+    assert OPDConfig.model_validate(raw["opd"]).teachers["base"].shares_weights_with == "voice"
+
+
+@pytest.mark.parametrize(
+    ("teachers", "match"),
+    [
+        ({"base": {"adapter": None, "shares_weights_with": "base"}}, "another teacher"),
+        ({"base": {"adapter": "x", "shares_weights_with": "voice"}}, "without an adapter"),
+        (
+            {"voice": {"adapter": None}, "base": {"adapter": None, "shares_weights_with": "voice"}},
+            "has an adapter",
+        ),
+    ],
+)
+def test_shared_weights_teacher_rejected(
+    raw: dict[str, Any], teachers: dict[str, Any], match: str
+) -> None:
+    raw["opd"]["teachers"].update(teachers)
+    with pytest.raises(ValidationError, match=match):
+        OPDConfig.model_validate(raw["opd"])

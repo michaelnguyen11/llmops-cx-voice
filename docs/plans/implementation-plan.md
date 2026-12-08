@@ -81,9 +81,10 @@ Owners are placeholders until the team assigns them. Estimates are engineer-days
 ### M3 OPD
 | # | Task | Est. | Owner | Status |
 |---|---|---|---|---|
-| 3.1 | `cxv train opd` with TRL `DistillationTrainer`, PEFT student LoRA | 2 | TBD | Not started |
-| 3.2 | Two teachers: voice (base + voice LoRA + hidden persona prompt) and base, routed by `teacher_id` | 2 | TBD | Not started |
-| 3.3 | Per-token KL clipping; length and KL metrics per step | 1 | TBD | Not started |
+| 3.0 | ms-swift spike on GB10 (`docs/runbooks/ms-swift-spike.md`); accept or reject ADR-012 | 1.5 | TBD | Not started |
+| 3.1 | `cxv train opd` driving `swift rlhf --rlhf_type gkd` (OPSD, LoRA student starting from the voice LoRA) | 2 | TBD | Not started |
+| 3.2 | Voice OPSD (`teacher_prompt`, dynamic self-teacher) and base-teacher anchoring (servers for 4B; open for 35B, ADR-012) | 2 | TBD | Contract done (ADR-012) |
+| 3.3 | Per-token KL clip via ms-swift plugin only if the spike shows style-token spikes; length and KL metrics per step | 1 | TBD | Not started |
 | 3.4 | Checkpoint L1 quick checks with early stop | 1 | TBD | Not started |
 | 3.5 | Push candidate checkpoint; link SFT and OPD runs as child runs of one MLflow parent run | 0.5 | TBD | Not started |
 

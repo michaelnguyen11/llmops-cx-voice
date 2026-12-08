@@ -6,7 +6,7 @@ opd:
   student_lora: {r: 64, alpha: 128}
   teachers:
     voice: {adapter: "latest-voice-lora", hidden_system_prompt: resources/persona.md}
-    base:  {adapter: null}
+    base:  {adapter: null, shares_weights_with: voice}   # one copy of the base weights
   prompt_mix: {voice: 0.7, base: 0.3}
   max_new_tokens: 256
   temperature: 1.0
