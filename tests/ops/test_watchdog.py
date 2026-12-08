@@ -1,0 +1,108 @@
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from cx_voice.ops.watchdog import (
+    MemoryWatchdog,
+    cap_gpu_memory,
+    floor_gb_from_env,
+    read_mem_available_gb,
+)
+
+GIB_KB = 1024 * 1024
+
+
+def write_meminfo(path: Path, gib: float) -> None:
+    path.write_text(f"MemTotal: 131072000 kB\nMemAvailable: {int(gib * GIB_KB)} kB\n")
+
+
+def test_read_mem_available(tmp_path: Path) -> None:
+    f = tmp_path / "meminfo"
+    write_meminfo(f, 40)
+    assert read_mem_available_gb(f) == pytest.approx(40)
+
+
+def test_read_mem_available_missing_field(tmp_path: Path) -> None:
+    f = tmp_path / "meminfo"
+    f.write_text("MemTotal: 1 kB\n")
+    with pytest.raises(ValueError):
+        read_mem_available_gb(f)
+
+
+def test_floor_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CXV_MEM_FLOOR_GB", raising=False)
+    assert floor_gb_from_env() == 18.0
+    monkeypatch.setenv("CXV_MEM_FLOOR_GB", "25")
+    assert floor_gb_from_env() == 25.0
+
+
+def test_no_kill_above_floor(tmp_path: Path) -> None:
+    f = tmp_path / "meminfo"
+    write_meminfo(f, 40)
+    dog = MemoryWatchdog(pgid=999999, floor_gb=18, meminfo=f)
+    assert dog.check_once() is False
+    assert dog.triggered is False
+
+
+def test_watchdog_kills_sleeper_group(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    f = tmp_path / "meminfo"
+    write_meminfo(f, 40)
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True
+    )
+    dog = MemoryWatchdog(pgid=proc.pid, floor_gb=18, poll_ms=20, grace_s=5, meminfo=f)
+    dog.start()
+    try:
+        time.sleep(0.15)
+        assert proc.poll() is None  # healthy memory: still running
+        write_meminfo(f, 5)
+        assert proc.wait(timeout=10) != 0
+    finally:
+        dog.stop()
+        if proc.poll() is None:
+            proc.kill()
+    assert dog.triggered
+    assert dog.reading_gb == pytest.approx(5)
+    assert "below floor" in caplog.text and "5.00 GiB" in caplog.text
+
+
+def test_watchdog_escalates_to_sigkill(tmp_path: Path) -> None:
+    f = tmp_path / "meminfo"
+    write_meminfo(f, 1)
+    code = (
+        "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "print('r',flush=True); time.sleep(60)"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code], start_new_session=True, stdout=subprocess.PIPE
+    )
+    assert proc.stdout is not None
+    proc.stdout.readline()  # handler installed
+    dog = MemoryWatchdog(pgid=proc.pid, floor_gb=18, grace_s=0.3, meminfo=f)
+    assert dog.check_once() is True
+    assert proc.wait(timeout=10) == -9
+    proc.stdout.close()
+
+
+def test_cap_gpu_memory_validates_fraction() -> None:
+    with pytest.raises(ValueError):
+        cap_gpu_memory(1.5)
+
+
+def test_cap_gpu_memory_uses_torch(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[float, int]] = []
+
+    class Cuda:
+        @staticmethod
+        def set_per_process_memory_fraction(frac: float, device: int) -> None:
+            calls.append((frac, device))
+
+    class FakeTorch:
+        cuda = Cuda
+
+    monkeypatch.setitem(sys.modules, "torch", FakeTorch)  # type: ignore[arg-type]
+    assert cap_gpu_memory(0.5) == 0.5
+    assert calls == [(0.5, 0)]

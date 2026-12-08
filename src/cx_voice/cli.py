@@ -7,7 +7,7 @@ Commands are stubs until their milestone lands; each raises NotImplementedError 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 
@@ -113,9 +113,70 @@ def feedback_export(since: Annotated[str, typer.Option()]) -> None:
 
 
 @queue_app.command("submit")
-def queue_submit(command: list[str]) -> None:
+def queue_submit(
+    command: Annotated[list[str], typer.Argument(help="Command line; put `--` before it")],
+) -> None:
     """Queue a GPU command; jobs run one at a time."""
-    _todo("0.5")
+    from cx_voice.ops.queue import JobQueue
+
+    typer.echo(JobQueue().submit(command))
+
+
+def _fmt_job(job: Any) -> str:
+    code = "-" if job.exit_code is None else str(job.exit_code)
+    return f"{job.job_id}  {job.status:<9} exit={code:<4} {' '.join(job.command)}"
+
+
+@queue_app.command("status")
+def queue_status(job_id: Annotated[str, typer.Argument()]) -> None:
+    """Show one job (exit 1 if unknown)."""
+    from cx_voice.ops.queue import JobQueue
+
+    try:
+        job = JobQueue().status(job_id)
+    except KeyError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(EXIT_ERROR) from exc
+    typer.echo(_fmt_job(job))
+    if job.note:
+        typer.echo(f"note: {job.note}")
+
+
+@queue_app.command("list")
+def queue_list() -> None:
+    """List all jobs, oldest first."""
+    from cx_voice.ops.queue import JobQueue
+
+    for job in JobQueue().list():
+        typer.echo(_fmt_job(job))
+
+
+@queue_app.command("cancel")
+def queue_cancel(job_id: Annotated[str, typer.Argument()]) -> None:
+    """Cancel a queued job, or SIGTERM a running one."""
+    from cx_voice.ops.queue import JobQueue
+
+    try:
+        job = JobQueue().cancel(job_id)
+    except KeyError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(EXIT_ERROR) from exc
+    typer.echo(_fmt_job(job))
+
+
+@queue_app.command("worker")
+def queue_worker(
+    poll_s: Annotated[float, typer.Option(help="Idle poll interval, seconds")] = 2.0,
+    once: Annotated[bool, typer.Option(help="Drain the queue and exit")] = False,
+) -> None:
+    """Run queued jobs FIFO, one at a time, under the memory watchdog."""
+    from cx_voice.ops.queue import JobQueue, SystemctlControl
+
+    try:
+        JobQueue().worker(SystemctlControl(), poll_s=poll_s, once=once)
+    except RuntimeError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(EXIT_REFUSED) from exc
 
 
 if __name__ == "__main__":

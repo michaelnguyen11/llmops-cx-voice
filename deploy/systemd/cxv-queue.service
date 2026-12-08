@@ -1,0 +1,19 @@
+[Unit]
+Description=CX Voice one-GPU job queue worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/cx-voice/.env
+WorkingDirectory=/opt/cx-voice
+ExecStart=/opt/cx-voice/.venv/bin/cxv queue worker
+# mixed: SIGTERM the worker only, then SIGKILL the whole cgroup on timeout,
+# so job process groups never outlive the service.
+KillMode=mixed
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
