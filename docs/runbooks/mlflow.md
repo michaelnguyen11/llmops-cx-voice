@@ -4,9 +4,9 @@ MLflow 3.18 tracking server on the GB10 as a **user-level Docker Compose stack**
 
 | Service | Image | Notes |
 |---|---|---|
-| `postgres` | `postgres:17` | databases `mlflow` and `mlflow_auth`; no host port, internal network only; `mem_limit` 2g |
+| `postgres` | `postgres:19` (pinned by digest) | databases `mlflow` and `mlflow_auth`; no host port, internal network only; `mem_limit` 2g |
 | `mlflow` | built from `deploy/mlflow/Dockerfile` (python:3.12-slim, `mlflow[auth]==3.18.0`, `psycopg2-binary==2.9.13`) | non-root, published on `127.0.0.1:5000` only, basic auth, CPU only (`CUDA_VISIBLE_DEVICES=""`), `mem_limit` 4g |
-| `backup` | `postgres:17` | profile `backup`, run on demand by `make mlflow-backup` |
+| `backup` | same image as `postgres` | profile `backup`, run on demand by `make mlflow-backup` |
 
 The GB10 shares 128 GB between CPU and GPU and an out-of-memory hangs the machine, so every container has a memory limit and none gets a GPU. Containers run as your uid, so bind-mounted data stays yours.
 
@@ -104,7 +104,7 @@ Keep `.env` (it has `MLFLOW_AUTH_ADMIN_PASSWORD`, `POSTGRES_PASSWORD`, the Flask
 
 ## Restore (into a fresh data dir)
 
-> **Open acceptance step: the full restore has NOT been done on the GB10 yet.** The `pg_restore --clean --if-exists --no-owner` step was checked on a scratch PostgreSQL 17 container (a dump restored over a changed table). Before relying on the backups, run the procedure below once with a real backup, confirm a known run and one artifact, and record the date here.
+> Restore tested on the GB10 on 2026-12-08: the live data was moved from PostgreSQL 17 to 19 with exactly this procedure (both dumps and the artifacts tarball), then checked with the `cx-voice` login.
 
 `D` is the data dir, `B` the backup dir, `STAMP` the timestamp of the newest dump pair, for example `20261208T030001Z`.
 
@@ -131,9 +131,9 @@ Then run the health checks, open a known run in the UI and download one artifact
 1. Back up first: `make mlflow-backup`, and check the log.
 2. Edit the pins in `deploy/mlflow/requirements.txt` (`mlflow[auth]==X`, keep the client version in `pyproject.toml` on the same major) and run `make mlflow-up`: it rebuilds the image and recreates the container. The server migrates both databases on start; read `make mlflow-logs` for migration errors.
 3. Run the smoke test below. If it fails, `make mlflow-down`, restore (see Restore) and revert the pins.
-4. After the smoke test passes on the GB10, pin PostgreSQL by digest in `deploy/mlflow/compose.yaml` (the `TODO` next to `image: postgres:17`; `docker image inspect postgres:17 --format '{{index .RepoDigests 0}}'`), and re-check the two pins in `requirements.txt` against `pip freeze` inside the image (`docker run --rm --entrypoint pip cx-voice/mlflow:3.18.0 freeze | grep -iE '^(mlflow|psycopg2|sqlalchemy)'`).
+4. After the smoke test passes on the GB10, PostgreSQL is pinned by digest in `deploy/mlflow/compose.yaml`. To move to a new major version: back up, stop the stack, move `pg/` aside, change the image, `make mlflow-up`, restore the dumps (Restore section), then delete the old `pg/`. The data directory is mounted at `/var/lib/postgresql` (PG 18+ layout); get a new digest with `docker image inspect postgres:<major> --format '{{index .RepoDigests 0}}'`, and re-check the two pins in `requirements.txt` against `pip freeze` inside the image (`docker run --rm --entrypoint pip cx-voice/mlflow:3.18.0 freeze | grep -iE '^(mlflow|psycopg2|sqlalchemy)'`).
 
-A major PostgreSQL upgrade (17 to 18) is not an image bump: dump with a backup, start a new data dir with the new image and restore into it.
+A major PostgreSQL upgrade (for example 19 to 20) is not an image bump: dump with a backup, start a new data dir with the new image and restore into it.
 
 ## Security notes
 

@@ -11,15 +11,15 @@ networks:
 
 services:
   postgres:
-    # TODO: pin the digest (postgres:17@sha256:...) after the smoke test on the GB10.
-    image: postgres:17
+    # PostgreSQL 19.0 (latest major), pinned by digest after the GB10 smoke test.
+    image: postgres:19@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
     user: "${CXV_UID:-1000}:${CXV_GID:-1000}" # data dir is owned by the host user
     environment:
       POSTGRES_USER: mlflow
       POSTGRES_DB: mlflow
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
     volumes:
-      - ${CXV_MLFLOW_DATA_DIR:-${HOME}/.local/share/cx-voice/mlflow}/pg:/var/lib/postgresql/data
+      - ${CXV_MLFLOW_DATA_DIR:-${HOME}/.local/share/cx-voice/mlflow}/pg:/var/lib/postgresql # PG 18+ layout: PGDATA=/var/lib/postgresql/<major>/docker
       - ./initdb:/docker-entrypoint-initdb.d:ro
       - /etc/passwd:/etc/passwd:ro # postgres needs the uid to resolve to a name
     networks: [backend]
@@ -93,7 +93,7 @@ services:
   # On demand: `make mlflow-backup`. pg_dump of both databases + tar of the artifacts.
   backup:
     profiles: [backup]
-    image: postgres:17 # TODO: same digest pin as the postgres service
+    image: postgres:19@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e # same image as the postgres service
     user: "${CXV_UID:-1000}:${CXV_GID:-1000}"
     depends_on:
       postgres:
