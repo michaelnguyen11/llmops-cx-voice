@@ -40,7 +40,7 @@ from typing import Any, Literal
 import anthropic
 from pydantic import BaseModel, ValidationError
 
-from cx_voice.common.env import SettingsError, find_env_file, parse_env_file
+from cx_voice.common.env import Settings, load_settings
 
 log = logging.getLogger(__name__)
 
@@ -72,6 +72,8 @@ class Price:
     output: float
     cache_read: float
     cache_write: float
+    min_cache_tokens: int = 4096
+    """Shortest prompt prefix that is cached; below it ``cache_control`` is silently ignored."""
 
 
 PRICES: dict[str, Price] = {
@@ -156,9 +158,19 @@ def estimate_cost(
     """Dry-run cost before spending (no API call).
 
     ``avg_tokens`` is the average per-item user-message size. The system prompt is assumed to be
-    a cache read for ``cache_hit_rate`` of the items and a cache write for the rest.
+    a cache read for ``cache_hit_rate`` of the items and a cache write for the rest, unless it
+    is below the model's minimum cacheable prefix (then nothing is cached).
     ``avg_output_tokens`` includes thinking tokens, which are billed as output.
     """
+    price = PRICES.get(model)
+    if price is not None and system_tokens < price.min_cache_tokens:
+        cache_hit_rate = 0.0  # prefix too short to be cached: every request pays full input
+        uncached = n_items * system_tokens
+        usage = Usage(
+            input_tokens=n_items * avg_tokens + uncached,
+            output_tokens=n_items * avg_output_tokens,
+        )
+        return CostEstimate(n_items, usage, cost_usd(usage, model, batch=batch), batch)
     hits = round(n_items * cache_hit_rate)
     usage = Usage(
         input_tokens=n_items * avg_tokens,
@@ -324,10 +336,20 @@ def verdict_from_batch_result(entry: Any, output_model: type[BaseModel]) -> Verd
 
 
 def _api_failure(custom_id: str, exc: Exception) -> Verdict:
-    """Specific-first mapping of SDK errors to a retryable unscored verdict."""
+    """Map an SDK error to a retryable unscored verdict, or raise :class:`JudgeError`.
+
+    Retryable: rate limit, 5xx, connection errors. Anything else (400/401/403/404, ...) is a
+    configuration problem (bad request, key, permission, unknown model): fail the run fast
+    instead of silently producing unscored rows.
+    """
     if isinstance(exc, anthropic.RateLimitError):
         reason = "rate_limited"
     elif isinstance(exc, anthropic.APIStatusError):
+        if exc.status_code < 500:
+            raise JudgeError(
+                f"judge API rejected the request (HTTP {exc.status_code}); "
+                "check the model id, API key, permissions and request"
+            ) from None
         reason = f"api_status_{exc.status_code}"
     elif isinstance(exc, anthropic.APIConnectionError):
         reason = "connection_error"
@@ -439,30 +461,25 @@ class JudgeStore:
         }
         self._write_atomic(self._batches, self._registry)
 
-    def mark_done(self, batch_id: str) -> None:
+    def mark_done(self, batch_id: str, *, failed: bool = False) -> None:
         self._registry[batch_id]["done"] = True
+        if failed:
+            self._registry[batch_id]["failed"] = True
         self._write_atomic(self._batches, self._registry)
 
 
 # --- client ----------------------------------------------------------------------------------
 
 
-def load_api_key(environ: Mapping[str, str] | None = None, env_file: Path | None = None) -> str:
-    """``ANTHROPIC_API_KEY`` from the process env, else the repo ``.env`` (must be mode 600).
+def load_api_key(settings: Settings | None = None) -> str:
+    """``ANTHROPIC_API_KEY`` via :class:`Settings` (process env over the repo ``.env``).
 
     The error names the variable, never a value.
     """
-    environ = os.environ if environ is None else environ
-    key = environ.get(API_KEY_VAR, "")
-    if not key:
-        path = env_file or find_env_file()
-        if path.is_file():
-            if path.stat().st_mode & 0o077:
-                raise SettingsError(f"env file {path} is accessible by others; chmod 600 it")
-            key = parse_env_file(path).get(API_KEY_VAR, "")
-    if not key:
+    cfg = settings or load_settings()
+    if cfg.anthropic_api_key is None:
         raise JudgeError(f"{API_KEY_VAR} is not set (process env or repo .env)")
-    return key
+    return cfg.anthropic_api_key.get_secret_value()
 
 
 def make_client(api_key: str | None = None, *, max_retries: int = 4) -> anthropic.Anthropic:
@@ -569,9 +586,11 @@ class Judge:
         if self.store is not None:
             for bid, members in self.store.open_batches().items():
                 got, complete = self._collect(bid, members)
-                out.update({k: v for k, v in got.items() if k in by_id})
+                # Only items whose content is unchanged since submission; others are re-scored.
+                fresh = {k for k in members if k in by_id and members[k] == by_id[k].content_sha}
+                out.update({k: v for k, v in got.items() if k in fresh})
                 if not complete:  # still running or unreachable: never resubmit these
-                    held.update(k for k in members if k in by_id and k not in got)
+                    held.update(k for k in fresh if k not in got)
         for cid in held:
             out[cid] = _fail(cid, "batch_pending", Usage(), True, retry=True)
         # 2. Everything still without a final verdict goes into new batches.
@@ -621,12 +640,18 @@ class Judge:
                 v = verdict_from_batch_result(entry, self.spec.output_model)
                 out[cid] = v
                 self._persist(members[cid], v)
+        except anthropic.NotFoundError:
+            # Batch expired or deleted on the server: stop waiting for it, re-submit its items.
+            log.warning("judge: batch %s not found; marked failed", batch_id)
+            if self.store is not None:
+                self.store.mark_done(batch_id, failed=True)
+            return out, True
         except (
             anthropic.RateLimitError,
             anthropic.APIStatusError,
             anthropic.APIConnectionError,
         ) as e:
-            # Keep the batch registered (not done): the next run collects it again.
+            _api_failure("", e)  # raises JudgeError for 4xx; transient: keep batch registered
             log.warning("judge: batch %s collection interrupted (%s)", batch_id, type(e).__name__)
             return out, False
         if self.store is not None:

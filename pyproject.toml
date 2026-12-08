@@ -18,10 +18,10 @@ dependencies = [
 
 [project.optional-dependencies]
 # Host-side tools only. ms-swift, vLLM and torch live in the swift image (docker/swift.Dockerfile).
-data = ["datasets", "presidio-analyzer", "presidio-anonymizer", "datasketch", "anthropic>=1,<2"]
-eval = ["jsonschema", "numpy", "scipy", "anthropic", "openai"]
+data = ["datasets", "presidio-analyzer", "presidio-anonymizer", "datasketch", "anthropic>=2.18,<3"]
+eval = ["jsonschema", "numpy", "scipy", "anthropic>=2.18,<3", "openai"]
 uat = ["fastapi", "uvicorn", "jinja2"]
-dev = ["mlflow==3.18.0", "pytest", "pytest-cov", "ruff", "mypy", "pre-commit", "types-PyYAML", "anthropic>=1,<2"]
+dev = ["mlflow==3.18.0", "pytest", "pytest-cov", "ruff", "mypy", "pre-commit", "types-PyYAML", "anthropic>=2.18,<3"]
 
 [project.scripts]
 cxv = "cx_voice.cli:app"

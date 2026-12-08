@@ -10,13 +10,13 @@ from types import SimpleNamespace
 from typing import Any
 
 import anthropic
-import httpx
+import httpx2
 import pytest
 from anthropic.types import Message
 from anthropic.types.messages import MessageBatchIndividualResponse
 from pydantic import BaseModel, Field
 
-from cx_voice.common.env import SettingsError
+from cx_voice.common.env import Settings, SettingsError, load_settings
 from cx_voice.common.judge import (
     Judge,
     JudgeError,
@@ -93,8 +93,8 @@ def ok(cid: str, score: float = 0.8) -> MessageBatchIndividualResponse:
 
 
 def status_error(code: int) -> anthropic.APIStatusError:
-    req = httpx.Request("POST", "https://example.invalid")
-    resp = httpx.Response(code, request=req)
+    req = httpx2.Request("POST", "https://example.invalid")
+    resp = httpx2.Response(code, request=req)
     cls = anthropic.RateLimitError if code == 429 else anthropic.APIStatusError
     return cls("boom", response=resp, body=None)
 
@@ -283,12 +283,19 @@ def test_cost_unknown_model_is_none() -> None:
 
 def test_estimate_cost() -> None:
     est = estimate_cost(
-        1000, 700, model=MODEL, system_tokens=1000, avg_output_tokens=400, cache_hit_rate=0.9
+        1000, 700, model=MODEL, system_tokens=5000, avg_output_tokens=400, cache_hit_rate=0.9
     )
-    assert est.usage == Usage(700_000, 900_000, 100_000, 400_000)
-    expected = (700_000 * 4 + 900_000 * 0.2 + 100_000 * 5 + 400_000 * 20) / 1e6 / 2
+    assert est.usage == Usage(700_000, 4_500_000, 500_000, 400_000)
+    expected = (700_000 * 4 + 4_500_000 * 0.2 + 500_000 * 5 + 400_000 * 20) / 1e6 / 2
     assert est.usd == pytest.approx(expected)
     assert est.batch
+
+
+def test_estimate_cost_below_min_cacheable_prefix_assumes_no_caching() -> None:
+    est = estimate_cost(1000, 700, model=MODEL, system_tokens=1500, avg_output_tokens=400)
+    assert est.usage == Usage(1000 * (700 + 1500), 0, 0, 400_000)
+    expected = (2_200_000 * 4 + 400_000 * 20) / 1e6 / 2
+    assert est.usd == pytest.approx(expected)
 
 
 def test_total_usage_splits_sync_and_batch() -> None:
@@ -325,7 +332,7 @@ def test_sync_errors_are_retryable_verdicts_not_crashes() -> None:
     c.sync_responses["user text 0"] = status_error(429)
     c.sync_responses["user text 1"] = status_error(500)
     c.sync_responses["user text 2"] = anthropic.APIConnectionError(
-        request=httpx.Request("POST", "https://example.invalid")
+        request=httpx2.Request("POST", "https://example.invalid")
     )
     out = judge(c).run(items(4), mode="sync")
     assert out["id0"].reason == "rate_limited"
@@ -514,21 +521,118 @@ def test_logs_have_counts_only(caplog: pytest.LogCaptureFixture) -> None:
     assert caplog.text
 
 
+BASE_ENV = {"HF_TOKEN": "t", "HF_ORG": "o", "MLFLOW_TRACKING_URI": "http://127.0.0.1:5000"}
+
+
 def test_load_api_key_env_wins_then_dotenv(tmp_path: Path) -> None:
     f = tmp_path / ".env"
     f.write_text("ANTHROPIC_API_KEY=from-file\n", encoding="utf-8")
     f.chmod(0o600)
-    assert load_api_key({"ANTHROPIC_API_KEY": "from-env"}, f) == "from-env"
-    assert load_api_key({}, f) == "from-file"
+    env = {**BASE_ENV, "ANTHROPIC_API_KEY": "from-env"}
+    assert load_api_key(load_settings(f, env)) == "from-env"
+    assert load_api_key(load_settings(f, BASE_ENV)) == "from-file"
 
 
-def test_load_api_key_errors_name_the_variable_not_a_value(tmp_path: Path) -> None:
+def test_load_api_key_honours_cxv_env_file_and_job_guard(tmp_path: Path) -> None:
+    f = tmp_path / "custom.env"
+    f.write_text("ANTHROPIC_API_KEY=from-custom\n", encoding="utf-8")
+    f.chmod(0o600)
+    assert load_api_key(load_settings(None, {**BASE_ENV, "CXV_ENV_FILE": str(f)})) == "from-custom"
+    in_job = {**BASE_ENV, "CXV_ENV_FILE": str(f), "CXV_JOB_ID": "j1"}
+    with pytest.raises(JudgeError, match="ANTHROPIC_API_KEY"):
+        load_api_key(load_settings(None, in_job))  # a queue job never reads a .env
+
+
+def test_api_key_is_a_secret_and_errors_name_the_variable_not_a_value(tmp_path: Path) -> None:
     f = tmp_path / ".env"
     f.write_text("ANTHROPIC_API_KEY=sk-ant-supersecret\n", encoding="utf-8")
     f.chmod(0o644)
     with pytest.raises(SettingsError) as e1:
-        load_api_key({}, f)
+        load_settings(f, BASE_ENV)
     assert "supersecret" not in str(e1.value)
+    settings = load_settings(
+        None, {**BASE_ENV, "ANTHROPIC_API_KEY": "sk-ant-supersecret", "CXV_JOB_ID": "j"}
+    )
+    assert "supersecret" not in repr(settings)
     with pytest.raises(JudgeError, match="ANTHROPIC_API_KEY") as e2:
-        load_api_key({}, tmp_path / "missing.env")
+        load_api_key(
+            Settings.model_validate(
+                {**{"hf_token": "t", "hf_org": "o"}, "mlflow_tracking_uri": "x"}
+            )
+        )
     assert "sk-" not in str(e2.value)
+
+
+# --- config errors fail fast -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("code", [400, 401, 403, 404])
+def test_config_errors_raise_in_sync(code: int) -> None:
+    c = FakeClient()
+    c.sync_responses["user text 0"] = status_error(code)
+    with pytest.raises(JudgeError, match=str(code)):
+        judge(c).run(items(1), mode="sync")
+
+
+@pytest.mark.parametrize("code", [400, 401, 403, 404])
+def test_config_errors_raise_on_batch_create(code: int) -> None:
+    c = FakeClient()
+    c.create_error = status_error(code)
+    with pytest.raises(JudgeError, match=str(code)):
+        judge(c).run(items(2), mode="batch")
+
+
+def test_config_error_while_collecting_raises() -> None:
+    c = FakeClient()
+    c.results_error = status_error(401)
+    with pytest.raises(JudgeError, match="401"):
+        judge(c).run(items(2), mode="batch")
+
+
+def test_5xx_and_rate_limit_stay_retryable() -> None:
+    for code, reason in ((429, "rate_limited"), (500, "api_status_500"), (503, "api_status_503")):
+        c = FakeClient()
+        c.create_error = status_error(code)
+        out = judge(c).run(items(1), mode="batch")
+        assert (out["id0"].reason, out["id0"].retryable) == (reason, True)
+
+
+# --- resume: stale content and vanished batches ----------------------------------------------
+
+
+def test_changed_item_in_open_batch_is_rescored_not_reused(tmp_path: Path) -> None:
+    run = tmp_path / "r"
+    c = FakeClient()
+    c.results_error = status_error(500)
+    judge(c, JudgeStore(run, spec())).run([JudgeItem("a", "old text")], mode="batch")
+    c.results_error = None
+    out = judge(c, JudgeStore(run, spec())).run([JudgeItem("a", "new text")], mode="batch")
+    assert out["a"].scored
+    assert [r["params"]["messages"][0]["content"] for b in c.batches.created for r in b] == [
+        "old text",
+        "new text",
+    ]
+
+
+def test_vanished_batch_is_failed_and_items_resubmitted(tmp_path: Path) -> None:
+    run = tmp_path / "r"
+    c = FakeClient()
+    c.results_error = status_error(500)
+    judge(c, JudgeStore(run, spec())).run(items(2), mode="batch")
+    c.results_error = None
+
+    def gone(bid: str) -> Any:
+        if bid == "batch_1":
+            raise status_404()
+        return SimpleNamespace(processing_status="ended")
+
+    c.messages.batches.retrieve = gone  # type: ignore[method-assign]
+    out = judge(c, JudgeStore(run, spec())).run(items(2), mode="batch")
+    assert all(v.scored for v in out.values())
+    assert len(c.batches.created) == 2  # a fresh batch replaced the vanished one
+    assert JudgeStore(run, spec()).open_batches() == {}
+
+
+def status_404() -> anthropic.NotFoundError:
+    req = httpx2.Request("GET", "https://example.invalid")
+    return anthropic.NotFoundError("gone", response=httpx2.Response(404, request=req), body=None)

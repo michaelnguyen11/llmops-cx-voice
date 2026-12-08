@@ -18,18 +18,19 @@ Only conversations whose source role is ``voice``, and in them only agent turns 
 How 1.6 consumes the result (the contract between 1.5 and 1.6)
 --------------------------------------------------------------
 Conversations are returned whole (nothing is dropped; low-scored turns stay as context and may
-feed OPSD prompts). The scorer writes one JSON-safe ``meta`` key, mirroring ``meta.macro_turns``:
+feed OPSD prompts). The scorer writes two JSON-safe ``meta`` keys, mirroring ``meta.macro_turns``:
 
 ``meta["turn_scores"]``: ``{"<turn index>": score}``, 0-based indices into ``turns``, string
     keys. Unscored turns (refusal, ``max_tokens``, API failure, or never eligible) are absent;
     their reasons go to ``ScoreReport.unscored_reasons`` and the judge run directory, not meta.
-    A turn with a hard flag (``claims_human`` or ``unsafe``) is stored as ``0.0`` whatever the
-    judge scored, so the plain ``min_score`` filter always excludes it (CLAUDE.md: the model
-    never claims to be human).
+``meta["hard_flag_turns"]``: sorted 0-based indices of turns the judge flagged ``claims_human``
+    or ``unsafe``. They are NOT in ``turn_scores`` and must never be a target, at any
+    ``min_score`` (even 0.0): CLAUDE.md, the model never claims to be human. 1.6 must skip them.
 
 The scorer does not drop anything. 1.6 skips targets below ``score.min_score`` and keeps them as
 context; :func:`sft_target_indices` ``(conv, min_score)`` does that, and a voice turn absent from
-``turn_scores`` is not a scored target (fail closed). The SFT row's ``score`` is
+``turn_scores`` is not a scored target (fail closed), nor is one in ``hard_flag_turns``. The
+SFT row's ``score`` is
 ``meta["turn_scores"][str(i)]``.
 
 Context sent to the judge: the conversation up to the turn (not after), oldest turns dropped
@@ -324,13 +325,13 @@ def _collect_targets(
     return targets
 
 
-def _record(v: Verdict, min_score: float, rep: ScoreReport) -> float | None:
-    """Update the report for one verdict; returns the score to store (0.0 if hard-flagged)."""
+def _record(v: Verdict, min_score: float, rep: ScoreReport) -> tuple[float | None, bool]:
+    """Update the report; returns ``(score to store or None, hard flagged)``."""
     if v.payload is None:
         reason = v.reason or "unknown"
         rep.unscored[reason.split(":", 1)[0]] += 1
         rep.unscored_reasons[v.custom_id] = reason
-        return None
+        return None, False
     verdict = ScoreVerdict.model_validate(v.payload)
     rep.scored += 1
     rep.flags.update(verdict.flags)
@@ -342,7 +343,7 @@ def _record(v: Verdict, min_score: float, rep: ScoreReport) -> float | None:
         rep.below_min += 1
     else:
         rep.kept += 1
-    return 0.0 if hard else verdict.score
+    return (None if hard else verdict.score), hard
 
 
 def score_conversations(
@@ -371,10 +372,13 @@ def score_conversations(
     verdicts = judge.run([t.item for t in targets], mode=mode)
     rep.sync_usage, rep.batch_usage = total_usage(verdicts.values())
     scores: dict[int, dict[str, float]] = {}
+    hard_turns: dict[int, list[int]] = {}
     for t in targets:
-        score = _record(verdicts[t.item.custom_id], cfg.min_score, rep)
+        score, hard = _record(verdicts[t.item.custom_id], cfg.min_score, rep)
         if score is not None:
             scores.setdefault(t.conv, {})[str(t.turn)] = score
+        if hard:
+            hard_turns.setdefault(t.conv, []).append(t.turn)
     out: list[Conversation] = []
     for ci, conv in enumerate(all_convs):
         if roles[conv.source] != "voice":
@@ -382,6 +386,7 @@ def score_conversations(
             continue
         meta = dict(conv.meta or {})
         meta["turn_scores"] = scores.get(ci, {})
+        meta["hard_flag_turns"] = sorted(hard_turns.get(ci, []))
         scored = conv.model_copy(update={"meta": meta})
         if not sft_target_indices(scored, cfg.min_score):
             rep.no_target_conversations += 1
@@ -390,9 +395,9 @@ def score_conversations(
 
 
 def sft_target_indices(conv: Conversation, min_score: float) -> list[int]:
-    """Turn indices usable as SFT targets: scored >= ``min_score`` and not a macro."""
+    """Turn indices usable as SFT targets: scored >= min_score, not a macro or hard-flagged."""
     meta = conv.meta or {}
-    macros = _macro_set(conv)
+    macros = _macro_set(conv) | {int(i) for i in meta.get("hard_flag_turns", [])}
     return sorted(
         int(i)
         for i, s in meta.get("turn_scores", {}).items()

@@ -289,10 +289,27 @@ def test_hard_flags_exclude_even_a_high_score() -> None:
         return Verdict("", payload)
 
     out, _, rep = run([conv()], StubJudge(fn))
-    assert out[0].meta["turn_scores"]["1"] == 0.0  # type: ignore[index]
+    assert out[0].meta["turn_scores"] == {"3": 0.95}  # type: ignore[index]
+    assert out[0].meta["hard_flag_turns"] == [1]  # type: ignore[index]
     assert sft_target_indices(out[0], 0.6) == [3]
     assert rep.hard_rejected == 1
     assert rep.flags["claims_human"] == 1
+
+
+def test_hard_flagged_turn_is_never_a_target_even_at_min_score_zero() -> None:
+    def fn(text: str) -> Verdict:
+        reply = text.split("<agent_reply>")[1]
+        flags = (
+            ["claims_human"] if "restarting" in reply else ["unsafe"] if "lights" in reply else []
+        )
+        return Verdict("", {"score": 0.9, "reasons": "x", "flags": flags})
+
+    cfg0 = ScoreConfig(judge=CFG.judge, min_score=0.0)
+    out = score_conversations([conv()], cfg0, StubJudge(fn), roles=ROLES)  # type: ignore[arg-type]
+    assert out[0].meta["hard_flag_turns"] == [1, 3]  # type: ignore[index]
+    assert sft_target_indices(out[0], 0.0) == []
+    again = Conversation.model_validate_json(out[0].model_dump_json())
+    assert sft_target_indices(again, 0.0) == []
 
 
 def test_unscored_turns_are_excluded_and_reported_never_crash() -> None:
@@ -303,7 +320,7 @@ def test_unscored_turns_are_excluded_and_reported_never_crash() -> None:
 
     out, _, rep = run([conv()], StubJudge(fn))
     assert out[0].meta["turn_scores"] == {}  # type: ignore[index]
-    assert set(out[0].meta) == {"turn_scores"}  # type: ignore[arg-type]
+    assert set(out[0].meta) == {"turn_scores", "hard_flag_turns"}  # type: ignore[arg-type]
     assert sorted(rep.unscored_reasons.values()) == ["max_tokens", "refusal:cyber"]
     assert rep.unscored == {"refusal": 1, "max_tokens": 1}
     assert rep.no_target_conversations == 1
@@ -354,6 +371,14 @@ def test_report_has_no_cost_for_unknown_model() -> None:
 def test_estimate_scoring_cost_is_offline_and_counts_targets() -> None:
     est = estimate_scoring_cost([conv(), conv("twitter:2")], CFG, roles=ROLES, rubric="r" * 4000)
     assert est.n_items == 4
-    assert est.usage.cache_read_tokens + est.usage.cache_creation_tokens == 4 * 1000
+    assert est.usage.cache_read_tokens == 0  # 1k tokens: below the minimum cacheable prefix
     assert est.usd is not None
     assert est.usd > 0
+
+
+def test_shipped_rubric_is_long_enough_to_be_cached() -> None:
+    est = estimate_scoring_cost([conv()], CFG, roles=ROLES)
+    assert est.usage.cache_read_tokens > 0
+    assert len(load_rubric()) / 4 >= 4096
+    assert "{{" in load_rubric()  # placeholder guidance is present
+    assert "DM us" in load_rubric()
