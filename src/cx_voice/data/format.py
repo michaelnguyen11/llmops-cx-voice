@@ -23,9 +23,15 @@ spec's SFT row ends with the target turn and the config trains the last assistan
 (``loss_scale: last_round``, ms-swift ``swift/loss_scale/base.py:29``), so a multi-round row would
 train one target per conversation, while per-turn rows train every target with the full history
 as context. Targets skipped (the turns stay as context): ``meta.macro_turns``, empty text
-(action-only turns, counted ``empty_target``) and turns scored below ``score.min_score`` in
-``meta.turn_scores`` (``{"<turn index>": float}``, counted ``low_score_target``; unscored turns
-are kept with ``score: None``). ``SFTRow.score`` is the turn's own score.
+(action-only turns, counted ``empty_target``), ``meta.hard_flag_turns`` (``claims_human`` or
+``unsafe`` per the scorer; counted ``hard_flag_target``, at any ``min_score`` including 0.0) and
+turns scored below ``score.min_score`` in ``meta.turn_scores`` (``{"<turn index>": float}``,
+counted ``low_score_target``). When a conversation carries score meta (``turn_scores`` or
+``hard_flag_turns``, i.e. the scorer ran), an agent turn missing from ``turn_scores`` is unscored
+(judge refusal, ``max_tokens``, failure) and is not a target either (fail closed, counted
+``unscored_target``). Conversations without any score meta keep every target with
+``score: None``. This mirrors ``score.sft_target_indices`` (not imported: ``score`` pulls in the
+anthropic SDK, which host-side formatting must not need). ``SFTRow.score`` is the turn's own score.
 Post-action replies (agent, tool, agent): the row holds the whole assistant run since the last
 user message, with the action as a ``tool`` message, and the target is the last reply. ms-swift
 treats a tool message as a round start for ``last_round`` (``swift/template/utils.py:181-186``)
@@ -189,6 +195,11 @@ def _ends_on_user(msgs: Sequence[Message]) -> bool:
     return bool(msgs) and msgs[-1].role == "user"
 
 
+def _hard_flag_turns(conv: Conversation) -> frozenset[int]:
+    raw = (conv.meta or {}).get("hard_flag_turns") or []
+    return frozenset(int(i) for i in raw)
+
+
 def turn_scores(conv: Conversation) -> dict[int, float]:
     """``meta.turn_scores`` (``{"<turn index>": float}``, string keys from JSON) as int keys."""
     raw = (conv.meta or {}).get("turn_scores") or {}
@@ -201,8 +212,15 @@ def _skip_reason(conv: Conversation, i: int, min_score: float | None) -> str | N
         return "macro_target"
     if not conv.turns[i].text.strip():
         return "empty_target"
+    if i in _hard_flag_turns(conv):
+        return "hard_flag_target"
+    meta = conv.meta or {}
+    if "turn_scores" not in meta and "hard_flag_turns" not in meta:
+        return None  # the scorer did not run on this conversation
     score = turn_scores(conv).get(i)
-    if min_score is not None and score is not None and score < min_score:
+    if score is None:
+        return "unscored_target"
+    if min_score is not None and score < min_score:
         return "low_score_target"
     return None
 

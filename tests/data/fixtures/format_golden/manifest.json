@@ -76,12 +76,12 @@
     },
     "sft/dev.jsonl": {
       "by_source": {
-        "abcd": 4,
+        "abcd": 3,
         "twitter": 2,
         "ubuntu": 4
       },
-      "rows": 10,
-      "sha256": "9ed5a8d5af1eec4e70846de3347582d63c2b0caf80e2d9f8aa5555800c1c8926"
+      "rows": 9,
+      "sha256": "bcbb10675fb58536cb012b0cc250aa0f20b8a0fb97fe160b195274354845c15f"
     },
     "sft/train.jsonl": {
       "by_source": {

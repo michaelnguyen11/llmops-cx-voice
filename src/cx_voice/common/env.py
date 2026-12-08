@@ -21,6 +21,7 @@ _SECRETS = {
     "MLFLOW_TRACKING_USERNAME": "mlflow_tracking_username",
     "MLFLOW_TRACKING_PASSWORD": "mlflow_tracking_password",
     "CXV_PSEUDONYM_SALT": "cxv_pseudonym_salt",
+    "ANTHROPIC_API_KEY": "anthropic_api_key",
 }
 _TEXT = {
     "MLFLOW_EXPERIMENT_NAME": "mlflow_experiment_name",
@@ -50,6 +51,7 @@ class Settings(BaseModel, frozen=True):
     cxv_cache_dir: Path = Path("~/.cache/cx-voice").expanduser()
     cxv_runs_dir: Path = Path("~/.local/share/cx-voice/runs").expanduser()
     cxv_pseudonym_salt: SecretStr | None = None
+    anthropic_api_key: SecretStr | None = None
     cxv_gpu_mem_fraction: float = 0.85
     cxv_watchdog_max_read_failures: int = 5
     cxv_judge_model: str | None = None
