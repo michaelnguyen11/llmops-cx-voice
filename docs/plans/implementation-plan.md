@@ -3,135 +3,158 @@
 | | |
 |---|---|
 | Owner | AI Platform team, OPSWAT |
-| Status | Draft for review |
+| Status | Draft for review (re-planned for ms-swift, ADR-012/013) |
 | Last updated | 2026-12-08 |
 | Related | [PRD](../product/prd.md) · [Architecture](../architecture/architecture.md) · [Specification](../specs/specification.md) |
 
-Goal: the full loop running end to end on public data on the GB10, meeting the [Phase −1 acceptance criteria](../specs/specification.md#7-acceptance-criteria-for-phase-1-release-r0). Estimates assume two engineers; dates are proposals and skip the year-end holidays.
+Goal: the full loop running end to end on public data on the GB10 with Qwen3.5-4B, plus a Qwen4-35B-A3B load and memory check, meeting the [Phase −1 acceptance criteria](../specs/specification.md#7-acceptance-criteria-for-phase-1-release-r0). Estimates assume two engineers; dates are proposals.
 
 ## 1. Milestones
 
 ```mermaid
 gantt
-    title CX Voice Phase −1 (proposed)
+    title CX Voice Phase −1 (ms-swift, proposed)
     dateFormat  YYYY-MM-DD
     axisFormat  %d %b
     excludes    weekends
     section Foundations
-    M0 Repo, envs, queue, HF + MLflow         :m0, 2026-12-14, 5d
+    M0 Foundations (PRs 1-5, done)        :done, m0, 2026-12-07, 2d
+    MR Cleanup + ms-swift rebuild         :mr, 2026-12-09, 4d
     section Data
-    M1 Dataset pipeline v1                 :m1, after m0, 8d
-    section Training
-    M2 Unsloth SFT voice LoRA              :m2, after m1, 5d
-    M3 TRL OPD student                     :m3, after m2, 8d
+    M1 Dataset pipeline v1                :m1, after mr, 8d
+    section Training (ms-swift)
+    M2 SFT voice LoRA                     :m2, after m1, 3d
+    M3 OPSD student                       :m3, after m2, 5d
     section Evaluation
-    M4 L1, L2 judge, calibration, gate     :m4, after m1, 10d
+    M4 L1, L2 judge, calibration, gate    :m4, after mr, 10d
     section Serving and UAT
-    M5 Publish, GGUF, Ollama, rollback     :m5, after m3, 4d
-    M6 UAT app + feedback export           :m6, after m4, 6d
+    M5 Export, serve, rollback            :m5, after m3, 3d
+    M6 UAT app + feedback export          :m6, after m4, 6d
+    section Target model
+    M7 Qwen4-35B-A3B readiness            :m7, after m3, 3d
     section Release
-    R0 Phase −1 dry run complete           :milestone, r0, after m5, 0d
+    R0 Phase −1 complete                  :milestone, r0, after m5, 0d
 ```
 
 | Milestone | Exit gate |
 |---|---|
-| M0 Foundations | `uv sync` works in both containers on the GB10; `cxv --help` runs; HF org repos exist and the MLflow server runs with experiment `cx-voice`; queue + watchdog kill a test job safely |
-| M1 Dataset pipeline | `cx-voice-data:v1` and `eval-v1` on the Hub with dataset card; MLflow dataset input logged; sample review done and `approved` set |
-| M2 SFT | Voice LoRA for Gemma 4 E4B trained and pushed; MLflow run with sample replies; no OOM |
-| M3 OPD | Student LoRA trained with two teachers; length and KL tracked; candidate checkpoint pushed |
-| M4 Evaluation | Baseline report for the stock model; L1 + L2 run on the candidate; calibration report from ~100 human labels; `cxv gate run` sets `candidate` |
-| M5 Publishing | `cx-voice-gemma4-e4b:v1` with merged, GGUF, Modelfile, card; `cx-voice:uat` in Ollama; rollback < 5 minutes |
-| M6 UAT | 20 blind reviews + 20 draft edits recorded with MLflow traces; feedback dataset exported |
-| R0 | All acceptance criteria checked; retro and go/no-go for real data (Phase 0) |
+| M0 Foundations | Done: PRs 1–5 (lint, MLflow + clients, typed configs, NGC pins, queue + watchdog) |
+| MR Cleanup + rebuild | No Unsloth/TRL/Ollama/GGUF code, configs or docs left; `swift` image built and verified on the GB10; queue launches the `swift` image and stops `cx-voice-serve`; contracts match the spec; `make lint test` green; CI green |
+| M1 Dataset | `cx-voice-data:v1` (sft, opsd/voice, opsd/base, eval-v1) on the Hub; MLflow input; `approved` |
+| M2 SFT | Voice LoRA for Qwen3.5-4B via `cxv train run`; MLflow run with sample replies and lineage; no OOM |
+| M3 OPSD | Student LoRA via OPSD; KL, length and L1 drift tracked; anchor pass decided from data; candidate pushed |
+| M4 Evaluation | Stock baseline report; L1 + L2 on the candidate; calibration from ~100 human labels; `cxv gate run` sets `candidate` |
+| M5 Serving | `cx-voice-qwen35-4b:v1` (adapter, merged, card); `cx-voice-uat` served by `swift deploy`; rollback < 5 min |
+| M6 UAT | 20 blind reviews + 20 draft edits as MLflow traces; feedback dataset exported |
+| M7 Target | Qwen4-35B-A3B loads with LoRA in the swift image; 5 OPSD steps under the watchdog; peak memory and step time recorded; `*-qwen4-35b.yaml` values set |
+| R0 | All acceptance criteria checked; go/no-go for real data (Phase 0) |
 
 ## 2. Work breakdown
 
-Owners are placeholders until the team assigns them. Estimates are engineer-days.
+Estimates are engineer-days. Owners are TBD.
 
-### M0 Foundations
-| # | Task | Est. | Owner | Status |
+### M0 Foundations (done)
+| # | Task | Status |
+|---|---|---|
+| 0.1 | Repo skeleton, Typer CLI, Makefile, pre-commit | Done (PR #1) |
+| 0.2 | NGC base image, pins | Done (PR #5); images replaced in MR |
+| 0.3 | Typed configs + resolved-config logging | Done (PR #3); training models removed in MR |
+| 0.4 | Hub and MLflow clients, lineage, env | Done (PR #2) |
+| 0.5 | Queue + watchdog + launcher; Ollama compose | Done (PR #4); Ollama replaced in MR |
+| 0.6 | CI | Done |
+| 0.7 | Self-hosted MLflow server | Done (PR #2) |
+
+### MR Cleanup and ms-swift rebuild
+| # | Task | Est. | Agent | Status |
 |---|---|---|---|---|
-| 0.1 | Repo skeleton: `pyproject.toml` (uv), `src/cx_voice`, Typer CLI, Makefile, pre-commit (ruff, mypy) | 1 | TBD | In review (PR #1); merge = Done |
-| 0.2 | `base`, `sft` and `opd` Dockerfiles on NGC PyTorch ARM64; flash-linear-attention; pin digests | 1.5 | TBD | In review (PR #5): images build, GB10 smoke passes in sft and opd via the queue launcher; open: real-Gemma logits check (16 GB) |
-| 0.3 | Pydantic config models + YAML loading; resolved-config logging | 1 | TBD | In review (PR #3) |
-| 0.4 | Hub and MLflow clients in `common`; lineage record; secrets env file | 1 | TBD | In review (PR #2); private HF repos exist |
-| 0.5 | `ops.queue` FIFO runner + `ops.watchdog` (MemAvailable); user-level queue unit; Ollama as a Compose service (ADR-011) | 1.5 | TBD | In review (PR #4): Ollama via Compose, launcher, env allowlist, immediate kill on breach; open: OOM drill on hardware |
-| 0.6 | CI: lint, type-check, unit tests on push | 0.5 | TBD | Done (CI green on all PRs) |
-| 0.7 | Self-hosted MLflow 3 server: PostgreSQL backend, served artifacts, basic auth, Docker Compose (user-level), nightly backup via cron; pin version after GB10 smoke test | 1 | TBD | In review (PR #2): Compose stack on the GB10, smoke passed, PG 19 + MLflow 3.18 pinned, backup cron + restore tested |
+| R.1 | Apply ADR-012/013 patches; verify docs and code agree; inventory what to delete | 0.5 | architect | Not started |
+| R.2 | Delete Unsloth/TRL: `docker/{base,sft,opd}.Dockerfile`, `sft`/`opd` extras and uv conflict, `tests/smoke` tiny TRL/Unsloth tests, pins tests for them, `.claude/agents` text naming TRL/Unsloth | 0.5 | chore | Not started |
+| R.3 | Delete Ollama/GGUF: `deploy/ollama/`, `configs/serve/Modelfile.j2`, `tests/test_ollama_compose.py`, Ollama code in `ops/queue.py` and `ops/launcher.py`; add `deploy/serve/` (Compose `cx-voice-serve`: swift image, `swift deploy`, 127.0.0.1:8000) + `ctl.sh` + tests; queue stops/starts `cx-voice-serve` | 1.5 | implementer | Not started |
+| R.4 | `contract:` PR: remove `ModelConfig`/`SFTConfig`/`OPDConfig`/`LoraConfig`/`TeacherConfig`; add `ServeConfig`, `JudgeConfig` (in gates); rename OPD prompt `prompt` → `messages`, keep `teacher_prompt`, `teacher_id`; SFT row = `messages` ending at the target turn; rebuild the golden `config_hash` test; update spec §2–3 if anything differs | 1 | architect | Not started |
+| R.5 | `configs/swift/{sft,opsd}-qwen35-4b.yaml` (spec §3.4) + placeholder `*-qwen4-35b.yaml`; remove `configs/train/`, `configs/models/`; check every key exists in ms-swift at the pinned commit (cite source lines) | 0.5 | implementer | Not started |
+| R.6 | Launcher: `--image swift` only; image tag `cx-voice-swift:latest`, digest recorded; env allowlist adds `HF_TOKEN`, MLflow vars; mounts `CXV_RUNS_DIR` | 0.5 | implementer | Not started |
+| R.7 | Makefile targets: `sft`, `opsd`, `gate`, `publish`, `serve-up/down/logs`, `swift-image`; remove `ollama-*` | 0.25 | chore | Not started |
+| R.8 | GB10: run `scripts/gb10/install-ms-swift.sh`; record versions and the base digest in `gb10-notes.md`; pin the digest in `swift.Dockerfile`; smoke test = `swift sft` 10 steps on Qwen3.5-0.8B through `cxv queue` | 1 | verifier (GPU) | Not started |
+| R.9 | Runbooks: rewrite `queue-and-watchdog.md` (serve instead of Ollama); add `serve.md`; trim `gb10-notes.md` to facts still true | 0.5 | chore | Not started |
 
 ### M1 Dataset pipeline
-| # | Task | Est. | Owner | Status |
-|---|---|---|---|---|
-| 1.1 | Conversation schema + loaders: ABCD, Twitter, Ubuntu, xLAM, Bitext | 3 | TBD | Not started |
-| 1.2 | Cleaning rules (handles, sign-offs, URLs, promo, min agent turns) | 1 | TBD | Not started |
-| 1.3 | Presidio redaction with surrogates + custom recognizers + entity report | 1.5 | TBD | Not started |
-| 1.4 | De-macro: template match + MinHash dedupe | 1 | TBD | Not started |
-| 1.5 | Scorer via Ollama with a fixed rubric | 1 | TBD | Not started |
-| 1.6 | Format SFT records, OPD prompts (`teacher_id`), eval items; split by conversation | 1.5 | TBD | Not started |
-| 1.7 | Publish to Hub with tag + dataset card; MLflow dataset input; `cxv data approve` | 1 | TBD | Not started |
+| # | Task | Est. | Status |
+|---|---|---|---|
+| 1.1 | Loaders: ABCD, Twitter, Ubuntu, xLAM, Bitext → Conversation | 3 | Not started |
+| 1.2 | Cleaning rules | 1 | Not started |
+| 1.3 | Presidio redaction with surrogates + entity report | 1.5 | Not started |
+| 1.4 | De-macro: template match + MinHash | 1 | Not started |
+| 1.5 | Scorer via the judge client (Claude by default) | 1 | Not started |
+| 1.6 | Format to ms-swift JSONL (sft, opsd/voice with `teacher_prompt`, opsd/base with `tools`, eval); split by conversation | 1.5 | Not started |
+| 1.7 | Publish to Hub with tag + card; MLflow input; `cxv data approve` | 1 | Not started |
 
-### M2 SFT
-| # | Task | Est. | Owner | Status |
-|---|---|---|---|---|
-| 2.1 | `cxv train sft` with Unsloth: LoRA, packing, completion-only loss, non-thinking template | 2 | TBD | Not started |
-| 2.2 | MLflow logging: loss, sample replies table, config, lineage | 0.5 | TBD | Not started |
-| 2.3 | Memory profiling on the GB10; decide on gradient checkpointing | 0.5 | TBD | Not started |
-| 2.4 | Qwen3.5-4B config and smoke run (backup track) | 1 | TBD | Not started |
+### M2 SFT (ms-swift)
+| # | Task | Est. | Status |
+|---|---|---|---|
+| 2.1 | `cxv train run`: approved check, key injection, resolved YAML, MLflow parent run, queue submit, adapter push | 1.5 | Not started |
+| 2.2 | Verify `report_to: mlflow` child runs land in the `cx-voice` experiment; log sample replies | 0.5 | Not started |
+| 2.3 | First SFT on `v1`: memory profile, epochs, `loss_scale` check | 1 | Not started |
 
-### M3 OPD
-| # | Task | Est. | Owner | Status |
-|---|---|---|---|---|
-| 3.1 | `cxv train opd` with TRL `DistillationTrainer`, PEFT student LoRA | 2 | TBD | Not started |
-| 3.2 | Two teachers: voice (base + voice LoRA + hidden persona prompt) and base, routed by `teacher_id` | 2 | TBD | Not started |
-| 3.3 | Per-token KL clipping; length and KL metrics per step | 1 | TBD | Not started |
-| 3.4 | Checkpoint L1 quick checks with early stop | 1 | TBD | Not started |
-| 3.5 | Push candidate checkpoint; link SFT and OPD runs as child runs of one MLflow parent run | 0.5 | TBD | Not started |
+### M3 OPSD (ms-swift)
+| # | Task | Est. | Status |
+|---|---|---|---|
+| 3.1 | OPSD run from `opsd-qwen35-4b.yaml` with `--adapter <voice>`; confirm `adapters` resumes the voice LoRA (ms-swift source) and teacher views contain the persona while student views do not | 1.5 | Not started |
+| 3.2 | Drift control: L1 tool/policy on the candidate; if drift, an anchor pass (fixed self-teacher on `opsd/base.jsonl`) or `sft_alpha`; pick by eval | 1.5 | Not started |
+| 3.3 | Per-token divergence histogram; KL clip via `--external_plugins` only if style tokens dominate | 1 | Not started |
+| 3.4 | Checkpoint L1 quick checks with early stop (callback or between-run check) | 0.5 | Not started |
 
 ### M4 Evaluation
-| # | Task | Est. | Owner | Status |
-|---|---|---|---|---|
-| 4.1 | L1 checks (slop, length, markdown, PII canaries, tool-call validity, IFEval subset, claims-human) | 2.5 | TBD | Not started |
-| 4.2 | L2 pairwise judge via Ollama, both orders, MLflow traces, bootstrap intervals | 2.5 | TBD | Not started |
-| 4.3 | Calibration: label ~100 pairs, kappa, position-bias report | 1.5 | TBD | Not started |
-| 4.4 | `cxv gate run` with `gates/thresholds.yaml`; baseline report for stock models | 1.5 | TBD | Not started |
+| # | Task | Est. | Status |
+|---|---|---|---|
+| 4.1 | L1 checks; replies via queued `swift infer`; IFEval via `swift eval` | 2.5 | Not started |
+| 4.2 | L2 pairwise judge (Claude), both orders, traces, bootstrap intervals | 2.5 | Not started |
+| 4.3 | Calibration: ~100 labelled pairs, kappa, position bias | 1.5 | Not started |
+| 4.4 | `cxv gate run`; stock Qwen3.5-4B baseline report | 1.5 | Not started |
 
-### M5 Publishing and serving
-| # | Task | Est. | Owner | Status |
-|---|---|---|---|---|
-| 5.1 | Merge LoRA to BF16; GGUF Q8_0 export; Modelfile template | 1.5 | TBD | Not started |
-| 5.2 | Push to model repo with tag + model card (lineage, licenses, gate scores) | 1 | TBD | Not started |
-| 5.3 | `cxv serve set-stage`: MLflow alias + `ollama create` + smoke test; rollback drill | 1.5 | TBD | Not started |
+### M5 Export and serving
+| # | Task | Est. | Status |
+|---|---|---|---|
+| 5.1 | `cxv publish`: queued `swift export --merge_lora`, push `adapter/` + `merged/`, tag `vK`, model card | 1 | Not started |
+| 5.2 | `cxv serve set-stage`: alias + restart `cx-voice-serve` at `vK` + smoke; rollback drill | 1 | Not started |
 
 ### M6 UAT and feedback
-| # | Task | Est. | Owner | Status |
-|---|---|---|---|---|
-| 6.1 | FastAPI app with login: blind review and draft-edit modes | 3 | TBD | Not started |
-| 6.2 | Feedback store + MLflow trace per decision (reviewer decisions as feedback) | 1 | TBD | Not started |
-| 6.3 | `cxv feedback export` into a Hub dataset | 1 | TBD | Not started |
+| # | Task | Est. | Status |
+|---|---|---|---|
+| 6.1 | FastAPI app with login: blind review + draft edit, calling the OpenAI-compatible serve endpoint | 3 | Not started |
+| 6.2 | Feedback as MLflow traces with reviewer decisions | 1 | Not started |
+| 6.3 | `cxv feedback export` | 1 | Not started |
+
+### M7 Qwen4-35B-A3B readiness
+| # | Task | Est. | Status |
+|---|---|---|---|
+| 7.1 | Tokenizer + template check (`trust_remote_code`), FP8 or 4-bit load with LoRA in the swift image | 1 | Not started |
+| 7.2 | 5-step SFT and OPSD under the watchdog; peak memory and step time; FSDP2 vs Megatron per ms-swift examples | 1.5 | Not started |
+| 7.3 | Fill `*-qwen4-35b.yaml`; vLLM serve check for `cx-voice-serve` | 0.5 | Not started |
 
 ## 3. Testing strategy
 
 | Level | What | When |
 |---|---|---|
-| Unit | Cleaning rules, redaction, de-macro, formatting, config validation, gate math | Every push (CI) |
-| Contract | Each loader's output against the conversation schema; SFT/OPD/eval record schemas | Every push |
-| Smoke | Full loop on a tiny model (e.g. a sub-1B Qwen) and 200 conversations on the GB10 | Before each milestone exit |
-| Golden | Fixed eval set + seed: L1 numbers must be stable across reruns | Before gate changes |
-| Drill | Rollback and OOM-watchdog drills | M0 and M5 |
+| Unit | Cleaning, redaction, de-macro, formatting, config validation, key injection, gate math | Every push (CI) |
+| Contract | Loader outputs and every JSONL row against `schemas.py`; swift YAMLs have the required keys (§3.2) | Every push |
+| Smoke | Inside the swift image on the GB10: 10-step `swift sft` + 5-step OPSD on Qwen3.5-0.8B with 50 rows, through `cxv queue` | Before each milestone exit |
+| Golden | Fixed eval set + seed: L1 numbers stable across reruns | Before gate changes |
+| Drill | Rollback; watchdog kill of a swift job; serve stop/start around a job | MR and M5 |
 
 ## 4. Definition of done
 
 - Code merged with tests; CI green; `ruff` and `mypy` clean.
-- Command documented in the CLI help and in `docs/runbooks/`.
-- Runs reproducible from config, dataset revision, container digest and seed.
-- Outputs versioned on the Hub and linked in MLflow.
+- No custom code where an ms-swift command or option exists (reviewer checks).
+- Command documented in CLI help and `docs/runbooks/`.
+- Runs reproducible from the resolved swift YAML, dataset revision, ms-swift commit, image digest and seed.
 
-## 5. Implementation risks
+## 5. Risks
 
 | Risk | Mitigation |
 |---|---|
-| Unsloth or TRL support for Gemma 4 / Qwen3.5 on ARM64 lags | Pin known-good versions; keep the backup model track; smoke-test in M0 |
-| OPD does not converge or inflates length | Start from the SFT voice model; track length per step; KL clipping; fall back to GKD trainer |
-| Judge disagrees with humans | Calibrate in M4 before trusting L2; L3 keeps the final say |
-| Public data too noisy (Twitter, Ubuntu) | Rely on ABCD as the main voice source; tighten cleaning rules |
-| Year-end holidays shift dates | Dates in the Gantt are proposals; re-baseline at M0 exit |
+| ms-swift main moves fast; pinned commit has bugs | Pin by commit; bump only with the install script + smoke; keep `gb10-notes.md` current |
+| NGC 26.09 transformers/vLLM predate Qwen4 | Install script checks; newer NGC vLLM base or a transformers upgrade within ms-swift's cap |
+| Dynamic OPSD drifts on tools/policy | L1 tool/policy checks every candidate; anchor pass or `sft_alpha` (3.2) |
+| Qwen4-35B-A3B does not fit with rollouts | FP8 or 4-bit base, lower `vllm_gpu_memory_utilization`, shorter rollouts; Megatron path; M7 decides before Phase 0 |
+| Judge disagrees with humans; data policy blocks the Claude API for real data | Calibrate in M4; `openai_compatible` backend to a local judge via `swift deploy` |
+| Public data too noisy | ABCD as main voice source; tighten cleaning |

@@ -1,6 +1,6 @@
 # ADR-011: Ollama as a user-level Compose service; queue-built GPU launcher
 
-- **Status:** Accepted
+- **Status:** Accepted. The Ollama parts are superseded by ADR-013: the queue stops/starts `cx-voice-serve` (`swift deploy`) instead, and the launcher runs only the `swift` image. The launcher, labels, memory cap, env allowlist and watchdog stand
 - **Date:** 2026-12-08
 - **Supersedes:** the Ollama stop/start mechanism (systemd unit + polkit rule) and the "label convention" of ADR-006 (one-GPU FIFO queue + memory watchdog; summarised in `docs/architecture/architecture.md` section 9, no file). The queue, the single GPU job rule and the watchdog floor of ADR-006 stay.
 - **Task:** 0.5

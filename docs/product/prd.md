@@ -9,7 +9,7 @@
 
 ## 1. Summary
 
-CX Voice is an LLMOps pipeline on one Dell Pro Max GB10 that fine-tunes a 4B open-weight model to reply like a skilled human CX agent. It covers the dataset pipeline, fine-tuning (SFT then on-policy distillation), evaluation gates, model publishing with local Ollama serving, and a UAT app whose feedback feeds the next dataset version. The first release (Phase −1) proves the whole loop on public datasets before any real CX data is used.
+CX Voice is an LLMOps pipeline on one Dell Pro Max GB10 that fine-tunes an open-weight model to reply like a skilled human CX agent: Qwen3.5-4B for experiments, Qwen4-35B-A3B as the target. ms-swift does the fine-tuning (SFT, then on-policy self-distillation), export and vLLM serving. This repo adds the dataset pipeline, evaluation gates, lineage and registry, GPU operations, and a UAT app whose feedback feeds the next dataset version. The first release (Phase −1) proves the whole loop on public datasets before any real CX data is used.
 
 ## 2. Goals and non-goals
 
@@ -25,13 +25,14 @@ CX Voice is an LLMOps pipeline on one Dell Pro Max GB10 that fine-tunes a 4B ope
 
 - Serving models to customers in production.
 - The decision model.
-- Full fine-tuning or training models larger than 4B in Phase −1.
+- Full fine-tuning. Training Qwen4-35B-A3B in Phase −1 (only a load and memory check).
+- Custom training, serving or export code where ms-swift already provides it (ADR-013).
 
 ## 3. Users and use cases
 
 | Persona | Use case |
 |---|---|
-| ML engineer (AI Platform) | Build a dataset version, run SFT and OPD, read results in MLflow, promote a model |
+| ML engineer (AI Platform) | Build a dataset version, run ms-swift SFT and OPSD from configs, read results in MLflow, promote a model |
 | Reviewer (AI Platform, later CX agents) | Compare model and human replies blind; edit drafts; flag problems |
 | Tech lead | Approve gate thresholds, approve the `uat` and `champion` aliases, roll back |
 | CX lead | Read gate and UAT reports; sign off a champion |
@@ -59,8 +60,8 @@ Priority: **M** = must for Phase −1, **S** = should, **C** = could.
 | FR-D2 | Clean sources: strip handles, sign-offs, URLs and promo posts; drop conversations with fewer than 2 agent turns | M |
 | FR-D3 | Redact PII with realistic surrogates and write an entity report | M |
 | FR-D4 | Drop or tag templated replies and near-duplicates | M |
-| FR-D5 | Score agent turns with a local judge and drop low scores as training targets | S |
-| FR-D6 | Build SFT records, OPD prompts tagged with `teacher_id`, and eval items | M |
+| FR-D5 | Score agent turns with the judge model and drop low scores as training targets | S |
+| FR-D6 | Build ms-swift SFT records, OPSD prompts (`teacher_id`, `teacher_prompt` for voice rows) and eval items | M |
 | FR-D7 | Split by conversation into train, dev and a frozen eval set | M |
 | FR-D8 | Publish a dataset version to a private HF Hub repo with a tag and a dataset card; log it to MLflow as an input (Hub repo and tag) | M |
 | FR-D9 | Keep source and license on every row | M |
@@ -68,17 +69,17 @@ Priority: **M** = must for Phase −1, **S** = should, **C** = could.
 ### Training
 | ID | Requirement | Priority |
 |---|---|---|
-| FR-T1 | Train a voice LoRA with Unsloth SFT from a config, logging to MLflow | M |
-| FR-T2 | Train a student LoRA with TRL on-policy distillation from two teachers routed by `teacher_id` | M |
+| FR-T1 | Train a voice LoRA with `swift sft` from a checked-in ms-swift config, logging to MLflow | M |
+| FR-T2 | Train the student LoRA with `swift rlhf --rlhf_type gkd` (OPSD: self-teacher with `teacher_prompt`), starting from the voice LoRA; control tool and policy drift with ms-swift options | M |
 | FR-T3 | Refuse to train on a dataset version without the `approved` tag | M |
-| FR-T4 | Run L1 checks on each checkpoint and stop runs that fail hard limits | S |
-| FR-T5 | Support Gemma 4 E4B and Qwen3.5-4B through config only | M |
+| FR-T4 | Run L1 checks on saved checkpoints and stop runs that fail hard limits | S |
+| FR-T5 | Switch base models (Qwen3.5-4B, Qwen4-35B-A3B) by choosing a config file only | M |
 
 ### Evaluation
 | ID | Requirement | Priority |
 |---|---|---|
 | FR-E1 | L1 automated checks: slop rate, length, markdown rate, PII canaries, tool-call validity, IFEval regression | M |
-| FR-E2 | L2 pairwise judge via Ollama, both orders, logged to MLflow traces | M |
+| FR-E2 | L2 pairwise judge (Claude by default; any OpenAI-compatible endpoint allowed), both orders, logged to MLflow traces | M |
 | FR-E3 | Judge calibration against human labels: kappa and position-bias report | S |
 | FR-E4 | Gate command compares candidate with champion and sets the `candidate` alias only on pass | M |
 | FR-E5 | Thresholds live in a config file changed only by reviewed pull request | M |
@@ -86,10 +87,10 @@ Priority: **M** = must for Phase −1, **S** = should, **C** = could.
 ### Publishing and serving
 | ID | Requirement | Priority |
 |---|---|---|
-| FR-P1 | Merge LoRA into BF16 and push to a private HF model repo under a version tag | M |
-| FR-P2 | Export GGUF (Q8_0) and a `Modelfile`; push both to the same tag | M |
-| FR-P3 | Create the Ollama model for the version that holds the `uat` alias, and smoke-test it | M |
-| FR-P4 | Roll back by moving the alias and re-creating the Ollama model | M |
+| FR-P1 | Merge the LoRA with `swift export` and push adapter + merged weights to a private HF model repo under a version tag | M |
+| FR-P2 | Write a model card with lineage, licences and gate scores | M |
+| FR-P3 | Serve the version that holds the `uat` alias with `swift deploy` (vLLM, OpenAI-compatible) and smoke-test it | M |
+| FR-P4 | Roll back by moving the alias and restarting the serve service | M |
 
 ### UAT and feedback
 | ID | Requirement | Priority |
@@ -102,9 +103,9 @@ Priority: **M** = must for Phase −1, **S** = should, **C** = could.
 ### Operations
 | ID | Requirement | Priority |
 |---|---|---|
-| FR-O1 | One-GPU job queue: training, judging and Ollama never overlap | M |
+| FR-O1 | One-GPU job queue: training and the serve service never overlap | M |
 | FR-O2 | Memory watchdog kills a job before free memory drops below the safe floor | M |
-| FR-O3 | Pinned containers for SFT (with Unsloth) and OPD (without Unsloth) | M |
+| FR-O3 | One pinned `swift` image (NGC vLLM base + ms-swift commit) for training, export and serving | M |
 
 ## 6. Non-functional requirements
 
@@ -114,7 +115,7 @@ Priority: **M** = must for Phase −1, **S** = should, **C** = could.
 | NFR-2 Lineage | Every model version links to its dataset revision, run, config and gate report |
 | NFR-3 Safety | Zero PII leaks at L1; outputs never claim to be human |
 | NFR-4 Stability | No out-of-memory hang of the GB10 during any job |
-| NFR-5 Performance | A 4B SFT + OPD cycle finishes within one working day on the GB10 |
+| NFR-5 Performance | A 4B SFT + OPSD cycle finishes within one working day on the GB10 |
 | NFR-6 Security | HF repos private; tokens in a local secret store; UAT app behind login on the office network |
 | NFR-7 Licensing | Models trained on non-commercial data are marked internal-only in their model card |
 
@@ -124,13 +125,14 @@ Priority: **M** = must for Phase −1, **S** = should, **C** = could.
 |---|---|---|
 | R0 Phase −1 | Full loop on public data, one model track | All "M" requirements; acceptance criteria in the specification |
 | R1 Phase 0–3 | Real CX data, both model tracks, L3 with CX agents | A 4B champion passes all gates and CX sign-off |
-| R2 Scale-up | 27–35B models on the same loop | GB10 memory check, then the same gates |
+| R2 Target | Qwen4-35B-A3B on the same loop and configs | GB10 memory check, then the same gates |
 
 ## 8. Assumptions and dependencies
 
 - Hugging Face Hub organisation with private repos, and a self-hosted MLflow server on the GB10, are available.
-- Ollama runs on the GB10 and the office network can reach the UAT app.
-- Unsloth and TRL support the chosen base models on ARM64 / sm_121.
+- The office network can reach the UAT app and the serve endpoint on the GB10.
+- ms-swift (pinned commit) and NVIDIA's vLLM container support the chosen models on ARM64 / sm_121 (checked by `scripts/gb10/install-ms-swift.sh`).
+- Claude API access for the judge, under terms that allow scoring our data.
 
 ## 9. Open questions
 
@@ -138,3 +140,4 @@ Priority: **M** = must for Phase −1, **S** = should, **C** = could.
 - [ ] Languages in real CX chats (English only, or also Vietnamese, Japanese and others).
 - [ ] Whether real transcripts record knowledge-base and CRM lookups.
 - [ ] Who from CX joins L3 review, and for how many hours a month.
+- [ ] Whether real CX data may be sent to the Claude API for judging, or the judge must run locally.

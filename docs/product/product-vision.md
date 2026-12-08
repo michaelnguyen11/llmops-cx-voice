@@ -37,21 +37,21 @@ CX Voice is the AI Platform team's LLMOps loop that produces and keeps improving
 
 ## How we get there
 
-We fine-tune a small open-weight model in two stages: SFT trains a **voice teacher** on real agent replies, then **on-policy distillation (OPD)** trains the final student on its own replies, graded token by token by the voice teacher and by the stock model (which protects facts, tools and policy). This is the recipe behind public human-like chat models, applied to CX.
+We fine-tune an open-weight model in two stages with [ms-swift](https://github.com/modelscope/ms-swift). First, SFT trains a **voice LoRA** on real agent replies. Then **on-policy self-distillation (OPSD)** trains the model on its own replies, graded token by token by itself reading hidden context (a persona and good agent replies) that the student never sees. The model learns to sound like it does when it knows how a good agent writes. Tool and policy rows are anchored to the stock model so facts and tool calls don't drift.
 
-| Phase | Data | Outcome |
-|---|---|---|
-| −1 Public-data dry run | Public support datasets (ABCD, Twitter support, Ubuntu, xLAM) | The full loop works end to end on the GB10 |
-| 0–3 4B proof of concept | Real CX conversations | A 4B champion that passes every gate and UAT |
-| Scale-up | Same loop | 27–35B models (Gemma 4, Qwen4) once the 4B gate passes |
+| Phase | Data | Model | Outcome |
+|---|---|---|---|
+| −1 Public-data dry run | Public support datasets (ABCD, Twitter support, Ubuntu, xLAM) | Qwen3.5-4B | The full loop works end to end on the GB10 |
+| 0–3 Proof of concept | Real CX conversations | Qwen3.5-4B | A champion that passes every gate and UAT |
+| Target | Same loop | Qwen4-35B-A3B (MoE, 3B active) | The production voice model, once it fits and passes on the GB10 |
 
 ## Principles
 
 - **Human-like tone, never a claim to be human.** Ozzy always discloses that it is a bot.
 - **Behaviour from fine-tuning, facts from tools.** Product knowledge comes from retrieval and tools at inference time, not from model weights.
 - **Gates before people.** No model reaches reviewers or customers without passing automated, judge and human gates.
-- **Proven open source over custom code.** Unsloth, Hugging Face TRL, MLflow and Ollama do the heavy lifting.
-- **Start small, scale on evidence.** 4B first; larger models only when the 4B results justify them.
+- **Proven open source over custom code.** ms-swift trains, exports and serves; Hugging Face Hub versions; MLflow tracks. We write only what they don't do.
+- **Start small, scale on evidence.** The 4B model proves the recipe; the 35B target uses the same configs once memory and gates check out.
 
 ## Non-goals
 
