@@ -251,3 +251,4 @@ Security: private HF repos. Tokens (`HF_TOKEN`, MLflow, `ANTHROPIC_API_KEY`) liv
 | [011](../adr/011-gpu-queue-watchdog-launcher.md) | One-GPU queue, memory watchdog, GPU container launcher | Accepted |
 | [012](../adr/012-ms-swift-opsd.md) | ms-swift for SFT and OPSD; Qwen4-35B-A3B self-teacher | Accepted |
 | [013](../adr/013-ms-swift-native-repo.md) | ms-swift-native repo: keep data, gates, lineage, ops, UAT only | Accepted |
+| [014](../adr/014-agent-self-name.md) | Agent self-introductions map to the persona name, not a human name | Proposed |

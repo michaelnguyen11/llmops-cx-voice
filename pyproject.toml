@@ -18,10 +18,10 @@ dependencies = [
 
 [project.optional-dependencies]
 # Host-side tools only. ms-swift, vLLM and torch live in the swift image (docker/swift.Dockerfile).
-data = ["datasets", "presidio-analyzer", "presidio-anonymizer", "datasketch"]
+data = ["datasets", "presidio-analyzer", "presidio-anonymizer", "faker", "en-core-web-lg", "datasketch"]
 eval = ["jsonschema", "numpy", "scipy", "anthropic", "openai"]
 uat = ["fastapi", "uvicorn", "jinja2"]
-dev = ["mlflow==3.18.0", "pytest", "pytest-cov", "ruff", "mypy", "pre-commit", "types-PyYAML"]
+dev = ["mlflow==3.18.0", "pytest", "pytest-cov", "ruff", "mypy", "pre-commit", "types-PyYAML", "faker"]
 
 [project.scripts]
 cxv = "cx_voice.cli:app"
@@ -32,6 +32,10 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/cx_voice"]
+
+[tool.uv.sources]
+# spaCy model for Presidio (task 1.3): pinned wheel, 400 MB; locked with its hash.
+en-core-web-lg = { url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_lg-3.8.0/en_core_web_lg-3.8.0-py3-none-any.whl" }
 
 [tool.ruff]
 line-length = 100
@@ -50,5 +54,6 @@ testpaths = ["tests"]
 markers = [
     "gpu: needs the GB10 GPU",
     "smoke: end-to-end smoke test with a tiny model",
+    "presidio: needs the spaCy model en_core_web_lg (extra `data`); skipped when absent",
     "network: downloads real data (needs CXV_NETWORK_TESTS=1; skipped by default)",
 ]
