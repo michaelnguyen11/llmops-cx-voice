@@ -4,7 +4,7 @@ These are the manual first runs. After MR, the same steps run as `cxv train run 
 
 Goal: prove ms-swift runs SFT and OPSD on the GB10 with Qwen3.5-4B, then check that Qwen4-35B-A3B loads and fits. Run each GPU step through `cxv queue` (one GPU job at a time). Log to MLflow. Ask before any step that runs longer than 2 h.
 
-Flags below come from ms-swift `examples/train/rlhf/opsd/opsd.sh` and `examples/train/rlhf/gkd/teacher_server.sh` (commit 93e0f54, 4.7.0.dev0). Re-check them with `swift rlhf --help` on the pinned version.
+Flags below come from ms-swift `examples/train/rlhf/opsd/opsd.sh` and `examples/train/rlhf/gkd/teacher_server.sh` (commit 93e0f54, 4.7.0.dev0). Re-check them with `swift rlhf --help` on the pinned version. Every command sets `--use_hf true` (ms-swift defaults to ModelScope) and `--enable_thinking false` (thinking off).
 
 ## 0. Environment (record versions in gb10-notes.md)
 
@@ -16,17 +16,19 @@ Pass: capability (12, 1), the `qwen4_moe` template imports, and vLLM generates w
 
 ## 1. Data (CPU)
 
-`cxv data build --profile phase-1` writes `sft.jsonl` and `opd.jsonl` in ms-swift format. Voice rows carry `teacher_prompt`, built by `build_teacher_prompt(prompt, resources/persona.md)`. Base rows (xLAM tools, policy) have no `teacher_prompt` and set `teacher_tag: base`.
+`cxv data build --config configs/data/phase-minus-1.yaml` writes `sft/{train,dev}.jsonl`, `opsd/voice.jsonl` and `opsd/base.jsonl` in ms-swift format (spec §2). Voice rows carry `teacher_prompt`, built by `build_teacher_prompt(prompt, resources/persona.md)`, and `teacher_id: voice`. Base rows (xLAM tools, policy) have no `teacher_prompt` and set `teacher_id: base`. The paths below use a local copy under `data/work/phase-minus-1/` (gitignored).
 
 ## 2. SFT voice LoRA (Qwen3.5-4B, ~200 ABCD conversations)
 
 ```bash
 swift sft \
-  --model Qwen/Qwen3.5-4B --tuner_type lora --lora_rank 64 --lora_alpha 128 --target_modules all-linear \
-  --dataset data/phase-1/sft.jsonl --torch_dtype bfloat16 --attn_impl sdpa \
+  --model Qwen/Qwen3.5-4B --use_hf true --enable_thinking false \
+  --tuner_type lora --lora_rank 64 --lora_alpha 128 --target_modules all-linear \
+  --dataset data/work/phase-minus-1/sft/train.jsonl --val_dataset data/work/phase-minus-1/sft/dev.jsonl \
+  --torch_dtype bfloat16 --attn_impl sdpa --loss_scale last_round \
   --max_length 4096 --num_train_epochs 2 --learning_rate 1e-4 \
   --per_device_train_batch_size 4 --gradient_accumulation_steps 4 \
-  --output_dir runs/sft-voice --report_to mlflow
+  --output_dir $CXV_RUNS_DIR/sft-voice --report_to mlflow
 ```
 
 Pass: the loss falls, MLflow has the run, peak memory is recorded.
@@ -35,30 +37,30 @@ Pass: the loss falls, MLflow has the run, peak memory is recorded.
 
 ```bash
 swift rlhf --rlhf_type gkd \
-  --model Qwen/Qwen3.5-4B --adapters runs/sft-voice/<ckpt> \
+  --model Qwen/Qwen3.5-4B --use_hf true --enable_thinking false --adapters $CXV_RUNS_DIR/sft-voice/<ckpt> \
   --tuner_type lora --lora_rank 64 --lora_alpha 128 --target_modules all-linear \
-  --dataset data/phase-1/opd.jsonl \
+  --dataset data/work/phase-minus-1/opsd/voice.jsonl \
   --lmbda 1.0 --beta 1.0 --temperature 1.0 --sft_alpha 0 \
   --use_vllm true --vllm_mode colocate --vllm_gpu_memory_utilization 0.5 --sleep_level 1 \
   --max_length 4096 --max_completion_length 256 \
   --per_device_train_batch_size 4 --gradient_accumulation_steps 4 --learning_rate 2e-5 \
   --max_steps 100 --save_steps 50 --gradient_checkpointing true --deepspeed zero0 \
-  --torch_dtype bfloat16 --attn_impl sdpa --report_to mlflow --output_dir runs/opsd-voice
+  --torch_dtype bfloat16 --attn_impl sdpa --report_to mlflow --output_dir $CXV_RUNS_DIR/opsd-voice
 ```
 
 Check:
 - `--adapters` resumes training the voice LoRA, and does not stack a new one on it (confirm in the source or logs);
 - the teacher views in the logs contain the persona and the student views do not;
 - the per-token divergence histogram: look for the style-token spike that the KL clip targets;
-- tool and policy rows: compare dynamic mode against fixed mode (`--teacher_model Qwen/Qwen3.5-4B`, base through `disable_adapter()`) on the xLAM eval split.
+- tool and policy rows: compare dynamic mode against fixed mode (`--teacher_model Qwen/Qwen3.5-4B`, base through `disable_adapter()`, on `opsd/base.jsonl`) on the xLAM eval split.
 
 ## 4. Two teachers through servers (4B only)
 
-Serve the voice teacher (base + voice LoRA, merged) and the base teacher with `swift deploy --infer_backend vllm --max_logprobs 64` on ports 8000 and 8001. Then add to step 3:
+Serve the voice teacher (base + voice LoRA, merged) and the base teacher with `swift deploy --use_hf true --enable_thinking false --infer_backend vllm --max_logprobs 64` on ports 8000 and 8001 (stop `cx-voice-serve` first; it also uses port 8000). Then, in step 3, use both files (`--dataset data/work/phase-minus-1/opsd/voice.jsonl data/work/phase-minus-1/opsd/base.jsonl`) and add:
 
 ```bash
 --teacher_model_server '[{"url":"http://127.0.0.1:8000","tags":["voice"]},{"url":"http://127.0.0.1:8001","tags":["base"]}]' \
---teacher_tag_key teacher_tag --gkd_logits_topk 64
+--teacher_tag_key teacher_id --gkd_logits_topk 64
 ```
 
 Compare against step 3 on the L1 voice metrics and the tool evals. Note that top-k=64 approximates the full-vocabulary KL.
@@ -69,4 +71,4 @@ Compare against step 3 on the L1 voice metrics and the tool evals. Note that top
 2. Load the model in ms-swift with FP8 or 4-bit weights and LoRA. Record its peak memory, then run 5 OPSD steps with 256-token rollouts. Stop if memory goes above 110 GB (the watchdog floor).
 3. Start from ms-swift's own `examples/models/qwen4_moe/fsdp2_sft.sh` (one process, no `NPROC_PER_NODE`). Its PLE-table offload does not save memory on unified memory. If the transformers backend is too slow, try `megatron_sft.sh` and Megatron GKD (`examples/megatron/rlhf/gkd/opsd.sh`).
 
-Record every result in `gb10-notes.md`, then set ADR-012 to Accepted or Rejected.
+Record every result in `gb10-notes.md`. A result that contradicts ADR-012 goes back to the architect.

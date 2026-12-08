@@ -242,15 +242,12 @@ Security: private HF repos. Tokens (`HF_TOKEN`, MLflow, `ANTHROPIC_API_KEY`) liv
 | ADR | Decision | Status |
 |---|---|---|
 | 001 | SFT voice model, then on-policy distillation; no DPO | Accepted |
-| 002 | Unsloth SFT + TRL OPD in separate containers | Superseded by 012 |
 | 003 | Hugging Face Hub for datasets and models | Accepted |
-| 004 | W&B | Superseded by 009 |
-| 005 | Ollama for local serving | Superseded by 013 |
-| 006 | One-GPU FIFO queue + memory watchdog | Accepted (updated by 011, 013) |
+| 004 | Weights & Biases for runs and traces | Superseded by 009 |
+| 006 | One-GPU FIFO queue + memory watchdog | Superseded by 011 |
 | 007 | Gate thresholds as reviewed config | Accepted |
-| 008 | Synchronous TRL `DistillationTrainer` | Superseded by 012 |
 | [009](../adr/009-self-hosted-mlflow.md) | Self-hosted MLflow 3 for runs, registry, traces, feedback | Accepted |
-| [010](../adr/010-typed-configs.md) | Strict typed configs, `${VAR}` expansion, resolved-config logging | Accepted (training models removed by 013) |
-| [011](../adr/011-ollama-compose-and-gpu-launcher.md) | User-level Compose services; queue-built GPU `docker run` | Accepted (Ollama parts superseded by 013) |
+| [010](../adr/010-typed-configs.md) | Strict typed configs, `${VAR}` expansion, resolved-config logging | Accepted |
+| [011](../adr/011-gpu-queue-watchdog-launcher.md) | One-GPU queue, memory watchdog, GPU container launcher | Accepted |
 | [012](../adr/012-ms-swift-opsd.md) | ms-swift for SFT and OPSD; Qwen4-35B-A3B self-teacher | Accepted |
 | [013](../adr/013-ms-swift-native-repo.md) | ms-swift-native repo: keep data, gates, lineage, ops, UAT only | Accepted |
