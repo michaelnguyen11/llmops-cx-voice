@@ -1,12 +1,11 @@
 # Rendered by host-setup.sh to /etc/mlflow/basic_auth.ini (root:mlflow 0640).
-# The admin account is created on first start from these values; they come from
-# /etc/mlflow/mlflow.env (MLFLOW_ADMIN_USER / MLFLOW_ADMIN_PASSWORD). After the first start,
-# change the admin password through the API (see docs/runbooks/mlflow.md).
+# No credentials here. The admin account is bootstrapped on first start from the env vars
+# MLFLOW_AUTH_ADMIN_USERNAME / MLFLOW_AUTH_ADMIN_PASSWORD, which come from
+# /etc/mlflow/mlflow.env (root:mlflow 0640). The database uses PostgreSQL peer auth over the
+# Unix socket, so the URI has no password.
 [mlflow]
 # New users can read everything but write nothing until an admin grants it.
-# Use NO_PERMISSIONS to hide experiments by default.
+# Use NO_PERMISSIONS to hide experiments by default (recommended before real data).
 default_permission = @DEFAULT_PERMISSION@
-database_uri = @AUTH_DB_URI@
-admin_username = @ADMIN_USER@
-admin_password = @ADMIN_PASSWORD@
+database_uri = postgresql://mlflow@/mlflow_auth?host=/var/run/postgresql
 authorization_function = mlflow.server.auth:authenticate_request_basic_auth
