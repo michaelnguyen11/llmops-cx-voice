@@ -14,13 +14,17 @@ uv run pytest -m presidio tests/data/test_redact.py   # real Presidio + model
 
 ## What is replaced
 
-PERSON, EMAIL_ADDRESS, PHONE_NUMBER, CREDIT_CARD, IBAN_CODE, IP_ADDRESS, LOCATION, US_SSN (Presidio); URL (only URLs with userinfo, an email or an id-like query key such as `uid=`); ORDER_ID (`order/account/ticket/case/ref ... 123456`, `#123456`, `ABC-12345`) and STREET_ADDRESS (regex, in `regex_spans`). It covers every turn's `text` and the string values in `action` arguments (keys are kept).
+PERSON, EMAIL_ADDRESS, PHONE_NUMBER, CREDIT_CARD, IBAN_CODE, IP_ADDRESS, LOCATION, US_SSN (Presidio); URL (only URLs with userinfo, an email, an id-like query key such as `uid=`/`token=`/`reset=`/`t=`, or an opaque 16+ character path segment); and by regex: ORDER_ID (`order/account/ticket/... [number] [is|ending in|:] 123456`, `#123456`, `ABC-12345`), USERNAME, HANDLE (`@name`), ZIP_CODE (after `zip`/`postal code` or a state), DATE_OF_BIRTH (after `dob`/`born`/`date of birth`), STREET_ADDRESS (US and a few European shapes), EMAIL_ADDRESS, SSN shapes. It covers every turn's `text` and the string values in `action` arguments (keys are kept).
 
-Surrogates are Faker values: `example.*` emails, fictional 555-01xx phones, private IPs, same-shape ids. They are a function of `(seed, conversation_id, entity type, normalised value)`, so a name repeats identically across turns and reruns give the same output. Originals are never logged or stored. `redact.surrogates: false` writes `<PERSON>`-style placeholders instead.
+Two passes: pass 1 collects every detected original in the conversation, pass 2 replaces them literally in every string (so "crystal minh" in a tool turn goes when the customer turn named her). A final sweep re-checks the output (emails, handles, phone-like groups, 6+ digit runs, SSN shapes, zip, dob) and counts hits as `redact.sweep.<TYPE>`; a build (1.7) should treat a non-zero `redact.sweep.total` as a signal that the detectors missed something.
+
+Surrogates are obviously fake: payment-processor test card numbers, 9xx SSNs, 555-01xx phones, `example.*` emails, private IPs, same-shape ids. They depend on `(seed, conversation_id, entity type, normalised value)`, so a name repeats identically across turns and reruns give the same output, and they never equal an original in the conversation. Originals are never logged or stored. `redact.surrogates: false` writes `<PERSON>`-style placeholders instead. `seed` is required (pass `data.split.seed`).
+
+Agent self-introductions ("this is Sarah", "Sarah here") become `AGENT_PERSONA_NAME` ("Ozzy"), never a new human name (ADR-014); counted as `redact.agent_self_name`.
 
 ## Report and review sample
 
-`RedactReport.as_metrics()` gives `redact.seen`, `redact.touched`, `redact.entities.<TYPE>` and `redact.by_source.<source>.<TYPE>` for MLflow. `sample_for_review(convs, n, seed=...)` returns a seeded sample of redacted conversations for the reviewer check.
+`RedactReport.as_metrics()` gives `redact.seen`, `redact.touched`, `redact.agent_self_name`, `redact.entities.<TYPE>`, `redact.by_source.<source>.<TYPE>`, `redact.sweep.<TYPE>` and `redact.sweep.total` for MLflow. `sample_for_review(convs, n, seed=...)` returns a seeded sample of redacted conversations for the reviewer check.
 
 ## Known misses and false positives
 

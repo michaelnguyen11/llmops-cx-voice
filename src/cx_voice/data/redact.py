@@ -1,26 +1,32 @@
 """PII redaction with realistic surrogates over ``Conversation`` rows (task 1.3, FR-D3).
 
 Detected spans are replaced by Faker surrogates (a plausible name, email, phone ...), not by
-``[REDACTED]`` tokens, so the model keeps seeing natural text. Three properties hold:
+``[REDACTED]`` tokens, so the model keeps seeing natural text. Properties:
 
-* Consistent: inside one conversation the same original value maps to the same surrogate, in
-  every turn and in ``action`` arguments (``"Anna Lee"`` and ``"anna lee"`` agree; a name's tokens
-  are mapped one by one, so ``"Anna"`` alone matches the first token of ``"Anna Lee"``).
+* Two passes per conversation. Pass 1 detects spans in every string (turn texts and string values
+  in ``action`` arguments) and collects the original values. Pass 2 replaces each string's own
+  spans plus a case-insensitive, word-bounded, longest-first literal match of every collected
+  original, so a value found in one string is also replaced where the detector missed it (tool
+  text, action args). A final regex sweep catches leftovers (emails, handles, phone-like groups,
+  digit runs of 6+, SSN shapes, zip codes, dates of birth) and counts them as sweep hits.
+* Consistent: the same original value maps to the same surrogate across the conversation (names
+  are mapped token by token, so ``"Anna"`` matches the first token of ``"Anna Lee"``).
 * Deterministic: a surrogate is a pure function of ``(seed, conversation_id, entity type, value)``
-  (SHA-256 seeds a Faker instance), independent of the order values are met in. Reruns with the
-  same seed give the same dataset.
-* Counts only: the original values are never logged, stored or put in the report. The per
-  conversation mapping lives only for the duration of one call.
+  (SHA-256 seeds the generator), independent of order. A surrogate never equals any original of
+  the conversation, so two real values cannot merge.
+* Obviously fake: test card numbers, 9xx SSNs (never issued), 555-01xx phones, ``example.*``
+  emails, private IPs.
+* Agent self-introductions ("this is Sarah from ...") map to ``AGENT_PERSONA_NAME``, never to a
+  new human name (hard rule: the model never claims to be human; ADR-014).
+* Counts only: originals are never logged, stored or put in the report.
 
-Detection is :class:`Analyzer` (a callable returning :class:`Span` s). The default is Presidio
-with spaCy ``en_core_web_lg`` (:func:`presidio_analyzer`, imported lazily, so tests and the rest of
-the host code do not need the model). Regex detection for order/account-like ids and street
-addresses runs in :func:`regex_spans` on top of any analyzer. Overlaps are resolved by score, then
-length.
+Detection is an :class:`Analyzer` (a callable returning :class:`Span` s). The default is Presidio
+with spaCy ``en_core_web_lg`` (:func:`presidio_analyzer`, imported lazily). Regexes in
+:func:`regex_spans` run on top of any analyzer. Overlaps are resolved by score, then length.
 
-Known gaps (also in docs/runbooks/data-redaction.md): NER misses lowercase or unusual names and
-foreign addresses; countries and regions are replaced like cities (LOCATION false positives); the
-English model is applied to every language; bare numbers without an id keyword are not ids.
+Known gaps (docs/runbooks/data-redaction.md): NER misses lowercase or unusual names and many
+foreign addresses; countries and regions are replaced like cities; the English model is applied
+to every language; the 6+ digit sweep also hits long numbers that are not ids.
 """
 
 from __future__ import annotations
@@ -29,8 +35,9 @@ import hashlib
 import random
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from datetime import date
 from typing import TYPE_CHECKING, Any, Protocol
 
 from cx_voice.common.config import RedactConfig
@@ -38,6 +45,9 @@ from cx_voice.common.schemas import Conversation, Turn
 
 if TYPE_CHECKING:
     from faker import Faker
+
+AGENT_PERSONA_NAME = "Ozzy"
+"""Name an agent's self-introduction is mapped to (the product persona; ADR-014)."""
 
 # Presidio entity names (IBAN_CODE is Presidio's name for IBAN) plus our regex entities.
 PERSON = "PERSON"
@@ -51,9 +61,13 @@ URL = "URL"
 SSN = "US_SSN"
 ORDER_ID = "ORDER_ID"
 ADDRESS = "STREET_ADDRESS"
+ZIP = "ZIP_CODE"
+DOB = "DATE_OF_BIRTH"
+USERNAME = "USERNAME"
+HANDLE = "HANDLE"
+NUMBER = "NUMBER"
 
 PRESIDIO_ENTITIES = [PERSON, EMAIL, PHONE, CREDIT_CARD, IBAN, IP, LOCATION, URL, SSN]
-ALL_ENTITIES = [*PRESIDIO_ENTITIES, ORDER_ID, ADDRESS]
 
 
 @dataclass(frozen=True)
@@ -78,20 +92,34 @@ class RedactReport:
 
     seen: int = 0
     touched: int = 0
+    agent_self_name: int = 0
+    """Spans replaced by the persona name (agent self-introductions and later mentions)."""
     entities: Counter[tuple[str, str]] = field(default_factory=Counter)
     """``(source, entity type)`` to number of replaced spans."""
+    sweep: Counter[tuple[str, str]] = field(default_factory=Counter)
+    """``(source, entity type)`` to hits of the final sweep (what pass 2 missed)."""
 
-    def by_entity(self) -> Counter[str]:
+    @staticmethod
+    def _by_entity(c: Counter[tuple[str, str]]) -> Counter[str]:
         out: Counter[str] = Counter()
-        for (_, ent), n in self.entities.items():
+        for (_, ent), n in c.items():
             out[ent] += n
         return out
 
+    def by_entity(self) -> Counter[str]:
+        return self._by_entity(self.entities)
+
     def as_metrics(self) -> dict[str, float]:
-        """Flat ``redact.*`` metrics for MLflow: totals per entity and per source."""
-        out: dict[str, float] = {"redact.seen": self.seen, "redact.touched": self.touched}
+        """Flat ``redact.*`` metrics for MLflow: per entity, per source and sweep hits."""
+        out: dict[str, float] = {
+            "redact.seen": self.seen,
+            "redact.touched": self.touched,
+            "redact.agent_self_name": self.agent_self_name,
+        }
         out.update({f"redact.entities.{e}": n for e, n in sorted(self.by_entity().items())})
         out.update({f"redact.by_source.{s}.{e}": n for (s, e), n in sorted(self.entities.items())})
+        out.update({f"redact.sweep.{e}": n for e, n in sorted(self._by_entity(self.sweep).items())})
+        out["redact.sweep.total"] = sum(self.sweep.values())
         return out
 
 
@@ -101,14 +129,38 @@ _ID_WORDS = (
     r"(?:order|account|acct|ticket|case|reference|ref|confirmation|invoice|tracking|booking|"
     r"cust(?:omer)?|member|policy|claim)"
 )
-# keyword, optional "number/no/id/#", then the id (group "id"); the id must contain a digit.
+_FILL = r"(?:\s+(?:is|was|are|ending in|ends in|ending|of))*\s*[:#=]?\s*"
+# keyword, optional "number/no/id/#", filler ("is", "ending in", ":"), then the id (group "id").
 _KEYWORD_ID = re.compile(
-    rf"\b{_ID_WORDS}s?\b(?:\s+(?:number|num|no\.?|id|#))?\s*[:#]?\s*"
+    rf"\b{_ID_WORDS}s?\b(?:\s+(?:number|num|no\.?|id|#))?{_FILL}"
     r"(?P<id>(?=[A-Za-z0-9-]*\d)[A-Za-z0-9][A-Za-z0-9-]{3,})",
     re.IGNORECASE,
 )
 _HASH_ID = re.compile(r"(?<![\w&])#(?P<id>\d{5,})\b")
 _PREFIXED_ID = re.compile(r"\b(?P<id>[A-Z]{2,5}-?\d{5,})\b")
+_USERNAME = re.compile(
+    rf"\b(?:user\s?name|user\s?id|login|log-in|screen\s?name|handle)\b{_FILL}"
+    r"(?P<id>@?(?=[\w.@-]*[\d_.@])[A-Za-z0-9][\w.@-]{2,})",
+    re.IGNORECASE,
+)
+_ZIP_KEYWORD = re.compile(
+    rf"\b(?:zip(?:\s*code)?|postal\s*code|postcode)\b{_FILL}(?P<id>\d{{5}}(?:-\d{{4}})?)\b",
+    re.IGNORECASE,
+)
+_ZIP_STATE = re.compile(r"\b[A-Z]{2},?\s+(?P<id>\d{5}(?:-\d{4})?)\b")
+_DATE = (
+    r"(?:\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}|\d{4}-\d{2}-\d{2}"
+    r"|[A-Za-z]{3,9}\.? \d{1,2}(?:st|nd|rd|th)?,? \d{4}"
+    r"|\d{1,2}(?:st|nd|rd|th)? [A-Za-z]{3,9},? \d{4})"
+)
+_DOB = re.compile(
+    rf"\b(?:dob|d\.o\.b\.?|date of birth|birth\s?date|birthday|born(?: on)?)\b{_FILL}"
+    rf"(?P<id>{_DATE})",
+    re.IGNORECASE,
+)
+_SSN_SHAPE = re.compile(r"(?<![\w-])\d{3}[ -]\d{2}[ -]\d{4}(?![\w-])")
+_EMAIL_RX = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+_HANDLE_RX = re.compile(r"(?<![\w+\-.@])@[A-Za-z_]\w{0,49}")
 _STREET_SUFFIX = (
     r"(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Court|Ct|Way|Place|Pl)"
 )
@@ -116,29 +168,87 @@ _ADDRESS = re.compile(
     rf"\b\d{{1,5}}\s+(?:[A-Z][a-z]+\s+){{1,3}}{_STREET_SUFFIX}\b\.?"
     r"(?:,?\s+(?:Apt|Suite|Unit|#)\s*\w+)?"
 )
+_ADDRESS_FOREIGN = re.compile(
+    r"\b\d{1,4},?\s+(?:bis\s+)?(?:Rue|Avenue|Boulevard|Via|Calle|Strasse|Straße|Platz)\s+"
+    r"(?:(?:de|du|des|la|le|del|di|della)\s+)*[A-Z][\w'-]+(?:\s+[A-Z][\w'-]+)*"
+    r"|\b[A-Z][a-z]+(?:straße|strasse|weg|platz)\s+\d{1,4}\b"
+)
+_URL_RX = re.compile(r"(?:https?://|\bwww\.)[^\s<>\"']*[^\s<>\"'.,;:!?)\]]", re.IGNORECASE)
 _URL_PII_KEYS = re.compile(
-    r"[?&;](?:user|username|email|e-mail|mail|account|acct|token|session|sid|uid|customer|"
-    r"order|phone|name)\w*=",
+    r"[?&;](?:(?:user|username|email|e-mail|mail|account|acct|token|session|sid|uid|customer|"
+    r"order|phone|name|key|code|auth|reset|num|track)\w*|t)=",
     re.IGNORECASE,
 )
+_URL_OPAQUE_SEGMENT = re.compile(r"/(?=[A-Za-z0-9_=+-]*\d)[A-Za-z0-9_=+-]{16,}(?=[/?#]|$)")
+_PHONE_LIKE = re.compile(r"(?<![\w.])(?:\+|\()?\d[\d ().-]{5,}\d(?!\w)")
+_DIGIT_RUN = re.compile(r"(?<![\w.])\d{6,}(?!\w)")
+_DATE_SHAPE = re.compile(r"\d{4}-\d{2}-\d{2}|\d{1,2}[/.]\d{1,2}[/.]\d{2,4}")
+_IPV4_SHAPE = re.compile(r"\d{1,3}(?:\.\d{1,3}){3}")
+
+
+def _group_spans(rx: re.Pattern[str], entity: str, text: str, score: float) -> list[Span]:
+    return [Span(entity, m.start("id"), m.end("id"), score) for m in rx.finditer(text)]
+
+
+def _whole_spans(rx: re.Pattern[str], entity: str, text: str, score: float) -> list[Span]:
+    return [Span(entity, m.start(), m.end(), score) for m in rx.finditer(text)]
 
 
 def regex_spans(text: str) -> list[Span]:
-    """Order/account-like ids and street addresses (no NLP model needed)."""
-    spans = [Span(ADDRESS, m.start(), m.end(), 0.8) for m in _ADDRESS.finditer(text)]
+    """Pattern detection (no NLP model): ids, addresses, zip, dob, usernames, handles, emails."""
+    spans: list[Span] = []
     for rx in (_KEYWORD_ID, _HASH_ID, _PREFIXED_ID):
-        spans += [Span(ORDER_ID, m.start("id"), m.end("id"), 0.7) for m in rx.finditer(text)]
+        spans += _group_spans(rx, ORDER_ID, text, 0.7)
+    spans += _group_spans(_USERNAME, USERNAME, text, 0.75)
+    spans += _group_spans(_ZIP_KEYWORD, ZIP, text, 0.75)
+    spans += _group_spans(_ZIP_STATE, ZIP, text, 0.6)
+    spans += _group_spans(_DOB, DOB, text, 0.8)
+    spans += _whole_spans(_SSN_SHAPE, SSN, text, 0.75)
+    spans += _whole_spans(_EMAIL_RX, EMAIL, text, 0.95)
+    spans += _whole_spans(_HANDLE_RX, HANDLE, text, 0.9)
+    spans += _whole_spans(_ADDRESS, ADDRESS, text, 0.8)
+    spans += _whole_spans(_ADDRESS_FOREIGN, ADDRESS, text, 0.75)
+    spans += _whole_spans(_URL_RX, URL, text, 0.7)
     return spans
 
 
+def _phone_like_spans(text: str) -> list[Span]:
+    out = []
+    for m in _PHONE_LIKE.finditer(text):
+        v = m.group(0)
+        n = len(_digits(v))
+        if 7 <= n <= 15 and not _DATE_SHAPE.fullmatch(v) and not _IPV4_SHAPE.fullmatch(v):
+            out.append(Span(PHONE, m.start(), m.end(), 0.6))
+    return out
+
+
+def sweep_spans(text: str) -> list[Span]:
+    """Spans for the final sweep: all regexes plus phone-like groups and 6+ digit runs."""
+    return [
+        *regex_spans(text),
+        *_phone_like_spans(text),
+        *_whole_spans(_DIGIT_RUN, NUMBER, text, 0.5),
+    ]
+
+
 def _url_has_pii(url: str) -> bool:
-    """URLs are replaced only when they carry PII: userinfo, an email, or an id-like query key."""
-    return "@" in url or _URL_PII_KEYS.search(url) is not None
+    """URLs are replaced only when they carry PII: userinfo, an email, an id-like query key or an
+    opaque path segment (16+ hex/base64 characters)."""
+    return (
+        "@" in url
+        or _URL_PII_KEYS.search(url) is not None
+        or _URL_OPAQUE_SEGMENT.search(url) is not None
+    )
 
 
 def resolve(text: str, spans: Iterable[Span]) -> list[Span]:
     """Drop URLs without PII, resolve overlaps (higher score, then longer wins), sort by start."""
-    cand = [s for s in spans if s.entity != URL or _url_has_pii(text[s.start : s.end])]
+    # A URL with PII is replaced whole, so it outranks the email or id inside it.
+    cand = [
+        Span(URL, s.start, s.end, 1.0) if s.entity == URL else s
+        for s in spans
+        if s.entity != URL or _url_has_pii(text[s.start : s.end])
+    ]
     cand.sort(key=lambda s: (-s.score, -(s.end - s.start), s.start))
     kept: list[Span] = []
     for s in cand:
@@ -184,6 +294,17 @@ def default_analyzer() -> Analyzer:
 
 # --- surrogates ------------------------------------------------------------------------------
 
+_TEST_CARDS = (
+    "4111111111111111",
+    "4000000000000002",
+    "4242424242424242",
+    "5555555555554444",
+    "5200828282828210",
+    "6011111111111117",
+    "3530111333300000",
+)
+"""Well-known payment-processor test numbers (Luhn-valid, never charge a real card)."""
+
 
 def _seed(*parts: object) -> int:
     digest = hashlib.sha256("\x1f".join(str(p) for p in parts).encode()).digest()
@@ -194,13 +315,17 @@ def _digits(value: str) -> str:
     return "".join(c for c in value if c.isdigit())
 
 
+def _norm(value: str) -> str:
+    return " ".join(value.casefold().split())
+
+
 def _key(entity: str, value: str) -> str:
     """Normalised value: the same person/number written differently maps to one surrogate."""
     if entity in (PHONE, CREDIT_CARD, SSN):
         return _digits(value)
     if entity == IBAN:
         return re.sub(r"\s+", "", value).upper()
-    return " ".join(value.casefold().split())
+    return _norm(value)
 
 
 def _shape_id(value: str, rng: random.Random) -> str:
@@ -217,68 +342,142 @@ def _shape_id(value: str, rng: random.Random) -> str:
     return "".join(out)
 
 
-class Surrogates:
-    """Per-conversation value to surrogate mapping (create one per conversation)."""
+def _fake_card(value: str, rng: random.Random) -> str:
+    num = _TEST_CARDS[rng.randrange(len(_TEST_CARDS))]
+    sep = "-" if "-" in value else " " if " " in value else ""
+    if not sep or len(num) != 16:
+        return num
+    return sep.join(num[i : i + 4] for i in range(0, 16, 4))
 
-    def __init__(self, faker: Faker, seed: int, conversation_id: str, *, realistic: bool = True):
+
+def _fake_ssn(rng: random.Random) -> str:
+    return f"9{rng.randrange(100):02d}-{rng.randrange(1, 100):02d}-{rng.randrange(1, 10000):04d}"
+
+
+def _fake_phone(rng: random.Random) -> str:
+    return f"({rng.randrange(2, 10)}{rng.randrange(100):02d}) 555-01{rng.randrange(100):02d}"
+
+
+def _fake_dob(value: str, rng: random.Random) -> str:
+    d = date(rng.randrange(1940, 2005), rng.randrange(1, 13), rng.randrange(1, 29))
+    if value[:1].isalpha():
+        return d.strftime("%B %d, %Y")
+    if re.match(r"\d{4}-", value):
+        return d.isoformat()
+    sep = "." if "." in value else "-" if "-" in value else "/"
+    return sep.join((f"{d.month:02d}", f"{d.day:02d}", str(d.year)))
+
+
+class Surrogates:
+    """Per-conversation value to surrogate mapping (create one per conversation).
+
+    ``forbidden`` holds the casefolded original values (and name tokens) of the conversation: a
+    surrogate never equals one of them. ``persona_names`` are original person names (agent
+    self-introductions) that map to ``AGENT_PERSONA_NAME``.
+    """
+
+    def __init__(
+        self,
+        faker: Faker,
+        seed: int,
+        conversation_id: str,
+        *,
+        realistic: bool = True,
+        forbidden: frozenset[str] = frozenset(),
+        persona_names: frozenset[str] = frozenset(),
+    ):
         self._fake = faker
         self._seed = seed
         self._conv = conversation_id
         self._realistic = realistic
+        self._forbidden = forbidden
         self._map: dict[tuple[str, str], str] = {}
+        self._persona = {n for p in persona_names for n in (p, p.split()[0])}
+        self.issued: set[str] = set()
+        """Every surrogate handed out (the sweep must not re-redact these)."""
+
+    def is_persona(self, entity: str, value: str) -> bool:
+        return self._realistic and entity == PERSON and _norm(value) in self._persona
 
     def surrogate(self, entity: str, value: str) -> str:
         if not self._realistic:
             return f"<{entity}>"
+        if self.is_persona(entity, value):
+            return AGENT_PERSONA_NAME
         key = (entity, _key(entity, value))
         if key not in self._map:
-            self._map[key] = self._make(entity, value, key[1])
+            out = self._person(value) if entity == PERSON else self._make(entity, value, key[1])
+            self._map[key] = out
+            self.issued.add(out)
         return self._map[key]
 
+    def _bad(self, entity: str, out: str, norm: str) -> bool:
+        return _key(entity, out) == norm or _norm(out) in self._forbidden
+
     def _make(self, entity: str, value: str, norm: str) -> str:
-        if entity == PERSON:
-            return self._person(value)
-        for attempt in range(5):  # a surrogate must differ from the original
+        out = value
+        for attempt in range(20):  # never equal to the original or to another original
             out = self._generate(entity, value, norm, attempt)
-            if _key(entity, out) != norm:
-                return out
+            if not self._bad(entity, out, norm):
+                break
         return out
 
     def _faker(self, entity: str, norm: str, attempt: int) -> Faker:
         self._fake.seed_instance(_seed(self._seed, self._conv, entity, norm, attempt))
         return self._fake
 
+    def _rng(self, entity: str, norm: str, attempt: int) -> random.Random:
+        return random.Random(_seed(self._seed, self._conv, entity, norm, attempt, "rng"))
+
     def _generate(self, entity: str, value: str, norm: str, attempt: int) -> str:
+        rng = self._rng(entity, norm, attempt)
+        simple: dict[str, Callable[[], str]] = {
+            CREDIT_CARD: lambda: _fake_card(value, rng),
+            SSN: lambda: _fake_ssn(rng),
+            PHONE: lambda: _fake_phone(rng),
+            DOB: lambda: _fake_dob(value, rng),
+        }
+        if entity in simple:
+            return simple[entity]()
         f = self._faker(entity, norm, attempt)
-        gens: Mapping[str, Callable[[], str]] = {
+        fake: dict[str, Callable[[], str]] = {
             EMAIL: f.safe_email,  # example.* domains: never a real mailbox
-            PHONE: lambda: f.numerify("(###) 555-01##"),  # fictional 555-01xx range
-            CREDIT_CARD: f.credit_card_number,
             IBAN: f.iban,
             IP: f.ipv4_private,
             LOCATION: f.city,
             ADDRESS: f.street_address,
+            ZIP: f.zipcode,
+            USERNAME: lambda: f"{f.user_name()}{rng.randrange(10, 100)}",
+            HANDLE: lambda: f"@{f.user_name()}{rng.randrange(10, 100)}",
             URL: lambda: f"https://www.example.com/{f.slug()}",
-            SSN: f.ssn,
         }
-        if entity in gens:
-            return gens[entity]()
-        # ORDER_ID and anything unknown: keep the shape of the original.
-        return _shape_id(value, random.Random(_seed(self._seed, self._conv, entity, norm, attempt)))
+        if entity in fake:
+            return fake[entity]()
+        return _shape_id(value, rng)  # ORDER_ID, NUMBER and anything unknown: keep the shape
 
     def _person(self, value: str) -> str:
         """Map name tokens one by one: first token a first name, later tokens last names."""
         tokens = [t for t in re.split(r"\s+", value.strip()) if t]
         out = []
         for i, tok in enumerate(tokens):
-            kind = "first_name" if i == 0 else "last_name"
-            norm = _key(PERSON, tok.strip(".,"))
+            norm = _norm(tok.strip(".,"))
             key = (PERSON, norm)
-            if key not in self._map:
-                f = self._faker(PERSON + kind, norm, 0)
-                self._map[key] = str(getattr(f, kind)())
-            out.append(self._map[key])
+            if norm in self._persona:
+                out.append(AGENT_PERSONA_NAME)
+            else:
+                if key not in self._map:
+                    self._map[key] = self._name_token("first_name" if i == 0 else "last_name", norm)
+                out.append(self._map[key])
         return " ".join(out)
+
+    def _name_token(self, kind: str, norm: str) -> str:
+        out = ""
+        for attempt in range(20):
+            f = self._faker(PERSON + kind, norm, attempt)
+            out = str(getattr(f, kind)())
+            if out.casefold() != norm and out.casefold() not in self._forbidden:
+                break
+        return out
 
 
 def _new_faker() -> Faker:
@@ -287,30 +486,155 @@ def _new_faker() -> Faker:
     return Faker("en_US")
 
 
-# --- redaction -------------------------------------------------------------------------------
+# --- two-pass redaction ----------------------------------------------------------------------
+
+_INTRO_BEFORE = re.compile(
+    r"\b(?i:this is|my name is|my name's|i'm|i am|im|it's|it is)\s+"
+    r"(?P<name>[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)"
+)
+_INTRO_AFTER = re.compile(r"\b(?P<name>[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\s+here\b")
+
+StringFn = Callable[[str, bool], str]
+"""Maps one string; the flag is True for the text of an agent turn."""
 
 
-def redact_text(
-    text: str, analyzer: Analyzer, sur: Surrogates, counts: Counter[str] | None = None
-) -> str:
-    """Replace every detected span in ``text``; ``counts`` gets one tick per replaced span."""
-    spans = resolve(text, [*analyzer(text), *regex_spans(text)])
-    for s in reversed(spans):
-        text = text[: s.start] + sur.surrogate(s.entity, text[s.start : s.end]) + text[s.end :]
-        if counts is not None:
-            counts[s.entity] += 1
-    return text
-
-
-def _redact_value(value: Any, redact: Callable[[str], str]) -> Any:
-    """Redact string values inside action arguments (keys and non-strings are kept)."""
+def _map_value(value: Any, fn: Callable[[str], str]) -> Any:
+    """Apply ``fn`` to string values inside action arguments (keys and non-strings are kept)."""
     if isinstance(value, str):
-        return redact(value)
+        return fn(value)
     if isinstance(value, dict):
-        return {k: _redact_value(v, redact) for k, v in value.items()}
+        return {k: _map_value(v, fn) for k, v in value.items()}
     if isinstance(value, list):
-        return [_redact_value(v, redact) for v in value]
+        return [_map_value(v, fn) for v in value]
     return value
+
+
+def _map_turn(turn: Turn, fn: StringFn) -> Turn:
+    action = _map_value(turn.action, lambda s: fn(s, False)) if turn.action is not None else None
+    return turn.model_copy(update={"text": fn(turn.text, turn.role == "agent"), "action": action})
+
+
+class _Detector:
+    """Cached detection: the analyzer runs once per distinct string."""
+
+    def __init__(self, analyzer: Analyzer):
+        self._analyzer = analyzer
+        self._cache: dict[str, list[Span]] = {}
+
+    def spans(self, text: str) -> list[Span]:
+        if text not in self._cache:
+            self._cache[text] = resolve(text, [*self._analyzer(text), *regex_spans(text)])
+        return self._cache[text]
+
+
+@dataclass
+class _Collected:
+    originals: dict[str, tuple[str, str]] = field(default_factory=dict)
+    """Normalised original to ``(entity, original)``; first sighting wins."""
+    self_names: set[str] = field(default_factory=set)
+
+
+def _self_names(text: str, spans: list[Span]) -> set[str]:
+    """Person names an agent gives for itself ("this is Sarah", "Sarah here")."""
+    persons = [s for s in spans if s.entity == PERSON]
+    names: set[str] = set()
+    for rx in (_INTRO_BEFORE, _INTRO_AFTER):
+        for m in rx.finditer(text):
+            a, b = m.span("name")
+            names |= {_norm(text[s.start : s.end]) for s in persons if s.start < b and s.end > a}
+    return names
+
+
+def _collect(conv: Conversation, det: _Detector) -> _Collected:
+    """Pass 1: every detected original in every string."""
+    got = _Collected()
+
+    def visit(text: str, agent: bool) -> str:
+        spans = det.spans(text)
+        for s in spans:
+            v = text[s.start : s.end]
+            got.originals.setdefault(_norm(v), (s.entity, v))
+        if agent:
+            got.self_names |= _self_names(text, spans)
+        return text
+
+    for t in conv.turns:
+        _map_turn(t, visit)
+    return got
+
+
+def _forbidden(got: _Collected) -> frozenset[str]:
+    out = set(got.originals)
+    for key, (entity, _) in got.originals.items():
+        if entity == PERSON:
+            out |= {tok.strip(".,") for tok in key.split()}
+    return frozenset(out)
+
+
+def _literal_regex(originals: Iterable[str]) -> re.Pattern[str] | None:
+    """Longest-first alternation, word-bounded; case-insensitive for values of 4+ characters
+    (so "us" is not matched everywhere because "US" was a location)."""
+    parts = []
+    for v in sorted(set(originals), key=lambda x: (-len(x), x)):
+        body = re.escape(v).replace("\\ ", r"\s+")
+        parts.append(f"(?i:{body})" if len(v) >= 4 else body)
+    if not parts:
+        return None
+    return re.compile(r"(?<!\w)(?:" + "|".join(parts) + r")(?!\w)")
+
+
+class _Redactor:
+    """Pass 2 for one conversation."""
+
+    def __init__(self, det: _Detector, sur: Surrogates, got: _Collected):
+        self._det = det
+        self._sur = sur
+        self._entity = {k: e for k, (e, _) in got.originals.items()}
+        self._literal = _literal_regex(v for _, v in got.originals.values())
+        self.counts: Counter[str] = Counter()
+        self.sweep: Counter[str] = Counter()
+        self.self_name = 0
+
+    def __call__(self, text: str, _agent: bool = False) -> str:
+        spans = list(self._det.spans(text))
+        if self._literal is not None:
+            for m in self._literal.finditer(text):
+                ent = self._entity.get(_norm(m.group(0)))
+                if ent is not None:
+                    spans.append(Span(ent, m.start(), m.end(), 0.6))
+        text = self._replace(text, resolve(text, spans), count=True)
+        return self._sweep(text)
+
+    def _replace(self, text: str, spans: list[Span], *, count: bool) -> str:
+        for s in reversed(spans):
+            value = text[s.start : s.end]
+            if count and self._sur.is_persona(s.entity, value):
+                self.self_name += 1
+            elif count:
+                self.counts[s.entity] += 1
+            else:
+                self.sweep[s.entity] += 1
+            text = text[: s.start] + self._sur.surrogate(s.entity, value) + text[s.end :]
+        return text
+
+    def _protected(self, text: str) -> list[tuple[int, int]]:
+        out = []
+        for sur in self._sur.issued:
+            i = text.find(sur)
+            while i != -1:
+                out.append((i, i + len(sur)))
+                i = text.find(sur, i + 1)
+        return out
+
+    def _sweep(self, text: str) -> str:
+        """Re-redact what is left, except inside surrogates we just wrote."""
+        keep = self._protected(text)
+        hits = [
+            s
+            for s in resolve(text, sweep_spans(text))
+            if all(s.end <= a or s.start >= b for a, b in keep)
+        ]
+        return self._replace(text, hits, count=False)
 
 
 def redact_conversation(
@@ -318,39 +642,36 @@ def redact_conversation(
     cfg: RedactConfig,
     *,
     report: RedactReport,
+    seed: int,
     analyzer: Analyzer | None = None,
-    seed: int = 42,
     faker: Faker | None = None,
 ) -> Conversation:
     """Redact every turn's text and the string values of ``action`` arguments.
 
-    ``seed`` should be the dataset seed (``data.split.seed``). With ``surrogates: false`` spans
-    become ``<ENTITY>`` placeholders. The caller's ``analyzer`` defaults to Presidio.
+    ``seed`` must be the dataset seed (``data.split.seed``). With ``surrogates: false`` spans
+    become ``<ENTITY>`` placeholders. ``analyzer`` defaults to Presidio.
     """
-    an = analyzer if analyzer is not None else default_analyzer()
+    det = _Detector(analyzer if analyzer is not None else default_analyzer())
+    got = _collect(conv, det)
     sur = Surrogates(
         faker if faker is not None else _new_faker(),
         seed,
         conv.conversation_id,
         realistic=cfg.surrogates,
+        forbidden=_forbidden(got),
+        persona_names=frozenset(got.self_names),
     )
-    counts: Counter[str] = Counter()
-
-    def red(text: str) -> str:
-        return redact_text(text, an, sur, counts)
-
-    turns = [_redact_turn(t, red) for t in conv.turns]
+    red = _Redactor(det, sur, got)
+    turns = [_map_turn(t, red) for t in conv.turns]
     report.seen += 1
-    if counts:
+    if red.counts or red.sweep or red.self_name:
         report.touched += 1
-        for ent, n in counts.items():
-            report.entities[(conv.source, ent)] += n
+    report.agent_self_name += red.self_name
+    for ent, n in red.counts.items():
+        report.entities[(conv.source, ent)] += n
+    for ent, n in red.sweep.items():
+        report.sweep[(conv.source, ent)] += n
     return conv.model_copy(update={"turns": turns})
-
-
-def _redact_turn(turn: Turn, red: Callable[[str], str]) -> Turn:
-    action = _redact_value(turn.action, red) if turn.action is not None else None
-    return turn.model_copy(update={"text": red(turn.text), "action": action})
 
 
 def redact_all(
@@ -358,8 +679,8 @@ def redact_all(
     cfg: RedactConfig,
     *,
     report: RedactReport,
+    seed: int,
     analyzer: Analyzer | None = None,
-    seed: int = 42,
 ) -> list[Conversation]:
     """Redact many conversations (one Faker, one analyzer)."""
     an = analyzer if analyzer is not None else default_analyzer()
@@ -369,7 +690,7 @@ def redact_all(
     ]
 
 
-def sample_for_review(convs: list[Conversation], n: int, *, seed: int = 42) -> list[Conversation]:
+def sample_for_review(convs: list[Conversation], n: int, *, seed: int) -> list[Conversation]:
     """Seeded random sample of ``n`` redacted conversations for the reviewer check.
 
     Sorted by id first, so the sample does not depend on input order.

@@ -108,7 +108,7 @@ def test_same_value_same_surrogate_across_turns_and_actions() -> None:
 def test_name_tokens_map_consistently() -> None:
     found = {"Anna Lee": R.PERSON, "Anna": R.PERSON}
     c = conv(("customer", "Anna Lee wrote."), ("agent", "Hello Anna, yes."))
-    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer(found))
+    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer(found), seed=1)
     full = out.turns[0].text.removesuffix(" wrote.")
     assert out.turns[1].text == f"Hello {full.split()[0]}, yes."
 
@@ -116,7 +116,7 @@ def test_name_tokens_map_consistently() -> None:
 def test_normalised_keys_phone() -> None:
     f = {"212-555-0187": R.PHONE, "(212) 555 0187": R.PHONE}
     c = conv(("customer", "212-555-0187"), ("agent", "(212) 555 0187"))
-    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer(f))
+    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer(f), seed=1)
     assert out.turns[0].text == out.turns[1].text
 
 
@@ -188,7 +188,7 @@ def test_url_replaced_only_with_pii() -> None:
         "https://shop.com/track?email=a@b.com&x=1": R.URL,
     }
     c = conv(("customer", "see https://shop.com/help or https://shop.com/track?email=a@b.com&x=1"))
-    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer(f))
+    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer(f), seed=1)
     assert "https://shop.com/help" in out.turns[0].text
     assert "track?email" not in out.turns[0].text
 
@@ -208,6 +208,7 @@ def test_placeholders_when_surrogates_off() -> None:
         RedactConfig(surrogates=False),
         report=RedactReport(),
         analyzer=fake_analyzer(FOUND),
+        seed=1,
     )
     assert out.turns[0].text == "<PERSON> in <LOCATION>"
 
@@ -228,13 +229,141 @@ def test_report_counts_and_metrics() -> None:
 def test_redact_all_and_sample_seeded() -> None:
     convs = [conv(("customer", f"Anna Lee {i}"), cid=f"twitter:{i}") for i in range(20)]
     rep = RedactReport()
-    out = R.redact_all(convs, CFG, report=rep, analyzer=fake_analyzer(FOUND))
+    out = R.redact_all(convs, CFG, report=rep, analyzer=fake_analyzer(FOUND), seed=1)
     assert len(out) == 20 and rep.touched == 20
     s1 = R.sample_for_review(out, 5, seed=3)
     s2 = R.sample_for_review(list(reversed(out)), 5, seed=3)
     assert s1 == s2 and len(s1) == 5
     assert s1 != R.sample_for_review(out, 5, seed=4)
-    assert len(R.sample_for_review(out, 99)) == 20
+    assert len(R.sample_for_review(out, 99, seed=1)) == 20
+
+
+# --- review fixes: cross-string leaks, sweep, persona, fake surrogates ------------------------
+
+
+def run_text(text: str, found: dict[str, str] | None = None) -> tuple[str, RedactReport]:
+    rep = RedactReport()
+    c = conv(("customer", text))
+    out = redact_conversation(c, CFG, report=rep, analyzer=fake_analyzer(found or {}), seed=7)
+    return out.turns[0].text, rep
+
+
+def test_cross_string_leaks_closed() -> None:
+    action = {"name": "pull-up-account", "values": ["crystal minh", "ZZ0IRL8FAK", "x"]}
+    c = conv(
+        ("customer", "I am Crystal Minh, acct ZZ0IRL8FAK."),
+        Turn(role="tool", text="Account pulled up for crystal minh.", action=action),
+    )
+    out = redact_conversation(
+        c, CFG, report=RedactReport(), analyzer=fake_analyzer({"Crystal Minh": R.PERSON}), seed=1
+    )
+    blob = all_text(out) + str(out.turns[1].action)
+    for secret in ("rystal", "minh", "Minh", "ZZ0IRL8FAK"):
+        assert secret not in blob
+    assert out.turns[1].action is not None
+    assert out.turns[1].action["values"][2] == "x"
+    name = out.turns[0].text.split(",")[0].removeprefix("I am ")
+    assert out.turns[1].text == f"Account pulled up for {name}."
+
+
+def test_short_original_is_not_matched_inside_words() -> None:
+    c = conv(("customer", "US only"), ("agent", "Tell us more, bonus"))
+    out = redact_conversation(
+        c, CFG, report=RedactReport(), analyzer=fake_analyzer({"US": R.LOCATION}), seed=1
+    )
+    assert out.turns[1].text == "Tell us more, bonus"
+
+
+@pytest.mark.parametrize("entity", [R.PERSON, R.LOCATION])
+def test_surrogate_never_equals_another_original(entity: str) -> None:
+    first = R.Surrogates(R._new_faker(), 3, "twitter:1").surrogate(entity, "Lee")
+    forbidden = frozenset({first.casefold()})
+    again = R.Surrogates(R._new_faker(), 3, "twitter:1", forbidden=forbidden)
+    assert again.surrogate(entity, "Lee").casefold() != first.casefold()
+
+
+@pytest.mark.parametrize(
+    ("text", "secret"),
+    [
+        ("my order number is 123456789", "123456789"),
+        ("account ending in 4821", "4821"),
+        ("call +44 7700 900123 now", "7700 900123"),
+        ("link https://acme.com/reset/9f8a7b6c5d4e3f2a1b0c ok", "9f8a7b6c5d4e3f2a1b0c"),
+        ("ups.com/track?num=1Z999AA10123456784 and https://x.com/a?t=5", "t=5"),
+        ("DM from @john_doe99 please", "john_doe99"),
+        ("ssn 123-45-6789", "123-45-6789"),
+        ("my zip is 94107", "94107"),
+        ("zip code: 94107-1234", "94107"),
+        ("I live in San Jose, CA 95112", "95112"),
+        ("12 Rue de Rivoli, Paris", "Rivoli"),
+        ("Hauptstrasse 12 in town", "Hauptstrasse"),
+        ("my dob is 03/14/1985", "03/14"),
+        ("born on March 4, 1985", "March 4"),
+        ("my username is cminh730", "cminh730"),
+        ("number 4155552671 here", "4155552671"),
+        ("mail a.b@corp.example.io today", "a.b@corp"),
+    ],
+)
+def test_probe_regressions(text: str, secret: str) -> None:
+    out, _ = run_text(text)
+    assert secret not in out, out
+
+
+def test_sweep_counts_and_total_metric() -> None:
+    out, rep = run_text("call +44 7700 900123, thanks")
+    assert "900123" not in out
+    m = rep.as_metrics()
+    assert m["redact.sweep.PHONE_NUMBER"] == 1 and m["redact.sweep.total"] == 1
+    assert m["redact.touched"] == 1
+
+
+def test_sweep_leaves_dates_ips_and_surrogates_alone() -> None:
+    text = "on 2024-01-02 from 192.168.100.200 version 22.04"
+    out, rep = run_text(text)
+    assert out == text and not rep.sweep
+    out2, rep2 = run_text("ssn 123-45-6789")
+    assert not rep2.sweep  # replaced by pass 2, not re-swept
+    assert out2 != "ssn 123-45-6789"
+
+
+def test_agent_self_introduction_maps_to_persona() -> None:
+    f = {"Sarah": R.PERSON, "Dana Ray": R.PERSON}
+    c = conv(
+        ("customer", "Hi, I'm Dana Ray."),
+        ("agent", "Hi, this is Sarah from Acme support."),
+        ("customer", "Thanks Sarah!"),
+        ("agent", "Welcome Dana Ray, Sarah here again."),
+    )
+    rep = RedactReport()
+    out = redact_conversation(c, CFG, report=rep, analyzer=fake_analyzer(f), seed=1)
+    assert out.turns[1].text == f"Hi, this is {R.AGENT_PERSONA_NAME} from Acme support."
+    assert out.turns[2].text == f"Thanks {R.AGENT_PERSONA_NAME}!"
+    assert "Sarah" not in all_text(out) and "Dana" not in all_text(out)
+    assert out.turns[3].text.startswith("Welcome ") and R.AGENT_PERSONA_NAME in out.turns[3].text
+    assert rep.agent_self_name == 3
+    assert rep.as_metrics()["redact.agent_self_name"] == 3
+    assert rep.by_entity()[R.PERSON] == 2  # the customer's name only
+
+
+def test_customer_name_is_not_persona() -> None:
+    out = run(conv(("customer", "this is Anna Lee")))
+    assert R.AGENT_PERSONA_NAME not in out.turns[0].text
+
+
+def test_seed_is_required() -> None:
+    with pytest.raises(TypeError):
+        redact_conversation(conv(("customer", "x")), CFG, report=RedactReport())  # type: ignore[call-arg]
+
+
+def test_surrogates_are_obviously_fake() -> None:
+    sur = R.Surrogates(R._new_faker(), 5, "twitter:1")
+    for i in range(50):
+        card = sur.surrogate(R.CREDIT_CARD, f"4929 {i:04d} 0000 0000").replace(" ", "")
+        assert card in R._TEST_CARDS
+        assert sur.surrogate(R.SSN, f"123-45-{i:04d}").startswith("9")
+        phone = sur.surrogate(R.PHONE, f"+1 415 555 {i:04d}")
+        assert phone[1] in "23456789" and "555-01" in phone
+    assert sur.surrogate(R.EMAIL, "a@b.com").endswith(("example.org", "example.com", "example.net"))
 
 
 # --- real Presidio + spaCy model -------------------------------------------------------------
@@ -258,7 +387,7 @@ def test_real_presidio_end_to_end(real: R.Analyzer) -> None:
         "Order number 48213377 never arrived to 221 Baker Street."
     )
     c = conv(("customer", raw), ("agent", "Thanks Maria Gonzalez, I will check order 48213377."))
-    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=real)
+    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=real, seed=1)
     text = all_text(out)
     secrets = (
         "Maria",
@@ -274,7 +403,7 @@ def test_real_presidio_end_to_end(real: R.Analyzer) -> None:
     )
     for secret in secrets:
         assert secret not in text, secret
-    assert out == redact_conversation(c, CFG, report=RedactReport(), analyzer=real)
+    assert out == redact_conversation(c, CFG, report=RedactReport(), analyzer=real, seed=1)
     assert out.turns[1].text.split("order ")[1].rstrip(".") in out.turns[0].text
 
 
@@ -282,5 +411,7 @@ def test_real_presidio_end_to_end(real: R.Analyzer) -> None:
 @needs_model
 def test_real_presidio_leaves_plain_support_text(real: R.Analyzer) -> None:
     text = "Please restart the router and tell me if the light turns green."
-    out = redact_conversation(conv(("customer", text)), CFG, report=RedactReport(), analyzer=real)
+    out = redact_conversation(
+        conv(("customer", text)), CFG, report=RedactReport(), analyzer=real, seed=1
+    )
     assert out.turns[0].text == text
