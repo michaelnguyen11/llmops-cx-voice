@@ -4,21 +4,19 @@ Jobs run one at a time. Before each job the worker stops Ollama; after it, Ollam
 
 If Ollama cannot be stopped, the job is not started: status `failed`, exit code 3, note `refused: ...`.
 
-## Install (on the GB10, needs sudo; not done by the repo)
+## Install (on the GB10, needs sudo; the script never runs sudo)
+
+Secrets and settings live in the gitignored `.env` at the repo root (copy `.env.example`, `chmod 600`). There is no /opt deployment: the unit runs from the repo checkout.
 
 ```bash
-sudo install -d /etc/cx-voice /opt/cx-voice /var/cache/cx-voice
-sudo cp .env /etc/cx-voice/.env          # CXV_MEM_FLOOR_GB, CXV_CACHE_DIR, tokens; chmod 600
-sudo cp deploy/systemd/cxv-queue.service /etc/systemd/system/
-sudo install -d /etc/systemd/system/ollama.service.d
-sudo cp deploy/systemd/ollama.service.d/override.conf /etc/systemd/system/ollama.service.d/
-sudo systemctl daemon-reload
-sudo systemctl restart ollama            # picks up KillMode=mixed
-sudo systemctl enable --now cxv-queue
-systemctl show ollama -p KillMode        # expect KillMode=mixed
+uv sync                                   # creates .venv with the cxv entry point
+sudo install -d -o "$USER" /var/cache/cx-voice   # or set CXV_CACHE_DIR in .env
+deploy/systemd/install.sh                 # optional args: [REPO_PATH] [USER]
 ```
 
-The unit assumes the repo is deployed at `/opt/cx-voice` with a `.venv`; adjust `WorkingDirectory` and `ExecStart` if not. The worker needs rights to run `systemctl stop/start ollama` (run it as root, or add a polkit/sudoers rule).
+`install.sh` renders `deploy/systemd/cxv-queue.service` (substituting `@REPO@`, default the checkout path, and `@USER@`, default the current user) to `/tmp/cxv-queue.service`, prints it, then prints the `sudo` commands. Review and run them yourself. They copy the unit, install the Ollama `KillMode=mixed` drop-in, reload systemd, restart Ollama and enable the queue. Afterwards `systemctl show ollama cxv-queue -p KillMode` must print `KillMode=mixed` twice.
+
+The worker's user needs rights to run `systemctl stop/start ollama` (a polkit rule or sudoers entry, or set the user to root).
 
 ## Submit and inspect a job
 
@@ -39,7 +37,7 @@ Inside a GPU job, call `cx_voice.ops.watchdog.cap_gpu_memory()` once at start. I
 Goal: show the watchdog kills a job before free memory reaches the floor, and the GB10 stays responsive. Do not run while anyone depends on Ollama; the drill stops it.
 
 1. Record state: `free -g`, `systemctl is-active ollama cxv-queue`.
-2. Lower the floor so a harmless job trips it: set `CXV_MEM_FLOOR_GB` to a value just above the current MemAvailable (for example `free -g` available + 5) in `/etc/cx-voice/.env`, then `sudo systemctl restart cxv-queue`. This avoids allocating real memory.
+2. Lower the floor so a harmless job trips it: set `CXV_MEM_FLOOR_GB` to a value just above the current MemAvailable (for example `free -g` available + 5) in the repo `.env`, then `sudo systemctl restart cxv-queue`. This avoids allocating real memory.
 3. Submit a sleeper: `uv run cxv queue submit -- python -c "import time; time.sleep(300)"`.
 4. Expected within about a second of start: the job is killed. `uv run cxv queue status <job_id>` shows `failed`, a negative-signal exit code (-15 or -9), and a note `killed by memory watchdog at N GiB available`. `journalctl -u cxv-queue` has the line `watchdog: MemAvailable ... below floor ...`.
 5. Check Ollama: stopped before the job; restarted after only if `cx-voice:uat` exists.
