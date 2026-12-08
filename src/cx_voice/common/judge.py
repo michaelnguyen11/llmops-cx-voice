@@ -81,6 +81,16 @@ PRICES: dict[str, Price] = {
 }
 """Keyed by exact model id. Add rows here; an unknown model reports no USD estimate."""
 BATCH_DISCOUNT = 0.5
+FATAL_ERROR_TYPES = frozenset(
+    {
+        "invalid_request_error",
+        "authentication_error",
+        "permission_error",
+        "not_found_error",
+        "request_too_large",
+    }
+)
+"""Error ``type`` values (batch results) that mean a bad request, key, permission or model."""
 
 
 @dataclass(frozen=True)
@@ -326,8 +336,9 @@ def verdict_from_batch_result(entry: Any, output_model: type[BaseModel]) -> Verd
     if kind == "errored":
         err = getattr(getattr(result, "error", None), "error", None)
         etype = str(getattr(err, "type", "unknown"))
-        # invalid_request is deterministic; server-side errors may succeed on a retry.
-        return _fail(cid, f"errored:{etype}", Usage(), True, retry=etype != "invalid_request_error")
+        # Same rule as the SDK-exception path: client-side (4xx-like) types are deterministic,
+        # only overloaded/api/rate-limit types may succeed on a retry.
+        return _fail(cid, f"errored:{etype}", Usage(), True, retry=etype not in FATAL_ERROR_TYPES)
     if kind == "expired":
         return _fail(cid, "expired", Usage(), True, retry=True)
     if kind == "canceled":

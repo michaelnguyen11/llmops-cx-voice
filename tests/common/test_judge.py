@@ -401,6 +401,28 @@ def test_batch_result_types_are_all_handled() -> None:
     assert out["id6"].scored
 
 
+@pytest.mark.parametrize(
+    ("etype", "retryable"),
+    [
+        ("invalid_request_error", False),
+        ("authentication_error", False),
+        ("permission_error", False),
+        ("not_found_error", False),
+        ("overloaded_error", True),
+        ("api_error", True),
+        ("rate_limit_error", True),
+    ],
+)
+def test_errored_result_types_follow_the_sdk_retry_rule(etype: str, retryable: bool) -> None:
+    c = FakeClient()
+    c.overrides["id0"] = entry(
+        "id0",
+        {"type": "errored", "error": {"type": "error", "error": {"type": etype, "message": "x"}}},
+    )
+    v = judge(c).run(items(1), mode="batch")["id0"]
+    assert (v.reason, v.retryable) == (f"errored:{etype}", retryable)
+
+
 def test_batch_create_failure_does_not_crash() -> None:
     c = FakeClient()
     c.create_error = status_error(529)

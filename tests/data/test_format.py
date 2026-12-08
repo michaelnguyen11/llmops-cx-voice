@@ -226,12 +226,55 @@ def test_turn_scores_per_turn_and_low_score_filter() -> None:
     )
     rep = FormatReport()
     rows = sft_rows(c, rep, 0.6)
-    assert [(r.id, r.score) for r in rows] == [("abcd:s#1", 0.9), ("abcd:s#5", None)]
+    assert [(r.id, r.score) for r in rows] == [("abcd:s#1", 0.9)]
     assert rep.skipped["low_score_target"] == 1
+    assert rep.skipped["unscored_target"] == 1
     # the low-score turn stays as context of the later row
-    assert any(m.content == "d" for m in rows[1].messages)
-    # no filter without a threshold
-    assert len(sft_rows(c, FormatReport())) == 3
+    # no threshold: no low-score filter, but the unscored turn (#5) is still not a target
+    assert [r.id for r in sft_rows(c, FormatReport())] == ["abcd:s#1", "abcd:s#3"]
+
+
+def _scored(meta: dict[str, object]) -> Conversation:
+    return mk(
+        "h",
+        ("customer", "a"),
+        ("agent", "b"),
+        ("customer", "c"),
+        ("agent", "d"),
+        ("customer", "e"),
+        ("agent", "f"),
+        meta=meta,
+    )
+
+
+def test_hard_flag_turn_is_not_a_target_and_unscored_is_skipped() -> None:
+    c = _scored({"turn_scores": {"3": 0.9}, "hard_flag_turns": [1]})
+    rep = FormatReport()
+    rows = sft_rows(c, rep, 0.6)
+    assert [(r.id, r.score) for r in rows] == [("abcd:h#3", 0.9)]
+    assert rep.skipped["hard_flag_target"] == 1
+    assert rep.skipped["unscored_target"] == 1  # turn 5 is absent from turn_scores
+    # the flagged turn stays as context of the later row
+    assert any(m.content == "b" for m in rows[0].messages)
+
+
+def test_hard_flag_is_skipped_at_min_score_zero_and_without_threshold() -> None:
+    c = _scored({"turn_scores": {"3": 0.1, "5": 0.0}, "hard_flag_turns": [1]})
+    assert [r.id for r in sft_rows(c, FormatReport(), 0.0)] == ["abcd:h#3", "abcd:h#5"]
+    assert [r.id for r in sft_rows(c, FormatReport())] == ["abcd:h#3", "abcd:h#5"]
+
+
+def test_hard_flag_only_meta_still_means_scored() -> None:
+    c = _scored({"hard_flag_turns": [1]})
+    assert sft_rows(c, FormatReport(), 0.0) == []  # nothing scored: all unscored or flagged
+
+
+def test_conversation_without_score_meta_keeps_its_targets() -> None:
+    for meta in (None, {}, {"macro_turns": [1]}):
+        rows = sft_rows(_scored(meta or {}), FormatReport(), 0.6)  # type: ignore[arg-type]
+        expected = ["abcd:h#3", "abcd:h#5"] if meta else ["abcd:h#1", "abcd:h#3", "abcd:h#5"]
+        assert [r.id for r in rows] == expected
+        assert all(r.score is None for r in rows)
 
 
 def test_post_action_reply_is_a_target() -> None:
@@ -258,7 +301,8 @@ def test_opsd_prompt_skipped_before_unusable_reply() -> None:
     assert prompts() == 2
     assert prompts(t1="") == 1
     assert prompts(meta={"macro_turns": [1]}) == 1
-    assert prompts(meta={"turn_scores": {"3": 0.1}}) == 1
+    assert prompts(meta={"turn_scores": {"1": 0.9, "3": 0.1}}) == 1
+    assert prompts(meta={"turn_scores": {"1": 0.9}}) == 1  # turn 3 is unscored: no prompt for it
 
 
 # --- OPSD ------------------------------------------------------------------------------------
