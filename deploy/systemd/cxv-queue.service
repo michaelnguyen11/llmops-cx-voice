@@ -1,0 +1,19 @@
+# User-level unit (systemctl --user). Template: deploy/systemd/install.sh fills in @REPO@.
+[Unit]
+Description=CX Voice one-GPU job queue worker
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=@REPO@/.env
+WorkingDirectory=@REPO@
+ExecStart=@REPO@/.venv/bin/cxv queue worker
+# mixed: SIGTERM the worker only, then SIGKILL the whole cgroup on timeout,
+# so job process groups never outlive the service.
+KillMode=mixed
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

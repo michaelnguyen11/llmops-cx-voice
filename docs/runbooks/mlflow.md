@@ -168,13 +168,3 @@ PY
 ```
 
 Then check: an unauthenticated request is rejected (401), a user with only default `READ` cannot log a run, `make mlflow-backup` completes, and `make mlflow-down && make mlflow-up` brings the run back.
-
-## Ollama polkit rule (task 0.5, one-time, needs sudo)
-
-`cxv queue` stops and starts `ollama.service` around training. Allow that without a password for your login:
-
-```bash
-sed "s/__USER__/$USER/" deploy/polkit/50-cxv-ollama.rules | sudo tee /etc/polkit-1/rules.d/50-cxv-ollama.rules >/dev/null
-```
-
-Polkit picks the rule up without a restart. It lives here only because the old host script installed it; MLflow does not need it.

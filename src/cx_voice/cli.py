@@ -7,7 +7,7 @@ Commands are stubs until their milestone lands; each raises NotImplementedError 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 
@@ -18,7 +18,7 @@ eval_app = typer.Typer(help="Evaluation (M4)", no_args_is_help=True)
 gate_app = typer.Typer(help="Gates (M4)", no_args_is_help=True)
 serve_app = typer.Typer(help="Serving stages (M5)", no_args_is_help=True)
 feedback_app = typer.Typer(help="UAT feedback (M6)", no_args_is_help=True)
-queue_app = typer.Typer(help="One-GPU job queue (M0)", no_args_is_help=True)
+queue_app = typer.Typer(help="One-GPU job queue", no_args_is_help=True)
 
 app.add_typer(data_app, name="data")
 app.add_typer(train_app, name="train")
@@ -113,9 +113,83 @@ def feedback_export(since: Annotated[str, typer.Option()]) -> None:
 
 
 @queue_app.command("submit")
-def queue_submit(command: list[str]) -> None:
-    """Queue a GPU command; jobs run one at a time."""
-    _todo("0.5")
+def queue_submit(
+    command: Annotated[list[str], typer.Argument(help="Command line; put `--` before it")],
+    image: Annotated[
+        str | None,
+        typer.Option(help="Run in the cx-voice-<image>:latest container (sft or opd)"),
+    ] = None,
+) -> None:
+    """Queue a job; jobs run one at a time. With --image the worker builds the `docker run`."""
+    from cx_voice.ops.queue import JobQueue
+
+    try:
+        typer.echo(JobQueue().submit(command, image=image))
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(EXIT_ERROR) from exc
+
+
+def _fmt_job(job: Any) -> str:
+    code = "-" if job.exit_code is None else str(job.exit_code)
+    where = f"[{job.image}] " if job.image else ""
+    return f"{job.job_id}  {job.status:<9} exit={code:<4} {where}{' '.join(job.command)}"
+
+
+@queue_app.command("status")
+def queue_status(job_id: Annotated[str, typer.Argument()]) -> None:
+    """Show one job (exit 1 if unknown)."""
+    from cx_voice.ops.queue import JobQueue
+
+    try:
+        job = JobQueue().status(job_id)
+    except KeyError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(EXIT_ERROR) from exc
+    typer.echo(_fmt_job(job))
+    if job.image_id:
+        typer.echo(f"image: {job.image_id}")
+    if job.note:
+        typer.echo(f"note: {job.note}")
+
+
+@queue_app.command("list")
+def queue_list() -> None:
+    """List all jobs, oldest first."""
+    from cx_voice.ops.queue import JobQueue
+
+    for job in JobQueue().list():
+        typer.echo(_fmt_job(job))
+
+
+@queue_app.command("cancel")
+def queue_cancel(job_id: Annotated[str, typer.Argument()]) -> None:
+    """Cancel a queued job, or SIGTERM a running one."""
+    from cx_voice.ops.queue import JobQueue
+
+    try:
+        job = JobQueue().cancel(job_id)
+    except KeyError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(EXIT_ERROR) from exc
+    typer.echo(_fmt_job(job))
+
+
+@queue_app.command("worker")
+def queue_worker(
+    poll_s: Annotated[float, typer.Option(help="Idle poll interval, seconds")] = 2.0,
+    once: Annotated[bool, typer.Option(help="Drain the queue and exit")] = False,
+) -> None:
+    """Run queued jobs FIFO, one at a time, under the memory watchdog."""
+    from cx_voice.ops.queue import ComposeControl, JobQueue
+
+    try:
+        code = JobQueue().worker(ComposeControl(), poll_s=poll_s, once=once)
+    except RuntimeError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(EXIT_REFUSED) from exc
+    if code:
+        raise typer.Exit(code)
 
 
 if __name__ == "__main__":

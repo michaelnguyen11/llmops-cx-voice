@@ -27,6 +27,9 @@ One entry point, `cxv`, built with Typer. Every command takes `--config` and wri
 | `cxv serve set-stage <stage> <vK>` | Resolve `vK` to its registered version (must have a model card), move the alias and (re)create the Ollama model. Sets only `uat` / `champion` | stage (`uat`, `champion`), version | MLflow alias `<stage>`; `cx-voice:<stage>` in Ollama | FR-P3, FR-P4 |
 | `cxv feedback export` | Export reviewed UAT feedback as a source dataset | date range | Feedback dataset on the Hub | FR-U4 |
 | `cxv queue submit <cmd>` | Queue any GPU command | command line | Job ID | FR-O1 |
+| `cxv queue status <id>` / `list` | Show one job / all jobs (queued, running, done, failed, cancelled; exit code, note) | job ID | Job state; exit 1 if unknown | FR-O1 |
+| `cxv queue cancel <id>` | Cancel a queued job, or SIGTERM a running job's process group (only if the recorded pid still owns it) | job ID | Job state | FR-O1 |
+| `cxv queue worker [--once]` | Run jobs FIFO under an exclusive lock: stop Ollama (user-level Docker Compose service, verified stopped), run the job in its own process group under the memory watchdog (`CXV_MEM_FLOOR_GB`), restart Ollama only if `cx-voice:uat` exists. On start, stale `running` jobs become `failed` ("worker died"). With `--once`, exit 3 if a job was refused (Ollama could not be stopped). The worker exports `CXV_JOB_ID` to the job; on cancel, watchdog kill or shutdown it also `docker kill`s containers labelled `cxv.job=<job_id>` (GPU containers must carry that label). Each GPU job calls `cap_gpu_memory()` (`CXV_GPU_MEM_FRACTION`, default 0.85) to set the per-process CUDA cap | none | Job exit codes and logs under `CXV_CACHE_DIR/queue` | FR-O1, FR-O2, NFR-4 |
 
 Preconditions enforced (exit 3): training on an unapproved dataset; publishing a run with no `candidate` alias; setting `uat` on a version without a model card; the MLflow tracking server is unreachable or rejects the login (checked before the job starts).
 

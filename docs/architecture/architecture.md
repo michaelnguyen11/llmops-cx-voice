@@ -118,7 +118,7 @@ llmops-cx-voice/
 - **Two containers.** SFT runs in the Unsloth image; OPD runs in a TRL-only image, because importing Unsloth patches TRL classes. Both are pinned by digest.
 - **Memory safety.** The watchdog reads `MemAvailable` and kills the job below the floor (default 18 GB). Each job also caps PyTorch with `set_per_process_memory_fraction`.
 - **Synchronous OPD.** The GB10 has one GPU, so OPD uses TRL's synchronous `DistillationTrainer`, which loads the teacher in the same process.
-- **Services.** Ollama, the queue and the UAT app run under systemd with `KillMode=mixed`.
+- **Services.** Ollama runs as a user-level Docker Compose service (`deploy/ollama/compose.yaml`, `restart: unless-stopped`); the queue runs as a `systemctl --user` unit with `KillMode=mixed`. Nothing needs root or /etc.
 
 ## 6. Key flows
 
@@ -243,3 +243,4 @@ sequenceDiagram
 | 008 | Synchronous `DistillationTrainer` | Async trainers expect separate GPUs |
 | 009 | Self-hosted MLflow 3 for runs, registry, aliases and traces | Own hardware; one tool for runs, registry, traces and human feedback |
 | 010 | Strict typed configs (`extra="forbid"`, `Literal` values), `${VAR}` expansion at load, resolved config + `config_hash` logged per run | Typos and unsafe values fail before a run; reproducible lineage ([ADR 010](../adr/010-typed-configs.md)) |
+| 011 | Ollama as user-level Compose service; queue builds the GPU `docker run` (label, user, memory cap, env allowlist, image digest) | No sudo/polkit; killed jobs cannot leave containers or leak secrets (updates 006) |
