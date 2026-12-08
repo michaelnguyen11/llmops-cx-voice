@@ -6,14 +6,20 @@ import pytest
 from cx_voice.common.env import Settings, SettingsError, default_env_file, load_settings
 
 TOKEN = "hf_FAKE_TOKEN_do_not_leak"
-KEY = "wandb_FAKE_KEY_do_not_leak"
-BASE = {"HF_TOKEN": TOKEN, "HF_ORG": "acme", "WANDB_API_KEY": KEY, "WANDB_ENTITY": "team"}
+KEY = "mlflow_FAKE_PASSWORD_do_not_leak"
+BASE = {
+    "HF_TOKEN": TOKEN,
+    "HF_ORG": "acme",
+    "MLFLOW_TRACKING_URI": "http://gb10:5000",
+    "MLFLOW_TRACKING_USERNAME": "svc",
+    "MLFLOW_TRACKING_PASSWORD": KEY,
+}
 
 
 def test_loads_from_environ_with_defaults() -> None:
     s = load_settings(environ=dict(BASE))
     assert s.hf_org == "acme"
-    assert s.wandb_project == "cx-voice"
+    assert s.mlflow_experiment_name == "cx-voice"
     assert s.cxv_mem_floor_gb == 18.0
     assert s.hf_token.get_secret_value() == TOKEN
 
@@ -21,8 +27,8 @@ def test_loads_from_environ_with_defaults() -> None:
 def test_env_file_fallback_and_environ_wins(tmp_path: Path) -> None:
     f = tmp_path / ".env"
     f.write_text(
-        "# comment\nHF_TOKEN=from_file\nHF_ORG='file-org'\nexport WANDB_API_KEY=k\n"
-        "WANDB_ENTITY=e\nCXV_MEM_FLOOR_GB=20\nCXV_CACHE_DIR=/tmp/x\n"
+        "# comment\nHF_TOKEN=from_file\nHF_ORG='file-org'\nexport MLFLOW_TRACKING_USERNAME=u\n"
+        "MLFLOW_TRACKING_URI=http://h:5000\nCXV_MEM_FLOOR_GB=20\nCXV_CACHE_DIR=/tmp/x\n"
     )
     f.chmod(0o600)
     s = load_settings(env_file=f, environ={"HF_ORG": "env-org"})
@@ -42,7 +48,7 @@ def test_missing_variable_named_without_values() -> None:
     with pytest.raises(SettingsError) as exc:
         load_settings(environ=env)
     msg = str(exc.value)
-    assert "WANDB_API_KEY" in msg and "WANDB_ENTITY" in msg
+    assert "MLFLOW_TRACKING_URI" in msg
     assert TOKEN not in msg and "acme" not in msg
 
 
@@ -103,6 +109,21 @@ def test_default_file_is_used_from_repo_root(
 
 
 def test_dotenv_is_gitignored() -> None:
-    root = default_env_file().parent
+    root = Path(__file__).resolve().parents[2]
     lines = (root / ".gitignore").read_text().splitlines()
     assert ".env" in [line.strip() for line in lines]
+
+
+def test_mlflow_defaults_and_secret_types() -> None:
+    s = load_settings(environ=dict(BASE))
+    assert s.mlflow_tracking_uri == "http://gb10:5000"
+    assert s.mlflow_tracking_password is not None
+    assert s.mlflow_tracking_password.get_secret_value() == KEY
+    assert s.cxv_cache_dir == Path("~/.cache/cx-voice").expanduser()
+
+
+def test_credentials_optional_and_tilde_cache_dir() -> None:
+    env = {"HF_TOKEN": "t", "HF_ORG": "o", "MLFLOW_TRACKING_URI": "file:///x"}
+    s = load_settings(environ={**env, "CXV_CACHE_DIR": "~/c"})
+    assert s.mlflow_tracking_username is None and s.mlflow_tracking_password is None
+    assert s.cxv_cache_dir == Path("~/c").expanduser()

@@ -12,7 +12,7 @@ dependencies = [
     "typer",
     "rich",
     "huggingface_hub",
-    "wandb",
+    "mlflow>=3",
     "psutil",
 ]
 
@@ -21,8 +21,8 @@ dependencies = [
 data = ["datasets", "presidio-analyzer", "presidio-anonymizer", "datasketch", "ollama"]
 sft = ["unsloth"]                       # sft container only; never install together with `opd`
 opd = ["trl", "peft", "transformers", "accelerate"]
-eval = ["weave", "ollama", "jsonschema", "numpy", "scipy"]
-uat = ["fastapi", "uvicorn", "weave", "ollama", "jinja2"]
+eval = ["mlflow>=3", "ollama", "jsonschema", "numpy", "scipy"]
+uat = ["fastapi", "uvicorn", "mlflow>=3", "ollama", "jinja2"]
 dev = ["pytest", "pytest-cov", "ruff", "mypy", "pre-commit", "types-PyYAML"]
 
 [project.scripts]

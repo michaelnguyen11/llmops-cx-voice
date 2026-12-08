@@ -1,28 +1,56 @@
-# Secrets and tracking (task 0.4)
+# Secrets and tracking (task 0.4, ADR-009)
 
 ## Env file
 
 - Location: `.env` at the repo root (found from the current directory by walking up to `pyproject.toml`). It is gitignored; `chmod 600`. Template: `.env.example`.
 - Override the path with `CXV_ENV_FILE=/path/to/file` (or `load_settings(env_file=...)`).
 - Process environment wins over the file; the file only fills gaps. A missing default file is fine, a missing explicit file is an error.
-- Required: `HF_TOKEN`, `HF_ORG`, `WANDB_API_KEY`, `WANDB_ENTITY`. Optional with defaults: `WANDB_PROJECT=cx-voice`, `OLLAMA_HOST`, `CXV_MEM_FLOOR_GB=18`, `CXV_CACHE_DIR`.
-- A missing variable error names the variable only. Tokens are `SecretStr`; never call `get_secret_value()` into a log line.
+- Required: `HF_TOKEN`, `HF_ORG`, `MLFLOW_TRACKING_URI`. Optional: `MLFLOW_TRACKING_USERNAME`, `MLFLOW_TRACKING_PASSWORD` (basic auth), `MLFLOW_EXPERIMENT_NAME=cx-voice`, `OLLAMA_HOST`, `CXV_MEM_FLOOR_GB=18`, `CXV_CACHE_DIR=~/.cache/cx-voice`.
+- A missing variable error names the variable only. Tokens and the MLflow credentials are `SecretStr`; never call `get_secret_value()` into a log line.
 - A group/world-readable file logs a warning (`chmod 600` to fix).
 
 ```bash
 cp .env.example .env && chmod 600 .env && $EDITOR .env
 ```
 
-## Offline mode
+## Tracking server (MLflow 3, self-hosted)
 
-`WANDB_MODE=offline` or `WANDB_MODE=disabled` runs without network or login (used by tests and dry runs). Moving aliases is refused in these modes. Sync an offline run later with `wandb sync`.
+- `MLFLOW_TRACKING_URI=http://<gb10-host>:5000`. `Tracker` copies the username/password into the MLflow env vars for the process; they are never logged.
+- Run `Tracker.check_server()` first in every job. It raises `TrackingServerError` when the server is unreachable or auth fails (the message names the URI, never credentials); CLI callers map it to exit code 3. A failure in the middle of a run raises `TrackingError`; lineage is never skipped silently.
 
-## Hub and aliases
+## Offline / local dev
+
+No server needed: point at a local store.
+
+```bash
+MLFLOW_TRACKING_URI=sqlite:///$HOME/.cache/cx-voice/mlflow.db   # supports registry, traces, feedback
+```
+
+Use `sqlite:///` rather than a plain `file:` store: the model registry, aliases and traces need a database-backed store in MLflow 3. Artifacts of a local store default to `./mlruns` in the current directory (gitignore it or pass `Tracker(settings, artifact_location=...)`). Tests use a sqlite store and artifact dir in `tmp_path`.
+
+## Runs
+
+- `start_cycle(name)` creates the parent run of a training cycle and returns its run id.
+- Child jobs (`sft`, `opd`) run in separate containers. Pass the cycle id with `CXV_PARENT_RUN_ID=<id>` or `start_run(..., parent_run_id=<id>)`. The child gets tag `mlflow.parentRunId`. An unknown parent id raises.
+- Every run logs the resolved config as params, a `resolved_config.yaml` artifact and the `config_hash` tag.
+- Datasets: `log_dataset(run_id, repo, tag, revision)` logs a run input whose source is the HF dataset repo at the tag. No data is uploaded. `mark_approved(run_id)` sets the run tag `approved=true`; it is a tag, not a registry alias.
+
+## Registry and aliases
+
+- One registered model per track: `cx-voice-<base>`. A version stores only `manifest/lineage.json` and `manifest/MODEL_CARD.md` (plain run artifacts) plus tags `hub_repo`, `hub_tag`, `hub_revision`, `config_hash`. Weights stay on the Hub at tag `vK`.
+- Aliases `candidate`, `uat`, `champion` are set only through `set_alias(..., caller="gate" | "serve")`; any other caller raises. Do not set them by hand in the MLflow UI.
+- MLflow 3.18 returns model versions as ints; compare with `int(...)`.
+
+## Traces and feedback
+
+- `trace_judged_pair(...)`: one trace per L2 judged pair (inputs, verdict, rationale).
+- `trace_uat_decision(...)`: a trace plus `mlflow.log_feedback` with source type HUMAN. `reviewer_id` must be pseudonymous (`pseudonymize(id, salt)`); email-like ids are rejected.
+- Both return the MLflow trace id.
+
+## Hub
 
 - Repo ids: `<org>/cx-voice-data`, `<org>/cx-voice-<base>`. Tags: `vN`, `eval-vE`.
 - `HubClient.ensure_repo(..., private=True)` is never called automatically. Creating Hub resources needs user approval.
-- W&B artifacts only hold `hf://` references pinned to a commit sha; no data or weights go to W&B.
-- Aliases `approved`, `candidate`, `uat`, `champion` are set only by `cxv data approve`, `cxv gate` and `cxv serve`.
 
 ## Lineage and release runs
 
