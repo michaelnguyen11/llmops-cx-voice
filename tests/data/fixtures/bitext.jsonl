@@ -1,0 +1,3 @@
+{"flags": "B", "instruction": "question about cancelling order {{Order Number}}", "category": "ORDER", "intent": "cancel_order", "response": "I've understood you have a question regarding canceling order {{Order Number}}."}
+{"flags": "BQZ", "instruction": "where is my refund", "category": "REFUND", "intent": "check_refund_policy", "response": "Refunds take 5 days."}
+{"flags": "B", "instruction": "", "category": "ORDER", "intent": "cancel_order", "response": ""}
