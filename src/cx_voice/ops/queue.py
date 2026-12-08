@@ -289,7 +289,8 @@ class JobQueue:
                 note += "; watchdog error"
             self._finish(job, FAILED, note)
         elif dog.error:
-            self._finish(job, FAILED, "watchdog error")
+            blind = "watchdog blind: meminfo unreadable"
+            self._finish(job, FAILED, blind if dog.blind else "watchdog error")
         elif self._cancel_path(job.job_id).exists():
             self._finish(job, CANCELLED, "cancelled while running")
         elif self._shutdown.is_set():

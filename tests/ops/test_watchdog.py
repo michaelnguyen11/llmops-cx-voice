@@ -9,6 +9,7 @@ from cx_voice.ops.watchdog import (
     MemoryWatchdog,
     cap_gpu_memory,
     floor_gb_from_env,
+    max_read_failures_from_env,
     read_mem_available_gb,
 )
 
@@ -152,3 +153,32 @@ def test_watchdog_loop_crash_falls_back_to_sigkill(
         if proc.poll() is None:
             proc.kill()
     assert dog.error and "loop crashed" in caplog.text
+
+
+def test_watchdog_fails_closed_when_meminfo_unreadable(tmp_path: Path) -> None:
+    f = tmp_path / "meminfo"
+    write_meminfo(f, 40)
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True
+    )
+    dog = MemoryWatchdog(pgid=proc.pid, floor_gb=18, grace_s=2, meminfo=f, max_read_failures=3)
+    try:
+        f.unlink()
+        assert dog.check_once() is False and dog.check_once() is False
+        assert proc.poll() is None  # below the limit: still running
+        write_meminfo(f, 40)
+        assert dog.check_once() is False and dog.read_failures == 0  # good read resets
+        f.unlink()
+        assert [dog.check_once() for _ in range(3)] == [False, False, True]
+        assert proc.wait(timeout=10) == -15
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    assert dog.error and dog.blind and not dog.triggered
+
+
+def test_max_read_failures_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CXV_WATCHDOG_MAX_READ_FAILURES", raising=False)
+    assert max_read_failures_from_env() == 5
+    monkeypatch.setenv("CXV_WATCHDOG_MAX_READ_FAILURES", "2")
+    assert max_read_failures_from_env() == 2

@@ -19,12 +19,18 @@ MEMINFO = Path("/proc/meminfo")
 DEFAULT_FLOOR_GB = 18.0
 DEFAULT_POLL_MS = 500
 DEFAULT_GRACE_S = 10.0
+DEFAULT_MAX_READ_FAILURES = 5
 _GIB = 1024**3
 
 
 def floor_gb_from_env() -> float:
     """Floor in GiB from CXV_MEM_FLOOR_GB (default 18)."""
     return float(os.environ.get("CXV_MEM_FLOOR_GB", DEFAULT_FLOOR_GB))
+
+
+def max_read_failures_from_env() -> int:
+    """Consecutive unreadable polls before failing closed (CXV_WATCHDOG_MAX_READ_FAILURES)."""
+    return int(os.environ.get("CXV_WATCHDOG_MAX_READ_FAILURES", DEFAULT_MAX_READ_FAILURES))
 
 
 def read_mem_available_gb(meminfo: Path = MEMINFO) -> float:
@@ -73,14 +79,20 @@ class MemoryWatchdog:
         poll_ms: int = DEFAULT_POLL_MS,
         grace_s: float = DEFAULT_GRACE_S,
         meminfo: Path = MEMINFO,
+        max_read_failures: int | None = None,
     ) -> None:
         self.pgid = pgid
+        self.max_read_failures = (
+            max_read_failures_from_env() if max_read_failures is None else max_read_failures
+        )
+        self.read_failures = 0
         self.floor_gb = floor_gb_from_env() if floor_gb is None else floor_gb
         self.poll_s = poll_ms / 1000
         self.grace_s = grace_s
         self.meminfo = meminfo
         self.triggered = False
         self.error = False  # watchdog itself failed; the queue marks the job failed
+        self.blind = False  # error cause: MemAvailable unreadable too often (fail closed)
         self.reading_gb: float | None = None
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="cxv-watchdog", daemon=True)
@@ -98,8 +110,8 @@ class MemoryWatchdog:
         try:
             avail = read_mem_available_gb(self.meminfo)
         except (OSError, ValueError):
-            log.exception("watchdog cannot read %s", self.meminfo)
-            return False
+            return self._read_failed()
+        self.read_failures = 0
         if avail >= self.floor_gb:
             return False
         self.triggered = True
@@ -110,13 +122,33 @@ class MemoryWatchdog:
             self.floor_gb,
             self.pgid,
         )
+        self._terminate()
+        return True
+
+    def _read_failed(self) -> bool:
+        """Fail closed: too many unreadable polls in a row kills the job."""
+        self.read_failures += 1
+        log.exception("watchdog cannot read %s (%d in a row)", self.meminfo, self.read_failures)
+        if self.read_failures < self.max_read_failures:
+            return False
+        self.error = self.blind = True
+        log.error(
+            "watchdog blind: %s unreadable for %d polls; killing process group %d",
+            self.meminfo,
+            self.read_failures,
+            self.pgid,
+        )
+        self._terminate()
+        return True
+
+    def _terminate(self) -> None:
+        """SIGTERM the group, SIGKILL after the grace period; SIGKILL fallback on any error."""
         try:
             if kill_process_group(self.pgid, self.grace_s):
                 log.error("watchdog: group %d ignored SIGTERM, sent SIGKILL", self.pgid)
         except Exception:  # noqa: BLE001 - last resort must not be skipped
             log.exception("watchdog: SIGTERM path failed for group %d", self.pgid)
             self._fallback_kill()
-        return True
 
     def _fallback_kill(self) -> None:
         """Mark the watchdog as failed and SIGKILL the group, ignoring further errors."""

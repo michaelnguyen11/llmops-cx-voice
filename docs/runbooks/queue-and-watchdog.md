@@ -2,6 +2,8 @@
 
 Jobs run one at a time. Before each job the worker stops Ollama; after it, Ollama is restarted only if `cx-voice:uat` exists in `ollama list`. The watchdog polls `MemAvailable` and kills the job's process group (SIGTERM, then SIGKILL after 10 s) when it drops below `CXV_MEM_FLOOR_GB` (default 18).
 
+The watchdog fails closed: if `/proc/meminfo` is unreadable for `CXV_WATCHDOG_MAX_READ_FAILURES` polls in a row (default 5, about 2.5 s), it kills the job and records `watchdog blind: meminfo unreadable`.
+
 If Ollama cannot be stopped, the job is not started: status `failed`, exit code 3, note `refused: ...`.
 
 ## Install (on the GB10, needs sudo; the script never runs sudo)

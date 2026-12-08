@@ -324,3 +324,16 @@ def test_watchdog_error_marks_job_failed(tmp_path: Path, monkeypatch: pytest.Mon
     q.worker(FakeServices(), lambda: False, once=True, watchdog_factory=factory(low))
     job = q.status(jid)
     assert job.status == FAILED and "watchdog error" in job.note  # fallback SIGKILL ended it
+
+
+def test_blind_watchdog_marks_job_failed(tmp_path: Path) -> None:
+    missing = tmp_path / "no-such-meminfo"
+    q = JobQueue(tmp_path, grace_s=2)
+    jid = q.submit(py("import time; time.sleep(60)"))
+
+    def make(pgid: int) -> MemoryWatchdog:
+        return MemoryWatchdog(pgid, poll_ms=20, grace_s=2, meminfo=missing, max_read_failures=3)
+
+    q.worker(FakeServices(), lambda: False, once=True, watchdog_factory=make)
+    job = q.status(jid)
+    assert job.status == FAILED and job.note == "watchdog blind: meminfo unreadable"
