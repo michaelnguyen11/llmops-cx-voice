@@ -4,6 +4,7 @@
 # Do not move to 26.10+: they ship torch 2.15.0a0, which fails unsloth's torch<2.15.0.
 # Build from the repo root: docker build -f docker/base.Dockerfile -t cx-voice-base:latest .
 FROM nvcr.io/nvidia/pytorch:26.09-py3@sha256:6e8ccc607fc2a51e3741667b86316a0889418ba8b78ed0ba96e8d282b648a7a6
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 LABEL org.opencontainers.image.base.name="nvcr.io/nvidia/pytorch:26.09-py3" \
       org.opencontainers.image.base.digest="sha256:6e8ccc607fc2a51e3741667b86316a0889418ba8b78ed0ba96e8d282b648a7a6" \
