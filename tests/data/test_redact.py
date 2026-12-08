@@ -598,6 +598,49 @@ def test_possessive_location_becomes_person() -> None:
     assert rep.entities[("twitter", R.PERSON)] == 1 and not rep.entities[("twitter", R.LOCATION)]
 
 
+# --- review round 4 ----------------------------------------------------------------------------
+
+
+def test_lone_surname_and_first_name_are_replaced_consistently() -> None:
+    action = {"name": "verify-identity", "values": ["joseph banter", "6820094438", "j@email.com"]}
+    c = abcd_conv([("customer", "banter is my last name, joseph is first")], action, "ok")
+    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer({}), seed=1)
+    text = out.turns[0].text
+    assert "banter" not in text and "joseph" not in text
+    assert out.turns[-1].action is not None
+    first, last = out.turns[-1].action["values"][0].split()
+    assert text == f"{last} is my last name, {first} is first"
+
+
+def test_name_tokens_are_case_insensitive_and_skip_common_words() -> None:
+    action = {"name": "pull-up-account", "values": ["will smith"]}
+    c = abcd_conv([("customer", "SMITH here. I will pay later, Will?")], action, "ok")
+    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer({}), seed=1)
+    text = out.turns[0].text
+    assert "SMITH" not in text and "smith" not in text.casefold()
+    assert "I will pay later, Will?" in text  # "will" is a common word: only the full name goes
+
+
+def test_short_slot_name_token_matches_any_case() -> None:
+    action = {"name": "pull-up-account", "values": ["ann lee"]}
+    c = abcd_conv([("customer", "I am Ann LEE")], action, "ok")
+    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer({}), seed=1)
+    assert "Ann" not in out.turns[0].text and "LEE" not in out.turns[0].text
+
+
+def test_bare_digits_in_action_are_ids_even_if_detector_says_phone() -> None:
+    action = {"name": "verify-identity", "values": ["jo li", "f5kcd5qpaw", "6820094438"]}
+    for found in ({}, {"6820094438": R.PHONE}):
+        c = abcd_conv([("customer", "order id 6820094438")], action, "ok")
+        out = redact_conversation(
+            c, CFG, report=RedactReport(), analyzer=fake_analyzer(found), seed=1
+        )
+        assert out.turns[-1].action is not None
+        new_id = out.turns[-1].action["values"][2]
+        assert len(new_id) == 10 and new_id.isdigit()
+        assert new_id in out.turns[0].text
+
+
 # --- real Presidio + spaCy model -------------------------------------------------------------
 
 have_model = importlib.util.find_spec("en_core_web_lg") is not None

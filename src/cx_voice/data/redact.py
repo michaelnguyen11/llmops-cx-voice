@@ -35,7 +35,7 @@ import hashlib
 import random
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date
 from typing import TYPE_CHECKING, Any, Protocol
@@ -488,12 +488,14 @@ class Surrogates:
         realistic: bool = True,
         forbidden: frozenset[str] = frozenset(),
         persona_names: frozenset[str] = frozenset(),
+        name_kinds: Mapping[str, str] | None = None,
     ):
         self._fake = faker
         self._seed = seed
         self._conv = conversation_id
         self._realistic = realistic
         self._forbidden = forbidden
+        self._kinds = dict(name_kinds or {})
         self._map: dict[tuple[str, str], str] = {}
         self._persona = {n for p in persona_names for n in (p, p.split()[0])}
         self.issued: set[str] = set()
@@ -566,7 +568,8 @@ class Surrogates:
             norm = _norm(tok.strip(".,"))
             key = (PERSON, norm)
             if key not in self._map:
-                self._map[key] = self._name_token("first_name" if i == 0 else "last_name", norm)
+                default = "first_name" if i == 0 else "last_name"
+                self._map[key] = self._name_token(self._kinds.get(norm, default), norm)
             out.append(self._map[key])
         return " ".join(out)
 
@@ -614,9 +617,9 @@ def _map_turn(turn: Turn, fn: StringFn) -> Turn:
     return turn.model_copy(update={"text": fn(turn.text, turn.role == "agent"), "action": action})
 
 
-LITERAL_SCORE = 0.9
-"""Score of a literal match of a collected original: above the detectors' 0.85, so the whole
-slot-derived value ("joseph banter") beats a partial NER span ("joseph")."""
+LITERAL_SCORE = 0.95
+"""Score of a literal match of a collected original: above the detectors' usual 0.85-0.9, so the
+whole slot-derived value ("joseph banter") beats a partial NER span ("joseph")."""
 
 _POSSESSIVE_TARGETS = re.compile(
     r"\s+(?:account|order|profile|ticket|case|refund|card|address|email|subscription|plan)\b",
@@ -660,6 +663,9 @@ class _Collected:
     originals: dict[str, tuple[str, str]] = field(default_factory=dict)
     """Normalised original to ``(entity, original)``; first sighting wins."""
     self_names: set[str] = field(default_factory=set)
+    ci_keys: set[str] = field(default_factory=set)
+    """Originals from action slots (names and name tokens): always matched case-insensitively,
+    ABCD action values are lowercased while the text is not."""
 
 
 _POSSESSIVE = ("'s", "\u2019s")
@@ -789,17 +795,87 @@ def _collect(conv: Conversation, det: _Detector) -> _Collected:
     return got
 
 
+COMMON_WORD_NAMES = frozenset(
+    {
+        "will",
+        "may",
+        "mark",
+        "bill",
+        "grant",
+        "rose",
+        "king",
+        "hope",
+        "june",
+        "april",
+        "august",
+        "dawn",
+        "page",
+        "long",
+        "short",
+        "young",
+        "white",
+        "brown",
+        "green",
+        "black",
+        "grey",
+        "gray",
+        "gold",
+        "stone",
+        "fox",
+        "wolf",
+        "bird",
+        "lamb",
+        "hunt",
+        "price",
+        "rich",
+        "reed",
+        "wood",
+        "cook",
+        "baker",
+        "bell",
+        "dean",
+    }
+)
+"""Name tokens that are also everyday words. A slot name's tokens are replaced on their own
+(a lone surname leaks otherwise), except these: only the full name is replaced for them."""
+
+
+def _name_tokens(name: str) -> list[str]:
+    toks = (t.strip(".,;") for t in name.split())
+    return [t for t in toks if len(t) >= 3 and t.casefold() not in COMMON_WORD_NAMES]
+
+
 def _collect_action(turn: Turn, det: _Detector, got: _Collected) -> None:
+    """Slot-derived values are authoritative: they replace what the detector guessed."""
+    if turn.action is None:
+        return
+    for ent, v in action_originals(turn.action):
+        got.originals[_norm(v)] = (ent, v)
+        got.ci_keys.add(_norm(v))
+        if ent == PERSON:
+            for tok in _name_tokens(v):
+                got.originals[_norm(tok)] = (PERSON, tok)
+                got.ci_keys.add(_norm(tok))
+
     def visit(text: str) -> str:
         for sp in det.spans(text):
             v = text[sp.start : sp.end]
             got.originals.setdefault(_norm(v), (sp.entity, v))
         return text
 
-    if turn.action is not None:
-        _map_value(turn.action, visit)
-        for ent, v in action_originals(turn.action):
-            got.originals.setdefault(_norm(v), (ent, v))
+    _map_value(turn.action, visit)
+
+
+def _name_kinds(got: _Collected) -> dict[str, str]:
+    """Token to ``first_name``/``last_name`` from multi-token person names, so a lone surname
+    gets a last name and the same surrogate as inside the full name."""
+    kinds: dict[str, str] = {}
+    for ent, v in got.originals.values():
+        toks = [_norm(t.strip(".,;")) for t in v.split()]
+        if ent == PERSON and len(toks) > 1:
+            for i, t in enumerate(toks):
+                kinds.setdefault(t, "first_name" if i == 0 else "last_name")
+    return kinds
 
 
 def _forbidden(got: _Collected) -> frozenset[str]:
@@ -810,13 +886,15 @@ def _forbidden(got: _Collected) -> frozenset[str]:
     return frozenset(out)
 
 
-def _literal_regex(originals: Iterable[str]) -> re.Pattern[str] | None:
+def _literal_regex(
+    originals: Iterable[str], ci_keys: frozenset[str] = frozenset()
+) -> re.Pattern[str] | None:
     """Longest-first alternation, word-bounded; case-insensitive for values of 4+ characters
     (so "us" is not matched everywhere because "US" was a location)."""
     parts = []
     for v in sorted(set(originals), key=lambda x: (-len(x), x)):
         body = re.escape(v).replace("\\ ", r"\s+")
-        parts.append(f"(?i:{body})" if len(v) >= 4 else body)
+        parts.append(f"(?i:{body})" if len(v) >= 4 or _norm(v) in ci_keys else body)
     if not parts:
         return None
     return re.compile(r"(?<!\w)(?:" + "|".join(parts) + r")(?!\w)")
@@ -829,7 +907,9 @@ class _Redactor:
         self._det = det
         self._sur = sur
         self._entity = {k: e for k, (e, _) in got.originals.items()}
-        self._literal = _literal_regex(v for _, v in got.originals.values())
+        self._literal = _literal_regex(
+            (v for _, v in got.originals.values()), frozenset(got.ci_keys)
+        )
         self.counts: Counter[str] = Counter()
         self.sweep: Counter[str] = Counter()
         self.self_name = 0
@@ -899,6 +979,7 @@ def redact_conversation(
         realistic=cfg.surrogates,
         forbidden=_forbidden(got),
         persona_names=frozenset(got.self_names),
+        name_kinds=_name_kinds(got),
     )
     red = _Redactor(det, sur, got)
     turns = [_map_turn(t, red) for t in conv.turns]

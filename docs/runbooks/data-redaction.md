@@ -30,7 +30,9 @@ Agent self-introductions ("this is Sarah", "Sarah here") become `AGENT_PERSONA_N
 
 ABCD `action` turns carry `{"name", "values"}` with positional values and no slot names. Pass 1 adds the values to the originals, so pass 2 replaces them in the tool text and the other turns too. Positions (ABCD v1.1 ontology, checked on the cached data): `pull-up-account` `[name]`; `verify-identity` `[name, account id or zip, phone, email or order id]`; `validate-purchase` `[username, email, order id]`. Other values, and positions past those, are typed by shape: address (a house number plus a street word, or ending in "ST zip"), email, 5-digit zip, formatted phone, alphanumeric id of 5+ characters with a digit. A bare digit string is an id, never a phone (ABCD order ids are 10 digits). Plain words ("boots", "refund") are left alone.
 
-A value found in an action beats a partial detector span: literal matches score 0.9 against the detectors' 0.85, so when NER finds only "joseph" and the slot says "joseph banter", the whole name is replaced. Values under 4 characters match case-sensitively.
+A value found in an action beats a partial detector span: literal matches score 0.95 against the detectors' usual 0.85-0.9, so when NER finds only "joseph" and the slot says "joseph banter", the whole name is replaced. Action slot values are authoritative: they override what the detector guessed (a bare 10-digit order id stays an id even when a detector says phone), and they match case-insensitively (ABCD action values are lowercased, the text is not). Other originals under 4 characters match case-sensitively.
+
+Each token of a slot name (3+ characters) is also an original on its own, so "banter is my last name" is replaced when the slot says "joseph banter". Tokens map consistently with the full name (first name to first name, last name to last name). Tokens that are everyday words (`COMMON_WORD_NAMES`: will, may, mark, bill, grant, rose, king, brown, white ...) are skipped on their own and only the full name is replaced for them; a lone "Brown" in the text for a customer Mr Brown is a known miss unless a detector catches it.
 
 ## Phone and number sweep
 
