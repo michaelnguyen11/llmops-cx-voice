@@ -12,7 +12,7 @@ dependencies = [
     "typer",
     "rich",
     "huggingface_hub",
-    "wandb",
+    "mlflow-skinny==3.18.0",
     "psutil",
 ]
 
@@ -21,9 +21,9 @@ dependencies = [
 data = ["datasets", "presidio-analyzer", "presidio-anonymizer", "datasketch", "ollama"]
 sft = ["unsloth"]                       # sft container only; never install together with `opd`
 opd = ["trl", "peft", "transformers", "accelerate"]
-eval = ["weave", "ollama", "jsonschema", "numpy", "scipy"]
-uat = ["fastapi", "uvicorn", "weave", "ollama", "jinja2"]
-dev = ["pytest", "pytest-cov", "ruff", "mypy", "pre-commit", "types-PyYAML"]
+eval = ["mlflow-skinny==3.18.0", "ollama", "jsonschema", "numpy", "scipy"]
+uat = ["fastapi", "uvicorn", "mlflow-skinny==3.18.0", "ollama", "jinja2"]
+dev = ["mlflow==3.18.0", "pytest", "pytest-cov", "ruff", "mypy", "pre-commit", "types-PyYAML"]
 
 [project.scripts]
 cxv = "cx_voice.cli:app"

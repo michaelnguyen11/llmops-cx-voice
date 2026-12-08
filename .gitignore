@@ -17,7 +17,9 @@ htmlcov/
 # Local caches and outputs (data and weights live on the HF Hub, never in git)
 outputs/
 checkpoints/
-wandb/
+mlruns/
+mlartifacts/
+.claude/worktrees/
 .cache/
 *.safetensors
 *.gguf
@@ -30,3 +32,5 @@ data/work/
 .vscode/
 .idea/
 .DS_Store
+# Unsloth writes compiled kernels into the cwd; the launcher points it at CXV_CACHE_DIR
+unsloth_compiled_cache/

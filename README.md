@@ -2,9 +2,9 @@
 
 **CX Voice** is the AI Platform team's LLMOps loop that fine-tunes an open-weight model so Ozzy replies like a skilled human CX agent, not a generic assistant. It runs on one Dell Pro Max GB10.
 
-**Loop:** dataset pipeline → Unsloth SFT voice teacher → TRL on-policy distillation → L1/L2/L3 evaluation gates → Hugging Face Hub + W&B aliases → Ollama → UAT feedback → next dataset version.
+**Loop:** dataset pipeline → Unsloth SFT voice teacher → TRL on-policy distillation → L1/L2/L3 evaluation gates → Hugging Face Hub + MLflow aliases → Ollama → UAT feedback → next dataset version.
 
-**Stack:** Hugging Face Hub (datasets, models) · Unsloth + TRL/PEFT (fine-tuning) · Weights & Biases + Weave (tracking, observability) · Ollama (local serving).
+**Stack:** Hugging Face Hub (datasets, models) · Unsloth + TRL/PEFT (fine-tuning) · Self-hosted MLflow 3 (runs, registry, traces) · Ollama (local serving).
 
 **Status:** Phase −1 — proving the full loop on public datasets.
 

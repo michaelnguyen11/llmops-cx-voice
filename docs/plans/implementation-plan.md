@@ -18,7 +18,7 @@ gantt
     axisFormat  %d %b
     excludes    weekends
     section Foundations
-    M0 Repo, envs, queue, HF + W&B         :m0, 2026-12-14, 5d
+    M0 Repo, envs, queue, HF + MLflow         :m0, 2026-12-14, 5d
     section Data
     M1 Dataset pipeline v1                 :m1, after m0, 8d
     section Training
@@ -35,13 +35,13 @@ gantt
 
 | Milestone | Exit gate |
 |---|---|
-| M0 Foundations | `uv sync` works in both containers on the GB10; `cxv --help` runs; HF org repos and W&B project exist; queue + watchdog kill a test job safely |
-| M1 Dataset pipeline | `cx-voice-data:v1` and `eval-v1` on the Hub with dataset card; W&B artifact; sample review done and `approved` set |
-| M2 SFT | Voice LoRA for Gemma 4 E4B trained and pushed; W&B run with sample replies; no OOM |
+| M0 Foundations | `uv sync` works in both containers on the GB10; `cxv --help` runs; HF org repos exist and the MLflow server runs with experiment `cx-voice`; queue + watchdog kill a test job safely |
+| M1 Dataset pipeline | `cx-voice-data:v1` and `eval-v1` on the Hub with dataset card; MLflow dataset input logged; sample review done and `approved` set |
+| M2 SFT | Voice LoRA for Gemma 4 E4B trained and pushed; MLflow run with sample replies; no OOM |
 | M3 OPD | Student LoRA trained with two teachers; length and KL tracked; candidate checkpoint pushed |
 | M4 Evaluation | Baseline report for the stock model; L1 + L2 run on the candidate; calibration report from ~100 human labels; `cxv gate run` sets `candidate` |
 | M5 Publishing | `cx-voice-gemma4-e4b:v1` with merged, GGUF, Modelfile, card; `cx-voice:uat` in Ollama; rollback < 5 minutes |
-| M6 UAT | 20 blind reviews + 20 draft edits recorded with Weave traces; feedback dataset exported |
+| M6 UAT | 20 blind reviews + 20 draft edits recorded with MLflow traces; feedback dataset exported |
 | R0 | All acceptance criteria checked; retro and go/no-go for real data (Phase 0) |
 
 ## 2. Work breakdown
@@ -51,12 +51,13 @@ Owners are placeholders until the team assigns them. Estimates are engineer-days
 ### M0 Foundations
 | # | Task | Est. | Owner | Status |
 |---|---|---|---|---|
-| 0.1 | Repo skeleton: `pyproject.toml` (uv), `src/cx_voice`, Typer CLI, Makefile, pre-commit (ruff, mypy) | 1 | TBD | Not started |
-| 0.2 | `base`, `sft` and `opd` Dockerfiles on NGC PyTorch ARM64; flash-linear-attention; pin digests | 1.5 | TBD | Not started |
-| 0.3 | Pydantic config models + YAML loading; resolved-config logging | 1 | TBD | Not started |
-| 0.4 | Hub and W&B clients in `common`; lineage record; secrets env file | 1 | TBD | Not started |
-| 0.5 | `ops.queue` FIFO runner + `ops.watchdog` (MemAvailable); systemd units for queue and Ollama | 1.5 | TBD | Not started |
-| 0.6 | CI: lint, type-check, unit tests on push | 0.5 | TBD | Not started |
+| 0.1 | Repo skeleton: `pyproject.toml` (uv), `src/cx_voice`, Typer CLI, Makefile, pre-commit (ruff, mypy) | 1 | TBD | In review (PR #1); merge = Done |
+| 0.2 | `base`, `sft` and `opd` Dockerfiles on NGC PyTorch ARM64; flash-linear-attention; pin digests | 1.5 | TBD | In review (PR #5): images build, GB10 smoke passes in sft and opd via the queue launcher; open: real-Gemma logits check (16 GB) |
+| 0.3 | Pydantic config models + YAML loading; resolved-config logging | 1 | TBD | In review (PR #3) |
+| 0.4 | Hub and MLflow clients in `common`; lineage record; secrets env file | 1 | TBD | In review (PR #2); private HF repos exist |
+| 0.5 | `ops.queue` FIFO runner + `ops.watchdog` (MemAvailable); user-level queue unit; Ollama as a Compose service (ADR-011) | 1.5 | TBD | In review (PR #4): Ollama via Compose, launcher, env allowlist, immediate kill on breach; open: OOM drill on hardware |
+| 0.6 | CI: lint, type-check, unit tests on push | 0.5 | TBD | Done (CI green on all PRs) |
+| 0.7 | Self-hosted MLflow 3 server: PostgreSQL backend, served artifacts, basic auth, Docker Compose (user-level), nightly backup via cron; pin version after GB10 smoke test | 1 | TBD | In review (PR #2): Compose stack on the GB10, smoke passed, PG 19 + MLflow 3.18 pinned, backup cron + restore tested |
 
 ### M1 Dataset pipeline
 | # | Task | Est. | Owner | Status |
@@ -67,13 +68,13 @@ Owners are placeholders until the team assigns them. Estimates are engineer-days
 | 1.4 | De-macro: template match + MinHash dedupe | 1 | TBD | Not started |
 | 1.5 | Scorer via Ollama with a fixed rubric | 1 | TBD | Not started |
 | 1.6 | Format SFT records, OPD prompts (`teacher_id`), eval items; split by conversation | 1.5 | TBD | Not started |
-| 1.7 | Publish to Hub with tag + dataset card; W&B artifact; `cxv data approve` | 1 | TBD | Not started |
+| 1.7 | Publish to Hub with tag + dataset card; MLflow dataset input; `cxv data approve` | 1 | TBD | Not started |
 
 ### M2 SFT
 | # | Task | Est. | Owner | Status |
 |---|---|---|---|---|
 | 2.1 | `cxv train sft` with Unsloth: LoRA, packing, completion-only loss, non-thinking template | 2 | TBD | Not started |
-| 2.2 | W&B logging: loss, sample replies table, config, lineage | 0.5 | TBD | Not started |
+| 2.2 | MLflow logging: loss, sample replies table, config, lineage | 0.5 | TBD | Not started |
 | 2.3 | Memory profiling on the GB10; decide on gradient checkpointing | 0.5 | TBD | Not started |
 | 2.4 | Qwen3.5-4B config and smoke run (backup track) | 1 | TBD | Not started |
 
@@ -84,13 +85,13 @@ Owners are placeholders until the team assigns them. Estimates are engineer-days
 | 3.2 | Two teachers: voice (base + voice LoRA + hidden persona prompt) and base, routed by `teacher_id` | 2 | TBD | Not started |
 | 3.3 | Per-token KL clipping; length and KL metrics per step | 1 | TBD | Not started |
 | 3.4 | Checkpoint L1 quick checks with early stop | 1 | TBD | Not started |
-| 3.5 | Push candidate checkpoint; link SFT and OPD runs in W&B | 0.5 | TBD | Not started |
+| 3.5 | Push candidate checkpoint; link SFT and OPD runs as child runs of one MLflow parent run | 0.5 | TBD | Not started |
 
 ### M4 Evaluation
 | # | Task | Est. | Owner | Status |
 |---|---|---|---|---|
 | 4.1 | L1 checks (slop, length, markdown, PII canaries, tool-call validity, IFEval subset, claims-human) | 2.5 | TBD | Not started |
-| 4.2 | L2 pairwise judge via Ollama, both orders, Weave traces, bootstrap intervals | 2.5 | TBD | Not started |
+| 4.2 | L2 pairwise judge via Ollama, both orders, MLflow traces, bootstrap intervals | 2.5 | TBD | Not started |
 | 4.3 | Calibration: label ~100 pairs, kappa, position-bias report | 1.5 | TBD | Not started |
 | 4.4 | `cxv gate run` with `gates/thresholds.yaml`; baseline report for stock models | 1.5 | TBD | Not started |
 
@@ -99,13 +100,13 @@ Owners are placeholders until the team assigns them. Estimates are engineer-days
 |---|---|---|---|---|
 | 5.1 | Merge LoRA to BF16; GGUF Q8_0 export; Modelfile template | 1.5 | TBD | Not started |
 | 5.2 | Push to model repo with tag + model card (lineage, licenses, gate scores) | 1 | TBD | Not started |
-| 5.3 | `cxv serve set-stage`: W&B alias + `ollama create` + smoke test; rollback drill | 1.5 | TBD | Not started |
+| 5.3 | `cxv serve set-stage`: MLflow alias + `ollama create` + smoke test; rollback drill | 1.5 | TBD | Not started |
 
 ### M6 UAT and feedback
 | # | Task | Est. | Owner | Status |
 |---|---|---|---|---|
 | 6.1 | FastAPI app with login: blind review and draft-edit modes | 3 | TBD | Not started |
-| 6.2 | Feedback store + Weave trace per decision | 1 | TBD | Not started |
+| 6.2 | Feedback store + MLflow trace per decision (reviewer decisions as feedback) | 1 | TBD | Not started |
 | 6.3 | `cxv feedback export` into a Hub dataset | 1 | TBD | Not started |
 
 ## 3. Testing strategy
@@ -123,7 +124,7 @@ Owners are placeholders until the team assigns them. Estimates are engineer-days
 - Code merged with tests; CI green; `ruff` and `mypy` clean.
 - Command documented in the CLI help and in `docs/runbooks/`.
 - Runs reproducible from config, dataset revision, container digest and seed.
-- Outputs versioned on the Hub and linked in W&B.
+- Outputs versioned on the Hub and linked in MLflow.
 
 ## 5. Implementation risks
 

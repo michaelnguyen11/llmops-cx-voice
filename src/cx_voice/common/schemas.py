@@ -130,7 +130,7 @@ class EvalItem(BaseModel):
 class FeedbackRecord(BaseModel):
     """Spec 2.5."""
 
-    trace_id: str
+    trace_id: str  # MLflow trace ID
     model_version: str = Field(pattern=r"^v\d+$")
     mode: FeedbackMode
     decision: FeedbackDecision

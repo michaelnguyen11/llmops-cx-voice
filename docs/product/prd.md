@@ -31,7 +31,7 @@ CX Voice is an LLMOps pipeline on one Dell Pro Max GB10 that fine-tunes a 4B ope
 
 | Persona | Use case |
 |---|---|
-| ML engineer (AI Platform) | Build a dataset version, run SFT and OPD, read results in W&B, promote a model |
+| ML engineer (AI Platform) | Build a dataset version, run SFT and OPD, read results in MLflow, promote a model |
 | Reviewer (AI Platform, later CX agents) | Compare model and human replies blind; edit drafts; flag problems |
 | Tech lead | Approve gate thresholds, approve the `uat` and `champion` aliases, roll back |
 | CX lead | Read gate and UAT reports; sign off a champion |
@@ -62,13 +62,13 @@ Priority: **M** = must for Phase −1, **S** = should, **C** = could.
 | FR-D5 | Score agent turns with a local judge and drop low scores as training targets | S |
 | FR-D6 | Build SFT records, OPD prompts tagged with `teacher_id`, and eval items | M |
 | FR-D7 | Split by conversation into train, dev and a frozen eval set | M |
-| FR-D8 | Publish a dataset version to a private HF Hub repo with a tag and a dataset card; register it as a W&B artifact | M |
+| FR-D8 | Publish a dataset version to a private HF Hub repo with a tag and a dataset card; log it to MLflow as an input (Hub repo and tag) | M |
 | FR-D9 | Keep source and license on every row | M |
 
 ### Training
 | ID | Requirement | Priority |
 |---|---|---|
-| FR-T1 | Train a voice LoRA with Unsloth SFT from a config, logging to W&B | M |
+| FR-T1 | Train a voice LoRA with Unsloth SFT from a config, logging to MLflow | M |
 | FR-T2 | Train a student LoRA with TRL on-policy distillation from two teachers routed by `teacher_id` | M |
 | FR-T3 | Refuse to train on a dataset version without the `approved` tag | M |
 | FR-T4 | Run L1 checks on each checkpoint and stop runs that fail hard limits | S |
@@ -78,7 +78,7 @@ Priority: **M** = must for Phase −1, **S** = should, **C** = could.
 | ID | Requirement | Priority |
 |---|---|---|
 | FR-E1 | L1 automated checks: slop rate, length, markdown rate, PII canaries, tool-call validity, IFEval regression | M |
-| FR-E2 | L2 pairwise judge via Ollama, both orders, logged to W&B Weave | M |
+| FR-E2 | L2 pairwise judge via Ollama, both orders, logged to MLflow traces | M |
 | FR-E3 | Judge calibration against human labels: kappa and position-bias report | S |
 | FR-E4 | Gate command compares candidate with champion and sets the `candidate` alias only on pass | M |
 | FR-E5 | Thresholds live in a config file changed only by reviewed pull request | M |
@@ -96,7 +96,7 @@ Priority: **M** = must for Phase −1, **S** = should, **C** = could.
 |---|---|---|
 | FR-U1 | Blind review mode: real vs model reply, random order | M |
 | FR-U2 | Draft mode: reviewer sends, edits or rejects a model draft | S |
-| FR-U3 | Store every decision with a trace ID and log it to W&B Weave | M |
+| FR-U3 | Store every decision with a trace ID and log it to MLflow traces | M |
 | FR-U4 | Export reviewed feedback into the next dataset version | S |
 
 ### Operations
@@ -128,13 +128,13 @@ Priority: **M** = must for Phase −1, **S** = should, **C** = could.
 
 ## 8. Assumptions and dependencies
 
-- Hugging Face Hub organisation with private repos, and a W&B team workspace, are available.
+- Hugging Face Hub organisation with private repos, and a self-hosted MLflow server on the GB10, are available.
 - Ollama runs on the GB10 and the office network can reach the UAT app.
 - Unsloth and TRL support the chosen base models on ARM64 / sm_121.
 
 ## 9. Open questions
 
-- [ ] Whether real CX data may go to private HF Hub repos and W&B traces, or must stay on the GB10.
+- [ ] Whether real CX data may go to private HF Hub repos, or must stay on the GB10.
 - [ ] Languages in real CX chats (English only, or also Vietnamese, Japanese and others).
 - [ ] Whether real transcripts record knowledge-base and CRM lookups.
 - [ ] Who from CX joins L3 review, and for how many hours a month.
