@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One-time GB10 host setup for the self-hosted MLflow server (task 0.7, ADR-009).
 # REVIEW BEFORE RUNNING. Run with sudo:
-#   sudo bash deploy/host-setup.sh --bind-address <office-ip> [--port 5000] [--user <login>] [--dry-run]
+#   sudo bash deploy/host-setup.sh [--bind-address 127.0.0.1] [--port 5000] [--user <login>] [--dry-run]
 # Idempotent: safe to re-run. Existing secrets and /etc/mlflow/backup.env are never overwritten.
 #
 # SECURITY NOTES
@@ -19,7 +19,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="$SCRIPT_DIR/mlflow"
 
-BIND_ADDRESS=""
+BIND_ADDRESS="127.0.0.1"
 PORT=5000
 DRY_RUN=0
 TARGET_USER="${SUDO_USER:-}"
@@ -30,9 +30,9 @@ ENV_FILE="$ETC/mlflow.env"
 
 usage() {
   cat <<'USAGE'
-Usage: sudo bash deploy/host-setup.sh --bind-address ADDR [options]
-  --bind-address ADDR   office-network IP or interface address MLflow listens on (required;
-                        0.0.0.0 is refused unless --allow-any is also given)
+Usage: sudo bash deploy/host-setup.sh [options]
+  --bind-address ADDR   address MLflow listens on (default 127.0.0.1: this host only; reach
+                        the UI with an SSH tunnel). 0.0.0.0 is refused unless --allow-any
   --port N              listen port (default 5000)
   --user LOGIN          existing user to add to docker (root-equivalent!) and to grant the
                         ollama polkit rule (default: $SUDO_USER)
@@ -56,7 +56,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-[[ -n "$BIND_ADDRESS" ]] || { echo "error: --bind-address is required" >&2; usage >&2; exit 2; }
+[[ -n "$BIND_ADDRESS" ]] || { echo "error: empty --bind-address" >&2; exit 2; }
 if [[ "$BIND_ADDRESS" == "0.0.0.0" && $ALLOW_ANY -eq 0 ]]; then
   echo "error: refusing to bind 0.0.0.0 without --allow-any" >&2; exit 2
 fi
@@ -251,10 +251,10 @@ step_report() {
     Admin login:  user "admin"; the password is in $ETC/mlflow.env (root only), key
                   MLFLOW_AUTH_ADMIN_PASSWORD. Read it on a terminal only:
                     sudo grep MLFLOW_AUTH_ADMIN_PASSWORD $ETC/mlflow.env
-    Note: HTTP basic auth is cleartext on the LAN. Fine for Phase -1 dry-run data; add TLS
-    before real data.
+    Note: HTTP basic auth is cleartext. Bound to 127.0.0.1 it never leaves this host; from a
+    laptop use: ssh -L $PORT:127.0.0.1:$PORT <gb10>. Add TLS before binding a LAN address.
 
-    Create the cx-voice user (from any machine on the office network). "curl -u admin" prompts
+    Create the cx-voice user (on this host, or through the SSH tunnel). "curl -u admin" prompts
     for the admin password; the new password is read silently and sent on stdin, so neither
     appears on a command line:
       read -rsp 'new cx-voice password: ' NEWPW; echo

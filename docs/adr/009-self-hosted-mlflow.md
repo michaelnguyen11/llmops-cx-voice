@@ -32,7 +32,7 @@ Replace W&B and Weave with a self-hosted MLflow 3 server on the GB10. MLflow is 
 ### Server
 
 - **MLflow 3** tracking server with a **PostgreSQL** backend store and a **local artifact store** served through the tracking server (`--serve-artifacts`), so clients need no direct filesystem access.
-- **Auth:** the built-in basic-auth app (`--app-name basic-auth`). The server binds to the office network only, never to a public interface.
+- **Auth:** the built-in basic-auth app (`--app-name basic-auth`). The server binds to 127.0.0.1 only: every client (jobs, containers with host networking, the UAT app) runs on the GB10, and people reach the UI through an SSH tunnel. Binding a LAN address is a later, explicit choice (`--bind-address`) that should come with TLS.
 - **Process management:** systemd units for PostgreSQL and MLflow with `KillMode=mixed`, like the other GB10 services.
 - **Resources:** CPU only. It is not a GPU job, does not go through `cxv queue`, and may run alongside training and Ollama. Its memory use counts against the watchdog floor and must stay small.
 - **Backups:** nightly `pg_dump` of the backend store plus `rsync` of the artifact store to a location off the box.

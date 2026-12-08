@@ -17,18 +17,18 @@ Layout on the host:
 
 Database access uses PostgreSQL peer auth over the Unix socket: OS user `mlflow` logs in as role `mlflow` (no password), with URIs `postgresql://mlflow@/mlflow?host=/var/run/postgresql` and `postgresql://mlflow@/mlflow_auth?host=/var/run/postgresql`. No database password exists, so none can show in `ps` or `systemctl status`. The role is created with `LOGIN` only. `host-setup.sh` checks `pg_hba_file_rules` and stops if the first local rule matching role `mlflow` is not `peer`. Ubuntu's default `local all all peer` satisfies this; to verify by hand: `sudo -u postgres psql -c "select line_number, database, user_name, auth_method from pg_hba_file_rules where type='local'"`. If you tightened it, add `local all mlflow peer` above other local rules and `sudo systemctl reload postgresql`.
 
-Security notes for Phase -1: HTTP basic auth is cleartext on the LAN. That is acceptable for dry-run data only; put TLS in front (reverse proxy) before real data. Also re-run `host-setup.sh --default-permission NO_PERMISSIONS` before real data, so new users see nothing until granted.
+Security notes for Phase -1: HTTP basic auth is cleartext; bound to 127.0.0.1 it never leaves the host. Put TLS in front (reverse proxy) before binding a LAN address. Also re-run `host-setup.sh --default-permission NO_PERMISSIONS` before real data, so new users see nothing until granted.
 
 ## Install
 
 The script needs sudo, so a human reviews and runs it. Agents must not run it.
 
 ```bash
-bash deploy/host-setup.sh --bind-address <office-ip> --dry-run   # review the plan
-sudo bash deploy/host-setup.sh --bind-address <office-ip>
+bash deploy/host-setup.sh --dry-run   # review the plan
+sudo bash deploy/host-setup.sh
 ```
 
-- `--bind-address` is required. `0.0.0.0` is refused unless `--allow-any`. Other flags: `--port` (5000), `--user`, `--default-permission READ|NO_PERMISSIONS`.
+- `--bind-address` defaults to `127.0.0.1`: only programs on the GB10 can reach MLflow. Containers use `--network host`. From a laptop, open the UI through a tunnel: `ssh -L 5000:127.0.0.1:5000 <gb10>`, then browse `http://localhost:5000`. `0.0.0.0` is refused unless `--allow-any`; add TLS before binding any LAN address. Other flags: `--port` (5000), `--user`, `--default-permission READ|NO_PERMISSIONS`.
 - It is idempotent. Re-running keeps `/etc/mlflow/mlflow.env` and `/etc/mlflow/backup.env`, and re-renders the units and `basic_auth.ini`.
 - `--user` must be an existing login; the script exits before changing anything otherwise.
 - Steps, in this order: (a) docker group (makes the user root-equivalent; with (f) the polkit rule this serves tasks 0.2 and 0.5, bundled here for one-time convenience), (b) `mlflow` user then `/etc/mlflow` as root:mlflow 0750, (c) PostgreSQL with passwordless role `mlflow`, databases `mlflow` and `mlflow_auth`, the pg_hba check and `mlflow.env`, (d) venv, (e) units, backup timer and failure unit, (f) polkit rule for `systemctl start|stop|restart ollama.service`, (g) it prints the URL and next steps.
@@ -40,7 +40,7 @@ sudo bash deploy/host-setup.sh --bind-address <office-ip>
 The admin login is in `/etc/mlflow/mlflow.env` (`MLFLOW_AUTH_ADMIN_USERNAME`, `MLFLOW_AUTH_ADMIN_PASSWORD`; MLflow 3.18 reads these env vars, and `basic_auth.ini` holds no credentials). Never paste the password into chat, tickets, git or a command line: use `curl -u admin` (curl prompts for it) or a netrc file (`chmod 600`, `curl --netrc-file`). New passwords go on stdin, not in `-d '...'`.
 
 ```bash
-URL=http://<office-ip>:5000
+URL=http://127.0.0.1:5000
 read -rsp 'new cx-voice password: ' NEWPW; echo
 jq -n --arg p "$NEWPW" '{username: "cx-voice", password: $p}' | \
   curl -u admin -X POST $URL/api/2.0/mlflow/users/create \
@@ -126,9 +126,9 @@ Use a clean host or the same host after `host-setup.sh`. `<DEST>` is the backup 
 ```bash
 systemctl status mlflow postgresql --no-pager
 journalctl -u mlflow -n 50 --no-pager
-curl -fsS http://<office-ip>:5000/health            # prints OK
-curl -s -o /dev/null -w '%{http_code}\n' http://<office-ip>:5000/api/2.0/mlflow/experiments/search   # 401 without credentials
-ss -ltnp | grep 5000                                # bound to the office IP, not 0.0.0.0
+curl -fsS http://127.0.0.1:5000/health            # prints OK
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:5000/api/2.0/mlflow/experiments/search   # 401 without credentials
+ss -ltnp | grep 5000                                # bound to 127.0.0.1, not 0.0.0.0
 df -h /srv/mlflow
 ```
 

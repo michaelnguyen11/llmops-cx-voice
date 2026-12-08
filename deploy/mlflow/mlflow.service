@@ -16,7 +16,7 @@ EnvironmentFile=/etc/mlflow/mlflow.env
 Environment=MLFLOW_AUTH_CONFIG_PATH=/etc/mlflow/basic_auth.ini
 # CPU only: the GPU belongs to training jobs.
 Environment=CUDA_VISIBLE_DEVICES=
-# The bind address is rendered by host-setup.sh. Never 0.0.0.0 by default.
+# The bind address is rendered by host-setup.sh (default 127.0.0.1). Never 0.0.0.0 by default.
 ExecStart=/srv/mlflow/venv/bin/mlflow server \
     --backend-store-uri postgresql://mlflow@/mlflow?host=/var/run/postgresql \
     --default-artifact-root mlflow-artifacts:/ \
