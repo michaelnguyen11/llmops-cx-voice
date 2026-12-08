@@ -13,7 +13,7 @@ from typing import Any
 
 from cx_voice.common.config import SourceConfig
 from cx_voice.common.schemas import Conversation, Turn, TurnRole
-from cx_voice.data.loaders.base import build, hf_rows, require_hf_id
+from cx_voice.data.loaders.base import build, hf_rows, lineage_meta, require_hf_id
 
 _LINE = re.compile(r"^(Customer|Support):\s?(.*)$")
 _ROLES: dict[str, TurnRole] = {"Customer": "customer", "Support": "agent"}
@@ -35,7 +35,7 @@ def parse_turns(text: str) -> list[Turn]:
 
 
 def to_conversation(row: dict[str, Any], cfg: SourceConfig) -> Conversation | None:
-    meta: dict[str, Any] = {"company": row.get("company")}
+    meta: dict[str, Any] = {"company": row.get("company"), **lineage_meta(row)}
     if row.get("summary"):
         meta["summary"] = row["summary"]
     return build(

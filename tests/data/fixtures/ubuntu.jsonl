@@ -1,3 +1,6 @@
 {"Context": "how do i mount a usb drive __eou__ __eot__ is it listed in lsblk ? __eou__ __eot__ yes sdb1 __eou__ __eot__ ", "Utterance": "then sudo mount /dev/sdb1 /mnt __eou__ should work __eou__", "Label": 1}
 {"Context": "anyone around ? __eou__ __eot__ ", "Utterance": "random distractor __eou__", "Label": 0}
 {"Context": "wifi dies after suspend __eou__ __eot__ ", "Utterance": "which driver ? __eou__", "Label": 1}
+{"Context": "my screen flickers __eou__ __eot__ which gpu ? __eou__ __eot__ ", "Utterance": "nvidia 3060 __eou__", "Label": 1}
+{"Context": "how do i mount a usb drive __eou__ __eot__ is it listed in lsblk ? __eou__ __eot__ ", "Utterance": "yes sdb1 __eou__", "Label": 1}
+{"Context": "wifi dies after suspend __eou__ __eot__ which driver ? __eou__ __eot__ ", "Utterance": "iwlwifi __eou__", "Label": 1}

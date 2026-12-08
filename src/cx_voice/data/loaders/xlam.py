@@ -12,7 +12,7 @@ from typing import Any
 
 from cx_voice.common.config import SourceConfig
 from cx_voice.common.schemas import Conversation, Turn
-from cx_voice.data.loaders.base import build, hf_rows, require_hf_id
+from cx_voice.data.loaders.base import build, drop, hf_rows, lineage_meta, require_hf_id
 
 
 def fetch_rows(cfg: SourceConfig) -> Iterator[dict[str, Any]]:
@@ -28,13 +28,14 @@ def to_conversation(row: dict[str, Any], cfg: SourceConfig) -> Conversation | No
         tools = _json_field(row["tools"])
         answers = _json_field(row["answers"])
     except json.JSONDecodeError:
+        drop("xlam", "bad_json")
         return None
     return build(
         "xlam",
         str(row["id"]),
         cfg,
         [Turn(role="customer", text=row.get("query") or "")],
-        meta={"tools": tools, "answers": answers},
+        meta={"tools": tools, "answers": answers, **lineage_meta(row)},
     )
 
 

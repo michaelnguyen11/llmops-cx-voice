@@ -12,7 +12,7 @@ from typing import Any
 
 from cx_voice.common.config import SourceConfig
 from cx_voice.common.schemas import Conversation, Turn
-from cx_voice.data.loaders.base import build, hf_rows, require_hf_id
+from cx_voice.data.loaders.base import build, hf_rows, lineage_meta, require_hf_id
 
 
 def fetch_rows(cfg: SourceConfig) -> Iterator[dict[str, Any]]:
@@ -24,7 +24,7 @@ def to_conversation(row: dict[str, Any], index: int, cfg: SourceConfig) -> Conve
         Turn(role="customer", text=row.get("instruction") or ""),
         Turn(role="agent", text=row.get("response") or ""),
     ]
-    meta = {"category": row.get("category"), "flags": row.get("flags")}
+    meta = {"category": row.get("category"), "flags": row.get("flags"), **lineage_meta(row)}
     return build("bitext", str(index), cfg, turns, intent=row.get("intent"), meta=meta)
 
 

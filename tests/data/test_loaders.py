@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
+import io
 import json
 from collections.abc import Iterator
 from pathlib import Path
@@ -15,12 +17,20 @@ from cx_voice.data.loaders import (
     LOADERS,
     LoaderError,
     abcd,
+    base,
     bitext,
     load_source,
     twitter,
     ubuntu,
     xlam,
 )
+from cx_voice.data.loaders.base import drop_counts, lineage_meta, reset_drops
+
+
+@pytest.fixture(autouse=True)
+def _reset_drop_counters() -> None:
+    reset_drops()
+
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -124,17 +134,42 @@ def test_twitter(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_ubuntu_roles_and_label(monkeypatch: pytest.MonkeyPatch) -> None:
     patch(monkeypatch, ubuntu, jsonl("ubuntu.jsonl"))
     convs = list(load_source("ubuntu", cfg()))
-    assert [c.conversation_id for c in convs] == ["ubuntu:train-0", "ubuntu:train-2"]
-    first = convs[0]
+    # rows 4 and 5 are shorter/longer windows of rows 0 and 2: the longest of each is kept
+    assert [c.conversation_id for c in convs] == [
+        "ubuntu:train-0",
+        "ubuntu:train-3",
+        "ubuntu:train-5",
+    ]
+    first, three_turn, wifi = convs
     assert [t.role for t in first.turns] == ["customer", "agent", "customer", "agent"]
     assert first.turns[-1].text == "then sudo mount /dev/sdb1 /mnt\nshould work"
-    assert [t.role for t in convs[1].turns] == ["customer", "agent"]
+    # a 3-turn dialogue: the opener is the customer, not the agent
+    assert [t.role for t in three_turn.turns] == ["customer", "agent", "customer"]
+    assert [t.role for t in wifi.turns] == ["customer", "agent", "customer"]
+    assert wifi.turns[-1].text == "iwlwifi"
     assert first.license == "unknown"
 
 
-def test_ubuntu_maps_script_id_to_mirror() -> None:
-    assert ubuntu.resolve_hf_id(cfg(hf_id="ubuntu_dialogs_corpus")) == ubuntu.MIRROR_ID
-    assert ubuntu.resolve_hf_id(cfg(hf_id="someone/else")) == "someone/else"
+def test_ubuntu_dialogue_key_and_drop_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = jsonl("ubuntu.jsonl")
+    patch(monkeypatch, ubuntu, rows)
+    convs = list(load_source("ubuntu", cfg()))
+    keys = [c.meta["dialogue_key"] for c in convs if c.meta]
+    assert len(set(keys)) == 3
+    assert keys[0] == ubuntu.dialogue_key(rows[4]["Context"])  # shared by all windows
+    assert drop_counts() == {"ubuntu.label_0": 1, "ubuntu.collapsed_window": 2}
+
+
+def test_ubuntu_reads_the_configured_dataset(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[tuple[str, str]] = []
+
+    def fake_hf_rows(hf_id: str, split: str = "train") -> Iterator[dict[str, Any]]:
+        seen.append((hf_id, split))
+        return iter([])
+
+    monkeypatch.setattr(ubuntu, "hf_rows", fake_hf_rows)
+    list(ubuntu.fetch_rows(cfg(hf_id="someone/else")))
+    assert seen == [("someone/else", "train")]
 
 
 def test_xlam(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -200,3 +235,58 @@ def test_negative_limit_rejected() -> None:
 def test_missing_location_is_loader_error() -> None:
     with pytest.raises(LoaderError):
         twitter.fetch_rows(SourceConfig(role="voice", url="https://example.com/x"))
+
+
+# --- drop counters, lineage, download, fetch errors ---------------------------------------------
+
+
+def test_drop_counts_xlam_and_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    patch(monkeypatch, xlam, jsonl("xlam.jsonl"))
+    list(load_source("xlam", cfg("base")))
+    patch(monkeypatch, bitext, jsonl("bitext.jsonl"))
+    list(load_source("bitext", cfg("negative")))
+    patch(monkeypatch, twitter, jsonl("twitter.jsonl"))
+    list(load_source("twitter", cfg()))
+    assert drop_counts() == {"xlam.bad_json": 1, "bitext.empty": 1, "twitter.empty": 1}
+
+
+def test_lineage_meta_from_hf_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = [{**r, "_hf_id": "org/name", "_hf_revision": "abc123"} for r in jsonl("bitext.jsonl")]
+    patch(monkeypatch, bitext, rows)
+    conv = next(load_source("bitext", cfg("negative")))
+    assert conv.meta is not None
+    assert (conv.meta["hf_id"], conv.meta["hf_revision"]) == ("org/name", "abc123")
+    assert lineage_meta({}) == {}
+
+
+def test_download_checks_sha_and_cleans_up(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    payload = b"abcd-bytes"
+    monkeypatch.setattr(abcd.urllib.request, "urlopen", lambda url, timeout: io.BytesIO(payload))
+    dest = tmp_path / "x" / "abcd.json.gz"
+    with pytest.raises(LoaderError, match="sha256"):
+        abcd.download("https://example.com/f", dest, sha256="0" * 64)
+    assert list(dest.parent.iterdir()) == []  # no .part left behind
+    good = hashlib.sha256(payload).hexdigest()
+    assert abcd.download("https://example.com/f", dest, sha256=good) == dest
+    assert dest.read_bytes() == payload
+
+
+def test_download_failure_is_loader_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    def boom(url: str, timeout: int) -> Any:
+        raise OSError("offline")
+
+    monkeypatch.setattr(abcd.urllib.request, "urlopen", boom)
+    with pytest.raises(LoaderError, match="cannot download"):
+        abcd.download("https://example.com/f", tmp_path / "a.gz")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_hf_rows_wraps_http_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    datasets = pytest.importorskip("datasets")
+
+    def boom(*a: Any, **k: Any) -> Any:
+        raise OSError("connection reset")
+
+    monkeypatch.setattr(datasets, "load_dataset", boom)
+    with pytest.raises(LoaderError, match="connection reset"):
+        next(base.hf_rows("org/name"))

@@ -13,6 +13,7 @@ is read whole). It is downloaded once from a pinned commit into ``$HF_HOME/cx-vo
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import os
 import shutil
@@ -28,6 +29,7 @@ from cx_voice.data.loaders.base import LoaderError, build
 
 PINNED_COMMIT = "0548f35968a93f407035bc0c8a6334c6cf5d07ef"
 DATA_PATH = "data/abcd_v1.1.json.gz"
+EXPECTED_SHA256 = "2bdf53ac359543dcdc38d55bc6513e78df120363f8f44870716e909f4606de15"
 SPLITS = ("train", "dev", "test")
 _ROLES: dict[str, TurnRole] = {"agent": "agent", "customer": "customer", "action": "tool"}
 
@@ -44,15 +46,30 @@ def cache_path() -> Path:
     return Path(home) / "cx-voice" / "abcd" / PINNED_COMMIT / "abcd_v1.1.json.gz"
 
 
-def download(url: str, dest: Path) -> Path:
-    """Fetch ``url`` to ``dest`` unless it is already cached."""
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def download(url: str, dest: Path, sha256: str = EXPECTED_SHA256) -> Path:
+    """Fetch ``url`` to ``dest`` unless cached; check its sha256; never leave a ``.part`` file."""
     if dest.exists():
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(".part")
-    with urllib.request.urlopen(url, timeout=120) as resp, tmp.open("wb") as out:  # noqa: S310
-        shutil.copyfileobj(resp, out)
-    tmp.replace(dest)
+    try:
+        with urllib.request.urlopen(url, timeout=120) as resp, tmp.open("wb") as out:  # noqa: S310
+            shutil.copyfileobj(resp, out)
+        if _sha256(tmp) != sha256:
+            raise LoaderError(f"sha256 mismatch for {url}: the pinned file changed")
+        tmp.replace(dest)
+    except OSError as e:
+        raise LoaderError(f"cannot download {url}: {type(e).__name__}: {e}") from e
+    finally:
+        tmp.unlink(missing_ok=True)
     return dest
 
 
@@ -96,7 +113,12 @@ def to_conversation(row: dict[str, Any], cfg: SourceConfig) -> Conversation | No
         cfg,
         parse_turns(row),
         intent=f"{flow}/{subflow}" if flow and subflow else flow,
-        meta={"flow": flow, "subflow": subflow, "split": row.get("split")},
+        meta={
+            "flow": flow,
+            "subflow": subflow,
+            "split": row.get("split"),
+            "git_commit": PINNED_COMMIT,
+        },
     )
 
 
