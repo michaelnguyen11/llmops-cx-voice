@@ -37,20 +37,22 @@ JSONL rows pushed to the dataset repo. Training files use **ms-swift's dataset f
 
 | Field | Type | Notes |
 |---|---|---|
-| `conversation_id`* | string | `<source>:<original id>` |
+| `conversation_id`* | string | `<source>:<original id>`; the prefix must equal `source` |
 | `source`* | enum | `abcd`, `twitter`, `ubuntu`, `xlam`, `bitext`, `feedback`, later `cx` |
 | `license`* | string | SPDX-style id or `unknown` |
-| `turns`* | list | `{role: customer\|agent\|tool, text, ts?, action?}` |
+| `turns`* | list | At least one; `{role: customer\|agent\|tool, text, ts?, action?}` |
 | `intent`, `meta` | string, object | Optional |
-| `language`* | string | ISO 639-1 |
+| `language`* | string | ISO 639-1, lowercase two letters (`^[a-z]{2}$`) |
 
 ### 2.2 SFT row → `sft/{train,dev}.jsonl`
 
 | Field | Type | Notes |
 |---|---|---|
-| `messages`* | list | `{role: system\|user\|assistant\|tool, content}`; ends with the target agent turn (`assistant`) |
+| `messages`* | list | At least 2 `{role: system\|user\|assistant\|tool, content}`; ends with the target agent turn (`assistant`), which must not be empty |
 | `id`*, `source`*, `license`* | string | Lineage columns. With the default `remove_unused_columns: true`, ms-swift's loader drops them on load (keeps only its `standard_keys`: `swift/dataset/loader.py:68`, `swift/dataset/preprocessor/core.py:295-301`), so they cost nothing in training |
 | `score` | float | Scorer result, 0–1 |
+
+Message rules (all training and eval rows): a `system` message may only be the first message; at least one `user` message; the last message is non-empty. Unknown columns are rejected (all §2 models use `extra="forbid"`).
 
 Loss is on the last assistant turn only: `loss_scale: last_round` in the SFT config.
 
@@ -62,17 +64,19 @@ Loss is on the last assistant turn only: `loss_scale: last_round` in the SFT con
 | `teacher_prompt` | string | Required on voice rows, absent on base rows. Replaces the content of the last user message **for the teacher only** (ms-swift `swift/rl_core/data.py:88-104`). Built by `cx_voice.train.privileged.build_teacher_prompt(prompt, resources/persona.md [+ exemplars])`; must contain the customer turn. A standard ms-swift column (`swift/dataset/preprocessor/core.py:35`), so it survives column removal |
 | `teacher_id`* | enum | `voice` (file `voice.jsonl`) or `base` (tools, policy; file `base.jsonl`). Not a standard ms-swift column: it reaches the trainer only with `remove_unused_columns: false` (§3.4) |
 | `tools` | list | Tool schemas, `base` rows only (xLAM), in ms-swift's `tools` format |
+| `id`*, `source`*, `license`* | string | |
+
+Row rules (`OPSDRow`): the message rules of §2.2 apply, but `messages` end with a non-empty `user` turn; `teacher_prompt` is required iff `teacher_id: voice` and must contain the last user turn's content; `tools` only on `base` rows.
 
 Base rows in **dynamic self-teacher** mode (no `teacher_model`, no `teacher_model_server`): they have no `teacher_prompt`, so the teacher is the student itself on the same view and they add no distillation signal; they count only through `sft_alpha` (`swift/rlhf_trainers/rollout_mixin.py:211-218`). `sft_alpha` adds the SFT loss only on dataset-sourced batches (`data_source != STUDENT`, `gkd_trainer.py:191-192`), which occur with probability `1 - lmbda` (`gkd_trainer.py:301-304`) and need a reference reply in the row; with `lmbda: 1` and prompt-only rows it never applies. How base rows are trained (fixed self-teacher pass, `--teacher_model_server` routing with `teacher_tag_key`, or `sft_alpha`) is an **open question for M3**, decided from measured tool and policy drift.
-| `id`*, `source`*, `license`* | string | |
 
 ### 2.4 Eval item → `eval/eval-vE.jsonl` (frozen per version)
 
 | Field | Type | Notes |
 |---|---|---|
-| `id`*, `context`*, `reference`* | | Conversation up to an agent turn; the real agent reply |
+| `id`*, `context`*, `reference`* | | Conversation up to an agent turn (must not end with `assistant`); the real agent reply (non-empty) |
 | `kind`* | enum | `voice`, `tool`, `policy`, `slop_negative` |
-| `expected_tool_call` | object | For `tool` items |
+| `expected_tool_call` | object | Required for `tool` items and absent for all other kinds |
 
 ### 2.5 Feedback record
 
@@ -80,9 +84,9 @@ Base rows in **dynamic self-teacher** mode (no `teacher_model`, no `teacher_mode
 |---|---|---|
 | `trace_id`*, `model_version`* (`vK`) | string | |
 | `mode`* | enum | `blind_review`, `draft_edit` |
-| `decision`* | enum | `prefer_model`, `prefer_human`, `tie`, `send`, `edit`, `reject` |
+| `decision`* | enum | Must fit `mode`: `blind_review` → `prefer_model`, `prefer_human`, `tie`; `draft_edit` → `send`, `edit`, `reject` |
 | `draft`, `final_text`, `reason`, `flags` | | Flags such as `wrong_fact`, `policy`, `slop`, `claims_human` |
-| `reviewer`* | string | Pseudonymous ID |
+| `reviewer`* | string | Pseudonymous ID; any value containing `@` is rejected (no email addresses) |
 
 ## 3. Configuration
 
@@ -95,7 +99,7 @@ Base rows in **dynamic self-teacher** mode (no `teacher_model`, no `teacher_mode
 
 ### 3.2 Required keys in every `configs/swift/*.yaml`
 
-`model`, `model_revision` (pinned commit SHA or tag of the base model, never a branch such as `main`; `swift/arguments/base_args/model_args.py:71`), `use_hf: true`, `torch_dtype: bfloat16`, `attn_impl: sdpa`, `tuner_type: lora`, `seed`, `report_to: [mlflow]`, and `enable_thinking: false` (the thinking-off template key: `swift/arguments/base_args/template_args.py:148`; it governs inference, including OPSD vLLM rollouts, and its default `None` follows the template, i.e. thinking on for hybrid models such as Qwen3.5). For training targets ms-swift's `add_non_thinking_prefix` (default `true`, `template_args.py:150`) adds the empty-think prefix; configs must not set it to false. `cxv train run` refuses a file missing any of these, with a wrong fixed value (`use_hf` not true, `report_to` without `mlflow`, `enable_thinking` not false), or one that sets a key it injects (§3.3). A file that sets `teacher_tag_key` must also set `remove_unused_columns: false`. Host-side check: `cx_voice.common.swift_config.check_swift_config` (`REQUIRED_SWIFT_KEYS`, `INJECTED_SWIFT_KEYS`); host code never imports `swift`.
+`model`, `model_revision` (pinned commit SHA or tag of the base model, never a branch such as `main`; `swift/arguments/base_args/model_args.py:71`), `use_hf: true`, `torch_dtype: bfloat16`, `attn_impl: sdpa`, `tuner_type: lora`, `seed`, `report_to: [mlflow]`, and `enable_thinking: false` (the thinking-off template key: `swift/arguments/base_args/template_args.py:148`; it governs inference, including OPSD vLLM rollouts, and its default `None` follows the template, i.e. thinking on for hybrid models such as Qwen3.5). For training targets ms-swift's `add_non_thinking_prefix` (default `true`, `template_args.py:150`) adds the empty-think prefix; configs must not set it to false. `cxv train run` refuses a file missing any of these, with a wrong fixed value (`use_hf` not true, `report_to` without `mlflow`, `enable_thinking` not false), or one that sets a key it injects (§3.3). It also refuses `hub_token` (a secret; it comes from env), `cached_dataset`, `cached_val_dataset` (pre-tokenised inputs outside the approved `vN`), `push_to_hub` (Hub pushes go through `cxv`) and `resume_from_checkpoint` (an unrecorded starting point), and any scientific-notation string such as `1e-4` (PyYAML reads it as text; write `1.0e-4`). `report_to` must be a YAML list. A file that sets `teacher_tag_key` must also set `remove_unused_columns: false`. Host-side check: `cx_voice.common.swift_config.check_swift_config` (`REQUIRED_SWIFT_KEYS`, `INJECTED_SWIFT_KEYS`, `REFUSED_SWIFT_KEYS`); host code never imports `swift`.
 
 ### 3.3 Keys injected by `cxv train run`
 
@@ -108,8 +112,15 @@ ms-swift cannot pin Hub revisions for inputs: its dataset syntax is `[hf::]<id>[
 | `adapters` | local path of the `--adapter` snapshot (OPSD starts from the voice LoRA) |
 | `output_dir` | `$CXV_RUNS_DIR/<run_id>` |
 | `run_name`, `logging_dir` | MLflow child-run name; `$CXV_RUNS_DIR/<run_id>/logs` |
+| `add_version` | `false`: ms-swift defaults to true and would write to `<output_dir>/vX-<timestamp>/` (`swift/arguments/sft_args.py:162`, `:392-395`; `RLHFArguments` inherits it) |
 
-The resolved file goes to `$CXV_RUNS_DIR/<run_id>/resolved.yaml` and is logged as an artifact. `config_hash(swift, data, gates)` (`cx_voice.common.config`) is the first 12 hex chars of SHA-256 over the sorted-key JSON of the list `[resolved swift YAML dict, data config, gate config]`, in that order; `resolve_config`/`write_resolved` record each part by name plus the hash.
+The resolved file goes to `$CXV_RUNS_DIR/<run_id>/resolved.yaml` and is logged as an artifact. The run's `config_hash` is `run_config_hash(swift, data, gates)` (`cx_voice.common.config`):
+
+- `swift`: the ms-swift YAML as returned by `load_yaml` (`${VAR}` expanded) **after** key injection, as a dict;
+- `data`, `gates`: the validated `DataConfig` and `GateThresholds` models, dumped with `model_dump(mode="json")` (defaults included);
+- hash: first 12 hex chars of SHA-256 over `json.dumps([swift, data, gates], sort_keys=True, allow_nan=False)`, with integral floats normalised to ints. Pinned by a golden test on fixtures.
+
+`resolve_config`/`write_resolved` record each part by name plus the hash.
 
 ### 3.4 Repository configs
 
@@ -205,7 +216,9 @@ l2:
 #     min_score: 0.6
 ```
 
-Validation rules carried over from ADR-010: unknown keys fail; `thinking: true` or `enable_thinking: true` is rejected wherever it appears in a loaded file; `judge.base_url` is required iff `backend: openai_compatible`; API keys never appear in configs; mixes sum to 1; `l1.pii_leaks_max` and `l1.claims_human_max` must be 0; `${VAR}` names containing `TOKEN`, `KEY`, `SECRET` or `PASSWORD` are refused.
+Numbers in YAML: write floats with a dot (`1.0e-4`, not `1e-4`); PyYAML follows YAML 1.1 and reads `1e-4` as a string. `check_swift_config` rejects such strings.
+
+Validation rules carried over from ADR-010: unknown keys fail; `thinking: true` or `enable_thinking: true` is rejected wherever it appears in a loaded file; `judge.base_url` is required iff `backend: openai_compatible`; API keys never appear in configs; mixes sum to 1; `l1.pii_leaks_max` and `l1.claims_human_max` must be 0; `${VAR}` names containing `TOKEN`, `KEY`, `SECRET`, `PASS` (incl. `PASSWORD`) or `CREDENTIAL` are refused; `judge.base_url` must not embed credentials (`user:pass@host`).
 
 ## 4. Naming and versioning
 

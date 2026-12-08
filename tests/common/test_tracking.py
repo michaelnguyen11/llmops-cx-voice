@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import os
+
 import pytest
+from pydantic import SecretStr
 
 from cx_voice.common.env import Settings
 from cx_voice.common.lineage import LineageRecord
@@ -10,7 +13,6 @@ from cx_voice.common.tracking import (
     TrackingError,
     TrackingServerError,
     check_alias_caller,
-    child_env,
     flatten_params,
 )
 
@@ -33,7 +35,8 @@ def test_check_server_unreachable_no_credentials() -> None:
     )
     with pytest.raises(TrackingServerError) as e:
         Tracker(s).check_server(timeout_s=1)
-    assert "pw-secret" not in str(e.value) and "user1" not in str(e.value)
+    msg = str(e.value)
+    assert "pw-secret" not in msg and "user1" not in msg and "127.0.0.1" not in msg
 
 
 def test_flatten_params() -> None:
@@ -45,19 +48,19 @@ def test_flatten_params() -> None:
 
 
 def test_run_logs_config_lineage_and_finishes(tracker: Tracker, lineage: LineageRecord) -> None:
-    with tracker.run("sft", CFG, lineage) as rid:
+    with tracker.run("sft", CFG, lineage.config_hash, lineage) as rid:
         pass
     run = tracker.client.get_run(rid)
     assert run.info.status == "FINISHED"
     assert run.data.params["lora.rank"] == "16"
     assert run.data.params["lineage.seed"] == "42"
-    assert len(run.data.tags["config_hash"]) == 12
+    assert run.data.tags["config_hash"] == lineage.config_hash
     names = {a.path for a in tracker.client.list_artifacts(rid)}
     assert {"resolved.yaml", "lineage.json", "lineage.md"} <= names
 
 
 def test_run_marks_failed_on_exception(tracker: Tracker) -> None:
-    with pytest.raises(RuntimeError, match="boom"), tracker.run("sft", CFG) as rid:
+    with pytest.raises(RuntimeError, match="boom"), tracker.run("sft", CFG, "h" * 12) as rid:
         raise RuntimeError("boom")
     assert tracker.client.get_run(rid).info.status == "FAILED"
 
@@ -66,7 +69,7 @@ def test_child_run_parent_explicit_and_env(
     tracker: Tracker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     parent = tracker.start_cycle("cycle-1")
-    with tracker.run("sft", CFG, parent_run_id=parent) as a:
+    with tracker.run("sft", CFG, "h" * 12, parent_run_id=parent) as a:
         pass
     assert tracker.client.get_run(a).data.tags["mlflow.parentRunId"] == parent
     monkeypatch.setenv(PARENT_RUN_ENV, parent)
@@ -76,8 +79,37 @@ def test_child_run_parent_explicit_and_env(
         tracker.create_child_run("x", parent_run_id="does-not-exist")
 
 
-def test_child_env() -> None:
-    assert child_env("r1")["MLFLOW_RUN_ID"] == "r1"
+def test_run_rejects_hash_mismatch(tracker: Tracker, lineage: LineageRecord) -> None:
+    with pytest.raises(ValueError), tracker.run("sft", CFG, "other", lineage):
+        pass
+
+
+def test_container_env_and_fail_run_if_running(tracker: Tracker) -> None:
+    rid = tracker.create_child_run("swift")
+    env = tracker.container_env(rid)
+    assert env == {"MLFLOW_RUN_ID": rid, "MLFLOW_EXPERIMENT_NAME": "cx-voice"}
+    assert tracker.fail_run_if_running(rid) is True
+    assert tracker.client.get_run(rid).info.status == "FAILED"
+    done = tracker.create_child_run("ok")
+    tracker.finish_run(done)
+    assert tracker.fail_run_if_running(done) is False
+    assert tracker.client.get_run(done).info.status == "FINISHED"
+
+
+def test_credential_env_scoped_not_global(
+    tracker: Tracker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("MLFLOW_TRACKING_PASSWORD", raising=False)
+    s = tracker.settings.model_copy(
+        update={
+            "mlflow_tracking_username": SecretStr("u"),
+            "mlflow_tracking_password": SecretStr("pw-secret"),
+        }
+    )
+    t = Tracker(s, artifact_location=str(tracker._artifact_location))
+    t.start_cycle("c")
+    assert "MLFLOW_TRACKING_PASSWORD" not in os.environ
+    assert t.credential_env()["MLFLOW_TRACKING_PASSWORD"] == "pw-secret"
 
 
 def test_register_idempotent_per_sha(tracker: Tracker, lineage: LineageRecord) -> None:

@@ -94,3 +94,11 @@ def test_default_repo_env_is_optional_and_found_via_pyproject(tmp_path: Path) ->
     _write(tmp_path / ".env", 0o644)
     with pytest.raises(SettingsError, match="chmod 600"):
         load_settings(environ={})
+
+
+@pytest.mark.parametrize("uri", ["http://u:p@host:5000", "http://u@host", "http://[bad"])
+def test_uri_userinfo_rejected_without_echo(uri: str) -> None:
+    with pytest.raises(SettingsError) as e:
+        load_settings(environ={**BASE, "MLFLOW_TRACKING_URI": uri})
+    assert "MLFLOW_TRACKING_URI" in str(e.value)
+    assert "host" not in str(e.value) and "u:p" not in str(e.value)

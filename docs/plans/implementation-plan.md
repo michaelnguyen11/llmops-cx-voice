@@ -102,7 +102,7 @@ Owner decision (2026-12-08): remove everything from the previous setup and rebui
 | # | Task | Est. | Status |
 |---|---|---|---|
 | 3.1 | OPSD run from `opsd-qwen35-4b.yaml` with `--adapter <voice>`; confirm `adapters` resumes the voice LoRA (ms-swift source) and teacher views contain the persona while student views do not | 1.5 | Not started |
-| 3.2 | Drift control: L1 tool/policy on the candidate; if drift, an anchor pass (fixed self-teacher on `opsd/base.jsonl`) or `sft_alpha`; pick by eval | 1.5 | Not started |
+| 3.2 | Drift control: L1 tool/policy on the candidate; if drift, an anchor pass (fixed self-teacher on `opsd/base.jsonl`) or `sft_alpha`; pick by eval. **Open item (spec §2.3):** decide how base rows train. In dynamic self-teacher mode they have no `teacher_prompt` and give no distillation signal, and `sft_alpha` never applies with `lmbda: 1` on prompt-only rows; so `data.mix.opd_prompts.base: 0.3` adds no signal until this is decided | 1.5 | Not started |
 | 3.3 | Per-token divergence histogram; KL clip via `--external_plugins` only if style tokens dominate | 1 | Not started |
 | 3.4 | Checkpoint L1 quick checks with early stop (callback or between-run check) | 0.5 | Not started |
 

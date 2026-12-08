@@ -10,6 +10,7 @@ import pytest
 
 from cx_voice.common.swift_config import (
     INJECTED_SWIFT_KEYS,
+    REFUSED_SWIFT_KEYS,
     REQUIRED_SWIFT_KEYS,
     check_swift_config,
 )
@@ -31,7 +32,8 @@ OK: dict[str, Any] = {
 
 def test_ok() -> None:
     assert check_swift_config(OK) == []
-    assert check_swift_config({**OK, "report_to": "mlflow"}) == []
+    assert check_swift_config({**OK, "report_to": ["mlflow", "tensorboard"]}) == []
+    assert check_swift_config({**OK, "learning_rate": 1.0e-4}) == []
 
 
 @pytest.mark.parametrize("key", REQUIRED_SWIFT_KEYS)
@@ -47,6 +49,9 @@ def test_missing_required(key: str) -> None:
         ({"use_hf": "true"}, "use_hf"),
         ({"report_to": ["tensorboard"]}, "report_to"),
         ({"report_to": "all"}, "report_to"),
+        ({"report_to": "mlflow"}, "report_to"),  # must be a list
+        ({"report_to": ["mlflow", 1]}, "report_to"),
+        ({"learning_rate": "1e-4"}, "1.0e-4"),  # PyYAML reads 1e-4 as a string
         ({"enable_thinking": True}, "enable_thinking"),
         ({"enable_thinking": None}, "enable_thinking"),
         ({"add_non_thinking_prefix": False}, "add_non_thinking_prefix"),
@@ -70,6 +75,28 @@ def test_injected_key_refused(key: str) -> None:
     assert check_swift_config({**OK, key: "x"}) == [
         f"key '{key}' is injected by cxv train run and must not be set"
     ]
+
+
+@pytest.mark.parametrize("key", REFUSED_SWIFT_KEYS)
+def test_refused_key(key: str) -> None:
+    assert check_swift_config({**OK, key: "x"}) == [
+        f"key '{key}' is refused (secret or lineage bypass)"
+    ]
+
+
+def test_refused_keys_cover_review_list() -> None:
+    assert set(REFUSED_SWIFT_KEYS) >= {
+        "hub_token",
+        "cached_dataset",
+        "cached_val_dataset",
+        "push_to_hub",
+        "resume_from_checkpoint",
+    }
+    assert "add_version" in INJECTED_SWIFT_KEYS
+
+
+def test_revision_may_look_numeric() -> None:
+    assert check_swift_config({**OK, "model_revision": "1234e5"}) == []
 
 
 def test_reports_all_errors() -> None:
