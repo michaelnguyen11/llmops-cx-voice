@@ -1,27 +1,52 @@
-# ms-swift image (ADR-012): SFT + OPSD + vLLM rollouts on the GB10 (arm64, sm_121).
+# ms-swift image (ADR-012/013): SFT, OPSD, export and serving on the GB10 (arm64, sm_121).
 # Base: NVIDIA's vLLM container, which ships torch + vLLM built for DGX Spark / GB10.
-# Same release (26.09, CUDA 13.4.1) as cx-voice-base. Pin the digest after the first pull:
-#   docker buildx imagetools inspect nvcr.io/nvidia/vllm:26.09-py3
-ARG VLLM_BASE=nvcr.io/nvidia/vllm:26.09-py3
+# Pinned by digest (26.09-py3, checked 2026-12-08); bump only with the owner's OK.
+ARG VLLM_BASE=nvcr.io/nvidia/vllm:26.09-py3@sha256:557747337846eecf34486866f3d992383c6f8af869fdb0e365b5093fcaee02c2
 FROM ${VLLM_BASE}
 
 # ms-swift main with Qwen4 (qwen4_moe template); no release contains it yet. Bump deliberately.
 ARG MS_SWIFT_REF=93e0f54f4866bc09569d69e2901989f675ffce25
 
 WORKDIR /workspace
-# Never let pip replace NVIDIA's torch / vLLM / flash-attn builds: freeze them as constraints.
-RUN pip freeze | grep -iE '^(torch|torchvision|torchaudio|vllm|flash[-_]attn|triton|xformers|nvidia-)' \
-      > /opt/keep-constraints.txt \
+# Never let pip replace NVIDIA's builds. NGC records them as `pkg @ file:///...whl` and those
+# wheels are gone from the image, so constraints are written as name==version from metadata.
+# transformers is frozen too: vLLM was validated against NGC's version (ms-swift allows it).
+RUN python - <<'PY' > /opt/keep-constraints.txt
+import importlib.metadata as md, re
+keep = re.compile(r"^(torch|torchvision|torchaudio|vllm|flash[-_]attn|triton|xformers|transformers|nvidia-.*)$", re.I)
+for d in md.distributions():
+    name = d.metadata["Name"]
+    if name and keep.match(name):
+        print(f"{name}=={d.version}")
+PY
+RUN pip freeze | sort > /opt/freeze-before.txt \
  && pip install --no-cache-dir -c /opt/keep-constraints.txt \
       "ms-swift @ git+https://github.com/modelscope/ms-swift.git@${MS_SWIFT_REF}" \
-      "mlflow-skinny==3.18.0"
-# Report (do not fail on) dependency conflicts; install-ms-swift.sh verifies what matters.
-RUN pip check || true
+      "mlflow-skinny==3.18.0" \
+ && pip freeze | sort > /opt/freeze-after.txt
+# Fail the build if any protected package changed.
+RUN python - <<'PY'
+import re
+def parse(path):
+    out = {}
+    for line in open(path):
+        m = re.match(r"^([A-Za-z0-9_.\-]+)\s*(?:==|@)\s*(.+)$", line.strip())
+        if m:
+            out[m.group(1).lower().replace("_", "-")] = m.group(2)
+    return out
+keep = {l.split("==")[0].lower().replace("_", "-") for l in open("/opt/keep-constraints.txt")}
+before, after = parse("/opt/freeze-before.txt"), parse("/opt/freeze-after.txt")
+changed = sorted(k for k in keep if before.get(k) != after.get(k))
+assert not changed, f"protected packages changed: {changed}"
+print("protected packages unchanged:", len(keep))
+PY
+RUN pip check || echo "pip check reported conflicts (see above); install-ms-swift.sh verifies what matters"
 
 COPY pyproject.toml README.md ./
 COPY src ./src
 RUN pip install --no-cache-dir --no-deps -e .
 
 ENV CXV_IMAGE=swift \
+    USE_HF=1 \
     VLLM_WORKER_MULTIPROC_METHOD=spawn \
     PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
