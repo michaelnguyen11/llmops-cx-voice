@@ -49,7 +49,9 @@ compose() {
   [[ -f "$SERVE_ENV" ]] && args+=(--env-file "$SERVE_ENV")
   args+=(-p cx-voice-serve -f deploy/serve/compose.yaml "$@")
   if [[ "${DOCKER[${#DOCKER[@]}-1]}" == "-c" ]]; then
-    local line; line="$(printf '%q ' "${args[@]}")"
+    # `sg docker -c STRING` runs STRING with /bin/sh: name the binary and single-quote each word.
+    local line="docker" a q="'"
+    for a in "${args[@]}"; do line+=" '${a//$q/$q\\$q$q}'"; done
     "${DOCKER[@]}" "$line"
   else
     "${DOCKER[@]}" "${args[@]}"

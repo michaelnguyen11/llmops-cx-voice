@@ -68,3 +68,17 @@ def test_second_worker_exits_3(tmp_path: Path) -> None:
     with JobQueue(tmp_path / "cache").worker_lock():
         code, out = call("worker", "--once")
     assert code == 3 and out["status"] == "refused"
+
+
+def test_job_context_ignores_env_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from cx_voice.common.env import load_settings
+
+    env_file = tmp_path / "x.env"
+    env_file.write_text("HF_ORG=from_file\nMLFLOW_TRACKING_URI=http://file\nHF_TOKEN=t\n")
+    env_file.chmod(0o600)
+    monkeypatch.setenv("CXV_ENV_FILE", str(env_file))
+    monkeypatch.setenv("CXV_JOB_ID", "job1")
+    assert load_settings().hf_org == "acme"  # env only; the file is not read in a job
+    monkeypatch.delenv("CXV_JOB_ID")
+    monkeypatch.delenv("HF_ORG")
+    assert load_settings().hf_org == "from_file"

@@ -8,10 +8,11 @@
 #   CXV_SERVE_MODEL     Hub model repo, <HF_ORG>/cx-voice-<base>
 #   CXV_SERVE_REVISION  Hub tag vK
 #   CXV_SERVE_PORT, CXV_SERVE_MAX_MODEL_LEN, CXV_SERVE_GPU_MEM_UTIL  (defaults = serve.yaml)
-#   CXV_SERVE_MEM_LIMIT_GB (default: CXV_JOB_MEM_LIMIT_GB, else 96): --memory and --memory-swap
+#   CXV_SERVE_MEM_LIMIT_GB (default: CXV_JOB_MEM_LIMIT_GB, else 100): --memory and --memory-swap
 #
 # swift deploy arguments, ms-swift 93e0f54:
-#   --model, --model_revision  swift/arguments/base_args/model_args.py:71 (ms-swift has no option
+#   --model (:68), --model_revision (:71)  swift/arguments/base_args/model_args.py
+#                              (ms-swift has no option
 #                              to serve a sub-folder such as merged/ of a repo: see the runbook)
 #   --use_hf                   swift/arguments/base_args/base_args.py:151 (default false)
 #   --infer_backend            swift/arguments/infer_args.py:152
@@ -73,8 +74,8 @@ services:
               count: all
               capabilities: [gpu]
     # Unified memory: cap the container so a runaway cannot starve the host (NFR-4).
-    mem_limit: ${CXV_SERVE_MEM_LIMIT_GB:-${CXV_JOB_MEM_LIMIT_GB:-96}}g
-    memswap_limit: ${CXV_SERVE_MEM_LIMIT_GB:-${CXV_JOB_MEM_LIMIT_GB:-96}}g
+    mem_limit: ${CXV_SERVE_MEM_LIMIT_GB:-${CXV_JOB_MEM_LIMIT_GB:-100}}g
+    memswap_limit: ${CXV_SERVE_MEM_LIMIT_GB:-${CXV_JOB_MEM_LIMIT_GB:-100}}g
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     healthcheck:

@@ -148,7 +148,7 @@ def test_docker_cmd_prefix_default_and_sg() -> None:
     assert docker_argv(["docker"], ["ps", "-q"]) == ["docker", "ps", "-q"]
     prefix = docker_prefix({"CXV_DOCKER_CMD": "sg docker -c"})
     argv = docker_argv(prefix, ["run", "-e", "A=b c", "img"])
-    assert argv == ["sg", "docker", "-c", "run -e 'A=b c' img"]
+    assert argv == ["sg", "docker", "-c", "docker run -e 'A=b c' img"]
 
 
 def test_fractional_memory_limit(settings: Settings, docker_bin: Path, tmp_path: Path) -> None:
@@ -163,3 +163,33 @@ def test_forwarded_tracking_vars_pass_by_name(
 
     names = values(make_spec(settings, docker_bin, tmp_path).argv, "-e")
     assert set(FORWARD_ENV) <= set(names)
+
+
+def test_env_files_are_masked_in_the_container(
+    settings: Settings, docker_bin: Path, tmp_path: Path
+) -> None:
+    from cx_voice.ops.launcher import launch_spec as spec_for
+
+    repo = tmp_path / "repo"
+    (repo / "secrets").mkdir(parents=True)
+    (repo / "secrets" / "my.env").write_text("x")
+    base = {
+        **BASE,
+        "CXV_DOCKER_CMD": str(docker_bin),
+        "CXV_ENV_FILE": str(repo / "secrets" / "my.env"),
+    }
+    argv = spec_for(
+        settings=settings, base=base, image="swift", command=["x"], job_id="j", repo=repo
+    ).argv
+    mounts = values(argv, "-v")
+    assert "/dev/null:/workspace/.env:ro" in mounts
+    assert "/dev/null:/workspace/secrets/my.env:ro" in mounts
+
+
+def test_sg_prefix_names_the_docker_binary(
+    settings: Settings, docker_bin: Path, tmp_path: Path
+) -> None:
+    from cx_voice.ops.launcher import docker_argv, docker_prefix
+
+    argv = docker_argv(docker_prefix({"CXV_DOCKER_CMD": "sg docker -c"}), ["ps", "-aq"])
+    assert argv == ["sg", "docker", "-c", "docker ps -aq"]
