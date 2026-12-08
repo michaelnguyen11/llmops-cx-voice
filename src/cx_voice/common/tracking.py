@@ -1,0 +1,380 @@
+"""Thin MLflow 3 client (ADR-009): runs, config/lineage logging, registry, aliases.
+
+Weights never go to MLflow. A registered version is a lineage index: its source is a run
+artifact folder (``manifest/lineage.json`` + ``MODEL_CARD.md``) and the Hub coordinates are
+version tags (``hub_repo``, ``hub_revision``, ``hub_tag``).
+
+Parent/child runs across containers: the host creates the parent (``start_cycle``) and, for a
+containerised ``swift`` run with ``report_to mlflow``, pre-creates a child run
+(``create_child_run``) and passes ``MLFLOW_RUN_ID=<child>`` (see ``container_env``); the HF
+MLflow callback then logs into that run. Our own jobs read ``CXV_PARENT_RUN_ID`` instead.
+
+Failure policy: ``check_server`` runs first (callers map ``TrackingServerError`` to exit 3);
+later failures raise ``TrackingError``. Lineage is never skipped silently.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Any
+
+import yaml
+from mlflow import MlflowClient
+from mlflow.entities import RunStatus
+from mlflow.entities.param import Param
+from mlflow.exceptions import MlflowException
+
+from cx_voice.common.env import Settings
+from cx_voice.common.lineage import LineageRecord
+
+PARENT_RUN_ENV = "CXV_PARENT_RUN_ID"
+PARENT_TAG = "mlflow.parentRunId"
+RUN_NAME_TAG = "mlflow.runName"
+MANIFEST_DIR = "manifest"
+FORWARD_ENV = ("MLFLOW_TRACKING_URI", "MLFLOW_TRACKING_USERNAME", "MLFLOW_TRACKING_PASSWORD")
+# Which aliases each caller may set (ADR-009): gate only `candidate`, serve `uat`/`champion`.
+CALLER_ALIASES: Mapping[str, frozenset[str]] = {
+    "gate": frozenset({"candidate"}),
+    "serve": frozenset({"uat", "champion"}),
+}
+ALIASES = frozenset().union(*CALLER_ALIASES.values())
+_HUB_TAG = re.compile(r"^v\d+$")
+_MAX_PARAM = 5000
+_BATCH = 100
+
+
+class TrackingError(RuntimeError):
+    """Any tracking failure. Never contains credentials."""
+
+
+class TrackingServerError(TrackingError):
+    """Server unreachable or login rejected. CLI callers exit with code 3."""
+
+
+@dataclass(frozen=True)
+class ResolvedVersion:
+    """Hub coordinates of a registry version."""
+
+    model_name: str
+    version: str
+    hub_repo: str
+    hub_revision: str
+    hub_tag: str | None
+
+
+def model_name(base: str) -> str:
+    return f"cx-voice-{base}"
+
+
+def check_alias_caller(alias: str, caller: str) -> None:
+    allowed = CALLER_ALIASES.get(caller)
+    if allowed is None:
+        raise PermissionError(f"aliases are set only by gate or serve, not '{caller}'")
+    if alias not in ALIASES:
+        raise ValueError(f"unknown alias '{alias}': expected one of {sorted(ALIASES)}")
+    if alias not in allowed:
+        raise PermissionError(f"'{caller}' may set only {sorted(allowed)}, not '{alias}'")
+
+
+def flatten_params(config: Mapping[str, Any], prefix: str = "") -> dict[str, str]:
+    out: dict[str, str] = {}
+    for key, value in config.items():
+        name = f"{prefix}.{key}" if prefix else str(key)
+        if isinstance(value, Mapping):
+            out.update(flatten_params(value, name))
+        else:
+            text = value if isinstance(value, str) else json.dumps(value, default=str)
+            out[name] = text[:_MAX_PARAM]
+    return out
+
+
+def _is_absent(exc: MlflowException) -> bool:
+    """Model or alias not found (MLflow reports a missing alias as INVALID_PARAMETER_VALUE)."""
+    if "RESOURCE_DOES_NOT_EXIST" in str(exc.error_code):
+        return True
+    return "alias" in str(exc).lower() and "not found" in str(exc).lower()
+
+
+@contextmanager
+def _guard_errors(what: str) -> Iterator[None]:
+    try:
+        yield
+    except TrackingError:
+        raise
+    except Exception as exc:
+        raise TrackingError(f"MLflow {what} failed: {type(exc).__name__}") from None
+
+
+@contextmanager
+def _temp_env(values: Mapping[str, str]) -> Iterator[None]:
+    saved = {k: os.environ.get(k) for k in values}
+    os.environ.update(values)
+    try:
+        yield
+    finally:
+        for k, old in saved.items():
+            if old is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = old
+
+
+class Tracker:
+    def __init__(self, settings: Settings, artifact_location: str | None = None) -> None:
+        """``artifact_location`` only applies when creating the experiment on a local store."""
+        self.settings = settings
+        self._artifact_location = artifact_location
+        self.client = MlflowClient(
+            tracking_uri=settings.mlflow_tracking_uri, registry_uri=settings.mlflow_tracking_uri
+        )
+        self._experiment_id: str | None = None
+
+    def credential_env(self) -> dict[str, str]:
+        """Tracking URI and login as env values. For the container launcher only; never log."""
+        s = self.settings
+        out = {"MLFLOW_TRACKING_URI": s.mlflow_tracking_uri}
+        if s.mlflow_tracking_username and s.mlflow_tracking_password:
+            out["MLFLOW_TRACKING_USERNAME"] = s.mlflow_tracking_username.get_secret_value()
+            out["MLFLOW_TRACKING_PASSWORD"] = s.mlflow_tracking_password.get_secret_value()
+        return out
+
+    @contextmanager
+    def _auth(self) -> Iterator[None]:
+        """Credentials live in os.environ only while an MLflow call runs."""
+        creds = {k: v for k, v in self.credential_env().items() if k != "MLFLOW_TRACKING_URI"}
+        with _temp_env(creds):
+            yield
+
+    @contextmanager
+    def _guard(self, what: str) -> Iterator[None]:
+        with self._auth(), _guard_errors(what):
+            yield
+
+    def check_server(self, timeout_s: int = 10) -> None:
+        """Preflight: raise ``TrackingServerError`` if unreachable or the login is rejected."""
+        fast = {
+            "MLFLOW_HTTP_REQUEST_MAX_RETRIES": "0",
+            "MLFLOW_HTTP_REQUEST_TIMEOUT": str(timeout_s),
+        }
+        try:
+            with self._auth(), _temp_env(fast):
+                self.client.search_experiments(max_results=1)
+        except Exception as exc:
+            raise TrackingServerError(
+                f"tracking server not usable ({type(exc).__name__}); "
+                "check MLFLOW_TRACKING_URI and credentials"
+            ) from None
+
+    # -- experiment and runs -------------------------------------------------------------
+
+    def experiment_id(self) -> str:
+        if self._experiment_id is None:
+            name = self.settings.mlflow_experiment_name
+            with self._guard("experiment lookup"):
+                exp = self.client.get_experiment_by_name(name)
+                self._experiment_id = (
+                    exp.experiment_id
+                    if exp
+                    else self.client.create_experiment(name, self._artifact_location)
+                )
+        return self._experiment_id
+
+    def create_child_run(self, name: str, parent_run_id: str | None = None) -> str:
+        """Create a run, child of ``parent_run_id`` or ``$CXV_PARENT_RUN_ID`` if set."""
+        parent = parent_run_id or os.environ.get(PARENT_RUN_ENV) or None
+        tags = {RUN_NAME_TAG: name}
+        with self._guard("create_run"):
+            if parent:
+                self.client.get_run(parent)  # unknown parent raises
+                tags[PARENT_TAG] = parent
+            run = self.client.create_run(self.experiment_id(), tags=tags)
+        return str(run.info.run_id)
+
+    def start_cycle(self, name: str) -> str:
+        """Parent run of a training cycle; pass its id to children."""
+        with self._guard("create_run"):
+            run = self.client.create_run(
+                self.experiment_id(), tags={RUN_NAME_TAG: name, "job_type": "cycle"}
+            )
+        return str(run.info.run_id)
+
+    def log_config(self, run_id: str, config: Mapping[str, Any], config_hash: str) -> None:
+        """Log ``config`` (the resolved swift YAML, secrets-free) as params and as the artifact
+        ``resolved.yaml``, and tag the run with the precomputed ``config_hash``.
+
+        The hash comes from ``common.config.run_config_hash`` (spec 3.3); it is not recomputed.
+        """
+        items = list(flatten_params(config).items())
+        with self._guard("config logging"):
+            self.client.set_tag(run_id, "config_hash", config_hash)
+            for i in range(0, len(items), _BATCH):
+                self.client.log_batch(
+                    run_id, params=[Param(k, v) for k, v in items[i : i + _BATCH]]
+                )
+            self.client.log_text(
+                run_id, yaml.safe_dump(dict(config), sort_keys=True), "resolved.yaml"
+            )
+
+    def log_lineage(self, run_id: str, lineage: LineageRecord) -> None:
+        with self._guard("lineage logging"):
+            self.client.log_batch(
+                run_id, params=[Param(k, v) for k, v in lineage.to_params().items()]
+            )
+            self.client.log_dict(run_id, lineage.model_dump(mode="json"), "lineage.json")
+            self.client.log_text(run_id, lineage.to_markdown(), "lineage.md")
+
+    def finish_run(self, run_id: str, ok: bool = True) -> None:
+        status = RunStatus.FINISHED if ok else RunStatus.FAILED
+        with self._guard("finish_run"):
+            self.client.set_terminated(run_id, RunStatus.to_string(status))
+
+    def container_env(self, run_id: str) -> dict[str, str]:
+        """Env for a containerised ``swift`` run (``report_to mlflow``) to log into ``run_id``.
+
+        Returns ``MLFLOW_RUN_ID`` and ``MLFLOW_EXPERIMENT_NAME``. Forward the names in
+        ``FORWARD_ENV`` too, with values from ``credential_env()``, straight into the container
+        env (never log them). If the container dies, the host must call ``fail_run_if_running``:
+        the HF MLflow callback ends the run FINISHED only on success.
+        """
+        return {
+            "MLFLOW_RUN_ID": run_id,
+            "MLFLOW_EXPERIMENT_NAME": self.settings.mlflow_experiment_name,
+        }
+
+    def fail_run_if_running(self, run_id: str) -> bool:
+        """Mark the run FAILED if it is still RUNNING; True if it was changed."""
+        with self._guard("fail_run_if_running"):
+            status = self.client.get_run(run_id).info.status
+            if status != RunStatus.to_string(RunStatus.RUNNING):
+                return False
+            self.client.set_terminated(run_id, RunStatus.to_string(RunStatus.FAILED))
+        return True
+
+    @contextmanager
+    def run(
+        self,
+        name: str,
+        config: Mapping[str, Any],
+        config_hash: str,
+        lineage: LineageRecord | None = None,
+        *,
+        parent_run_id: str | None = None,
+    ) -> Iterator[str]:
+        """Run context: logs config + lineage, marks FAILED if the body raises.
+
+        ``config_hash`` must equal ``lineage.config_hash`` when a lineage is given.
+        """
+        if lineage is not None and lineage.config_hash != config_hash:
+            raise ValueError("config_hash does not match lineage.config_hash")
+        run_id = self.create_child_run(name, parent_run_id)
+        try:
+            self.log_config(run_id, config, config_hash)
+            if lineage is not None:
+                self.log_lineage(run_id, lineage)
+            yield run_id
+        except BaseException:
+            self.finish_run(run_id, ok=False)
+            raise
+        self.finish_run(run_id)
+
+    # -- registry ------------------------------------------------------------------------
+
+    def register_version(
+        self,
+        base: str,
+        hub_repo: str,
+        revision: str,
+        lineage: LineageRecord,
+        model_card_md: str,
+        *,
+        hub_tag: str | None = None,
+    ) -> str:
+        """Register ``hub_repo@revision`` as a version of ``cx-voice-<base>``.
+
+        Idempotent per Hub commit SHA: an existing version with that ``hub_revision`` is
+        returned and nothing is created. Returns the version number as a string.
+        """
+        if not revision:
+            raise ValueError("revision (the checkpoint commit sha) is required")
+        if hub_tag is not None and not _HUB_TAG.fullmatch(hub_tag):
+            raise ValueError(f"hub tag must look like 'v3', got '{hub_tag}'")
+        name = model_name(base)
+        existing = self._versions_with_tag(name, "hub_revision", revision)
+        if existing:
+            return str(min(existing))
+        run_id = self.create_child_run(f"register-{revision[:8]}")
+        manifest = {
+            "hub_repo": hub_repo,
+            "hub_revision": revision,
+            "hub_tag": hub_tag,
+            "lineage": lineage.model_dump(mode="json"),
+        }
+        tags = {"hub_repo": hub_repo, "hub_revision": revision, "config_hash": lineage.config_hash}
+        if hub_tag:
+            tags["hub_tag"] = hub_tag
+        with self._guard("register_version"):
+            self.client.log_dict(run_id, manifest, f"{MANIFEST_DIR}/lineage.json")
+            self.client.log_text(run_id, model_card_md, f"{MANIFEST_DIR}/MODEL_CARD.md")
+            try:
+                self.client.create_registered_model(name)
+            except MlflowException as exc:
+                if "RESOURCE_ALREADY_EXISTS" not in str(exc.error_code):
+                    raise
+            mv = self.client.create_model_version(
+                name, source=f"runs:/{run_id}/{MANIFEST_DIR}", run_id=run_id, tags=tags
+            )
+        self.finish_run(run_id)
+        return str(mv.version)
+
+    def _versions_with_tag(self, name: str, key: str, value: str) -> list[int]:
+        safe = value.replace("'", "''")
+        with self._guard(f"model version search ({key})"):
+            found = self.client.search_model_versions(f"name='{name}' and tag.{key}='{safe}'")
+        return [int(mv.version) for mv in found]
+
+    def set_alias(self, base: str, alias: str, version: str, *, caller: str) -> None:
+        """Only ``gate`` (``candidate``) and ``serve`` (``uat``, ``champion``) may call this."""
+        check_alias_caller(alias, caller)
+        with self._guard("set_alias"):
+            self.client.set_registered_model_alias(model_name(base), alias, str(version))
+
+    def alias_exists(self, base: str, alias: str) -> bool:
+        """False if the alias (or the model) is absent; ``TrackingServerError`` if unreachable."""
+        try:
+            with self._auth():
+                self.client.get_model_version_by_alias(model_name(base), alias)
+        except MlflowException as exc:
+            if _is_absent(exc):
+                return False
+            raise TrackingServerError(
+                f"cannot read alias '{alias}' ({type(exc).__name__}); is MLflow reachable?"
+            ) from None
+        except Exception as exc:
+            raise TrackingServerError(
+                f"cannot read alias '{alias}' ({type(exc).__name__}); is MLflow reachable?"
+            ) from None
+        return True
+
+    def get_alias(self, base: str, alias: str) -> str | None:
+        """Version number the alias points to, or None."""
+        if not self.alias_exists(base, alias):
+            return None
+        with self._guard("get_alias"):
+            return str(self.client.get_model_version_by_alias(model_name(base), alias).version)
+
+    def resolve_alias(self, base: str, alias: str) -> ResolvedVersion:
+        """Alias to Hub coordinates (repo, revision, tag) from the version's tags."""
+        name = model_name(base)
+        with self._guard(f"resolve_alias ({alias})"):
+            mv = self.client.get_model_version_by_alias(name, alias)
+        tags = mv.tags or {}
+        if "hub_repo" not in tags or "hub_revision" not in tags:
+            raise TrackingError(f"{name} version {mv.version} has no Hub coordinates")
+        return ResolvedVersion(
+            name, str(mv.version), tags["hub_repo"], tags["hub_revision"], tags.get("hub_tag")
+        )

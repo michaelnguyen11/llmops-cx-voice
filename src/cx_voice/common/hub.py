@@ -1,0 +1,83 @@
+"""Hugging Face Hub helpers (spec section 4 naming). The token is never printed or logged."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Literal
+
+from huggingface_hub import HfApi, snapshot_download
+
+RepoType = Literal["dataset", "model"]
+_TAG = re.compile(r"^(v\d+|eval-v\d+)$")
+
+
+def check_tag(tag: str) -> str:
+    """Accept ``vN`` (version) or ``eval-vE`` (eval set)."""
+    if not _TAG.fullmatch(tag):
+        raise ValueError(f"invalid tag '{tag}': expected vN or eval-vE")
+    return tag
+
+
+class HubClient:
+    def __init__(self, token: str, api: HfApi | None = None) -> None:
+        self._token = token
+        self.api = api or HfApi(token=token)
+
+    def __repr__(self) -> str:
+        return "HubClient()"
+
+    def ensure_repo(self, repo_id: str, repo_type: RepoType, *, private: bool = True) -> str:
+        if not private:
+            raise ValueError("Hub repos must be private")
+        self.api.create_repo(repo_id=repo_id, repo_type=repo_type, private=True, exist_ok=True)
+        return repo_id
+
+    def upload_folder(
+        self,
+        repo_id: str,
+        repo_type: RepoType,
+        folder: Path,
+        message: str,
+        path_in_repo: str | None = None,
+    ) -> str:
+        """Upload ``folder`` as one commit under ``path_in_repo``; returns the commit sha."""
+        info = self.api.upload_folder(
+            repo_id=repo_id,
+            repo_type=repo_type,
+            folder_path=str(folder),
+            path_in_repo=path_in_repo or None,
+            commit_message=message,
+        )
+        return str(info.oid)
+
+    def create_tag(
+        self, repo_id: str, repo_type: RepoType, tag: str, revision: str | None = None
+    ) -> None:
+        self.api.create_tag(repo_id, tag=check_tag(tag), revision=revision, repo_type=repo_type)
+
+    def resolve_revision(self, repo_id: str, repo_type: RepoType, revision: str) -> str:
+        """Tag, branch or sha to a commit sha."""
+        info = self.api.repo_info(repo_id, revision=revision, repo_type=repo_type)
+        if not info.sha:
+            raise LookupError(f"{repo_id}@{revision} has no commit sha")
+        return str(info.sha)
+
+    def download_snapshot(
+        self,
+        repo_id: str,
+        repo_type: RepoType,
+        revision: str,
+        local_dir: Path,
+        allow_patterns: list[str] | None = None,
+    ) -> Path:
+        """Download the repo at an exact revision into ``local_dir`` (ms-swift cannot pin)."""
+        path = snapshot_download(
+            repo_id=repo_id,
+            repo_type=repo_type,
+            revision=revision,
+            local_dir=str(local_dir),
+            allow_patterns=allow_patterns,
+            token=self._token,
+        )
+        return Path(path)

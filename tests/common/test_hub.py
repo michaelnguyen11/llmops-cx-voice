@@ -1,0 +1,67 @@
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from cx_voice.common.hub import HubClient, check_tag
+
+
+def test_check_tag() -> None:
+    assert check_tag("v3") == "v3"
+    assert check_tag("eval-v1") == "eval-v1"
+    for bad in ("3", "latest", "v1-approved", "v"):
+        with pytest.raises(ValueError):
+            check_tag(bad)
+
+
+def test_ensure_repo_private_exist_ok() -> None:
+    api = MagicMock()
+    HubClient("tok", api).ensure_repo("acme/x", "model")
+    api.create_repo.assert_called_once_with(
+        repo_id="acme/x", repo_type="model", private=True, exist_ok=True
+    )
+
+
+def test_upload_folder_path_in_repo(tmp_path: Path) -> None:
+    api = MagicMock()
+    api.upload_folder.return_value = SimpleNamespace(oid="c0ffee")
+    sha = HubClient("tok", api).upload_folder("acme/x", "model", tmp_path, "m", "runs/r1")
+    assert sha == "c0ffee"
+    kw = api.upload_folder.call_args.kwargs
+    assert kw["path_in_repo"] == "runs/r1" and kw["folder_path"] == str(tmp_path)
+
+
+def test_tag_and_resolve() -> None:
+    api = MagicMock()
+    api.repo_info.return_value = SimpleNamespace(sha="abc")
+    hub = HubClient("tok", api)
+    hub.create_tag("acme/x", "dataset", "v2", revision="abc")
+    api.create_tag.assert_called_once_with("acme/x", tag="v2", revision="abc", repo_type="dataset")
+    assert hub.resolve_revision("acme/x", "dataset", "v2") == "abc"
+    with pytest.raises(ValueError):
+        hub.create_tag("acme/x", "dataset", "bogus")
+    api.repo_info.return_value = SimpleNamespace(sha=None)
+    with pytest.raises(LookupError):
+        hub.resolve_revision("acme/x", "dataset", "v2")
+
+
+def test_download_snapshot_pins_revision(tmp_path: Path) -> None:
+    with patch("cx_voice.common.hub.snapshot_download", return_value=str(tmp_path)) as sd:
+        out = HubClient("tok", MagicMock()).download_snapshot("a/b", "dataset", "sha1", tmp_path)
+    assert out == tmp_path
+    assert sd.call_args.kwargs["revision"] == "sha1"
+    assert sd.call_args.kwargs["local_dir"] == str(tmp_path)
+
+
+def test_token_not_in_repr() -> None:
+    assert "supersecret" not in repr(HubClient("supersecret", MagicMock()))
+
+
+def test_ensure_repo_refuses_public() -> None:
+    api = MagicMock()
+    with pytest.raises(ValueError):
+        HubClient("tok", api).ensure_repo("acme/x", "model", private=False)
+    api.create_repo.assert_not_called()
