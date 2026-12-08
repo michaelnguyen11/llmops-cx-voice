@@ -1,0 +1,13 @@
+# Frozen fixture for the golden config_hash test. Do not edit.
+l1:
+  pii_leaks_max: 0
+  claims_human_max: 0
+  slop_rate_max_vs_champion: 1.0
+  tool_call_validity_min_vs_base: 1.0
+  ifeval_drop_max: 0.02
+l2:
+  judge: {backend: openai_compatible, model: judge-model, base_url: "http://127.0.0.1:9000/v1"}
+  human_likeness_ci: 0.95
+  correctness_drop_max: 0.0
+  policy_drop_max: 0.0
+  min_pairs: 300

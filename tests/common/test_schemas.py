@@ -1,0 +1,216 @@
+"""Row contracts of spec section 2 [R.4]."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+
+from cx_voice.common.schemas import (
+    Conversation,
+    EvalItem,
+    FeedbackRecord,
+    OPSDRow,
+    SFTRow,
+)
+
+LINEAGE = {"id": "abcd:1#3", "source": "abcd", "license": "MIT"}
+USER = {"role": "user", "content": "my order never arrived"}
+AGENT = {"role": "assistant", "content": "Sorry about that, let me check."}
+
+
+def _sft(**kw: Any) -> dict[str, Any]:
+    return {**LINEAGE, "messages": [USER, AGENT], **kw}
+
+
+def _opsd(**kw: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        **LINEAGE,
+        "messages": [{"role": "system", "content": "sys"}, USER],
+        "teacher_id": "voice",
+        "teacher_prompt": "Persona notes...\n\nmy order never arrived",
+    }
+    row.update(kw)
+    return row
+
+
+# --- Conversation ---------------------------------------------------------------------------
+
+
+def test_conversation_ok() -> None:
+    c = Conversation.model_validate(
+        {
+            "conversation_id": "abcd:42",
+            "source": "abcd",
+            "license": "MIT",
+            "language": "en",
+            "turns": [{"role": "customer", "text": "hi"}, {"role": "agent", "text": "hey"}],
+        }
+    )
+    assert c.turns[1].role == "agent"
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"conversation_id": "twitter:42"},  # prefix != source
+        {"conversation_id": "42"},
+        {"source": "reddit"},
+        {"language": "eng"},
+        {"turns": []},
+        {"turns": [{"role": "user", "text": "hi"}]},  # customer/agent/tool only
+        {"extra": 1},
+    ],
+)
+def test_conversation_rejects(patch: dict[str, Any]) -> None:
+    base = {
+        "conversation_id": "abcd:42",
+        "source": "abcd",
+        "license": "MIT",
+        "language": "en",
+        "turns": [{"role": "customer", "text": "hi"}],
+    }
+    with pytest.raises(ValidationError):
+        Conversation.model_validate({**base, **patch})
+
+
+# --- SFT ------------------------------------------------------------------------------------
+
+
+def test_sft_ok_and_jsonl_shape() -> None:
+    row = SFTRow.model_validate(_sft(score=0.8))
+    dumped = row.model_dump(mode="json", exclude_none=True)
+    assert set(dumped) == {"id", "source", "license", "messages", "score"}
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"messages": [AGENT, USER]},  # must end with assistant
+        {"messages": [AGENT]},
+        {"messages": [{"role": "system", "content": "s"}, AGENT]},  # no user turn
+        {"messages": [USER, {"role": "system", "content": "s"}, AGENT]},  # system not first
+        {"messages": [USER, {"role": "assistant", "content": "  "}]},  # empty target
+        {"messages": [USER, {"role": "agent", "content": "x"}]},  # spec roles only
+        {"score": 1.5},
+        {"license": ""},
+        {"source": "nope"},
+        {"target_turn": 1},  # unknown key
+    ],
+)
+def test_sft_rejects(patch: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        SFTRow.model_validate(_sft(**patch))
+
+
+def test_sft_requires_lineage() -> None:
+    with pytest.raises(ValidationError):
+        SFTRow.model_validate({"messages": [USER, AGENT]})
+
+
+# --- OPSD -----------------------------------------------------------------------------------
+
+
+def test_opsd_voice_ok() -> None:
+    row = OPSDRow.model_validate(_opsd())
+    assert row.teacher_id == "voice"
+
+
+def test_opsd_base_with_tools_ok() -> None:
+    tool = {"type": "function", "function": {"name": "track", "parameters": {}}}
+    row = OPSDRow.model_validate(
+        _opsd(source="xlam", teacher_id="base", teacher_prompt=None, tools=[tool])
+    )
+    assert row.teacher_prompt is None
+    assert row.model_dump(mode="json", exclude_none=True)["tools"] == [tool]
+
+
+@pytest.mark.parametrize(
+    ("patch", "msg"),
+    [
+        ({"messages": [USER, AGENT]}, "end with a 'user'"),
+        ({"teacher_prompt": None}, "need a teacher_prompt"),
+        ({"teacher_prompt": "persona only"}, "contain the customer turn"),
+        ({"teacher_prompt": ""}, "at least 1 character"),
+        ({"teacher_id": "base"}, "voice rows only"),
+        ({"teacher_id": "judge"}, "teacher_id"),
+        ({"tools": [{"name": "x"}]}, "base rows only"),
+        ({"teacher_tag": "voice"}, "Extra inputs"),
+    ],
+)
+def test_opsd_rejects(patch: dict[str, Any], msg: str) -> None:
+    with pytest.raises(ValidationError, match=msg):
+        OPSDRow.model_validate(_opsd(**patch))
+
+
+# --- Eval -----------------------------------------------------------------------------------
+
+
+def test_eval_items() -> None:
+    EvalItem.model_validate({"id": "e1", "context": [USER], "reference": "ok", "kind": "voice"})
+    EvalItem.model_validate(
+        {
+            "id": "e2",
+            "context": [USER],
+            "reference": "ok",
+            "kind": "tool",
+            "expected_tool_call": {"name": "track", "arguments": {}},
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"kind": "tool"},  # tool item without expected_tool_call
+        {"expected_tool_call": {"name": "x"}},  # voice item with one
+        {"context": [USER, AGENT]},  # already answered
+        {"context": []},
+        {"kind": "style"},
+        {"reference": ""},
+    ],
+)
+def test_eval_rejects(patch: dict[str, Any]) -> None:
+    base = {"id": "e1", "context": [USER], "reference": "ok", "kind": "voice"}
+    with pytest.raises(ValidationError):
+        EvalItem.model_validate({**base, **patch})
+
+
+# --- Feedback -------------------------------------------------------------------------------
+
+FEEDBACK = {
+    "trace_id": "tr-1",
+    "model_version": "v2",
+    "mode": "blind_review",
+    "decision": "prefer_model",
+    "reviewer": "rev-9f2c",
+}
+
+
+def test_feedback_ok() -> None:
+    FeedbackRecord.model_validate(FEEDBACK)
+    FeedbackRecord.model_validate(
+        {**FEEDBACK, "mode": "draft_edit", "decision": "edit", "final_text": "x", "flags": ["slop"]}
+    )
+
+
+@pytest.mark.parametrize("reviewer", ["jane@opswat.com", "jane.doe@example.org", "a@b"])
+def test_feedback_rejects_email_reviewer(reviewer: str) -> None:
+    with pytest.raises(ValidationError, match="pseudonymous"):
+        FeedbackRecord.model_validate({**FEEDBACK, "reviewer": reviewer})
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"decision": "send"},  # draft_edit decision in blind_review
+        {"mode": "draft_edit"},  # prefer_model in draft_edit
+        {"model_version": "latest"},
+        {"reviewer": ""},
+        {"score": 1},
+    ],
+)
+def test_feedback_rejects(patch: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        FeedbackRecord.model_validate({**FEEDBACK, **patch})
