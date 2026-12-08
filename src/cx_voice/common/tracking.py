@@ -18,15 +18,17 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import mlflow
 import yaml
 from mlflow import MlflowClient
-from mlflow.data.meta_dataset import MetaDataset
-from mlflow.entities import AssessmentSource, AssessmentSourceType, RunStatus
+from mlflow.data.huggingface_dataset_source import HuggingFaceDatasetSource
+from mlflow.entities import AssessmentSource, AssessmentSourceType, Dataset, RunStatus
 from mlflow.entities.dataset_input import DatasetInput
 from mlflow.entities.input_tag import InputTag
 from mlflow.entities.param import Param
@@ -43,7 +45,13 @@ PARENT_TAG = "mlflow.parentRunId"
 RUN_NAME_TAG = "mlflow.runName"
 ALIASES = ("candidate", "uat", "champion")
 ALIAS_CALLERS = ("gate", "serve")
+# Which aliases each caller may set (ADR-009): gate only `candidate`; serve `uat` and `champion`.
+CALLER_ALIASES: Mapping[str, frozenset[str]] = {
+    "gate": frozenset({"candidate"}),
+    "serve": frozenset({"uat", "champion"}),
+}
 Caller = Literal["gate", "serve"]
+_TAG_RE = re.compile(r"^v\d+$")
 MANIFEST_DIR = "manifest"
 _BATCH = 100
 _MAX_PARAM = 5000
@@ -67,6 +75,20 @@ def check_caller(caller: str) -> str:
     if caller not in ALIAS_CALLERS:
         raise PermissionError(f"aliases are set only by 'cxv gate' or 'cxv serve', not '{caller}'")
     return caller
+
+
+def check_caller_alias(caller: str, alias: str) -> None:
+    check_caller(caller)
+    check_alias(alias)
+    if alias not in CALLER_ALIASES[caller]:
+        allowed = ", ".join(sorted(CALLER_ALIASES[caller]))
+        raise PermissionError(f"'cxv {caller}' may set only: {allowed}; not '{alias}'")
+
+
+def check_hub_tag(hub_tag: str) -> str:
+    if not _TAG_RE.fullmatch(hub_tag):
+        raise ValueError(f"hub tag must look like 'v3', got '{hub_tag}'")
+    return hub_tag
 
 
 def model_name(track_base: str) -> str:
@@ -95,16 +117,45 @@ def pseudonymize(identifier: str, salt: str) -> str:
     return f"rev-{digest[:12]}"
 
 
-class _HubDataset(MetaDataset):
-    """Metadata-only dataset. MLflow 3.18 ``MetaDataset`` leaves abstract ``profile`` unset."""
-
-    @property
-    def profile(self) -> Any | None:
-        return None
-
-
 def _wrap(what: str, exc: Exception) -> TrackingError:
     return TrackingError(f"MLflow {what} failed: {type(exc).__name__}: {exc}")
+
+
+@contextmanager
+def _guard(what: str) -> Iterator[None]:
+    """Turn any failure of the wrapped MLflow calls into ``TrackingError`` (chained)."""
+    try:
+        yield
+    except TrackingError:
+        raise
+    except Exception as exc:
+        raise _wrap(what, exc) from exc
+
+
+@contextmanager
+def _temp_env(values: Mapping[str, str]) -> Iterator[None]:
+    """Set env vars for the duration of the block, then restore the previous state."""
+    saved = {k: os.environ.get(k) for k in values}
+    os.environ.update(values)
+    try:
+        yield
+    finally:
+        for k, old in saved.items():
+            if old is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = old
+
+
+@dataclass(frozen=True)
+class ResolvedVersion:
+    """A registry version with the Hub coordinates recorded in its manifest."""
+
+    track_base: str
+    version: str
+    hub_repo: str
+    hub_revision: str
+    hub_tag: str | None
 
 
 class Tracker:
@@ -127,11 +178,18 @@ class Tracker:
             os.environ["MLFLOW_TRACKING_PASSWORD"] = s.mlflow_tracking_password.get_secret_value()
 
     def check_server(self, timeout_s: int = 10) -> None:
-        """Preflight: raise ``TrackingServerError`` if the server is unreachable or auth fails."""
-        os.environ.setdefault("MLFLOW_HTTP_REQUEST_MAX_RETRIES", "0")
-        os.environ.setdefault("MLFLOW_HTTP_REQUEST_TIMEOUT", str(timeout_s))
+        """Preflight: raise ``TrackingServerError`` if the server is unreachable or auth fails.
+
+        Fail-fast HTTP settings (no retries, short timeout) apply only during this check and
+        the previous values are restored, so later calls in a long run keep MLflow's retries.
+        """
+        fast = {
+            "MLFLOW_HTTP_REQUEST_MAX_RETRIES": "0",
+            "MLFLOW_HTTP_REQUEST_TIMEOUT": str(timeout_s),
+        }
         try:
-            self.client.search_experiments(max_results=1)
+            with _temp_env(fast):
+                self.client.search_experiments(max_results=1)
         except Exception as exc:  # connection, auth, DNS: all mean "not usable"
             raise TrackingServerError(
                 f"tracking server not usable at {self.settings.mlflow_tracking_uri} "
@@ -143,22 +201,18 @@ class Tracker:
     def experiment_id(self) -> str:
         if self._experiment_id is None:
             name = self.settings.mlflow_experiment_name
-            try:
+            with _guard("experiment lookup"):
                 exp = self.client.get_experiment_by_name(name)
                 self._experiment_id = (
                     exp.experiment_id
                     if exp
                     else self.client.create_experiment(name, self._artifact_location)
                 )
-            except MlflowException as exc:
-                raise _wrap("experiment lookup", exc) from None
         return self._experiment_id
 
     def _create_run(self, name: str, tags: dict[str, str]) -> str:
-        try:
+        with _guard("create_run"):
             run = self.client.create_run(self.experiment_id(), tags={RUN_NAME_TAG: name, **tags})
-        except MlflowException as exc:
-            raise _wrap("create_run", exc) from None
         return str(run.info.run_id)
 
     def start_cycle(self, name: str, config: Mapping[str, BaseModel] | None = None) -> str:
@@ -197,15 +251,13 @@ class Tracker:
         return run_id
 
     def _require_run(self, run_id: str) -> None:
-        try:
+        with _guard(f"parent run lookup ({run_id})"):
             self.client.get_run(run_id)
-        except MlflowException as exc:
-            raise _wrap(f"parent run lookup ({run_id})", exc) from None
 
     def _log_config(self, run_id: str, config: Mapping[str, BaseModel]) -> None:
         items = list(flatten_params(config).items())
         resolved = {k: m.model_dump(mode="json") for k, m in config.items()}
-        try:
+        with _guard("config logging"):
             self.client.set_tag(run_id, "config_hash", config_hash(*config.values()))
             for i in range(0, len(items), _BATCH):
                 chunk = [Param(k, v) for k, v in items[i : i + _BATCH]]
@@ -213,22 +265,16 @@ class Tracker:
             self.client.log_text(
                 run_id, yaml.safe_dump(resolved, sort_keys=True), "resolved_config.yaml"
             )
-        except MlflowException as exc:
-            raise _wrap("config logging", exc) from None
 
     def _log_lineage(self, run_id: str, lineage: LineageRecord) -> None:
-        try:
+        with _guard("lineage logging"):
             self.client.log_dict(run_id, lineage.model_dump(mode="json"), "lineage.json")
             self.client.set_tag(run_id, "dataset_revision", lineage.dataset_revision)
-        except MlflowException as exc:
-            raise _wrap("lineage logging", exc) from None
 
     def finish_run(self, run_id: str, ok: bool = True) -> None:
         status = RunStatus.to_string(RunStatus.FINISHED if ok else RunStatus.FAILED)
-        try:
+        with _guard("finish_run"):
             self.client.set_terminated(run_id, status)
-        except MlflowException as exc:
-            raise _wrap("finish_run", exc) from None
 
     @contextmanager
     def run(self, job_type: str, config: Mapping[str, BaseModel], **kw: Any) -> Iterator[str]:
@@ -253,24 +299,24 @@ class Tracker:
         name: str | None = None,
     ) -> None:
         """Record the dataset as a run input. The source is the HF repo at ``tag``; no upload."""
-        from mlflow.data.huggingface_dataset_source import HuggingFaceDatasetSource
-
         source = HuggingFaceDatasetSource(path=repo, revision=tag)
-        ds = _HubDataset(source, name=name or repo, digest=revision[:16])
-        entity = DatasetInput(ds._to_mlflow_entity(), [InputTag("mlflow.data.context", context)])
-        try:
+        digest = revision[:16] or hashlib.sha256(tag.encode()).hexdigest()[:16]
+        ds = Dataset(
+            name=name or repo,
+            digest=digest,
+            source_type="hugging_face",
+            source=source.to_json(),
+        )
+        entity = DatasetInput(ds, [InputTag("mlflow.data.context", context)])
+        with _guard("log_dataset"):
             self.client.log_inputs(run_id, datasets=[entity])
             self.client.set_tag(run_id, "dataset_ref", hf_reference(repo, "dataset", revision))
             self.client.set_tag(run_id, "dataset_tag", tag)
-        except MlflowException as exc:
-            raise _wrap("log_dataset", exc) from None
 
     def mark_approved(self, run_id: str) -> None:
         """Tag the dataset-build run ``approved=true`` (a tag, not a registry alias)."""
-        try:
+        with _guard("mark_approved"):
             self.client.set_tag(run_id, "approved", "true")
-        except MlflowException as exc:
-            raise _wrap("mark_approved", exc) from None
 
     # -- registry ------------------------------------------------------------------------
 
@@ -278,41 +324,52 @@ class Tracker:
         self,
         track_base: str,
         hub_repo: str,
-        tag_vK: str,  # noqa: N803
         revision: str,
         lineage: LineageRecord,
         model_card_md: str,
         *,
+        hub_tag: str | None = None,
         run_id: str | None = None,
     ) -> str:
-        """Add a version to ``cx-voice-<base>``. Stores only lineage JSON + model card."""
+        """Register the checkpoint ``hub_repo@revision`` as a version of ``cx-voice-<base>``.
+
+        Called by ``cxv gate`` at the candidate checkpoint, before any ``vK`` tag exists.
+        Idempotent: if a version already carries ``hub_revision=<revision>`` it is returned and
+        nothing is registered. ``cxv publish`` later adds ``vK`` with ``tag_published``.
+        Stores only lineage JSON + model card; returns the version number as a string.
+        """
+        if not revision:
+            raise ValueError("revision (the checkpoint commit sha) is required")
+        if hub_tag is not None:
+            check_hub_tag(hub_tag)
         name = model_name(track_base)
-        rid = run_id or self._create_run(f"register-{tag_vK}", {"job_type": "register"})
+        existing = self._find_by_tag(name, "hub_revision", revision)
+        if existing is not None:
+            return existing
+        own_run = run_id is None
+        rid = run_id or self._create_run(f"register-{revision[:8]}", {"job_type": "register"})
         manifest = {
             "hub_repo": hub_repo,
-            "hub_tag": tag_vK,
+            "hub_tag": hub_tag,
             "hub_revision": revision,
             "hub_uri": hf_reference(hub_repo, "model", revision),
             "lineage": lineage.model_dump(mode="json"),
         }
-        try:
+        tags = {
+            "hub_repo": hub_repo,
+            "hub_revision": revision,
+            "config_hash": lineage.config_hash,
+        }
+        if hub_tag is not None:
+            tags["hub_tag"] = hub_tag
+        with _guard("register_model_version"):
             self.client.log_dict(rid, manifest, f"{MANIFEST_DIR}/lineage.json")
             self.client.log_text(rid, model_card_md, f"{MANIFEST_DIR}/MODEL_CARD.md")
             self._ensure_registered_model(name)
             mv = self.client.create_model_version(
-                name,
-                source=f"runs:/{rid}/{MANIFEST_DIR}",
-                run_id=rid,
-                tags={
-                    "hub_repo": hub_repo,
-                    "hub_tag": tag_vK,
-                    "hub_revision": revision,
-                    "config_hash": lineage.config_hash,
-                },
+                name, source=f"runs:/{rid}/{MANIFEST_DIR}", run_id=rid, tags=tags
             )
-        except MlflowException as exc:
-            raise _wrap("register_model_version", exc) from None
-        if run_id is None:
+        if own_run:
             self.finish_run(rid)
         return str(mv.version)
 
@@ -323,14 +380,57 @@ class Tracker:
             if "RESOURCE_ALREADY_EXISTS" not in str(getattr(exc, "error_code", "")):
                 raise
 
-    def set_alias(self, name: str, alias: str, version: str, *, caller: str) -> None:
-        """Point ``alias`` at ``version``. Only ``cxv gate`` / ``cxv serve`` may call this."""
-        check_caller(caller)
+    def _find_by_tag(self, name: str, key: str, value: str) -> str | None:
+        """Version of ``name`` whose tag ``key`` equals ``value`` (lowest version), else None."""
+        safe = value.replace("'", "''")
+        with _guard(f"model version search ({key})"):
+            found = self.client.search_model_versions(f"name='{name}' and tag.{key}='{safe}'")
+        if not found:
+            return None
+        return str(min(int(mv.version) for mv in found))
+
+    def set_version_tags(self, track_base: str, version: str, tags: Mapping[str, str]) -> None:
+        """Set tags on a registered version of ``cx-voice-<base>``."""
+        name = model_name(track_base)
+        with _guard("set_version_tags"):
+            for k, v in tags.items():
+                self.client.set_model_version_tag(name, str(version), k, v)
+
+    def tag_published(self, track_base: str, version: str, hub_tag: str) -> None:
+        """``cxv publish``: record that ``version`` was published as Hub tag ``vK``."""
+        check_hub_tag(hub_tag)
+        owner = self.version_for_tag(track_base, hub_tag)
+        if owner is not None and owner != str(version):
+            raise TrackingError(f"hub tag {hub_tag} already belongs to version {owner}")
+        self.set_version_tags(track_base, version, {"hub_tag": hub_tag})
+
+    def version_for_tag(self, track_base: str, hub_tag: str) -> str | None:
+        """Version number carrying Hub tag ``vK``, or None."""
+        return self._find_by_tag(model_name(track_base), "hub_tag", check_hub_tag(hub_tag))
+
+    def resolve_alias(self, track_base: str, alias: str) -> ResolvedVersion:
+        """Version an alias points to, with the Hub repo/revision/tag from its manifest tags."""
         check_alias(alias)
-        try:
-            self.client.set_registered_model_alias(name, alias, str(version))
-        except MlflowException as exc:
-            raise _wrap("set_alias", exc) from None
+        name = model_name(track_base)
+        with _guard(f"resolve_alias ({alias})"):
+            mv = self.client.get_model_version_by_alias(name, alias)
+        tags = mv.tags or {}
+        if "hub_repo" not in tags or "hub_revision" not in tags:
+            raise TrackingError(f"{name} version {mv.version} has no Hub coordinates")
+        return ResolvedVersion(
+            track_base=track_base,
+            version=str(mv.version),
+            hub_repo=tags["hub_repo"],
+            hub_revision=tags["hub_revision"],
+            hub_tag=tags.get("hub_tag"),
+        )
+
+    def set_alias(self, track_base: str, alias: str, version: str, *, caller: str) -> None:
+        """Point ``alias`` at ``version``. ``gate`` may set ``candidate``; ``serve`` ``uat`` and
+        ``champion``. Any other caller or alias raises."""
+        check_caller_alias(caller, alias)
+        with _guard("set_alias"):
+            self.client.set_registered_model_alias(model_name(track_base), alias, str(version))
 
     # -- traces --------------------------------------------------------------------------
 
@@ -341,7 +441,7 @@ class Tracker:
         outputs: Mapping[str, Any],
         tags: Mapping[str, str],
     ) -> str:
-        try:
+        with _guard("trace logging"):
             span = mlflow.start_span_no_context(
                 name, inputs=dict(inputs), experiment_id=self.experiment_id()
             )
@@ -351,8 +451,6 @@ class Tracker:
             mlflow.flush_trace_async_logging()
             for k, v in tags.items():
                 self.client.set_trace_tag(trace_id, k, v)
-        except MlflowException as exc:
-            raise _wrap("trace logging", exc) from None
         return trace_id
 
     def trace_judged_pair(
@@ -394,7 +492,7 @@ class Tracker:
         if model_version:
             tags["model_version"] = model_version
         trace_id = self._trace("uat_decision", {"prompt": prompt}, {"response": response}, tags)
-        try:
+        with _guard("log_feedback"):
             mlflow.log_feedback(
                 trace_id=trace_id,
                 name="uat_decision",
@@ -404,6 +502,4 @@ class Tracker:
                     source_type=AssessmentSourceType.HUMAN, source_id=reviewer_id
                 ),
             )
-        except MlflowException as exc:
-            raise _wrap("log_feedback", exc) from None
         return trace_id

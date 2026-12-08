@@ -555,7 +555,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "huggingface-hub" },
-    { name = "mlflow" },
+    { name = "mlflow-skinny" },
     { name = "psutil" },
     { name = "pydantic" },
     { name = "pyyaml" },
@@ -572,6 +572,7 @@ data = [
     { name = "presidio-anonymizer" },
 ]
 dev = [
+    { name = "mlflow" },
     { name = "mypy" },
     { name = "pre-commit" },
     { name = "pytest" },
@@ -581,7 +582,7 @@ dev = [
 ]
 eval = [
     { name = "jsonschema" },
-    { name = "mlflow" },
+    { name = "mlflow-skinny" },
     { name = "numpy" },
     { name = "ollama" },
     { name = "scipy" },
@@ -598,7 +599,7 @@ sft = [
 uat = [
     { name = "fastapi" },
     { name = "jinja2" },
-    { name = "mlflow" },
+    { name = "mlflow-skinny" },
     { name = "ollama" },
     { name = "uvicorn" },
 ]
@@ -612,9 +613,10 @@ requires-dist = [
     { name = "huggingface-hub" },
     { name = "jinja2", marker = "extra == 'uat'" },
     { name = "jsonschema", marker = "extra == 'eval'" },
-    { name = "mlflow", specifier = ">=3" },
-    { name = "mlflow", marker = "extra == 'eval'", specifier = ">=3" },
-    { name = "mlflow", marker = "extra == 'uat'", specifier = ">=3" },
+    { name = "mlflow", marker = "extra == 'dev'", specifier = "==3.18.0" },
+    { name = "mlflow-skinny", specifier = "==3.18.0" },
+    { name = "mlflow-skinny", marker = "extra == 'eval'", specifier = "==3.18.0" },
+    { name = "mlflow-skinny", marker = "extra == 'uat'", specifier = "==3.18.0" },
     { name = "mypy", marker = "extra == 'dev'" },
     { name = "numpy", marker = "extra == 'eval'" },
     { name = "ollama", marker = "extra == 'data'" },
