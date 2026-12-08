@@ -67,12 +67,12 @@
     },
     "opsd/voice.jsonl": {
       "by_source": {
-        "abcd": 2,
-        "twitter": 4,
+        "abcd": 1,
+        "twitter": 3,
         "ubuntu": 4
       },
-      "rows": 10,
-      "sha256": "b6ce69a2c272932165fd29fab810516a163f2811a6f2b0511055a0eea8899dce"
+      "rows": 8,
+      "sha256": "3bef4e203ad670b4a8653a0bcf03ceb35cfd72fda13557c0e79e8e4447c375fb"
     },
     "sft/dev.jsonl": {
       "by_source": {
@@ -81,7 +81,7 @@
         "ubuntu": 4
       },
       "rows": 10,
-      "sha256": "e1c268d664fb058f8304a40df15b150d2fd2225d995a4594178bdd08b62c4a3b"
+      "sha256": "9ed5a8d5af1eec4e70846de3347582d63c2b0caf80e2d9f8aa5555800c1c8926"
     },
     "sft/train.jsonl": {
       "by_source": {
@@ -90,7 +90,7 @@
         "ubuntu": 4
       },
       "rows": 10,
-      "sha256": "687ce5053f316be79b5a871416da30337718bcf2dae1413afa823288cf7ab853"
+      "sha256": "19a330d3d734102ad8181181402a741ddf9cd772532f3638290e0d370a93e95c"
     }
   },
   "licenses": {
@@ -113,11 +113,11 @@
   "mix": {
     "actual": {
       "base": 4,
-      "voice": 10
+      "voice": 8
     },
     "available": {
       "base": 8,
-      "voice": 10
+      "voice": 9
     },
     "weights": {
       "base": 0.3,

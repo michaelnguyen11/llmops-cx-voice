@@ -1,4 +1,4 @@
-"""Format cleaned conversations into ms-swift JSONL, split by conversation (task 1.6, FR-D5/D8).
+"""Format cleaned conversations to ms-swift JSONL, split by conversation (1.6, FR-D6/D7/D9).
 
 Pipeline position: load -> clean -> redact -> de-macro -> score -> **format + split** -> publish
 (1.7). Input is ``Conversation`` rows; output is a directory::
@@ -22,9 +22,16 @@ One row per eligible agent turn (per-turn rows, not one multi-round row per conv
 spec's SFT row ends with the target turn and the config trains the last assistant turn only
 (``loss_scale: last_round``, ms-swift ``swift/loss_scale/base.py:29``), so a multi-round row would
 train one target per conversation, while per-turn rows train every target with the full history
-as context. Targets skipped: ``meta.macro_turns`` (they stay in the context), empty text
-(action-only turns), and turns whose history does not end on a customer message. Tool turns and
-turns without text are not context. History always starts with a customer message (ms-swift pairs
+as context. Targets skipped (the turns stay as context): ``meta.macro_turns``, empty text
+(action-only turns, counted ``empty_target``) and turns scored below ``score.min_score`` in
+``meta.turn_scores`` (``{"<turn index>": float}``, counted ``low_score_target``; unscored turns
+are kept with ``score: None``). ``SFTRow.score`` is the turn's own score.
+Post-action replies (agent, tool, agent): the row holds the whole assistant run since the last
+user message, with the action as a ``tool`` message, and the target is the last reply. ms-swift
+treats a tool message as a round start for ``last_round`` (``swift/template/utils.py:181-186``)
+and pairs it with the preceding assistant message (``swift/template/base.py:1439``), so the
+pre-action reply is context there and has its own row. Tool turns elsewhere and turns without
+text are not context. History always starts with a customer message (ms-swift pairs
 ``messages[2i]`` with ``messages[2i + 1]``, ``swift/loss_scale/base.py:100``), so leading agent
 turns are dropped from it. No reasoning fields (thinking off).
 
@@ -111,7 +118,11 @@ def eval_path(eval_version: int) -> str:
 
 
 class FrozenEvalError(RuntimeError):
-    """An eval file for this version already exists with different content (spec 4: frozen)."""
+    """An eval file for this version already exists with different content (spec 4: frozen).
+
+    Local check only: task 1.7 must also check that the `eval-vE` tag does not exist on the Hub
+    (or holds identical content) before it writes or publishes an eval file.
+    """
 
 
 # --- split -----------------------------------------------------------------------------------
@@ -143,31 +154,57 @@ def _macro_turns(conv: Conversation) -> frozenset[int]:
 
 
 def history_messages(turns: Sequence[Turn], system: str | None = STUDENT_SYSTEM) -> list[Message]:
-    """Chat messages for ``turns``: tool and empty turns dropped, same-role turns merged.
+    """Chat messages for ``turns``: empty turns dropped, same-role turns merged.
 
-    The history starts with a customer message (leading agent turns are dropped).
+    The history starts with a customer message (leading agent turns are dropped). A ``tool``
+    turn (an ABCD action) becomes a ``tool`` message only right after an assistant or tool
+    message, the order ms-swift's agent template pairs (``swift/template/base.py:1439``);
+    elsewhere it is dropped.
     """
     merged: list[tuple[MessageRole, str]] = []
     for t in turns:
-        role = _ROLE.get(t.role)
+        role = _ROLE.get(t.role, "tool" if t.role == "tool" else None)
         text = t.text.strip()
         if role is None or not text:
             continue
         if merged and merged[-1][0] == role:
             merged[-1] = (role, merged[-1][1] + "\n" + text)
-        elif merged or role == "user":
+        elif role == "user" or (merged and (role == "assistant" or merged[-1][0] == "assistant")):
             merged.append((role, text))
     out = [Message(role=r, content=c) for r, c in merged]
     return [Message(role="system", content=system), *out] if system else out
+
+
+def _starts_round(msgs: Sequence[Message]) -> bool:
+    """True when the next assistant message opens a new last round: after a user or tool message.
+
+    ms-swift ``last_round`` counts both as round starts (``swift/template/utils.py:181-186``,
+    ``include_tool=True``), so for ``[user, assistant, tool]`` only the next assistant reply gets
+    loss and the pre-action reply stays context.
+    """
+    return bool(msgs) and msgs[-1].role in {"user", "tool"}
 
 
 def _ends_on_user(msgs: Sequence[Message]) -> bool:
     return bool(msgs) and msgs[-1].role == "user"
 
 
-def _score(conv: Conversation) -> float | None:
-    s = (conv.meta or {}).get("score")
-    return float(s) if isinstance(s, (int, float)) and 0.0 <= s <= 1.0 else None
+def turn_scores(conv: Conversation) -> dict[int, float]:
+    """``meta.turn_scores`` (``{"<turn index>": float}``, string keys from JSON) as int keys."""
+    raw = (conv.meta or {}).get("turn_scores") or {}
+    return {int(k): float(v) for k, v in raw.items()}
+
+
+def _skip_reason(conv: Conversation, i: int, min_score: float | None) -> str | None:
+    """Why agent turn ``i`` cannot be a training target (``None`` if it can)."""
+    if i in _macro_turns(conv):
+        return "macro_target"
+    if not conv.turns[i].text.strip():
+        return "empty_target"
+    score = turn_scores(conv).get(i)
+    if min_score is not None and score is not None and score < min_score:
+        return "low_score_target"
+    return None
 
 
 # --- report ----------------------------------------------------------------------------------
@@ -218,38 +255,49 @@ class FormattedDataset:
 # --- SFT / eval voice ------------------------------------------------------------------------
 
 
-def _voice_contexts(conv: Conversation, report: FormatReport) -> list[tuple[int, list[Message]]]:
-    """``(target turn index, student-view history)`` for each usable agent target."""
-    macros = _macro_turns(conv)
+def _voice_contexts(
+    conv: Conversation, report: FormatReport, min_score: float | None = None
+) -> list[tuple[int, list[Message]]]:
+    """``(target turn index, student-view history)`` for each usable agent target.
+
+    The history ends on a user message or, for a post-action reply (agent, tool, agent), on the
+    tool message: the whole assistant run since the last user message is in the row and the
+    target is its last reply (``last_round``, see :func:`_starts_round`). ``min_score`` drops
+    targets scored below it (``None``: no score filter, used for eval).
+    """
     out: list[tuple[int, list[Message]]] = []
     for i, t in enumerate(conv.turns):
         if t.role != "agent":
             continue
-        if i in macros:
-            report.skipped["macro_target"] += 1
-        elif not t.text.strip():
-            report.skipped["empty_target"] += 1
+        reason = _skip_reason(conv, i, min_score)
+        if reason is not None:
+            report.skipped[reason] += 1
+            continue
+        ctx = history_messages(conv.turns[:i])
+        if _starts_round(ctx):
+            out.append((i, ctx))
         else:
-            ctx = history_messages(conv.turns[:i])
-            if _ends_on_user(ctx):
-                out.append((i, ctx))
-            else:
-                report.skipped["history_not_user"] += 1
+            report.skipped["history_not_round_start"] += 1
     return out
 
 
-def sft_rows(conv: Conversation, report: FormatReport) -> list[SFTRow]:
-    """One SFT row per usable agent turn of a voice conversation."""
-    score = _score(conv)
+def sft_rows(
+    conv: Conversation, report: FormatReport, min_score: float | None = None
+) -> list[SFTRow]:
+    """One SFT row per usable agent turn of a voice conversation.
+
+    ``SFTRow.score`` is that turn's ``meta.turn_scores`` entry, ``None`` if unscored.
+    """
+    scores = turn_scores(conv)
     return [
         SFTRow(
             id=f"{conv.conversation_id}#{i}",
             source=conv.source,
             license=conv.license,
             messages=[*ctx, Message(role="assistant", content=conv.turns[i].text.strip())],
-            score=score,
+            score=scores.get(i),
         )
-        for i, ctx in _voice_contexts(conv, report)
+        for i, ctx in _voice_contexts(conv, report, min_score)
     ]
 
 
@@ -268,13 +316,20 @@ def voice_eval_items(conv: Conversation, report: FormatReport) -> list[EvalItem]
 # --- OPSD voice ------------------------------------------------------------------------------
 
 
-def opsd_voice_rows(conv: Conversation, persona: str, report: FormatReport) -> list[OPSDRow]:
-    """Prompts ending on a customer turn that an agent answered; no gold reply in the row."""
+def opsd_voice_rows(
+    conv: Conversation, persona: str, report: FormatReport, min_score: float | None = None
+) -> list[OPSDRow]:
+    """Prompts ending on a customer turn that a usable agent reply follows; no gold reply.
+
+    No prompt when the next agent turn has no text, is a macro or scores below ``min_score``.
+    """
     out: list[OPSDRow] = []
     for i, t in enumerate(conv.turns):
         if t.role != "customer" or not t.text.strip():
             continue
         if i + 1 >= len(conv.turns) or conv.turns[i + 1].role != "agent":
+            continue
+        if _skip_reason(conv, i + 1, min_score) is not None:
             continue
         msgs = history_messages(conv.turns[: i + 1])
         if not _ends_on_user(msgs):
@@ -438,6 +493,7 @@ def format_dataset(
 ) -> FormattedDataset:
     """Split by conversation, then build every file's rows. Deterministic, input-order free."""
     rep = report if report is not None else FormatReport()
+    min_score = cfg.score.min_score
     ordered = sorted(convs, key=lambda c: c.conversation_id)
     roles = _roles(cfg, ordered)
     ds = FormattedDataset(eval_version, cfg.split.seed, data_config_hash(cfg))
@@ -456,10 +512,10 @@ def format_dataset(
         role = roles[conv.source]
         if role == "voice":
             if split == "train":
-                ds.sft_train += sft_rows(conv, rep)
-                voice_prompts += opsd_voice_rows(conv, persona, rep)
+                ds.sft_train += sft_rows(conv, rep, min_score)
+                voice_prompts += opsd_voice_rows(conv, persona, rep, min_score)
             elif split == "dev":
-                ds.sft_dev += sft_rows(conv, rep)
+                ds.sft_dev += sft_rows(conv, rep, min_score)
             else:
                 ds.eval_items += voice_eval_items(conv, rep)
         elif role == "base":

@@ -20,6 +20,7 @@ from cx_voice.data.format import (
     history_messages,
     load_persona,
     mix_counts,
+    opsd_voice_rows,
     sft_rows,
     split_of,
     to_swift_tool,
@@ -210,8 +211,54 @@ def test_sft_rows_carry_license_and_score() -> None:
     ds, _ = run()
     lic = {r.source: r.license for r in ds.sft_train + ds.sft_dev}
     assert lic["twitter"] == "CC-BY-NC-SA-4.0" and lic["ubuntu"] == "unknown"
-    c = mk("s", ("customer", "a"), ("agent", "b"), meta={"score": 0.75})
-    assert sft_rows(c, FormatReport())[0].score == 0.75
+
+
+def test_turn_scores_per_turn_and_low_score_filter() -> None:
+    c = mk(
+        "s",
+        ("customer", "a"),
+        ("agent", "b"),
+        ("customer", "c"),
+        ("agent", "d"),
+        ("customer", "e"),
+        ("agent", "f"),
+        meta={"turn_scores": {"1": 0.9, "3": 0.3}},
+    )
+    rep = FormatReport()
+    rows = sft_rows(c, rep, 0.6)
+    assert [(r.id, r.score) for r in rows] == [("abcd:s#1", 0.9), ("abcd:s#5", None)]
+    assert rep.skipped["low_score_target"] == 1
+    # the low-score turn stays as context of the later row
+    assert any(m.content == "d" for m in rows[1].messages)
+    # no filter without a threshold
+    assert len(sft_rows(c, FormatReport())) == 3
+
+
+def test_post_action_reply_is_a_target() -> None:
+    c = mk(
+        "p",
+        ("customer", "where is it"),
+        ("agent", "checking"),
+        ("tool", "carrier: shipped"),
+        ("agent", "it shipped today"),
+        ("tool", "orphan"),
+    )
+    rows = sft_rows(c, FormatReport())
+    assert [r.id for r in rows] == ["abcd:p#1", "abcd:p#3"]
+    roles = [m.role for m in rows[1].messages]
+    assert roles == ["system", "user", "assistant", "tool", "assistant"]
+    assert rows[1].messages[-1].content == "it shipped today"
+
+
+def test_opsd_prompt_skipped_before_unusable_reply() -> None:
+    def prompts(t1: str = "b", meta: dict[str, Any] | None = None) -> int:
+        c = mk("o", ("customer", "a"), ("agent", t1), ("customer", "c"), ("agent", "d"), meta=meta)
+        return len(opsd_voice_rows(c, PERSONA, FormatReport(), 0.6))
+
+    assert prompts() == 2
+    assert prompts(t1="") == 1
+    assert prompts(meta={"macro_turns": [1]}) == 1
+    assert prompts(meta={"turn_scores": {"3": 0.1}}) == 1
 
 
 # --- OPSD ------------------------------------------------------------------------------------
