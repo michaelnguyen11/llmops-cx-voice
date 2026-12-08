@@ -1,0 +1,76 @@
+import logging
+from pathlib import Path
+
+import pytest
+
+from cx_voice.common.env import Settings, SettingsError, load_settings
+
+TOKEN = "hf_FAKE_TOKEN_do_not_leak"
+KEY = "wandb_FAKE_KEY_do_not_leak"
+BASE = {"HF_TOKEN": TOKEN, "HF_ORG": "acme", "WANDB_API_KEY": KEY, "WANDB_ENTITY": "team"}
+
+
+def test_loads_from_environ_with_defaults() -> None:
+    s = load_settings(environ=dict(BASE))
+    assert s.hf_org == "acme"
+    assert s.wandb_project == "cx-voice"
+    assert s.cxv_mem_floor_gb == 18.0
+    assert s.hf_token.get_secret_value() == TOKEN
+
+
+def test_env_file_fallback_and_environ_wins(tmp_path: Path) -> None:
+    f = tmp_path / ".env"
+    f.write_text(
+        "# comment\nHF_TOKEN=from_file\nHF_ORG='file-org'\nexport WANDB_API_KEY=k\n"
+        "WANDB_ENTITY=e\nCXV_MEM_FLOOR_GB=20\nCXV_CACHE_DIR=/tmp/x\n"
+    )
+    f.chmod(0o600)
+    s = load_settings(env_file=f, environ={"HF_ORG": "env-org"})
+    assert s.hf_org == "env-org"
+    assert s.hf_token.get_secret_value() == "from_file"
+    assert s.cxv_mem_floor_gb == 20.0
+    assert s.cxv_cache_dir == Path("/tmp/x")
+
+
+def test_env_file_var_and_missing_explicit_file(tmp_path: Path) -> None:
+    with pytest.raises(SettingsError, match="env file not found"):
+        load_settings(environ={"CXV_ENV_FILE": str(tmp_path / "nope")})
+
+
+def test_missing_variable_named_without_values() -> None:
+    env = {"HF_TOKEN": TOKEN, "HF_ORG": "acme"}
+    with pytest.raises(SettingsError) as exc:
+        load_settings(environ=env)
+    msg = str(exc.value)
+    assert "WANDB_API_KEY" in msg and "WANDB_ENTITY" in msg
+    assert TOKEN not in msg and "acme" not in msg
+
+
+def test_invalid_number_error_hides_value() -> None:
+    with pytest.raises(SettingsError) as exc:
+        load_settings(environ={**BASE, "CXV_MEM_FLOOR_GB": "secret-ish"})
+    assert "CXV_MEM_FLOOR_GB" in str(exc.value)
+    assert "secret-ish" not in str(exc.value)
+
+
+def test_tokens_never_appear_in_repr_str_or_logs(caplog: pytest.LogCaptureFixture) -> None:
+    s = load_settings(environ=dict(BASE))
+    with caplog.at_level(logging.DEBUG):
+        logging.getLogger("t").info("settings: %s %r", s, s)
+    outputs = [repr(s), str(s), s.model_dump_json(), str(s.model_dump()), caplog.text]
+    for out in outputs:
+        assert TOKEN not in out
+        assert KEY not in out
+
+
+def test_open_permissions_warns_without_values(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    f = tmp_path / ".env"
+    f.write_text("\n".join(f"{k}={v}" for k, v in BASE.items()))
+    f.chmod(0o644)
+    with caplog.at_level(logging.WARNING):
+        s = load_settings(env_file=f, environ={})
+    assert isinstance(s, Settings)
+    assert "chmod 600" in caplog.text
+    assert TOKEN not in caplog.text

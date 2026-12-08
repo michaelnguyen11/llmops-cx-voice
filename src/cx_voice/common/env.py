@@ -1,0 +1,108 @@
+"""Typed settings from the process env, with an optional root-only env file (NFR-6).
+
+Tokens are ``SecretStr`` so they never show up in ``repr``, ``str`` or logs. Error messages
+name the variable only, never a value.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import stat
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, SecretStr
+
+log = logging.getLogger(__name__)
+
+DEFAULT_ENV_FILE = Path("/etc/cx-voice/.env")
+ENV_FILE_VAR = "CXV_ENV_FILE"
+
+REQUIRED = ("HF_TOKEN", "HF_ORG", "WANDB_API_KEY", "WANDB_ENTITY")
+
+
+class SettingsError(RuntimeError):
+    """Raised for missing or invalid settings. Never contains a value."""
+
+
+class Settings(BaseModel, frozen=True):
+    hf_token: SecretStr
+    hf_org: str
+    wandb_api_key: SecretStr
+    wandb_entity: str
+    wandb_project: str = "cx-voice"
+    ollama_host: str = "http://127.0.0.1:11434"
+    cxv_mem_floor_gb: float = 18.0
+    cxv_cache_dir: Path = Path("/var/cache/cx-voice")
+
+
+def parse_env_file(path: Path) -> dict[str, str]:
+    """Parse ``KEY=VALUE`` lines. Blank lines, ``#`` comments and ``export`` are tolerated."""
+    values: dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip().removeprefix("export ").strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        values[key] = value
+    return values
+
+
+def _warn_if_open(path: Path) -> None:
+    if path.stat().st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+        log.warning("env file %s is readable by group/others; run chmod 600", path)
+
+
+def _read_file_values(env_file: Path | None, environ: Mapping[str, str]) -> dict[str, str]:
+    explicit = env_file is not None or ENV_FILE_VAR in environ
+    path = env_file or Path(environ.get(ENV_FILE_VAR, str(DEFAULT_ENV_FILE)))
+    if not path.is_file():
+        if explicit:
+            raise SettingsError(f"env file not found: {path}")
+        return {}
+    _warn_if_open(path)
+    return parse_env_file(path)
+
+
+def _float(name: str, raw: str) -> float:
+    try:
+        return float(raw)
+    except ValueError:
+        raise SettingsError(f"{name} must be a number") from None
+
+
+def load_settings(
+    env_file: Path | None = None, environ: Mapping[str, str] | None = None
+) -> Settings:
+    """Process env wins; the env file fills gaps.
+
+    The file is ``env_file``, else ``$CXV_ENV_FILE``, else ``/etc/cx-voice/.env`` (optional).
+    """
+    environ = os.environ if environ is None else environ
+    merged = dict(_read_file_values(env_file, environ))
+    merged.update({k: v for k, v in environ.items() if v != ""})
+    missing = [name for name in REQUIRED if not merged.get(name)]
+    if missing:
+        raise SettingsError(f"missing required setting(s): {', '.join(missing)}")
+    optional: dict[str, Any] = {}
+    if "WANDB_PROJECT" in merged:
+        optional["wandb_project"] = merged["WANDB_PROJECT"]
+    if "OLLAMA_HOST" in merged:
+        optional["ollama_host"] = merged["OLLAMA_HOST"]
+    if "CXV_MEM_FLOOR_GB" in merged:
+        optional["cxv_mem_floor_gb"] = _float("CXV_MEM_FLOOR_GB", merged["CXV_MEM_FLOOR_GB"])
+    if "CXV_CACHE_DIR" in merged:
+        optional["cxv_cache_dir"] = Path(merged["CXV_CACHE_DIR"])
+    return Settings(
+        hf_token=SecretStr(merged["HF_TOKEN"]),
+        hf_org=merged["HF_ORG"],
+        wandb_api_key=SecretStr(merged["WANDB_API_KEY"]),
+        wandb_entity=merged["WANDB_ENTITY"],
+        **optional,
+    )
