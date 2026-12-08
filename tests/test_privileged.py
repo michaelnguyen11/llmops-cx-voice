@@ -71,3 +71,8 @@ def test_works_with_opsd_row() -> None:
     assert teacher[-1]["content"] == tp
     assert row.messages[-1].content in teacher[-1]["content"]
     assert [m["content"] for m in msgs][:-1] == [m["content"] for m in teacher][:-1]
+
+
+def test_teacher_messages_rejects_empty_prompt() -> None:
+    with pytest.raises(ValueError):
+        teacher_messages(MESSAGES, "")

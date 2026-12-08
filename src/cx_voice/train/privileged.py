@@ -43,8 +43,12 @@ def teacher_messages(
 ) -> list[dict[str, Any]]:
     """Teacher view: a copy with the last user content replaced (swift/rl_core/data.py:88-104).
 
-    The input is not mutated, so the student view stays the original ``messages``.
+    The input is not mutated, so the student view stays the original ``messages``. Stricter
+    than swift/rl_core/data.py:84-105, which silently skips an empty ``teacher_prompt``: here an
+    empty one raises ``ValueError`` so a broken row cannot quietly train without the teacher view.
     """
+    if not teacher_prompt:
+        raise ValueError("teacher_prompt is empty")
     out = [dict(m) for m in messages]
     out[_last_user_index(out)]["content"] = teacher_prompt
     return out

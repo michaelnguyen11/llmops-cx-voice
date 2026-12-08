@@ -132,7 +132,7 @@ Owner decision (2026-12-08): remove everything from the previous setup and rebui
 |---|---|---|---|
 | 7.1 | Tokenizer + template check (`trust_remote_code`), FP8 or 4-bit load with LoRA in the swift image | 1 | Not started |
 | 7.2 | 5-step SFT and OPSD under the watchdog; peak memory and step time; FSDP2 vs Megatron per ms-swift examples | 1.5 | Not started |
-| 7.3 | Fill `*-qwen4-35b.yaml`; vLLM serve check for `cx-voice-serve` | 0.5 | Not started |
+| 7.3 | Fill `placeholders/*-qwen4-35b.yaml` and move them up; vLLM serve check for `cx-voice-serve` | 0.5 | Not started |
 
 ## 3. Testing strategy
 

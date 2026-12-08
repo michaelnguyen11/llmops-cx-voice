@@ -16,7 +16,9 @@ from cx_voice.common.swift_config import (
 )
 
 CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs" / "swift"
-FILES = sorted(CONFIG_DIR.glob("*.yaml"))
+RUNNABLE = sorted(CONFIG_DIR.glob("*.yaml"))  # the glob cxv and the Makefile use
+PLACEHOLDERS = sorted((CONFIG_DIR / "placeholders").glob("*.yaml"))
+FILES = RUNNABLE + PLACEHOLDERS
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
@@ -31,13 +33,8 @@ def _is_placeholder(path: Path) -> bool:
 
 
 def test_expected_files_exist() -> None:
-    names = {p.name for p in FILES}
-    assert {
-        "sft-qwen35-4b.yaml",
-        "opsd-qwen35-4b.yaml",
-        "sft-qwen4-35b.yaml",
-        "opsd-qwen4-35b.yaml",
-    } <= names
+    assert {p.name for p in RUNNABLE} == {"sft-qwen35-4b.yaml", "opsd-qwen35-4b.yaml"}
+    assert {p.name for p in PLACEHOLDERS} == {"sft-qwen4-35b.yaml", "opsd-qwen4-35b.yaml"}
 
 
 @pytest.mark.parametrize("path", FILES, ids=lambda p: p.name)
@@ -71,8 +68,18 @@ def test_sft_files_have_no_rlhf_keys(path: Path) -> None:
     assert "rlhf_type" not in _load(path)
 
 
-def test_placeholder_files_are_the_35b_ones() -> None:
-    assert {p.name for p in FILES if _is_placeholder(p)} == {
-        "sft-qwen4-35b.yaml",
-        "opsd-qwen4-35b.yaml",
-    }
+def test_placeholders_are_not_runnable_by_glob() -> None:
+    runnable = {p.resolve() for p in CONFIG_DIR.glob("*.yaml")}
+    assert PLACEHOLDERS
+    assert not runnable & {p.resolve() for p in PLACEHOLDERS}
+
+
+@pytest.mark.parametrize("path", PLACEHOLDERS, ids=str)
+def test_placeholder_files_are_marked(path: Path) -> None:
+    assert _is_placeholder(path)
+    assert check_swift_config(_load(path)) == []
+
+
+@pytest.mark.parametrize("path", RUNNABLE, ids=str)
+def test_runnable_files_are_not_placeholders(path: Path) -> None:
+    assert not _is_placeholder(path)

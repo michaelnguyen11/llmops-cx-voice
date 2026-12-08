@@ -1,4 +1,6 @@
 # PLACEHOLDER: values set in M7 from the memory check (spec §3.4); do not train with this file
+# Still to set in M7 (not present here): learning_rate, num_train_epochs / max_steps, per_device_train_batch_size,
+# gradient_accumulation_steps, save_steps, and (OPSD) use_vllm, vllm_mode, vllm_gpu_memory_utilization, sleep_level.
 # swift rlhf (OPSD via GKD). Comments cite ms-swift at 93e0f54; MoE keys follow examples/models/qwen4_moe/fsdp2_sft.sh.
 rlhf_type: gkd                              # swift/arguments/rlhf_args.py:233
 model: Qwen/Qwen4-35B-A3B                   # swift/arguments/base_args/model_args.py:68
