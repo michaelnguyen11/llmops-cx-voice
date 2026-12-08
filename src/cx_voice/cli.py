@@ -115,16 +115,25 @@ def feedback_export(since: Annotated[str, typer.Option()]) -> None:
 @queue_app.command("submit")
 def queue_submit(
     command: Annotated[list[str], typer.Argument(help="Command line; put `--` before it")],
+    image: Annotated[
+        str | None,
+        typer.Option(help="Run in the cx-voice-<image>:latest container (sft or opd)"),
+    ] = None,
 ) -> None:
-    """Queue a GPU command; jobs run one at a time."""
+    """Queue a job; jobs run one at a time. With --image the worker builds the `docker run`."""
     from cx_voice.ops.queue import JobQueue
 
-    typer.echo(JobQueue().submit(command))
+    try:
+        typer.echo(JobQueue().submit(command, image=image))
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(EXIT_ERROR) from exc
 
 
 def _fmt_job(job: Any) -> str:
     code = "-" if job.exit_code is None else str(job.exit_code)
-    return f"{job.job_id}  {job.status:<9} exit={code:<4} {' '.join(job.command)}"
+    where = f"[{job.image}] " if job.image else ""
+    return f"{job.job_id}  {job.status:<9} exit={code:<4} {where}{' '.join(job.command)}"
 
 
 @queue_app.command("status")
@@ -138,6 +147,8 @@ def queue_status(job_id: Annotated[str, typer.Argument()]) -> None:
         typer.echo(str(exc), err=True)
         raise typer.Exit(EXIT_ERROR) from exc
     typer.echo(_fmt_job(job))
+    if job.image_id:
+        typer.echo(f"image: {job.image_id}")
     if job.note:
         typer.echo(f"note: {job.note}")
 

@@ -7,3 +7,4 @@ One file per decision: `NNN-short-title.md` (context, decision, consequences). A
 |---|---|---|
 | 004 | W&B for runs, artifacts, aliases and Weave traces (summary in architecture section 9; no file) | Superseded by 009 |
 | 009 | [Self-hosted MLflow 3 for runs, registry, traces and feedback](009-self-hosted-mlflow.md) | Accepted (supersedes 004) |
+| 011 | [Ollama as a user-level Compose service; queue-built GPU launcher](011-ollama-compose-and-gpu-launcher.md) | Accepted (supersedes the Ollama mechanism and label convention of 006) |

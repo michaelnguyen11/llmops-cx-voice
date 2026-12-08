@@ -1,5 +1,6 @@
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -54,7 +55,7 @@ def test_watchdog_kills_sleeper_group(tmp_path: Path, caplog: pytest.LogCaptureF
     proc = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True
     )
-    dog = MemoryWatchdog(pgid=proc.pid, floor_gb=18, poll_ms=20, grace_s=5, meminfo=f)
+    dog = MemoryWatchdog(pgid=proc.pid, floor_gb=18, poll_ms=20, meminfo=f)
     dog.start()
     try:
         time.sleep(0.15)
@@ -70,7 +71,7 @@ def test_watchdog_kills_sleeper_group(tmp_path: Path, caplog: pytest.LogCaptureF
     assert "below floor" in caplog.text and "5.00 GiB" in caplog.text
 
 
-def test_watchdog_escalates_to_sigkill(tmp_path: Path) -> None:
+def test_watchdog_breach_is_sigkill_at_once_and_runs_on_kill(tmp_path: Path) -> None:
     f = tmp_path / "meminfo"
     write_meminfo(f, 1)
     code = (
@@ -82,9 +83,15 @@ def test_watchdog_escalates_to_sigkill(tmp_path: Path) -> None:
     )
     assert proc.stdout is not None
     proc.stdout.readline()  # handler installed
-    dog = MemoryWatchdog(pgid=proc.pid, floor_gb=18, grace_s=0.3, meminfo=f)
+    calls: list[str] = []
+    dog = MemoryWatchdog(
+        pgid=proc.pid, floor_gb=18, meminfo=f, on_kill=lambda: calls.append("kill")
+    )
+    start = time.monotonic()
     assert dog.check_once() is True
-    assert proc.wait(timeout=10) == -9
+    assert proc.wait(timeout=10) == -9  # SIGTERM is ignored; no grace period
+    assert time.monotonic() - start < 2
+    assert calls == ["kill"]
     proc.stdout.close()
 
 
@@ -113,21 +120,38 @@ def test_watchdog_survives_kill_failure(tmp_path: Path, monkeypatch: pytest.Monk
     f = tmp_path / "meminfo"
     write_meminfo(f, 1)
 
-    def boom(pgid: int, grace_s: float) -> bool:
+    def boom(pgid: int, sig: int) -> None:
         raise PermissionError("nope")
 
-    monkeypatch.setattr("cx_voice.ops.watchdog.kill_process_group", boom)
+    monkeypatch.setattr("cx_voice.ops.watchdog.os.killpg", boom)
     proc = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True
     )
-    dog = MemoryWatchdog(pgid=proc.pid, floor_gb=18, poll_ms=20, meminfo=f)
+    called = threading.Event()
+    dog = MemoryWatchdog(pgid=proc.pid, floor_gb=18, poll_ms=20, meminfo=f, on_kill=called.set)
     dog.start()
     try:
-        assert proc.wait(timeout=10) == -9  # fallback SIGKILL
+        assert called.wait(timeout=10)  # on_kill still runs when killpg fails
     finally:
         dog.stop()
-        if proc.poll() is None:
-            proc.kill()
+        proc.kill()
+        proc.wait()
+    assert dog.triggered and dog.error
+
+
+def test_failing_on_kill_marks_error_but_group_is_killed(tmp_path: Path) -> None:
+    f = tmp_path / "meminfo"
+    write_meminfo(f, 1)
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True
+    )
+
+    def broken() -> None:
+        raise RuntimeError("docker gone")
+
+    dog = MemoryWatchdog(pgid=proc.pid, floor_gb=18, meminfo=f, on_kill=broken)
+    assert dog.check_once() is True
+    assert proc.wait(timeout=10) == -9
     assert dog.triggered and dog.error
 
 
@@ -161,7 +185,7 @@ def test_watchdog_fails_closed_when_meminfo_unreadable(tmp_path: Path) -> None:
     proc = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True
     )
-    dog = MemoryWatchdog(pgid=proc.pid, floor_gb=18, grace_s=2, meminfo=f, max_read_failures=3)
+    dog = MemoryWatchdog(pgid=proc.pid, floor_gb=18, meminfo=f, max_read_failures=3)
     try:
         f.unlink()
         assert dog.check_once() is False and dog.check_once() is False
@@ -170,7 +194,7 @@ def test_watchdog_fails_closed_when_meminfo_unreadable(tmp_path: Path) -> None:
         assert dog.check_once() is False and dog.read_failures == 0  # good read resets
         f.unlink()
         assert [dog.check_once() for _ in range(3)] == [False, False, True]
-        assert proc.wait(timeout=10) == -15
+        assert proc.wait(timeout=10) == -9
     finally:
         if proc.poll() is None:
             proc.kill()

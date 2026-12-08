@@ -1,3 +1,4 @@
+import json
 import os
 import signal
 import subprocess
@@ -22,8 +23,10 @@ from cx_voice.ops.queue import (
     ComposeControl,
     JobQueue,
     kill_job_containers,
+    ollama_answers,
     ollama_has_uat_model,
     ollama_models_dir,
+    ollama_url,
     proc_start_ticks,
 )
 from cx_voice.ops.watchdog import MemoryWatchdog
@@ -55,7 +58,7 @@ def healthy_meminfo(tmp_path: Path) -> Path:
 
 def factory(meminfo: Path) -> Callable[[int], MemoryWatchdog]:
     def make(pgid: int) -> MemoryWatchdog:
-        return MemoryWatchdog(pgid, floor_gb=18, poll_ms=20, grace_s=2, meminfo=meminfo)
+        return MemoryWatchdog(pgid, floor_gb=18, poll_ms=20, meminfo=meminfo)
 
     return make
 
@@ -320,15 +323,19 @@ def test_watchdog_error_marks_job_failed(tmp_path: Path, monkeypatch: pytest.Mon
     low = tmp_path / "meminfo"
     low.write_text("MemAvailable: 1048576 kB\n")
 
-    def boom(pgid: int, grace_s: float) -> bool:
-        raise OSError("killpg broke")
+    real_killpg = os.killpg
 
-    monkeypatch.setattr("cx_voice.ops.watchdog.kill_process_group", boom)
+    def boom(pgid: int, sig: int) -> None:
+        if threading.current_thread().name == "cxv-watchdog":
+            raise OSError("killpg broke")
+        real_killpg(pgid, sig)
+
+    monkeypatch.setattr("cx_voice.ops.watchdog.os.killpg", boom)
     q = JobQueue(tmp_path)
     jid = q.submit(py("import time; time.sleep(60)"))
     q.worker(FakeServices(), lambda: False, once=True, watchdog_factory=factory(low))
     job = q.status(jid)
-    assert job.status == FAILED and "watchdog error" in job.note  # fallback SIGKILL ended it
+    assert job.status == FAILED and "watchdog error" in job.note  # queue SIGKILLs at exit
 
 
 def test_blind_watchdog_marks_job_failed(tmp_path: Path) -> None:
@@ -337,7 +344,7 @@ def test_blind_watchdog_marks_job_failed(tmp_path: Path) -> None:
     jid = q.submit(py("import time; time.sleep(60)"))
 
     def make(pgid: int) -> MemoryWatchdog:
-        return MemoryWatchdog(pgid, poll_ms=20, grace_s=2, meminfo=missing, max_read_failures=3)
+        return MemoryWatchdog(pgid, poll_ms=20, meminfo=missing, max_read_failures=3)
 
     q.worker(FakeServices(), lambda: False, once=True, watchdog_factory=make)
     job = q.status(jid)
@@ -362,7 +369,7 @@ class FakeRunner:
 
 def test_compose_control_commands(tmp_path: Path) -> None:
     run = FakeRunner()
-    ctl = ComposeControl(run, compose_file=tmp_path / "compose.yaml")
+    ctl = ComposeControl(run, compose_file=tmp_path / "compose.yaml", port_busy=lambda: False)
     ctl.stop("ollama")
     ctl.start("ollama")
     base = ["docker", "compose", "-p", "cx-voice-ollama", "-f", str(tmp_path / "compose.yaml")]
@@ -376,15 +383,19 @@ def test_compose_control_commands(tmp_path: Path) -> None:
 
 def test_compose_stop_is_verified() -> None:
     with pytest.raises(RuntimeError, match="still running"):
-        ComposeControl(FakeRunner(ps_out="abc123\n")).stop("ollama")
+        ComposeControl(FakeRunner(ps_out="abc123\n"), port_busy=lambda: False).stop("ollama")
     with pytest.raises(subprocess.CalledProcessError):
-        ComposeControl(FakeRunner(fail=True)).stop("ollama")
+        ComposeControl(FakeRunner(fail=True), port_busy=lambda: False).stop("ollama")
 
 
 def test_job_refused_when_compose_stop_unverified(tmp_path: Path) -> None:
     q = JobQueue(tmp_path)
     jid = q.submit(py("print('x')"))
-    q.worker(ComposeControl(FakeRunner(ps_out="abc\n")), lambda: True, once=True)
+    q.worker(
+        ComposeControl(FakeRunner(ps_out="abc\n"), port_busy=lambda: False),
+        lambda: True,
+        once=True,
+    )
     job = q.status(jid)
     assert job.status == FAILED and job.exit_code == 3 and job.note.startswith("refused:")
 
@@ -454,3 +465,111 @@ def test_clean_job_does_not_call_docker(tmp_path: Path) -> None:
         watchdog_factory=factory(healthy_meminfo(tmp_path)),
     )
     assert run.calls == []
+
+
+def test_job_refused_when_system_ollama_holds_the_port(tmp_path: Path) -> None:
+    q = JobQueue(tmp_path)
+    marker = tmp_path / "ran"
+    jid = q.submit(py(f"open({str(marker)!r}, 'w')"))
+    ctl = ComposeControl(FakeRunner(), port_busy=lambda: True)
+    assert q.worker(ctl, lambda: False, once=True) == 3
+    job = q.status(jid)
+    assert job.status == FAILED and job.exit_code == 3 and job.note.startswith("refused:")
+    assert "ollama.service" in job.note and "systemctl disable --now ollama" in job.note
+    assert not marker.exists()
+
+
+def test_ollama_url_normalisation() -> None:
+    assert ollama_url({}) == "http://127.0.0.1:11434"
+    assert ollama_url({"OLLAMA_HOST": "0.0.0.0:11434"}) == "http://127.0.0.1:11434"
+    assert ollama_url({"OLLAMA_HOST": "http://h:1/"}) == "http://h:1"
+
+
+def test_ollama_answers_probe() -> None:
+    import http.server
+    import socket
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        assert ollama_answers(f"http://127.0.0.1:{port}", timeout=2)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert not ollama_answers(f"http://127.0.0.1:{port}", timeout=2)  # closed: refused
+    # a listener that never answers still holds the port
+    silent = socket.socket()
+    silent.bind(("127.0.0.1", 0))
+    silent.listen(1)
+    try:
+        assert ollama_answers(f"http://127.0.0.1:{silent.getsockname()[1]}", timeout=0.3)
+    finally:
+        silent.close()
+
+
+def test_watchdog_breach_kills_job_containers_from_watchdog_thread(tmp_path: Path) -> None:
+    low = tmp_path / "meminfo"
+    low.write_text("MemAvailable: 1048576 kB\n")
+    threads: list[str] = []
+
+    class Run(FakeRunner):
+        def __call__(self, cmd: list[str], **kw: object) -> "subprocess.CompletedProcess[str]":
+            if cmd[:2] == ["docker", "kill"]:
+                threads.append(threading.current_thread().name)
+            return super().__call__(cmd, **kw)
+
+    run = Run(ps_out="c1\n")
+    q = JobQueue(tmp_path, runner=run)
+    jid = q.submit(py("import time; time.sleep(60)"))
+    q.worker(FakeServices(), lambda: False, once=True, watchdog_factory=factory(low))
+    assert "cxv-watchdog" in threads  # not only the worker's cleanup after the exit
+    assert ["docker", "kill", "c1"] in run.calls
+    assert f"label=cxv.job={jid}" in " ".join(run.calls[0])
+    assert q.status(jid).killed_by_watchdog
+
+
+def test_job_env_is_allowlisted_for_plain_jobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name, value in {
+        "POSTGRES_PASSWORD": "pg-secret",
+        "MLFLOW_AUTH_ADMIN_USERNAME": "admin",
+        "MLFLOW_AUTH_ADMIN_PASSWORD": "admin-secret",
+        "MLFLOW_FLASK_SERVER_SECRET_KEY": "flask-secret",
+        "CXV_PSEUDONYM_SALT": "salt",
+        "HF_TOKEN": "hf-ok",
+        "MLFLOW_TRACKING_URI": "http://127.0.0.1:5000",
+    }.items():
+        monkeypatch.setenv(name, value)
+    q = JobQueue(tmp_path)
+    out = tmp_path / "env.json"
+    jid = q.submit(py(f"import os, json; json.dump(dict(os.environ), open({str(out)!r}, 'w'))"))
+    q.worker(
+        FakeServices(),
+        lambda: False,
+        once=True,
+        watchdog_factory=factory(healthy_meminfo(tmp_path)),
+    )
+    assert q.status(jid).status == DONE
+    env = json.loads(out.read_text())
+    for banned in (
+        "POSTGRES_PASSWORD",
+        "MLFLOW_AUTH_ADMIN_USERNAME",
+        "MLFLOW_AUTH_ADMIN_PASSWORD",
+        "MLFLOW_FLASK_SERVER_SECRET_KEY",
+        "CXV_PSEUDONYM_SALT",
+    ):
+        assert banned not in env
+    assert env["HF_TOKEN"] == "hf-ok" and env["CXV_JOB_ID"] == jid
+    assert env["MLFLOW_TRACKING_URI"] == "http://127.0.0.1:5000"

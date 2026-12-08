@@ -1,6 +1,9 @@
 """Memory watchdog (FR-O2, NFR-4): kill a job's process group before MemAvailable hits the floor.
 
 The GB10 has unified CPU/GPU memory, so `MemAvailable` in /proc/meminfo is the signal.
+A breach is an emergency: the group gets SIGKILL at once (no grace period) and the optional
+`on_kill` callback runs from the watchdog thread, so the queue can `docker kill` the job's
+containers, which are not in the process group. Graceful SIGTERM is for user cancel only.
 """
 
 from __future__ import annotations
@@ -10,7 +13,7 @@ import logging
 import os
 import signal
 import threading
-import time
+from collections.abc import Callable
 from pathlib import Path
 
 log = logging.getLogger("cx_voice.ops.watchdog")
@@ -41,45 +44,21 @@ def read_mem_available_gb(meminfo: Path = MEMINFO) -> float:
     raise ValueError(f"MemAvailable not found in {meminfo}")
 
 
-def _group_alive(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
-def kill_process_group(pgid: int, grace_s: float = DEFAULT_GRACE_S) -> bool:
-    """SIGTERM the whole group, then SIGKILL after `grace_s`. Returns True if SIGKILL was needed."""
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except ProcessLookupError:
-        return False
-    deadline = time.monotonic() + grace_s
-    while time.monotonic() < deadline:
-        if not _group_alive(pgid):
-            return False
-        time.sleep(0.05)
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except ProcessLookupError:
-        return False
-    return True
-
-
 class MemoryWatchdog:
-    """Polls MemAvailable in a thread; on breach kills the process group `pgid`."""
+    """Polls MemAvailable in a thread; on breach SIGKILLs the process group `pgid`.
+
+    `on_kill` (set at construction or later, before `start`) is called right after the
+    SIGKILL, in the watchdog thread; the queue uses it to kill labelled containers.
+    """
 
     def __init__(
         self,
         pgid: int,
         floor_gb: float | None = None,
         poll_ms: int = DEFAULT_POLL_MS,
-        grace_s: float = DEFAULT_GRACE_S,
         meminfo: Path = MEMINFO,
         max_read_failures: int | None = None,
+        on_kill: Callable[[], object] | None = None,
     ) -> None:
         self.pgid = pgid
         self.max_read_failures = (
@@ -88,7 +67,7 @@ class MemoryWatchdog:
         self.read_failures = 0
         self.floor_gb = floor_gb_from_env() if floor_gb is None else floor_gb
         self.poll_s = poll_ms / 1000
-        self.grace_s = grace_s
+        self.on_kill = on_kill
         self.meminfo = meminfo
         self.triggered = False
         self.error = False  # watchdog itself failed; the queue marks the job failed
@@ -142,23 +121,21 @@ class MemoryWatchdog:
         return True
 
     def _terminate(self) -> None:
-        """SIGTERM the group, SIGKILL after the grace period; SIGKILL fallback on any error."""
-        try:
-            if kill_process_group(self.pgid, self.grace_s):
-                log.error("watchdog: group %d ignored SIGTERM, sent SIGKILL", self.pgid)
-        except Exception:  # noqa: BLE001 - last resort must not be skipped
-            log.exception("watchdog: SIGTERM path failed for group %d", self.pgid)
-            self._fallback_kill()
-
-    def _fallback_kill(self) -> None:
-        """Mark the watchdog as failed and SIGKILL the group, ignoring further errors."""
-        self.error = True
+        """SIGKILL the group now, then run `on_kill`; each step runs even if the other fails."""
         try:
             os.killpg(self.pgid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+        except Exception:  # noqa: BLE001 - still run on_kill; the queue SIGKILLs again at exit
+            self.error = True
+            log.exception("watchdog: SIGKILL failed for group %d", self.pgid)
+        if self.on_kill is None:
+            return
+        try:
+            self.on_kill()
         except Exception:  # noqa: BLE001
-            log.exception("watchdog: fallback SIGKILL failed for group %d", self.pgid)
+            self.error = True
+            log.exception("watchdog: on_kill callback failed")
 
     def _run(self) -> None:
         try:
@@ -168,7 +145,8 @@ class MemoryWatchdog:
                 self._stop.wait(self.poll_s)
         except Exception:  # noqa: BLE001 - the thread must never die silently
             log.exception("watchdog: loop crashed; killing process group %d", self.pgid)
-            self._fallback_kill()
+            self.error = True
+            self._terminate()
 
 
 def cap_gpu_memory(fraction: float | None = None, device: int = 0) -> float:

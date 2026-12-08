@@ -21,10 +21,14 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Protocol
+from urllib import error as urlerror
+from urllib import request as urlrequest
 
 from cx_voice.common.env import cache_dir
+from cx_voice.ops.launcher import IMAGES, JOB_LABEL, LaunchError, launch_spec
 from cx_voice.ops.watchdog import DEFAULT_GRACE_S, MemoryWatchdog
 
 log = logging.getLogger("cx_voice.ops.queue")
@@ -48,20 +52,55 @@ COMPOSE_PROJECT = "cx-voice-ollama"
 COMPOSE_FILE = REPO_ROOT / "deploy" / "ollama" / "compose.yaml"
 DEFAULT_OLLAMA_MODELS_DIR = "~/.local/share/cx-voice/ollama"
 UAT_MANIFEST = Path("manifests/registry.ollama.ai/library/cx-voice/uat")
-JOB_ID_ENV = "CXV_JOB_ID"
-JOB_LABEL = "cxv.job"
+DEFAULT_OLLAMA_HOST = "http://127.0.0.1:11434"
+PROBE_TIMEOUT_S = 2.0
 
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
+
+
+def ollama_url(environ: Mapping[str, str] | None = None) -> str:
+    """OLLAMA_HOST as an http URL (it may lack the scheme; 0.0.0.0 means loopback)."""
+    environ = os.environ if environ is None else environ
+    raw = (environ.get("OLLAMA_HOST") or DEFAULT_OLLAMA_HOST).strip().rstrip("/")
+    if "://" not in raw:
+        raw = f"http://{raw}"
+    return raw.replace("//0.0.0.0", "//127.0.0.1")
+
+
+def ollama_answers(url: str | None = None, timeout: float = PROBE_TIMEOUT_S) -> bool:
+    """True if anything answers on OLLAMA_HOST /api/version (also if it hangs or errors).
+
+    Only a refused or unreachable connection counts as free.
+    """
+    target = f"{url or ollama_url()}/api/version"
+    try:
+        with urlrequest.urlopen(target, timeout=timeout):  # noqa: S310 - fixed http(s) URL
+            return True
+    except urlerror.HTTPError:
+        return True  # something spoke HTTP
+    except TimeoutError:
+        return True  # a listener that does not answer still holds the port
+    except urlerror.URLError as exc:
+        return isinstance(exc.reason, TimeoutError)
+    except OSError:
+        return False
 
 
 class ComposeControl:
     """Stops/starts the Ollama compose service (user-level Docker, no sudo, no polkit).
 
-    stop() is verified: it raises unless the container is no longer running afterwards.
+    stop() is verified: it raises unless the container is no longer running afterwards AND
+    nothing answers on OLLAMA_HOST (a system ollama.service would hold the same port).
     """
 
-    def __init__(self, run: Runner = subprocess.run, compose_file: Path = COMPOSE_FILE) -> None:
+    def __init__(
+        self,
+        run: Runner = subprocess.run,
+        compose_file: Path = COMPOSE_FILE,
+        port_busy: Callable[[], bool] = ollama_answers,
+    ) -> None:
         self._run = run
+        self._port_busy = port_busy
         self._base = ["docker", "compose", "-p", COMPOSE_PROJECT, "-f", str(compose_file)]
 
     def command(self, *args: str) -> list[str]:
@@ -77,6 +116,11 @@ class ComposeControl:
         ).stdout
         if running.strip():
             raise RuntimeError(f"{name} container is still running after stop")
+        if self._port_busy():
+            raise RuntimeError(
+                f"something still answers on {ollama_url()} after the {name} container stopped; "
+                "likely the system ollama.service: run `sudo systemctl disable --now ollama`"
+            )
 
     def start(self, name: str) -> None:
         self._run(self.command("start", name), check=True, capture_output=True, text=True)
@@ -140,6 +184,8 @@ class Job:
     killed_by_watchdog: bool = False
     cancel_requested: bool = False
     note: str = ""
+    image: str | None = None  # sft | opd: run in that container (launcher builds docker run)
+    image_id: str | None = None  # image id resolved at launch
 
     def owns_process(self) -> bool:
         """True if the recorded pid is still the process this job started."""
@@ -209,12 +255,14 @@ class JobQueue:
         ids = sorted(p.name for p in self.jobs_dir.iterdir() if (p / "job.json").exists())
         return [self.status(i) for i in ids]
 
-    def submit(self, cmd: builtins.list[str]) -> str:
+    def submit(self, cmd: builtins.list[str], image: str | None = None) -> str:
         if not cmd:
             raise ValueError("empty command")
+        if image is not None and image not in IMAGES:
+            raise ValueError(f"unknown image {image!r}; choose one of {', '.join(IMAGES)}")
         job_id = f"{time.time_ns():020d}-{uuid.uuid4().hex[:6]}"
         self._job_dir(job_id).mkdir()
-        self._save(Job(job_id=job_id, command=list(cmd)))
+        self._save(Job(job_id=job_id, command=list(cmd), image=image))
         return job_id
 
     def cancel(self, job_id: str) -> Job:
@@ -303,16 +351,30 @@ class JobQueue:
         if self._cancel_path(job.job_id).exists() or self._shutdown.is_set():
             self._finish(job, CANCELLED, "cancelled before start")
             return
+        try:
+            argv, env, image_id = launch_spec(
+                image=job.image,
+                command=job.command,
+                job_id=job.job_id,
+                environ=os.environ,
+                repo=REPO_ROOT,
+                run=self._runner,
+            )
+        except LaunchError as exc:
+            job.exit_code = EXIT_REFUSED
+            self._finish(job, FAILED, f"{REFUSED_PREFIX} {exc}")
+            return
+        job.image_id = image_id
         job.status, job.started_at = RUNNING, time.time()
         self._save(job)
         with self.log_path(job.job_id).open("wb") as out:
             try:
                 proc = subprocess.Popen(
-                    job.command,
+                    argv,
                     stdout=out,
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
-                    env={**os.environ, JOB_ID_ENV: job.job_id},
+                    env=env,
                 )
             except OSError as exc:
                 job.exit_code = 127
@@ -322,6 +384,7 @@ class JobQueue:
             job.proc_start = proc_start_ticks(proc.pid)
             self._save(job)
             dog = watchdog_factory(proc.pid)
+            dog.on_kill = partial(kill_job_containers, job.job_id, self._runner)
             dog.start()
             try:
                 job.exit_code = self._wait(proc, job.job_id)
