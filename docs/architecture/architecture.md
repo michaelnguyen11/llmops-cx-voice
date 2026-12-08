@@ -108,7 +108,7 @@ llmops-cx-voice/
 ├── configs/
 │   ├── swift/                # ms-swift argument files, one per stage x model
 │   │   ├── sft-qwen35-4b.yaml   opsd-qwen35-4b.yaml
-│   │   └── sft-qwen4-35b.yaml   opsd-qwen4-35b.yaml
+│   │   └── placeholders/{sft,opsd}-qwen4-35b.yaml
 │   ├── data/phase-minus-1.yaml
 │   ├── gates/thresholds.yaml # reviewed PR only
 │   └── serve/serve.yaml      # swift deploy settings

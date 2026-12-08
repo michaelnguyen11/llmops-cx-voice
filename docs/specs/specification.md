@@ -182,7 +182,7 @@ deepspeed: zero0
 seed: 42
 report_to: [mlflow]
 
-# configs/swift/*-qwen4-35b.yaml: same keys; model Qwen/Qwen4-35B-A3B, FP8 or 4-bit base,
+# configs/swift/placeholders/*-qwen4-35b.yaml (not matched by configs/swift/*.yaml, so not runnable): same keys; model Qwen/Qwen4-35B-A3B, FP8 or 4-bit base,
 # lora_rank 8-16, experts_impl grouped_mm, router_aux_loss_coef 1e-3 (ms-swift examples/models/qwen4_moe/).
 # Values are set from the M7 memory check, not guessed.
 
