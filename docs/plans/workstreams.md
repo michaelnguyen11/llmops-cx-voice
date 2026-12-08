@@ -6,7 +6,7 @@ How to build Phase −1 with Claude Code: one orchestrating session, or several 
 
 | WS | Scope | Tasks | Owned paths | Depends on | Main agents |
 |---|---|---|---|---|---|
-| R Rebuild | Cleanup + ms-swift foundation | R.1–R.9 | everything outside `src/cx_voice/{data,eval}/`, `uat/` | — | architect, implementer, chore, verifier |
+| R Rebuild | Re-scaffold on ms-swift | R.1–R.10 | everything outside `src/cx_voice/{data,eval}/`, `uat/` | — | architect, implementer, chore, verifier |
 | A Data | Loaders → ms-swift JSONL → publish | 1.1–1.7 | `src/cx_voice/data/`, `configs/data/`, `tests/data/` | MR | implementer, test-writer |
 | B Training | `cxv train run`, swift configs, OPSD recipe, Qwen4 readiness | 2.x, 3.x, 7.x | `src/cx_voice/train/`, `configs/swift/`, `resources/persona.md` | MR; A's `v1` for real runs | ml-engineer (3.x, 7.x), implementer (2.x) |
 | C Evaluation | L1, L2 judge, calibration, gate | 4.1–4.4 | `src/cx_voice/eval/`, `configs/gates/`, `resources/{judge_rubric,slop_phrases}.*` | MR | ml-engineer (4.2–4.3), implementer |
@@ -18,7 +18,7 @@ Contracts (`common/schemas.py`, `common/config.py`) belong to the architect, cha
 
 ## Waves
 
-1. **Wave 0 — MR (one session).** Cleanup and rebuild. Exit: the MR gate in the implementation plan.
+1. **Wave 0 — MR (one session).** Re-scaffold on ms-swift. Exit: the MR gate in the implementation plan.
 2. **Wave 1 (parallel worktrees):** A, B (2.1 with fixtures), C, E.
 3. **Wave 2:** B real runs on `v1`, D, then B 7.x (Qwen4).
 4. **Wave 3:** I integration and acceptance.

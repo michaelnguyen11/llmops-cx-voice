@@ -19,7 +19,7 @@ gantt
     excludes    weekends
     section Foundations
     M0 Foundations (PRs 1-5, done)        :done, m0, 2026-12-07, 2d
-    MR Cleanup + ms-swift rebuild         :mr, 2026-12-09, 4d
+    MR Re-scaffold on ms-swift            :mr, 2026-12-09, 5d
     section Data
     M1 Dataset pipeline v1                :m1, after mr, 8d
     section Training (ms-swift)
@@ -38,8 +38,8 @@ gantt
 
 | Milestone | Exit gate |
 |---|---|
-| M0 Foundations | Done: PRs 1–5 (lint, MLflow + clients, typed configs, NGC pins, queue + watchdog) |
-| MR Cleanup + rebuild | No Unsloth/TRL/Ollama/GGUF code, configs or docs left; `swift` image built and verified on the GB10; queue launches the `swift` image and stops `cx-voice-serve`; contracts match the spec; `make lint test` green; CI green |
+| M0 Foundations | Done: PRs 1–5. What remains after MR is the MLflow server (`deploy/mlflow`) and CI; the rest is rebuilt in MR |
+| MR Re-scaffold | No code, config, test or doc of the previous setup left; `git grep -niE 'unslot[h]\|\btr[l]\b\|ollam[a]\|ggu[f]\|modelfil[e]\|gemm[a]'` returns only CLAUDE.md's import rule (ms-swift's own dependencies inside the swift image do not count; the brackets keep this line from matching itself); `swift` image built and verified on the GB10; queue launches the `swift` image and stops `cx-voice-serve`; contracts match the spec; `make lint test` green; CI green |
 | M1 Dataset | `cx-voice-data:v1` (sft, opsd/voice, opsd/base, eval-v1) on the Hub; MLflow input; `approved` |
 | M2 SFT | Voice LoRA for Qwen3.5-4B via `cxv train run`; MLflow run with sample replies and lineage; no OOM |
 | M3 OPSD | Student LoRA via OPSD; KL, length and L1 drift tracked; anchor pass decided from data; candidate pushed |
@@ -56,26 +56,29 @@ Estimates are engineer-days. Owners are TBD.
 ### M0 Foundations (done)
 | # | Task | Status |
 |---|---|---|
-| 0.1 | Repo skeleton, Typer CLI, Makefile, pre-commit | Done (PR #1) |
-| 0.2 | NGC base image, pins | Done (PR #5); images replaced in MR |
-| 0.3 | Typed configs + resolved-config logging | Done (PR #3); training models removed in MR |
-| 0.4 | Hub and MLflow clients, lineage, env | Done (PR #2) |
-| 0.5 | Queue + watchdog + launcher; Ollama compose | Done (PR #4); Ollama replaced in MR |
+| 0.1 | Repo skeleton, Typer CLI, Makefile, pre-commit | Done (PR #1); rebuilt in R.2, R.7 |
+| 0.2 | Container image pins | Done (PR #5); replaced by the `swift` image (R.8) |
+| 0.3 | Typed configs + resolved-config logging | Done (PR #3); rebuilt in R.4 |
+| 0.4 | Hub and MLflow clients, lineage, env | Done (PR #2); rebuilt in R.10 |
+| 0.5 | Queue + watchdog + launcher | Done (PR #4); rebuilt in R.6 |
 | 0.6 | CI | Done |
 | 0.7 | Self-hosted MLflow server | Done (PR #2) |
 
-### MR Cleanup and ms-swift rebuild
+### MR Re-scaffold on ms-swift
+Owner decision (2026-12-08): remove everything from the previous setup and rebuild from the spec. Kept: `docs/`, `deploy/mlflow/`, `docker/swift.Dockerfile`, `scripts/gb10/install-ms-swift.sh`, `resources/`.
+
 | # | Task | Est. | Agent | Status |
 |---|---|---|---|---|
-| R.1 | Apply ADR-012/013 patches; verify docs and code agree; inventory what to delete | 0.5 | architect | Not started |
-| R.2 | Delete Unsloth/TRL: `docker/{base,sft,opd}.Dockerfile`, `sft`/`opd` extras and uv conflict, `tests/smoke` tiny TRL/Unsloth tests, pins tests for them, `.claude/agents` text naming TRL/Unsloth | 0.5 | chore | Not started |
-| R.3 | Delete Ollama/GGUF: `deploy/ollama/`, `configs/serve/Modelfile.j2`, `tests/test_ollama_compose.py`, Ollama code in `ops/queue.py` and `ops/launcher.py`; add `deploy/serve/` (Compose `cx-voice-serve`: swift image, `swift deploy`, 127.0.0.1:8000) + `ctl.sh` + tests; queue stops/starts `cx-voice-serve` | 1.5 | implementer | Not started |
-| R.4 | `contract:` PR: remove `ModelConfig`/`SFTConfig`/`OPDConfig`/`LoraConfig`/`TeacherConfig`; add `ServeConfig`, `JudgeConfig` (in gates); rename OPD prompt `prompt` → `messages`, keep `teacher_prompt`, `teacher_id`; SFT row = `messages` ending at the target turn; rebuild the golden `config_hash` test; update spec §2–3 if anything differs | 1 | architect | Not started |
-| R.5 | `configs/swift/{sft,opsd}-qwen35-4b.yaml` (spec §3.4) + placeholder `*-qwen4-35b.yaml`; remove `configs/train/`, `configs/models/`; check every key exists in ms-swift at the pinned commit (cite source lines) | 0.5 | implementer | Not started |
-| R.6 | Launcher: `--image swift` only; image tag `cx-voice-swift:latest`, digest recorded; env allowlist adds `HF_TOKEN`, MLflow vars; mounts `CXV_RUNS_DIR` | 0.5 | implementer | Not started |
-| R.7 | Makefile targets: `sft`, `opsd`, `gate`, `publish`, `serve-up/down/logs`, `swift-image`; remove `ollama-*` | 0.25 | chore | Not started |
-| R.8 | GB10: run `scripts/gb10/install-ms-swift.sh`; record versions and the base digest in `gb10-notes.md`; pin the digest in `swift.Dockerfile`; smoke test = `swift sft` 10 steps on Qwen3.5-0.8B through `cxv queue` | 1 | verifier (GPU) | Not started |
-| R.9 | Runbooks: rewrite `queue-and-watchdog.md` (serve instead of Ollama); add `serve.md`; trim `gb10-notes.md` to facts still true | 0.5 | chore | Not started |
+| R.1 | Apply ADR-012/013, inventory | 0.5 | architect | Done (PR #7) |
+| R.2 | Remove previous setup: delete `src/`, `tests/`, `configs/`, old docker images (all but `docker/swift.Dockerfile`), `deploy/` except `deploy/mlflow/`, `uat/`; purge docs; bootstrap package skeleton (`cxv` CLI stubs per spec §1) | 1 | chore, architect (docs), implementer (skeleton) | In progress |
+| R.3 | `cx-voice-serve`: `deploy/serve/` (Compose, `swift deploy`, 127.0.0.1:8000) + `ctl.sh` | 1 | implementer | Not started |
+| R.4 | `contract:` `schemas.py` + `config.py` (`DataConfig`, `GateThresholds` with `l2.judge` `JudgeConfig`, `ServeConfig`, `config_hash` over dicts) + `configs/data`, `configs/gates`, `configs/serve` | 1 | architect | Not started |
+| R.5 | `configs/swift/*.yaml` + key test (cite ms-swift source) + `train/privileged.py` | 0.5 | implementer | Not started |
+| R.6 | GPU ops rebuilt: queue, watchdog, launcher (`swift` only), systemd user unit (ADR-011) | 1.5 | implementer | Not started |
+| R.7 | Makefile for the new targets | 0.25 | chore | Not started |
+| R.8 | GB10: `install-ms-swift.sh` (fixed: `docker run -i`), digest pin, smoke via queue | 1 | verifier (GPU) | In progress |
+| R.9 | Runbooks: `queue-and-watchdog.md`, `serve.md`, `gb10-notes.md` | 0.5 | chore | Not started |
+| R.10 | `common` clients rebuilt: env settings, MLflow tracking, Hub, lineage (ADR-009) | 1.5 | implementer, test-writer | Not started |
 
 ### M1 Dataset pipeline
 | # | Task | Est. | Status |

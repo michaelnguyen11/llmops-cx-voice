@@ -1,43 +1,55 @@
-# ADR-011: Ollama as a user-level Compose service; queue-built GPU launcher
+# ADR-011: One-GPU queue, memory watchdog and GPU container launcher
 
-- **Status:** Accepted. The Ollama parts are superseded by ADR-013: the queue stops/starts `cx-voice-serve` (`swift deploy`) instead, and the launcher runs only the `swift` image. The launcher, labels, memory cap, env allowlist and watchdog stand
+- **Status:** Accepted
 - **Date:** 2026-12-08
-- **Supersedes:** the Ollama stop/start mechanism (systemd unit + polkit rule) and the "label convention" of ADR-006 (one-GPU FIFO queue + memory watchdog; summarised in `docs/architecture/architecture.md` section 9, no file). The queue, the single GPU job rule and the watchdog floor of ADR-006 stay.
-- **Task:** 0.5
+- **Task:** R.6 (rebuild); runbook in R.9
 - **Serves:** FR-O1, FR-O2, NFR-4 (memory), NFR-6 (secrets), NFR-1 (lineage)
 
 ## Context
 
-ADR-006 stopped and started the system `ollama.service` through systemd and a polkit rule, and asked job authors to start GPU containers with `--label cxv.job=$CXV_JOB_ID`. Review found problems:
+The GB10 has one GPU and 128 GB of unified memory. An out-of-memory does not fail a process; it hangs the whole box. Every GPU step is an ms-swift command in the `swift` image (ADR-012/013), and `swift deploy` (`cx-voice-serve`) holds the served model in the same memory.
 
-1. The polkit rule and system unit need sudo and are easy to leave half-installed. The MLflow stack (ADR-009) already runs as a user-level Compose project; Ollama should match.
-2. A stopped compose project does not prove port 11434 is free: the old system `ollama.service` may still be installed and running.
-3. A label by convention is forgotten. Killing a `docker run` client does not stop its container, so an unlabelled container survives a watchdog kill and keeps the memory.
-4. The worker user unit loads the whole `.env`, so every job inherited server-side secrets (`POSTGRES_PASSWORD`, `MLFLOW_AUTH_ADMIN_*`, `MLFLOW_FLASK_SERVER_SECRET_KEY`).
-5. The watchdog's SIGTERM + 10 s grace is too slow against a memory hog on a unified-memory box.
+Problems a queue alone does not solve:
+
+1. A label by convention is forgotten. Killing a `docker run` client does not stop its container, so an unlabelled container survives a watchdog kill and keeps the memory.
+2. The worker user unit loads the whole `.env`, so without a filter every job inherits server-side secrets (`POSTGRES_PASSWORD`, `MLFLOW_AUTH_ADMIN_*`, `MLFLOW_FLASK_SERVER_SECRET_KEY`).
+3. SIGTERM plus a 10 s grace is too slow against a memory hog on a unified-memory box.
+4. A served model and a training job cannot share the memory.
 
 ## Decision
 
-**Ollama** runs as the Compose project `cx-voice-ollama` (`deploy/ollama/compose.yaml`, `restart: unless-stopped`). The worker runs `docker compose stop|start ollama`: no sudo, no polkit. After the stop the worker verifies the container is gone **and** that nothing answers on `OLLAMA_HOST` (`/api/version`, 2 s timeout). If something does (usually the system `ollama.service`: `sudo systemctl disable --now ollama`), the job is refused with exit 3 and a message naming that cause. It restarts Ollama after the job only if the `cx-voice:uat` manifest exists on disk.
+**Queue.** `cxv queue` is a one-GPU FIFO queue. One worker (`systemctl --user` unit, lock file; a second worker exits 3) runs one job at a time. State and logs live under `CXV_CACHE_DIR/queue`. On start, the worker marks any job left `running` by a dead worker as `failed` ("worker died").
 
-**Watchdog breach is an emergency kill.** On a memory breach (or a blind watchdog) the process group gets SIGKILL immediately and the watchdog thread itself calls back into the queue, which runs `docker kill` on containers labelled `cxv.job=<job_id>`. SIGTERM, grace period, then SIGKILL stays only for user cancel and worker shutdown.
+**Serve around a job.** Before a GPU job the worker stops the `cx-voice-serve` Compose project (`docker compose stop`, user level, no sudo). It then checks that the container is gone and nothing answers on the serve port; otherwise the job is refused (exit 3, note `refused: ...`). After the job, the worker starts `cx-voice-serve` again only if the MLflow alias `uat` exists. If the alias cannot be checked (MLflow unreachable), serve stays stopped and the job record says why.
 
-**GPU launcher.** `cxv queue submit --image {sft,opd} -- <cmd...>` stores the image with the job; the worker builds the `docker run` itself:
+**Watchdog.** The watchdog polls host `MemAvailable` and kills the job when it drops below `CXV_MEM_FLOOR_GB` (default 18). A breach is an emergency kill: SIGKILL to the job's process group at once, and from the watchdog thread itself `docker kill` of the containers labelled `cxv.job=<job_id>`. It fails closed: if `/proc/meminfo` is unreadable for `CXV_WATCHDOG_MAX_READ_FAILURES` polls in a row (default 5, about 2.5 s), it kills the job and records `watchdog blind: meminfo unreadable`. SIGTERM, a 10 s grace, then SIGKILL is used only for user cancel and worker shutdown. After any cancel, kill or worker crash, the worker runs `docker kill` on all containers labelled `cxv.job=<job_id>`.
+
+**GPU launcher.** `cxv queue submit --image swift -- <cmd...>` stores the image with the job; the worker builds the `docker run` itself:
 
 - `--rm --gpus all --ipc=host --network host` (MLflow listens on 127.0.0.1), `--label cxv.job=<job_id>`, `--user <uid>:<gid>` of the worker user (no root-owned files in the repo);
 - `--memory` and `--memory-swap` set to `CXV_JOB_MEM_LIMIT_GB` (default 100), so a runaway job is stopped by the cgroup before it starves the host;
-- mounts: repo at `/workspace` (working directory), `<CXV_CACHE_DIR>/container` at `/cx-cache`, the Hugging Face cache (`$HF_HOME` or `~/.cache/huggingface`) at `/hf-cache`; `HOME`, `XDG_CACHE_HOME`, `UNSLOTH_COMPILE_LOCATION`, Triton and Inductor caches point inside `/cx-cache`, so nothing is written into the repo;
-- the image id of `cx-voice-<image>:latest` is resolved at launch, stored in the job record and passed as `CXV_CONTAINER_DIGEST`; the launch is refused if it cannot be resolved;
-- `CXV_GIT_COMMIT` / `CXV_GIT_DIRTY` are computed on the host with `cx_voice.common.lineage.git_state()` (a worktree `.git` is not usable in the container).
+- mounts: repo at `/workspace` (working directory), `<CXV_CACHE_DIR>/container` at `/cx-cache`, the Hugging Face cache (`$HF_HOME` or `~/.cache/huggingface`) at `/hf-cache`, and `CXV_RUNS_DIR` at the same path, so `output_dir` in `resolved.yaml` is valid on both sides; `HOME`, `XDG_CACHE_HOME`, Triton and Inductor caches point inside `/cx-cache`, so nothing is written into the repo;
+- the only image is `swift`: the image id of `cx-voice-swift:latest` is resolved at launch, stored in the job record and passed as `CXV_CONTAINER_DIGEST`; the launch is refused (exit 3) if it cannot be resolved;
+- `CXV_GIT_COMMIT` / `CXV_GIT_DIRTY` are computed on the host (a worktree `.git` is not usable in the container).
 
-Plain `submit -- <cmd>` stays for non-container jobs and runs on the host.
+Plain `submit -- <cmd>` stays for non-container jobs and runs on the host. If such a job starts its own container, it must add `--label cxv.job="$CXV_JOB_ID"` itself.
 
-**Env allowlist for every job**, plain or container (NFR-6): a small host base (`PATH`, `HOME`, `DOCKER_HOST`, ...), `HF_TOKEN`, `HF_ORG`, `MLFLOW_TRACKING_URI/USERNAME/PASSWORD`, `MLFLOW_EXPERIMENT_NAME`, `OLLAMA_HOST`, the non-secret `CXV_*` settings, `CXV_PARENT_RUN_ID` and `CXV_JOB_ID`. Secrets reach a container as `-e NAME` (value from the docker client's environment), never in the command line. `CXV_PSEUDONYM_SALT` and all server-side secrets are not passed. The user unit may keep `EnvironmentFile=.env`; the worker filters before `Popen`.
+**Env allowlist for every job**, plain or container (NFR-6): a small host base (`PATH`, `HOME`, `DOCKER_HOST`, ...), `HF_TOKEN`, `HF_ORG`, `MLFLOW_TRACKING_URI/USERNAME/PASSWORD`, `MLFLOW_EXPERIMENT_NAME`, `CXV_RUNS_DIR`, the non-secret `CXV_*` settings, `CXV_PARENT_RUN_ID` and `CXV_JOB_ID`. Secrets reach a container as `-e NAME` (value from the docker client's environment), never in the command line. `CXV_PSEUDONYM_SALT` and all server-side secrets are not passed. The user unit may keep `EnvironmentFile=.env`; the worker filters before `Popen`.
+
+## Alternatives considered
+
+| Alternative | Why not |
+|---|---|
+| Job authors label their own containers | Forgotten labels leave containers running after a kill; the worker building the `docker run` makes it impossible to forget. |
+| Rely on the `--memory` cgroup cap only | The cap bounds one container; the watchdog watches the whole host (serve, MLflow, page cache). Both are needed. |
+| Pass the whole `.env` to jobs | Leaks server-side secrets into every job (NFR-6). |
+| Keep serve running during jobs | Model and job share unified memory; an OOM hangs the box. |
 
 ## Consequences
 
-- One mechanism (Docker Compose, user level) for MLflow and Ollama; no root step except the one-time disabling of the old system service.
 - Every GPU container is labelled, bounded in memory, runs as the worker user and is killed with its job.
+- No root step: the queue is a user unit, `cx-voice-serve` and MLflow are user-level Compose projects.
+- UAT is offline while a GPU job runs; serve comes back on its own after the job if `uat` is set.
 - Allowlist maintenance: a new setting that a job needs must be added to the allowlist in `src/cx_voice/ops/launcher.py`. Forgetting it fails loudly in the job, not silently by leaking.
-- The repo is mounted read-write at `/workspace`; tools must keep their output in `/cx-cache` (or an explicit path), which the cache env vars already ensure for Unsloth, Triton and Inductor.
+- The repo is mounted read-write at `/workspace`; tools must keep their output in `/cx-cache`, `CXV_RUNS_DIR` or another explicit path.
 - `--memory` is a cgroup cap, not a replacement for the watchdog: the watchdog still watches host `MemAvailable`.

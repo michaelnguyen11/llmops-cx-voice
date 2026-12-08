@@ -91,8 +91,6 @@ Loss is on the last assistant turn only: `loss_scale: last_round` in the SFT con
 | **Training (ms-swift)** | `configs/swift/*.yaml`: ms-swift argument files, passed to `swift sft\|rlhf\|export` unchanged apart from injected keys | ms-swift's own argument parsing; `cxv train run --dry-run` runs `swift <cmd> --help`-level checks in the image |
 | **Ours (typed)** | `configs/data/*.yaml`, `configs/gates/thresholds.yaml`, `configs/serve/serve.yaml` | Pydantic models in `cx_voice.common.config` (ADR-010): `extra="forbid"`, `Literal` fixed values, `${VAR}` expansion, secrets refused |
 
-Training config models (`ModelConfig`, `SFTConfig`, `OPDConfig`, `LoraConfig`, `TeacherConfig`) are removed (ADR-013).
-
 ### 3.2 Required keys in every `configs/swift/*.yaml`
 
 `model`, `use_hf: true`, `torch_dtype: bfloat16`, `attn_impl: sdpa`, `tuner_type: lora`, `seed`, `report_to: [mlflow]`, and the chat-template setting that keeps thinking off. `cxv train run` refuses a file missing any of these, or one that sets a key it injects.
