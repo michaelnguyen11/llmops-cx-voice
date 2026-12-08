@@ -1,7 +1,0 @@
-# Rendered by cx_voice.publish.ollama (task 5.1)
-FROM {{ gguf_path }}
-TEMPLATE """{{ chat_template }}"""
-PARAMETER temperature {{ temperature | default(0.7) }}
-PARAMETER top_p {{ top_p | default(0.9) }}
-PARAMETER num_ctx {{ num_ctx | default(4096) }}
-SYSTEM """{{ system_prompt }}"""

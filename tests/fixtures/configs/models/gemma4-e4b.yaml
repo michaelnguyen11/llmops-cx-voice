@@ -1,6 +1,0 @@
-model:
-  id: google/gemma-4-E4B-it
-  revision: null        # pin a commit in M0
-  chat_template: gemma-4   # non-thinking template for small Gemma 4 models
-  thinking: false
-  max_seq_len: 4096
