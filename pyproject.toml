@@ -50,4 +50,5 @@ testpaths = ["tests"]
 markers = [
     "gpu: needs the GB10 GPU",
     "smoke: end-to-end smoke test with a tiny model",
+    "network: downloads real data (needs CXV_NETWORK_TESTS=1; skipped by default)",
 ]

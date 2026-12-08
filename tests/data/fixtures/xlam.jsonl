@@ -1,0 +1,3 @@
+{"id": 0, "query": "Where can I find live giveaways for beta access?", "answers": "[{\"name\": \"live_giveaways_by_type\", \"arguments\": {\"type\": \"beta\"}}]", "tools": "[{\"name\": \"live_giveaways_by_type\", \"description\": \"Retrieve live giveaways.\", \"parameters\": {\"type\": {\"type\": \"str\", \"default\": \"game\"}}}]"}
+{"id": 1, "query": "Broken row", "answers": "not json", "tools": "[]"}
+{"id": 2, "query": "Get the weather in Paris.", "answers": "[{\"name\": \"weather\", \"arguments\": {\"city\": \"Paris\"}}]", "tools": "[{\"name\": \"weather\", \"description\": \"Weather.\", \"parameters\": {\"city\": {\"type\": \"str\"}}}]"}
