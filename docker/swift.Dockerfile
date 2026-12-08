@@ -5,6 +5,8 @@ ARG VLLM_BASE=nvcr.io/nvidia/vllm:26.09-py3@sha256:557747337846eecf34486866f3d99
 FROM ${VLLM_BASE}
 
 # ms-swift main with Qwen4 (qwen4_moe template); no release contains it yet. Bump deliberately.
+# qwen_vl_utils: required by ms-swift's Qwen3.5/Qwen4 loaders (swift/model/models/qwen.py:1159;
+# docs/source_en/BestPractices/Qwen3_8-Best-Practice.md:17).
 ARG MS_SWIFT_REF=93e0f54f4866bc09569d69e2901989f675ffce25
 
 WORKDIR /workspace
@@ -23,6 +25,7 @@ RUN pip freeze | sort > /opt/freeze-before.txt \
  && pip install --no-cache-dir -c /opt/keep-constraints.txt \
       "ms-swift @ git+https://github.com/modelscope/ms-swift.git@${MS_SWIFT_REF}" \
       "mlflow-skinny==3.18.0" \
+      "qwen_vl_utils==0.0.14" \
  && pip freeze | sort > /opt/freeze-after.txt
 # Fail the build if any protected package changed.
 RUN python - <<'PY'
