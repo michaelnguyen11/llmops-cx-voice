@@ -192,7 +192,7 @@ sequenceDiagram
         G->>P: merge + GGUF
         P->>H: push merged + GGUF + Modelfile, tag vK
         G->>W: MLflow alias candidate → vK
-        Eng->>W: MLflow alias uat → vK (after review)
+        Eng->>W: cxv serve set-stage uat vK after review (MLflow alias uat)
         P->>O: ollama create cx-voice:uat
         U->>O: smoke test
     else fail

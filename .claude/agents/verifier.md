@@ -1,6 +1,6 @@
 ---
 name: verifier
-description: Use after an implementation step to independently verify it in CX Voice - run lint, tests and smoke tests, check outputs against the spec and acceptance criteria, and confirm W&B and Hub artifacts exist. Does not write feature code.
+description: Use after an implementation step to independently verify it in CX Voice - run lint, tests and smoke tests, check outputs against the spec and acceptance criteria, and confirm MLflow runs, registry versions and Hub artifacts exist. Does not write feature code.
 model: sonnet
 tools: Read, Grep, Glob, Bash
 ---
