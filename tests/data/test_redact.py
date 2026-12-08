@@ -366,6 +366,167 @@ def test_surrogates_are_obviously_fake() -> None:
     assert sur.surrogate(R.EMAIL, "a@b.com").endswith(("example.org", "example.com", "example.net"))
 
 
+# --- review round 2: persona guards, numeric sweep, action slots -----------------------------
+
+PERSONS = {"Sarah": R.PERSON, "Maria Lopez": R.PERSON, "Maria": R.PERSON, "Sarah Jones": R.PERSON}
+
+
+def run_persons(*turns: Any) -> tuple[Conversation, RedactReport]:
+    rep = RedactReport()
+    out = redact_conversation(
+        conv(*turns), CFG, report=rep, analyzer=fake_analyzer(PERSONS), seed=3
+    )
+    return out, rep
+
+
+def test_persona_not_applied_to_possessive() -> None:
+    out, rep = run_persons(
+        ("agent", "Hi, I am Maria Lopez's agent today."), ("customer", "ok Maria Lopez")
+    )
+    assert R.AGENT_PERSONA_NAME not in all_text(out)
+    assert rep.agent_self_name == 0
+    out2, rep2 = run_persons(("agent", "this is Maria\u2019s account"))
+    assert R.AGENT_PERSONA_NAME not in all_text(out2) and rep2.agent_self_name == 0
+
+
+def test_persona_not_applied_to_name_a_customer_already_used() -> None:
+    out, rep = run_persons(
+        ("customer", "I am Maria Lopez"), ("agent", "Hello, this is Maria Lopez, right?")
+    )
+    assert R.AGENT_PERSONA_NAME not in all_text(out) and rep.agent_self_name == 0
+    out2, _ = run_persons(("customer", "Maria here"), ("agent", "Hi, this is Maria"))
+    assert R.AGENT_PERSONA_NAME not in all_text(out2)  # first-name token already used
+
+
+def test_persona_only_in_first_two_agent_turns() -> None:
+    out, rep = run_persons(
+        ("agent", "Hello."),
+        ("customer", "hi"),
+        ("agent", "this is Sarah"),
+        ("customer", "k"),
+        ("agent", "Sarah here again"),
+    )
+    assert out.turns[2].text == f"this is {R.AGENT_PERSONA_NAME}" and rep.agent_self_name == 2
+    late, rep2 = run_persons(("agent", "a"), ("agent", "b"), ("agent", "Hi, this is Sarah"))
+    assert R.AGENT_PERSONA_NAME not in all_text(late) and rep2.agent_self_name == 0
+
+
+def test_customer_turn_never_triggers_persona() -> None:
+    out, rep = run_persons(("customer", "Hi, this is Sarah Jones"), ("agent", "Hello"))
+    assert R.AGENT_PERSONA_NAME not in all_text(out) and rep.agent_self_name == 0
+
+
+def test_agent_first_name_does_not_capture_customers_full_name() -> None:
+    out, _ = run_persons(("agent", "Hi, I'm Sarah."), ("customer", "This is Sarah Jones, funny"))
+    assert out.turns[0].text == f"Hi, I'm {R.AGENT_PERSONA_NAME}."
+    assert R.AGENT_PERSONA_NAME not in out.turns[1].text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Covered from 2019-2020.",
+        "Covered 2021 2022 2023.",
+        "We have 1000000 users today",
+        "Seen on build 20231105 only",
+        "Upgrade to version 123456 now",
+        "part 0123-4567-89 is out",
+        "It costs $129999 a year",
+        "Stored 5000000 MB",
+        "Used 5000000 times, up 25% from 2,000,000",
+        "kernel 2.6.32-24-generic on 10.15.7",
+        "released 2023-11-05 and 11/05/2023",
+        "server at 192.168.100.200",
+        "20231105 was a Sunday",
+    ],
+)
+def test_sweep_leaves_non_pii_numbers(text: str) -> None:
+    out, rep = run_text(text)
+    assert out == text and not rep.sweep
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "call me on 415 555 2671",
+        "my mobile is 07 70 09 00 12 3",
+        "reach me at 4155552671",
+        "tel: 020 7946 0958",
+        "+1 415 555 2671",
+        "(415) 555 2671",
+        "1-800-555-0199",
+    ],
+)
+def test_sweep_catches_real_phones(text: str) -> None:
+    out, rep = run_text(text)
+    assert "555 2671" not in out and "0199" not in out and "9 00 12" not in out
+    assert rep.sweep[("twitter", R.PHONE)] == 1 or "(415)" in text
+
+
+def test_plain_digit_run_is_number_with_same_shape() -> None:
+    out, rep = run_text("SKU 20231105234 shipped")
+    assert rep.sweep[("twitter", R.NUMBER)] == 1
+    assert len(out) == len("SKU 20231105234 shipped") and "20231105234" not in out
+
+
+def test_order_number_is_not_a_phone() -> None:
+    _, rep = run_text("my order number 5551234567 is late")
+    assert not rep.sweep and rep.entities[("twitter", R.ORDER_ID)] == 1
+
+
+def abcd_conv(turns: list[Any], action: dict[str, Any], tool_text: str) -> Conversation:
+    ts = [Turn(role=r, text=t) for r, t in turns]
+    ts.append(Turn(role="tool", text=tool_text, action=action))
+    return conv(*ts, cid="abcd:1", source="abcd")
+
+
+def test_action_values_propagate_to_text_by_slot() -> None:
+    action = {
+        "name": "pull-up-account",
+        "values": ["crystal minh", "cminh@email.com", "ZZ0IRL8FAK", "(977) 625-2661", "94107"],
+    }
+    c = abcd_conv(
+        [("customer", "I need to return an item. Crystal Minh, zip 94107")],
+        action,
+        "Account has been pulled up for Crystal Minh (cminh@email.com) ZZ0IRL8FAK.",
+    )
+    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer({}), seed=1)
+    blob = all_text(out) + str(out.turns[-1].action)
+    for secret in ("rystal", "inh", "cminh", "ZZ0IRL8FAK", "625-2661", "94107"):
+        assert secret not in blob, secret
+    act = out.turns[-1].action
+    assert act is not None and act["name"] == "pull-up-account"
+    assert act["values"][0] in out.turns[-1].text and act["values"][1] in out.turns[-1].text
+
+
+def test_verify_identity_only_first_plain_value_is_a_name() -> None:
+    action = {"name": "verify-identity", "values": ["jane doe", "refund", "JD12345"]}
+    c = abcd_conv([("customer", "hi")], action, "Verified jane doe, refund.")
+    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer({}), seed=1)
+    act = out.turns[-1].action
+    assert act is not None
+    assert act["values"][0] != "jane doe" and act["values"][1] == "refund"
+    assert act["values"][2] != "JD12345" and "refund" in out.turns[-1].text
+    assert "jane" not in out.turns[-1].text
+
+
+def test_other_actions_keep_plain_values() -> None:
+    action = {"name": "search-faq", "values": ["boots", "30", "crystal"]}
+    c = abcd_conv([("customer", "hi")], action, "Searched boots.")
+    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer({}), seed=1)
+    assert out.turns[-1].action == action and out.turns[-1].text == "Searched boots."
+
+
+def test_obfuscated_email_and_short_links() -> None:
+    out, _ = run_text("mail jane_doe(at)gmail(dot)com or jane[at]corp.io")
+    assert "jane" not in out and "gmail" not in out
+    text = "see bit.ly/3xYzAbC and https://shop.com/help/12345678"
+    out2, _ = run_text(text, {"3xYzAbC": R.PERSON, "12345678": R.ORDER_ID})
+    assert out2 == text  # URLs without PII are left whole, nothing inside is replaced
+    out3, _ = run_text("see https://bit.ly/3xYzAbC?ref=u123")
+    assert "3xYzAbC" not in out3 and "u123" not in out3
+
+
 # --- real Presidio + spaCy model -------------------------------------------------------------
 
 have_model = importlib.util.find_spec("en_core_web_lg") is not None

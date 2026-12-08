@@ -26,9 +26,22 @@ Agent self-introductions ("this is Sarah", "Sarah here") become `AGENT_PERSONA_N
 
 `RedactReport.as_metrics()` gives `redact.seen`, `redact.touched`, `redact.agent_self_name`, `redact.entities.<TYPE>`, `redact.by_source.<source>.<TYPE>`, `redact.sweep.<TYPE>` and `redact.sweep.total` for MLflow. `sample_for_review(convs, n, seed=...)` returns a seeded sample of redacted conversations for the reviewer check.
 
+## ABCD action values
+
+ABCD `action` turns carry `{"name", "values"}` with positional values and no slot names. Pass 1 adds the values to the originals, so pass 2 replaces them in the tool text and the other turns too: `pull-up-account` values that are plain words are PERSON; `verify-identity` and `validate-purchase` treat the first plain-word value as PERSON; for every action, values shaped like an email, a 5-digit zip, a phone or an alphanumeric id (5+ characters with a digit) are typed by shape. Other plain values ("boots", "refund") are left alone. Lowercase action names under 4 characters match case-sensitively.
+
+## Phone and number sweep
+
+A sweep hit is a PHONE only with a leading `+` or `(`, or next to a phone keyword (phone, call, tel, mobile, cell, number, reach me at, text; not "order/account/tracking number"), or as separated groups of 10-15 digits ending in a group of 4. Other runs of 6+ digits become NUMBER (same shape). Never touched: runs of years, dates, IPv4, version/build/kernel numbers, amounts after a currency sign, counts before a unit (users, GB, %, ms, times ...). URLs without PII (no email, id-like query key, `/@handle`, opaque path segment) are left whole, nothing inside them is replaced; short links (bit.ly, t.co ...) count as URLs.
+
+## Agent self-introductions (ADR-014)
+
+Only an agent turn can trigger the persona mapping, and only in the agent's first two turns, never for a possessive ("Maria's agent") and never for a name a customer used earlier. A customer's "Sarah Jones" is not captured by an agent "Sarah".
+
 ## Known misses and false positives
 
 - Misses: lowercase or rare names ("my name is priya"), non-English and non-US addresses, ids without a keyword or prefix, names inside URLs.
 - False positives: countries and regions become random cities ("Europe"); product or bank names read as PERSON; `ABC-12345` style part numbers read as ids.
 - The English model is applied to every language.
 - The L1 PII-leak check with canaries is M4 (4.1), not here.
+- Detector confusions seen with the real model: "Crystal's", "I'm Crystal" and "Crystal Minh's account" are often tagged LOCATION (replaced by a city, still hidden but unnatural); `jane_doe(at)gmail.com` (only `(at)`/`[at]` with a TLD after a dot or `(dot)` is caught when written fully); a phone extension ("ext 23") is dropped with the number; the persona name is a module constant, to move to `resources/persona.md` or a config field in a contract PR.

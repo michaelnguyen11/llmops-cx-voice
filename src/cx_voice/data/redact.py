@@ -160,6 +160,10 @@ _DOB = re.compile(
 )
 _SSN_SHAPE = re.compile(r"(?<![\w-])\d{3}[ -]\d{2}[ -]\d{4}(?![\w-])")
 _EMAIL_RX = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+# "jane_doe(at)gmail(dot)com", "jane[at]gmail.com"
+_AT = r"\s?[(\[{]\s?at\s?[)\]}]\s?"
+_DOT = r"(?:\s?[(\[{]\s?dot\s?[)\]}]\s?|\.)"
+_EMAIL_OBFUSCATED = re.compile(rf"(?<![\w.+-])[\w.+-]+{_AT}[\w-]+(?:{_DOT}[\w-]+)+", re.IGNORECASE)
 _HANDLE_RX = re.compile(r"(?<![\w+\-.@])@[A-Za-z_]\w{0,49}")
 _STREET_SUFFIX = (
     r"(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Court|Ct|Way|Place|Pl)"
@@ -173,10 +177,14 @@ _ADDRESS_FOREIGN = re.compile(
     r"(?:(?:de|du|des|la|le|del|di|della)\s+)*[A-Z][\w'-]+(?:\s+[A-Z][\w'-]+)*"
     r"|\b[A-Z][a-z]+(?:straße|strasse|weg|platz)\s+\d{1,4}\b"
 )
-_URL_RX = re.compile(r"(?:https?://|\bwww\.)[^\s<>\"']*[^\s<>\"'.,;:!?)\]]", re.IGNORECASE)
+_URL_RX = re.compile(
+    r"(?:https?://|\bwww\.|\b(?:bit\.ly|t\.co|goo\.gl|ow\.ly|tinyurl\.com)/)"
+    r"[^\s<>\"']*[^\s<>\"'.,;:!?)\]]",
+    re.IGNORECASE,
+)
 _URL_PII_KEYS = re.compile(
     r"[?&;](?:(?:user|username|email|e-mail|mail|account|acct|token|session|sid|uid|customer|"
-    r"order|phone|name|key|code|auth|reset|num|track)\w*|t)=",
+    r"order|phone|name|key|code|auth|reset|num|track|ref)\w*|t)=",
     re.IGNORECASE,
 )
 _URL_OPAQUE_SEGMENT = re.compile(r"/(?=[A-Za-z0-9_=+-]*\d)[A-Za-z0-9_=+-]{16,}(?=[/?#]|$)")
@@ -184,6 +192,29 @@ _PHONE_LIKE = re.compile(r"(?<![\w.])(?:\+|\()?\d[\d ().-]{5,}\d(?!\w)")
 _DIGIT_RUN = re.compile(r"(?<![\w.])\d{6,}(?!\w)")
 _DATE_SHAPE = re.compile(r"\d{4}-\d{2}-\d{2}|\d{1,2}[/.]\d{1,2}[/.]\d{2,4}")
 _IPV4_SHAPE = re.compile(r"\d{1,3}(?:\.\d{1,3}){3}")
+_YEAR_RUN = re.compile(r"(?:(?:19|20)\d{2}[ ,/\u2013-]*)+")
+_COMPACT_DATE = re.compile(r"(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])")
+_PHONE_WORDS = re.compile(
+    r"\b(?:phone|call|tel|telephone|mobile|cell|number|reach me at|text|fax|whatsapp)\b"
+    r"[^\d]{0,25}$",
+    re.IGNORECASE,
+)
+_NOT_PHONE_NUMBER = re.compile(
+    r"\b(?:order|account|acct|tracking|serial|part|model|reference|ticket|case|confirmation|"
+    r"invoice|policy|card|id|item|build|version)\s+(?:number|no\.?)\W*$",
+    re.IGNORECASE,
+)
+_VERSION_BEFORE = re.compile(
+    r"\b(?:v|version|build|kernel|release|rev|revision|patch|firmware|update)\W{0,3}$",
+    re.IGNORECASE,
+)
+_UNIT_AFTER = re.compile(
+    r"\s?(?:%|(?:users?|gb|mb|kb|tb|ms|items?|downloads?|views?|customers?|people|orders?|days?|"
+    r"hours?|minutes?|seconds?|years?|units?|dollars?|usd|eur|points?|miles?|km|kg|lbs?|rows?|"
+    r"requests?|times?|calls?|messages?|accounts?|subscribers?|visits?|bytes?)\b)",
+    re.IGNORECASE,
+)
+_CURRENCY_BEFORE = re.compile(r"[$\u20ac\u00a3\u00a5]\s?$")
 
 
 def _group_spans(rx: re.Pattern[str], entity: str, text: str, score: float) -> list[Span]:
@@ -205,6 +236,7 @@ def regex_spans(text: str) -> list[Span]:
     spans += _group_spans(_DOB, DOB, text, 0.8)
     spans += _whole_spans(_SSN_SHAPE, SSN, text, 0.75)
     spans += _whole_spans(_EMAIL_RX, EMAIL, text, 0.95)
+    spans += _whole_spans(_EMAIL_OBFUSCATED, EMAIL, text, 0.95)
     spans += _whole_spans(_HANDLE_RX, HANDLE, text, 0.9)
     spans += _whole_spans(_ADDRESS, ADDRESS, text, 0.8)
     spans += _whole_spans(_ADDRESS_FOREIGN, ADDRESS, text, 0.75)
@@ -212,23 +244,64 @@ def regex_spans(text: str) -> list[Span]:
     return spans
 
 
-def _phone_like_spans(text: str) -> list[Span]:
-    out = []
-    for m in _PHONE_LIKE.finditer(text):
-        v = m.group(0)
-        n = len(_digits(v))
-        if 7 <= n <= 15 and not _DATE_SHAPE.fullmatch(v) and not _IPV4_SHAPE.fullmatch(v):
-            out.append(Span(PHONE, m.start(), m.end(), 0.6))
+def _neutral_number(v: str) -> bool:
+    """Dates, IPv4 addresses and runs of years are never touched."""
+    return bool(
+        _DATE_SHAPE.fullmatch(v)
+        or _IPV4_SHAPE.fullmatch(v)
+        or _YEAR_RUN.fullmatch(v)
+        or _COMPACT_DATE.fullmatch(v)
+    )
+
+
+def _phone_grouped(v: str) -> bool:
+    """Separated digit groups shaped like a phone number: last group of 4, others of 1-4."""
+    groups = [g for g in re.split(r"\D+", v.strip("()+ ")) if g]
+    return len(groups) >= 3 and len(groups[-1]) == 4 and all(len(g) <= 4 for g in groups[:-1])
+
+
+def _is_phone(text: str, m: re.Match[str]) -> bool:
+    """A phone only with a leading + or (, grouped 10-15 digits, or next to a phone keyword."""
+    v = m.group(0)
+    n = len(_digits(v))
+    if not 7 <= n <= 15 or _neutral_number(v):
+        return False
+    before = text[: m.start()]
+    if v[0] in "+(":
+        return True
+    if _PHONE_WORDS.search(before[-45:]) and not _NOT_PHONE_NUMBER.search(before[-40:]):
+        return True
+    return n >= 10 and _phone_grouped(v)
+
+
+def _exempt_number(text: str, m: re.Match[str]) -> bool:
+    """Plain digit runs that are not ids: dates, versions/builds, money, counts with a unit."""
+    before, after = text[: m.start()], text[m.end() :]
+    return (
+        _neutral_number(m.group(0))
+        or _VERSION_BEFORE.search(before[-14:]) is not None
+        or _CURRENCY_BEFORE.search(before[-3:]) is not None
+        or _UNIT_AFTER.match(after) is not None
+    )
+
+
+def _numeric_spans(text: str) -> list[Span]:
+    out = [
+        Span(PHONE, m.start(), m.end(), 0.6)
+        for m in _PHONE_LIKE.finditer(text)
+        if _is_phone(text, m)
+    ]
+    out += [
+        Span(NUMBER, m.start(), m.end(), 0.5)
+        for m in _DIGIT_RUN.finditer(text)
+        if not _exempt_number(text, m)
+    ]
     return out
 
 
 def sweep_spans(text: str) -> list[Span]:
-    """Spans for the final sweep: all regexes plus phone-like groups and 6+ digit runs."""
-    return [
-        *regex_spans(text),
-        *_phone_like_spans(text),
-        *_whole_spans(_DIGIT_RUN, NUMBER, text, 0.5),
-    ]
+    """Spans for the final sweep: all regexes plus phones (classified) and 6+ digit runs."""
+    return [*regex_spans(text), *_numeric_spans(text)]
 
 
 def _url_has_pii(url: str) -> bool:
@@ -236,18 +309,32 @@ def _url_has_pii(url: str) -> bool:
     opaque path segment (16+ hex/base64 characters)."""
     return (
         "@" in url
+        or "/@" in url
         or _URL_PII_KEYS.search(url) is not None
         or _URL_OPAQUE_SEGMENT.search(url) is not None
     )
 
 
 def resolve(text: str, spans: Iterable[Span]) -> list[Span]:
-    """Drop URLs without PII, resolve overlaps (higher score, then longer wins), sort by start."""
-    # A URL with PII is replaced whole, so it outranks the email or id inside it.
+    """Pick the spans to replace: PII URLs whole (they outrank what is inside), non-PII URLs left
+    intact (nothing inside them is replaced), then higher score, then longer span; sorted."""
+    spans = list(spans)
+    keep = [
+        s
+        for s in spans
+        if s.entity == URL
+        and _URL_RX.fullmatch(text[s.start : s.end])
+        and not _url_has_pii(text[s.start : s.end])
+    ]
     cand = [
         Span(URL, s.start, s.end, 1.0) if s.entity == URL else s
         for s in spans
         if s.entity != URL or _url_has_pii(text[s.start : s.end])
+    ]
+    cand = [
+        c
+        for c in cand
+        if c.entity == URL or all(c.end <= k.start or c.start >= k.end for k in keep)
     ]
     cand.sort(key=lambda s: (-s.score, -(s.end - s.start), s.start))
     kept: list[Span] = []
@@ -462,12 +549,9 @@ class Surrogates:
         for i, tok in enumerate(tokens):
             norm = _norm(tok.strip(".,"))
             key = (PERSON, norm)
-            if norm in self._persona:
-                out.append(AGENT_PERSONA_NAME)
-            else:
-                if key not in self._map:
-                    self._map[key] = self._name_token("first_name" if i == 0 else "last_name", norm)
-                out.append(self._map[key])
+            if key not in self._map:
+                self._map[key] = self._name_token("first_name" if i == 0 else "last_name", norm)
+            out.append(self._map[key])
         return " ".join(out)
 
     def _name_token(self, kind: str, norm: str) -> str:
@@ -534,33 +618,118 @@ class _Collected:
     self_names: set[str] = field(default_factory=set)
 
 
-def _self_names(text: str, spans: list[Span]) -> set[str]:
-    """Person names an agent gives for itself ("this is Sarah", "Sarah here")."""
+_POSSESSIVE = ("'s", "\u2019s")
+SELF_INTRO_AGENT_TURNS = 2
+"""A self-introduction counts only in the agent's first this-many turns (ADR-014)."""
+
+# ABCD action slots (the loader keeps ``{"name", "values"}``; values are positional, no slot
+# names). Name slots by action; any other string value is typed by its shape.
+_NAME_ACTIONS_ALL = frozenset({"pull-up-account"})
+_NAME_ACTIONS_FIRST = frozenset({"verify-identity", "validate-purchase"})
+_NAME_VALUE = re.compile(r"[A-Za-z][A-Za-z .'-]{1,60}")
+_ID_VALUE = re.compile(r"(?=[A-Za-z0-9-]*\d)[A-Za-z0-9][A-Za-z0-9-]{4,}")
+
+
+def _slot_entity(value: str) -> str | None:
+    """Entity of an action value by shape (email, phone, zip, id), else None."""
+    v = value.strip()
+    if _EMAIL_RX.fullmatch(v):
+        return EMAIL
+    if re.fullmatch(r"\d{5}(?:-\d{4})?", v):
+        return ZIP
+    if re.fullmatch(r"[+(]?\d[\d ().-]{6,}\d", v) and 7 <= len(_digits(v)) <= 15:
+        return PHONE
+    if _ID_VALUE.fullmatch(v):
+        return ORDER_ID
+    return None
+
+
+def action_originals(action: dict[str, Any] | None) -> list[tuple[str, str]]:
+    """``(entity, value)`` for the PII slots of an action (ABCD ontology; see runbook)."""
+    if not action:
+        return []
+    values = action.get("values")
+    if not isinstance(values, list):
+        return []
+    name = action.get("name")
+    out: list[tuple[str, str]] = []
+    first_name_done = False
+    for raw in values:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        ent = _slot_entity(raw)
+        is_name_slot = name in _NAME_ACTIONS_ALL or (
+            name in _NAME_ACTIONS_FIRST and not first_name_done
+        )
+        if ent is None and is_name_slot and _NAME_VALUE.fullmatch(raw.strip()):
+            ent = PERSON
+            first_name_done = True
+        if ent is not None:
+            out.append((ent, raw.strip()))
+    return out
+
+
+def _self_names(
+    text: str, spans: list[Span], customer_names: set[str], agent_turn: int
+) -> set[str]:
+    """Person names an agent gives for itself ("this is Sarah", "Sarah here").
+
+    Guards (ADR-014): only in the agent's first turns, not a possessive ("Maria's agent"), and
+    not a name a customer already used.
+    """
+    if agent_turn >= SELF_INTRO_AGENT_TURNS:
+        return set()
     persons = [s for s in spans if s.entity == PERSON]
     names: set[str] = set()
     for rx in (_INTRO_BEFORE, _INTRO_AFTER):
         for m in rx.finditer(text):
             a, b = m.span("name")
-            names |= {_norm(text[s.start : s.end]) for s in persons if s.start < b and s.end > a}
+            if text[b : b + 2] in _POSSESSIVE:
+                continue
+            for s in persons:
+                key = _norm(text[s.start : s.end])
+                if s.start < b and s.end > a and not _seen(key, customer_names):
+                    names.add(key)
     return names
 
 
-def _collect(conv: Conversation, det: _Detector) -> _Collected:
-    """Pass 1: every detected original in every string."""
-    got = _Collected()
+def _seen(key: str, customer_names: set[str]) -> bool:
+    return key in customer_names or any(tok in customer_names for tok in key.split())
 
-    def visit(text: str, agent: bool) -> str:
-        spans = det.spans(text)
-        for s in spans:
-            v = text[s.start : s.end]
-            got.originals.setdefault(_norm(v), (s.entity, v))
-        if agent:
-            got.self_names |= _self_names(text, spans)
+
+def _collect(conv: Conversation, det: _Detector) -> _Collected:
+    """Pass 1: every detected original in every string, plus PII slots of action values."""
+    got = _Collected()
+    customer_names: set[str] = set()
+    agent_turns = 0
+    for t in conv.turns:
+        spans = det.spans(t.text)
+        for sp in spans:
+            v = t.text[sp.start : sp.end]
+            got.originals.setdefault(_norm(v), (sp.entity, v))
+        if t.role == "agent":
+            got.self_names |= _self_names(t.text, spans, customer_names, agent_turns)
+            agent_turns += 1
+        elif t.role == "customer":
+            for sp in spans:
+                if sp.entity == PERSON:
+                    key = _norm(t.text[sp.start : sp.end])
+                    customer_names |= {key, *key.split()}
+        _collect_action(t, det, got)
+    return got
+
+
+def _collect_action(turn: Turn, det: _Detector, got: _Collected) -> None:
+    def visit(text: str) -> str:
+        for sp in det.spans(text):
+            v = text[sp.start : sp.end]
+            got.originals.setdefault(_norm(v), (sp.entity, v))
         return text
 
-    for t in conv.turns:
-        _map_turn(t, visit)
-    return got
+    if turn.action is not None:
+        _map_value(turn.action, visit)
+        for ent, v in action_originals(turn.action):
+            got.originals.setdefault(_norm(v), (ent, v))
 
 
 def _forbidden(got: _Collected) -> frozenset[str]:
