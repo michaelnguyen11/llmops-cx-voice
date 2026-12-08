@@ -15,7 +15,7 @@ cp .env.example .env && chmod 600 .env && $EDITOR .env
 
 ## Tracking server (MLflow 3, self-hosted)
 
-- `MLFLOW_TRACKING_URI=http://<gb10-host>:5000`. `Tracker` copies the username/password into the MLflow env vars for the process; they are never logged.
+- `MLFLOW_TRACKING_URI=http://127.0.0.1:5000` (the Compose stack publishes it on localhost only; containers reach it with `--network host`; server-side secrets such as `POSTGRES_PASSWORD` and the admin login also live in `.env`, see `docs/runbooks/mlflow.md`). `Tracker` copies the username/password into the MLflow env vars for the process; they are never logged.
 - Run `Tracker.check_server()` first in every job. It raises `TrackingServerError` when the server is unreachable or auth fails (the message names the URI, never credentials); CLI callers map it to exit code 3. A failure in the middle of a run raises `TrackingError`; lineage is never skipped silently.
 
 ## Offline / local dev
