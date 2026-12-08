@@ -1,23 +1,48 @@
 # Runbook: one-GPU queue and memory watchdog (task 0.5, FR-O1, FR-O2, NFR-4)
 
-Jobs run one at a time. Before each job the worker stops Ollama; after it, Ollama is restarted only if `cx-voice:uat` exists in `ollama list`. The watchdog polls `MemAvailable` and kills the job's process group (SIGTERM, then SIGKILL after 10 s) when it drops below `CXV_MEM_FLOOR_GB` (default 18).
+Jobs run one at a time. Before each job the worker stops Ollama; after it, Ollama is restarted only if the `cx-voice:uat` manifest exists under the Ollama models dir (checked on disk, so it works while Ollama is stopped). Ollama is a user-level Docker Compose service (`deploy/ollama/compose.yaml`, project `cx-voice-ollama`); the worker runs `docker compose -p cx-voice-ollama -f deploy/ollama/compose.yaml stop|start ollama`. No sudo, no polkit. The watchdog polls `MemAvailable` and kills the job's process group (SIGTERM, then SIGKILL after 10 s) when it drops below `CXV_MEM_FLOOR_GB` (default 18).
 
 The watchdog fails closed: if `/proc/meminfo` is unreadable for `CXV_WATCHDOG_MAX_READ_FAILURES` polls in a row (default 5, about 2.5 s), it kills the job and records `watchdog blind: meminfo unreadable`.
 
 If Ollama cannot be stopped, the job is not started: status `failed`, exit code 3, note `refused: ...`.
 
-## Install (on the GB10, needs sudo; the script never runs sudo)
+## Install (on the GB10, no sudo)
 
 Secrets and settings live in the gitignored `.env` at the repo root (copy `.env.example`, `chmod 600`). There is no /opt deployment: the unit runs from the repo checkout.
 
 ```bash
 uv sync                                   # creates .venv with the cxv entry point
-deploy/systemd/install.sh                 # optional args: [REPO_PATH] [USER]
+make ollama-up                            # Ollama container on 127.0.0.1:11434 (GPU)
+deploy/systemd/install.sh                 # optional arg: [REPO_PATH]
 ```
 
-`install.sh` renders `deploy/systemd/cxv-queue.service` (substituting `@REPO@`, default the checkout path, and `@USER@`, default the current user) to a fresh `mktemp` file (or the optional third argument, an output path), prints it, then prints the `sudo` commands. Review and run them yourself. They copy the unit, install the Ollama `KillMode=mixed` drop-in, reload systemd, restart Ollama and enable the queue. Afterwards `systemctl show ollama cxv-queue -p KillMode` must print `KillMode=mixed` twice.
+`install.sh` renders `deploy/systemd/cxv-queue.service` into `~/.config/systemd/user/`, then runs `systemctl --user daemon-reload` and `enable --now`. Check `systemctl --user show cxv-queue -p KillMode` prints `KillMode=mixed`. For the worker to run after logout and at boot, run once `loginctl enable-linger $USER` (this may need sudo on your host).
 
-The queue state lives in `~/.cache/cx-voice` (override with `CXV_CACHE_DIR`; `~` is expanded by the code), so no root-owned paths are needed. The only privilege the worker user needs is to run `systemctl stop/start ollama`; `deploy/host-setup.sh` (step f) installs the polkit rule for `ollama.service`, so run it once per host instead of adding a sudoers entry. `install.sh` only installs the queue unit.
+`make ollama-up|ollama-down|ollama-logs` refuse to run if `.env` is missing or not mode 600 and honour `CXV_ENV_FILE`. Models live in `CXV_OLLAMA_MODELS_DIR` (default `~/.local/share/cx-voice/ollama`, absolute path). The container has `restart: unless-stopped`, so a stop by the queue survives a reboot. The worker reads `CXV_OLLAMA_MODELS_DIR` from its environment (the user unit loads `.env`) to find the manifest. Do not use `make ollama-down` while the queue runs: it removes the container and the worker could not start it again (run `make ollama-up`).
+
+The queue state lives in `~/.cache/cx-voice` (override with `CXV_CACHE_DIR`; `~` is expanded by the code). The worker user only needs to be in the `docker` group.
+
+## Migration from the system Ollama service (one time, needs sudo)
+
+```bash
+sudo systemctl disable --now ollama
+sudo rm -f /etc/polkit-1/rules.d/50-cxv-ollama.rules
+sudo rm -rf /etc/systemd/system/ollama.service.d /etc/systemd/system/cxv-queue.service   # if installed earlier
+sudo systemctl daemon-reload
+make ollama-up
+```
+
+Models pulled by the system service are in `/usr/share/ollama/.ollama/models`; copy or re-create them into `CXV_OLLAMA_MODELS_DIR` (or `ollama pull` again through the container) before relying on `cx-voice:uat`.
+
+## Jobs that run containers
+
+Killing a `docker run` client (cancel, watchdog, worker shutdown) does not stop its container. The worker therefore exports `CXV_JOB_ID` to every job, and after cancelling or killing a job it runs `docker kill` on all containers labelled `cxv.job=<job_id>` (also for jobs found `running` after a worker crash). Convention: every GPU container must be started with the label:
+
+```bash
+uv run cxv queue submit -- sh -c 'docker run --rm --gpus all --label cxv.job="$CXV_JOB_ID" IMAGE cmd...'
+```
+
+Unlabelled containers are not cleaned up.
 
 ## Submit and inspect a job
 
@@ -37,13 +62,13 @@ Inside a GPU job, call `cx_voice.ops.watchdog.cap_gpu_memory()` once at start. I
 
 Goal: show the watchdog kills a job before free memory reaches the floor, and the GB10 stays responsive. Do not run while anyone depends on Ollama; the drill stops it.
 
-1. Record state: `free -g`, `systemctl is-active ollama cxv-queue`.
-2. Lower the floor so a harmless job trips it: set `CXV_MEM_FLOOR_GB` to a value just above the current MemAvailable (for example `free -g` available + 5) in the repo `.env`, then `sudo systemctl restart cxv-queue`. This avoids allocating real memory.
+1. Record state: `free -g`, `docker ps --filter name=ollama`, `systemctl --user is-active cxv-queue`.
+2. Lower the floor so a harmless job trips it: set `CXV_MEM_FLOOR_GB` to a value just above the current MemAvailable (for example `free -g` available + 5) in the repo `.env`, then `systemctl --user restart cxv-queue`. This avoids allocating real memory.
 3. Submit a sleeper: `uv run cxv queue submit -- python -c "import time; time.sleep(300)"`.
-4. Expected within about a second of start: the job is killed. `uv run cxv queue status <job_id>` shows `failed`, a negative-signal exit code (-15 or -9), and a note `killed by memory watchdog at N GiB available`. `journalctl -u cxv-queue` has the line `watchdog: MemAvailable ... below floor ...`.
+4. Expected within about a second of start: the job is killed. `uv run cxv queue status <job_id>` shows `failed`, a negative-signal exit code (-15 or -9), and a note `killed by memory watchdog at N GiB available`. `journalctl --user -u cxv-queue` has the line `watchdog: MemAvailable ... below floor ...`.
 5. Check Ollama: stopped before the job; restarted after only if `cx-voice:uat` exists.
 6. Check no stray processes: `pgrep -af "time.sleep(300)"` returns nothing.
-7. Restore `CXV_MEM_FLOOR_GB=18` and `sudo systemctl restart cxv-queue`.
-8. Optional KillMode check: submit a sleeper, then `sudo systemctl restart cxv-queue`; the sleeper must be gone afterwards.
+7. Restore `CXV_MEM_FLOOR_GB=18` and `systemctl --user restart cxv-queue`.
+8. Optional KillMode check: submit a sleeper, then `systemctl --user restart cxv-queue`; the sleeper must be gone afterwards.
 
 Recovery if the floor was left too high: jobs will be killed immediately; restore the value and restart the service.

@@ -18,7 +18,7 @@ import subprocess
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -43,23 +43,77 @@ class ServiceControl(Protocol):
     def start(self, name: str) -> None: ...
 
 
-class SystemctlControl:
-    """Real service control; raises CalledProcessError on failure."""
+REPO_ROOT = Path(__file__).resolve().parents[3]
+COMPOSE_PROJECT = "cx-voice-ollama"
+COMPOSE_FILE = REPO_ROOT / "deploy" / "ollama" / "compose.yaml"
+DEFAULT_OLLAMA_MODELS_DIR = "~/.local/share/cx-voice/ollama"
+UAT_MANIFEST = Path("manifests/registry.ollama.ai/library/cx-voice/uat")
+JOB_ID_ENV = "CXV_JOB_ID"
+JOB_LABEL = "cxv.job"
+
+Runner = Callable[..., "subprocess.CompletedProcess[str]"]
+
+
+class ComposeControl:
+    """Stops/starts the Ollama compose service (user-level Docker, no sudo, no polkit).
+
+    stop() is verified: it raises unless the container is no longer running afterwards.
+    """
+
+    def __init__(self, run: Runner = subprocess.run, compose_file: Path = COMPOSE_FILE) -> None:
+        self._run = run
+        self._base = ["docker", "compose", "-p", COMPOSE_PROJECT, "-f", str(compose_file)]
+
+    def command(self, *args: str) -> list[str]:
+        return [*self._base, *args]
 
     def stop(self, name: str) -> None:
-        subprocess.run(["systemctl", "stop", name], check=True)
+        self._run(self.command("stop", name), check=True, capture_output=True, text=True)
+        running = self._run(
+            self.command("ps", "--status", "running", "-q", name),
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        if running.strip():
+            raise RuntimeError(f"{name} container is still running after stop")
 
     def start(self, name: str) -> None:
-        subprocess.run(["systemctl", "start", name], check=True)
+        self._run(self.command("start", name), check=True, capture_output=True, text=True)
 
 
-def ollama_has_uat_model() -> bool:
-    """True if `ollama list` shows cx-voice:uat."""
+def ollama_models_dir(environ: Mapping[str, str] | None = None) -> Path:
+    environ = os.environ if environ is None else environ
+    return Path(environ.get("CXV_OLLAMA_MODELS_DIR") or DEFAULT_OLLAMA_MODELS_DIR).expanduser()
+
+
+def ollama_has_uat_model(models_dir: Path | None = None) -> bool:
+    """True if the cx-voice:uat manifest exists on disk (works while Ollama is stopped)."""
+    return ((models_dir or ollama_models_dir()) / UAT_MANIFEST).is_file()
+
+
+def kill_job_containers(job_id: str, run: Runner = subprocess.run) -> list[str]:
+    """`docker kill` every container labelled cxv.job=<job_id>; returns the ids killed.
+
+    Killing the `docker run` client does not stop its container, so GPU containers must be
+    started with `--label cxv.job=$CXV_JOB_ID`. Best effort: never raises.
+    """
+    label = f"label={JOB_LABEL}={job_id}"
     try:
-        out = subprocess.run(["ollama", "list"], capture_output=True, text=True, check=True).stdout
-    except (OSError, subprocess.CalledProcessError):
-        return False
-    return any(line.split()[:1] == [UAT_MODEL] for line in out.splitlines())
+        listed = run(
+            ["docker", "ps", "-q", "--filter", label],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        ).stdout
+        ids = listed.split()
+        if ids:
+            run(["docker", "kill", *ids], capture_output=True, text=True, check=False, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        log.warning("could not list or kill containers of job %s", job_id)
+        return []
+    return ids
 
 
 def proc_start_ticks(pid: int) -> str | None:
@@ -103,7 +157,13 @@ def _signal_group(pgid: int, sig: int) -> None:
 
 
 class JobQueue:
-    def __init__(self, root: Path | None = None, grace_s: float = DEFAULT_GRACE_S) -> None:
+    def __init__(
+        self,
+        root: Path | None = None,
+        grace_s: float = DEFAULT_GRACE_S,
+        runner: Runner = subprocess.run,
+    ) -> None:
+        self._runner = runner
         self.root = (root or cache_dir()) / "queue"
         self.jobs_dir = self.root / "jobs"
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
@@ -205,6 +265,7 @@ class JobQueue:
             if job.status == RUNNING:
                 if job.pgid is not None and job.owns_process():
                     _signal_group(job.pgid, signal.SIGKILL)
+                kill_job_containers(job.job_id, self._runner)
                 job.status, job.finished_at, job.note = FAILED, time.time(), "worker died"
                 job.pid = job.pgid = job.proc_start = None
                 self._save(job)
@@ -247,7 +308,11 @@ class JobQueue:
         with self.log_path(job.job_id).open("wb") as out:
             try:
                 proc = subprocess.Popen(
-                    job.command, stdout=out, stderr=subprocess.STDOUT, start_new_session=True
+                    job.command,
+                    stdout=out,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                    env={**os.environ, JOB_ID_ENV: job.job_id},
                 )
             except OSError as exc:
                 job.exit_code = 127
@@ -263,8 +328,20 @@ class JobQueue:
             finally:
                 dog.stop()
                 _signal_group(proc.pid, signal.SIGKILL)  # nothing may outlive its job
+                if self._was_killed(job.job_id, dog):
+                    kill_job_containers(
+                        job.job_id, self._runner
+                    )  # the client's death is not enough
         job.killed_by_watchdog = dog.triggered
         self._finalize(job, dog)
+
+    def _was_killed(self, job_id: str, dog: MemoryWatchdog) -> bool:
+        return (
+            dog.triggered
+            or bool(dog.error)
+            or self._shutdown.is_set()
+            or self._cancel_path(job_id).exists()
+        )
 
     def _wait(self, proc: subprocess.Popen[bytes], job_id: str) -> int:
         """Wait for the job; on cancel or worker shutdown SIGTERM its group, SIGKILL after grace."""

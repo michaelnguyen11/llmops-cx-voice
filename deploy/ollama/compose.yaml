@@ -1,0 +1,25 @@
+# Ollama as a user-level Docker Compose service (task 0.5, ADR-006). No sudo, nothing in /etc.
+# Start with `make ollama-up`. `cxv queue` stops it before each GPU job and starts it again
+# afterwards (only if cx-voice:uat exists); `restart: unless-stopped` means a manual or queue
+# stop survives a reboot.
+# Image: ollama/ollama 0.40.21, pinned by digest (checked 2026-12-08). Bump on purpose.
+name: cx-voice-ollama
+
+services:
+  ollama:
+    image: ollama/ollama:0.40.21@sha256:8079c3b9ed3c128e1eb2f5f59157f5ad895b7050eb8a9fcd4c06f496b282c3fd
+    ports:
+      - "127.0.0.1:11434:11434" # localhost only
+    volumes:
+      - ${CXV_OLLAMA_MODELS_DIR:-${HOME}/.local/share/cx-voice/ollama}:/root/.ollama
+    environment:
+      OLLAMA_HOST: 0.0.0.0:11434 # inside the container; the publish above limits it to localhost
+      OLLAMA_KEEP_ALIVE: 30m # keep the uat model warm between UAT requests
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    restart: unless-stopped

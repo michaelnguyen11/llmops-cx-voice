@@ -170,10 +170,10 @@ def queue_worker(
     once: Annotated[bool, typer.Option(help="Drain the queue and exit")] = False,
 ) -> None:
     """Run queued jobs FIFO, one at a time, under the memory watchdog."""
-    from cx_voice.ops.queue import JobQueue, SystemctlControl
+    from cx_voice.ops.queue import ComposeControl, JobQueue
 
     try:
-        code = JobQueue().worker(SystemctlControl(), poll_s=poll_s, once=once)
+        code = JobQueue().worker(ComposeControl(), poll_s=poll_s, once=once)
     except RuntimeError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(EXIT_REFUSED) from exc

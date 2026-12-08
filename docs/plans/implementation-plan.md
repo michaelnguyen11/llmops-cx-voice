@@ -55,7 +55,7 @@ Owners are placeholders until the team assigns them. Estimates are engineer-days
 | 0.2 | `base`, `sft` and `opd` Dockerfiles on NGC PyTorch ARM64; flash-linear-attention; pin digests | 1.5 | TBD | Pins approved; build blocked on host setup |
 | 0.3 | Pydantic config models + YAML loading; resolved-config logging | 1 | TBD | Built; rebase onto MLflow PR pending |
 | 0.4 | Hub and MLflow clients in `common`; lineage record; secrets env file | 1 | TBD | In review (MLflow PR) |
-| 0.5 | `ops.queue` FIFO runner + `ops.watchdog` (MemAvailable); systemd units for queue and Ollama | 1.5 | TBD | Built; rebase onto MLflow PR pending |
+| 0.5 | `ops.queue` FIFO runner + `ops.watchdog` (MemAvailable); user-level systemd unit for the queue, Ollama as a Compose service | 1.5 | TBD | Built; rebase onto MLflow PR pending |
 | 0.6 | CI: lint, type-check, unit tests on push | 0.5 | TBD | Done (CI already matched; PR #1) |
 | 0.7 | Self-hosted MLflow 3 server: PostgreSQL backend, served artifacts, basic auth, Docker Compose (user-level), nightly backup via cron; pin version after GB10 smoke test | 1 | TBD | In review (MLflow PR); version pin after GB10 smoke test |
 

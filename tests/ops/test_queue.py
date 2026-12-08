@@ -18,7 +18,12 @@ from cx_voice.ops.queue import (
     FAILED,
     QUEUED,
     RUNNING,
+    UAT_MANIFEST,
+    ComposeControl,
     JobQueue,
+    kill_job_containers,
+    ollama_has_uat_model,
+    ollama_models_dir,
     proc_start_ticks,
 )
 from cx_voice.ops.watchdog import MemoryWatchdog
@@ -337,3 +342,115 @@ def test_blind_watchdog_marks_job_failed(tmp_path: Path) -> None:
     q.worker(FakeServices(), lambda: False, once=True, watchdog_factory=make)
     job = q.status(jid)
     assert job.status == FAILED and job.note == "watchdog blind: meminfo unreadable"
+
+
+class FakeRunner:
+    """Records commands; answers `docker ps` / `compose ps` with canned stdout."""
+
+    def __init__(self, ps_out: str = "", fail: bool = False) -> None:
+        self.calls: list[list[str]] = []
+        self.ps_out = ps_out
+        self.fail = fail
+
+    def __call__(self, cmd: list[str], **_: object) -> "subprocess.CompletedProcess[str]":
+        self.calls.append(cmd)
+        if self.fail:
+            raise subprocess.CalledProcessError(1, cmd)
+        out = self.ps_out if "ps" in cmd else ""
+        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+
+def test_compose_control_commands(tmp_path: Path) -> None:
+    run = FakeRunner()
+    ctl = ComposeControl(run, compose_file=tmp_path / "compose.yaml")
+    ctl.stop("ollama")
+    ctl.start("ollama")
+    base = ["docker", "compose", "-p", "cx-voice-ollama", "-f", str(tmp_path / "compose.yaml")]
+    assert run.calls == [
+        [*base, "stop", "ollama"],
+        [*base, "ps", "--status", "running", "-q", "ollama"],
+        [*base, "start", "ollama"],
+    ]
+    assert not any(c[0] == "sudo" or "systemctl" in c for c in run.calls)
+
+
+def test_compose_stop_is_verified() -> None:
+    with pytest.raises(RuntimeError, match="still running"):
+        ComposeControl(FakeRunner(ps_out="abc123\n")).stop("ollama")
+    with pytest.raises(subprocess.CalledProcessError):
+        ComposeControl(FakeRunner(fail=True)).stop("ollama")
+
+
+def test_job_refused_when_compose_stop_unverified(tmp_path: Path) -> None:
+    q = JobQueue(tmp_path)
+    jid = q.submit(py("print('x')"))
+    q.worker(ComposeControl(FakeRunner(ps_out="abc\n")), lambda: True, once=True)
+    job = q.status(jid)
+    assert job.status == FAILED and job.exit_code == 3 and job.note.startswith("refused:")
+
+
+def test_uat_manifest_check(tmp_path: Path) -> None:
+    assert not ollama_has_uat_model(tmp_path)
+    manifest = tmp_path / UAT_MANIFEST
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text("{}")
+    assert ollama_has_uat_model(tmp_path)
+    assert ollama_models_dir({"CXV_OLLAMA_MODELS_DIR": str(tmp_path)}) == tmp_path
+    assert str(ollama_models_dir({})).endswith(".local/share/cx-voice/ollama")
+
+
+def test_kill_job_containers_uses_label() -> None:
+    run = FakeRunner(ps_out="c1\nc2\n")
+    assert kill_job_containers("J1", run) == ["c1", "c2"]
+    assert run.calls == [
+        ["docker", "ps", "-q", "--filter", "label=cxv.job=J1"],
+        ["docker", "kill", "c1", "c2"],
+    ]
+    assert kill_job_containers("J1", FakeRunner(fail=True)) == []
+
+
+def test_job_gets_job_id_env(tmp_path: Path) -> None:
+    q = JobQueue(tmp_path)
+    jid = q.submit(py("import os; print(os.environ['CXV_JOB_ID'])"))
+    q.worker(
+        FakeServices(),
+        lambda: False,
+        once=True,
+        watchdog_factory=factory(healthy_meminfo(tmp_path)),
+    )
+    assert q.log_path(jid).read_text().strip() == jid
+
+
+def test_cancel_kills_labelled_containers(tmp_path: Path) -> None:
+    run = FakeRunner(ps_out="c1\n")
+    q = JobQueue(tmp_path, grace_s=2, runner=run)
+    jid = q.submit(py("import time; time.sleep(60)"))
+
+    def cancel_when_running() -> None:
+        wait_for(lambda: q.status(jid).pid is not None)
+        q.cancel(jid)
+
+    t = run_in_thread(cancel_when_running)
+    q.worker(
+        FakeServices(),
+        lambda: False,
+        once=True,
+        watchdog_factory=factory(healthy_meminfo(tmp_path)),
+    )
+    t.join(15)
+    assert q.status(jid).status == CANCELLED
+    assert ["docker", "kill", "c1"] in run.calls
+    assert ["docker", "ps", "-q", "--filter", f"label=cxv.job={jid}"] in run.calls
+
+
+def test_clean_job_does_not_call_docker(tmp_path: Path) -> None:
+    run = FakeRunner()
+    q = JobQueue(tmp_path, runner=run)
+    q.submit(py("print('ok')"))
+    q.worker(
+        FakeServices(),
+        lambda: False,
+        once=True,
+        watchdog_factory=factory(healthy_meminfo(tmp_path)),
+    )
+    assert run.calls == []

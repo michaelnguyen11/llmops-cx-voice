@@ -1,4 +1,4 @@
-.PHONY: setup lint test data sft opd gate publish serve uat mlflow-up mlflow-down mlflow-logs mlflow-backup
+.PHONY: setup lint test data sft opd gate publish serve uat mlflow-up mlflow-down mlflow-logs mlflow-backup ollama-up ollama-down ollama-logs
 
 setup:            ## Create the dev environment
 	uv sync --extra dev
@@ -45,3 +45,13 @@ mlflow-logs:      ## Follow MLflow + Postgres logs
 
 mlflow-backup:    ## pg_dump both DBs + artifacts tar into MLFLOW_BACKUP_DEST
 	deploy/mlflow/ctl.sh backup
+
+# Ollama (task 0.5): user-level compose service, same .env checks as the MLflow targets.
+ollama-up:        ## Start Ollama in Docker (127.0.0.1:11434, GPU)
+	deploy/ollama/ctl.sh up
+
+ollama-down:      ## Remove the Ollama container (models are kept)
+	deploy/ollama/ctl.sh down
+
+ollama-logs:      ## Follow Ollama logs
+	deploy/ollama/ctl.sh logs

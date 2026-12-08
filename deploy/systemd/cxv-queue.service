@@ -1,12 +1,10 @@
-# Template: render with deploy/systemd/install.sh (it fills in the repo path and user placeholders).
+# User-level unit (systemctl --user). Template: deploy/systemd/install.sh fills in @REPO@.
 [Unit]
 Description=CX Voice one-GPU job queue worker
 After=network-online.target
-Wants=network-online.target
 
 [Service]
 Type=simple
-User=@USER@
 EnvironmentFile=@REPO@/.env
 WorkingDirectory=@REPO@
 ExecStart=@REPO@/.venv/bin/cxv queue worker
@@ -18,4 +16,4 @@ Restart=on-failure
 RestartSec=5
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target
