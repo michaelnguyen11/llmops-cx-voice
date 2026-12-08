@@ -24,6 +24,8 @@ SPEC_COMMANDS = [
     ["serve", "set-stage", "uat", "v1"],
     ["feedback", "export", "--since", "2026-12-01"],
     ["queue", "submit", "--image", "swift", "--", "swift", "sft", "x.yaml"],
+    ["train", "run", "x.yaml", "--data", "v1", "--adapter", "r", "--dry-run"],
+    ["queue", "submit", "--", "nvidia-smi"],
     ["queue", "status", "j1"],
     ["queue", "list"],
     ["queue", "cancel", "j1"],
@@ -44,6 +46,10 @@ def test_stub_reports_task_as_json(argv: list[str]) -> None:
     out = json.loads(result.stdout)
     assert out["status"] == "not_implemented"
     assert out["task"]
+
+
+def test_submit_rejects_unknown_image() -> None:
+    assert runner.invoke(app, ["queue", "submit", "--image", "sft", "--", "x"]).exit_code == 2
 
 
 def test_set_stage_rejects_unknown_stage() -> None:

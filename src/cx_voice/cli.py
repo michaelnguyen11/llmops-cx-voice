@@ -41,6 +41,10 @@ for sub, name in (
     app.add_typer(sub, name=name)
 
 
+class Image(StrEnum):
+    swift = "swift"
+
+
 class Stage(StrEnum):
     uat = "uat"
     champion = "champion"
@@ -131,10 +135,10 @@ def feedback_export(since: Annotated[str, typer.Option(help="ISO date")]) -> Non
     _todo("feedback export", "6.3")
 
 
-@queue_app.command("submit", context_settings={"allow_extra_args": True})
+@queue_app.command("submit")
 def queue_submit(
     command: Annotated[list[str], typer.Argument(help="Command; put `--` before it")],
-    image: Annotated[str | None, typer.Option(help="Run in the swift image")] = None,
+    image: Annotated[Image | None, typer.Option(help="Run in the swift image")] = None,
 ) -> None:
     """Queue a GPU job; jobs run one at a time under the watchdog."""
     _todo("queue submit", "R.6")

@@ -14,7 +14,7 @@ test:             ## CPU unit + contract tests
 swift-image:      ## Build and verify the ms-swift image on the GB10 (docker/swift.Dockerfile)
 	scripts/gb10/install-ms-swift.sh
 
-data:             ## Build a dataset version
+data:             ## Build a dataset version (config lands in R.4)
 	uv run cxv data build --config configs/data/phase-minus-1.yaml
 
 # Training is ms-swift (configs/swift/*.yaml); `cxv train run` adds lineage and queues the job.
@@ -37,6 +37,7 @@ serve:            ## Serve a version as uat: make serve VK=v3
 	@test -n "$(VK)" || { echo "usage: make serve VK=vN" >&2; exit 2; }
 	uv run cxv serve set-stage uat $(VK)
 
+# deploy/serve/ lands in R.3.
 serve-up:         ## Start cx-voice-serve (swift deploy, 127.0.0.1:8000)
 	deploy/serve/ctl.sh up
 
@@ -46,7 +47,7 @@ serve-down:       ## Stop cx-voice-serve
 serve-logs:       ## Follow cx-voice-serve logs
 	deploy/serve/ctl.sh logs
 
-uat:              ## Run the UAT app
+uat:              ## Run the UAT app (lands in M6)
 	uv run uvicorn uat.app:app --host 127.0.0.1 --port 8080
 
 # MLflow stack (ADR-009). deploy/mlflow/ctl.sh refuses to run without a mode-600 .env.

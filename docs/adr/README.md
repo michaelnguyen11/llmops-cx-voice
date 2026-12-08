@@ -1,9 +1,14 @@
 # Architecture decision records
 
-One file per decision: `NNN-short-title.md` (context, decision, consequences).
+One file per decision: `NNN-short-title.md` (context, decision, consequences). ADRs 001–007 are summaries in `docs/architecture/architecture.md` section 9 and have no file.
 
 | ADR | Title | Status |
 |---|---|---|
+| 001 | SFT voice model, then on-policy distillation; no DPO (summary only) | Accepted |
+| 003 | Hugging Face Hub for datasets and models (summary only) | Accepted |
+| 004 | Weights & Biases for runs and traces (summary only) | Superseded by 009 |
+| 006 | One-GPU FIFO queue + memory watchdog (summary only) | Superseded by 011 |
+| 007 | Gate thresholds as reviewed config (summary only) | Accepted |
 | 009 | [Self-hosted MLflow 3 for runs, registry, traces and feedback](009-self-hosted-mlflow.md) | Accepted |
 | 010 | [Strict typed configs with environment expansion and resolved-config logging](010-typed-configs.md) | Accepted |
 | 011 | [One-GPU queue, memory watchdog and GPU container launcher](011-gpu-queue-watchdog-launcher.md) | Accepted |

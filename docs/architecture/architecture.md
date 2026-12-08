@@ -241,6 +241,11 @@ Security: private HF repos. Tokens (`HF_TOKEN`, MLflow, `ANTHROPIC_API_KEY`) liv
 
 | ADR | Decision | Status |
 |---|---|---|
+| 001 | SFT voice model, then on-policy distillation; no DPO | Accepted |
+| 003 | Hugging Face Hub for datasets and models | Accepted |
+| 004 | Weights & Biases for runs and traces | Superseded by 009 |
+| 006 | One-GPU FIFO queue + memory watchdog | Superseded by 011 |
+| 007 | Gate thresholds as reviewed config | Accepted |
 | [009](../adr/009-self-hosted-mlflow.md) | Self-hosted MLflow 3 for runs, registry, traces, feedback | Accepted |
 | [010](../adr/010-typed-configs.md) | Strict typed configs, `${VAR}` expansion, resolved-config logging | Accepted |
 | [011](../adr/011-gpu-queue-watchdog-launcher.md) | One-GPU queue, memory watchdog, GPU container launcher | Accepted |
