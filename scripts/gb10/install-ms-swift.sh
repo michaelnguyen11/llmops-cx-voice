@@ -6,7 +6,11 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 IMAGE=${IMAGE:-cx-voice-swift:latest}
-VLLM_BASE=${VLLM_BASE:-nvcr.io/nvidia/vllm:26.09-py3}
+# Single source of truth for the base image: ARG VLLM_BASE in docker/swift.Dockerfile.
+VLLM_BASE=${VLLM_BASE:-$(sed -n 's/^ARG VLLM_BASE=//p' docker/swift.Dockerfile)}
+[[ -n "$VLLM_BASE" ]] || { echo "cannot read ARG VLLM_BASE from docker/swift.Dockerfile"; exit 1; }
+HF_CACHE=${HF_HOME:-$HOME/.cache/huggingface}
+mkdir -p "$HF_CACHE"
 
 [[ "$(uname -m)" == "aarch64" ]] || { echo "expected aarch64 (GB10), got $(uname -m)"; exit 1; }
 nvidia-smi --query-gpu=name,driver_version --format=csv,noheader
@@ -18,13 +22,13 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
 fi
 
 # Free page cache first: vLLM on unified memory can OOM at startup otherwise (NGC vLLM notes).
-sync && (echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null || true)
+sync && (echo 3 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null 2>&1 || echo "note: page cache not dropped (needs passwordless sudo)")
 
-docker run --rm --gpus all --ipc=host "$IMAGE" python - <<'PY'
+docker run -i --rm --gpus all --ipc=host "$IMAGE" python - <<'PY'
 import importlib.metadata as md, torch
 cap = torch.cuda.get_device_capability()
 print("torch", torch.__version__, "cuda", torch.version.cuda, "device", torch.cuda.get_device_name(0), "cap", cap)
-for pkg in ("ms-swift", "vllm", "transformers", "peft", "accelerate", "deepspeed", "flash-attn", "mlflow-skinny"):
+for pkg in ("ms-swift", "vllm", "transformers", "peft", "trl", "accelerate", "deepspeed", "flash-attn", "triton", "mlflow-skinny"):
     try:
         print(f"{pkg:14s}", md.version(pkg))
     except md.PackageNotFoundError:
@@ -43,11 +47,16 @@ print("bf16 matmul ok:", float((x @ x).float().abs().mean()) > 0)
 PY
 
 # vLLM smoke: tiny generation with Qwen3.5-0.8B (downloads ~2 GB into the HF cache).
-docker run --rm --gpus all --ipc=host -v "${HF_HOME:-$HOME/.cache/huggingface}:/root/.cache/huggingface" \
-  "$IMAGE" python - <<'PY'
+# Run as the invoking user so the shared HF cache stays user-owned (jobs run with --user too).
+docker run -i --rm --gpus all --ipc=host --user "$(id -u):$(id -g)" -e HOME=/tmp/home \
+  -e HF_HOME=/hf -v "$HF_CACHE:/hf" \
+  "$IMAGE" bash -c 'cat > /tmp/vllm_smoke.py && python /tmp/vllm_smoke.py' <<'PY'
+# Written to a file first: vLLM spawns its engine process, and spawn re-imports __main__ by path.
 from vllm import LLM, SamplingParams
-llm = LLM("Qwen/Qwen3.5-0.8B", gpu_memory_utilization=0.3, max_model_len=2048, enforce_eager=True)
-out = llm.generate(["Say hi to a customer in five words."], SamplingParams(max_tokens=16, temperature=0))
-print("vLLM ok:", out[0].outputs[0].text.strip())
+
+if __name__ == "__main__":
+    llm = LLM("Qwen/Qwen3.5-0.8B", gpu_memory_utilization=0.3, max_model_len=2048, enforce_eager=True)
+    out = llm.generate(["Say hi to a customer in five words."], SamplingParams(max_tokens=16, temperature=0))
+    print("vLLM ok:", out[0].outputs[0].text.strip())
 PY
 echo "OK: record the versions above in docs/runbooks/gb10-notes.md"

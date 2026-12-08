@@ -99,7 +99,7 @@ Base rows in **dynamic self-teacher** mode (no `teacher_model`, no `teacher_mode
 
 ### 3.2 Required keys in every `configs/swift/*.yaml`
 
-`model`, `model_revision` (pinned commit SHA or tag of the base model, never a branch such as `main`; `swift/arguments/base_args/model_args.py:71`), `use_hf: true`, `torch_dtype: bfloat16`, `attn_impl: sdpa`, `tuner_type: lora`, `seed`, `report_to: [mlflow]`, and `enable_thinking: false` (the thinking-off template key: `swift/arguments/base_args/template_args.py:148`; it governs inference, including OPSD vLLM rollouts, and its default `None` follows the template, i.e. thinking on for hybrid models such as Qwen3.5). For training targets ms-swift's `add_non_thinking_prefix` (default `true`, `template_args.py:150`) adds the empty-think prefix; configs must not set it to false. `cxv train run` refuses a file missing any of these, with a wrong fixed value (`use_hf` not true, `report_to` without `mlflow`, `enable_thinking` not false), or one that sets a key it injects (§3.3). It also refuses `hub_token` (a secret; it comes from env), `cached_dataset`, `cached_val_dataset` (pre-tokenised inputs outside the approved `vN`), `push_to_hub` (Hub pushes go through `cxv`) and `resume_from_checkpoint` (an unrecorded starting point), and any scientific-notation string such as `1e-4` (PyYAML reads it as text; write `1.0e-4`). `report_to` must be a YAML list. A file that sets `teacher_tag_key` must also set `remove_unused_columns: false`. Host-side check: `cx_voice.common.swift_config.check_swift_config` (`REQUIRED_SWIFT_KEYS`, `INJECTED_SWIFT_KEYS`, `REFUSED_SWIFT_KEYS`); host code never imports `swift`.
+`model`, `model_revision` (pinned commit SHA or tag of the base model, never a branch such as `main`; `swift/arguments/base_args/model_args.py:71`), `use_hf: true`, `torch_dtype: bfloat16`, `attn_impl: sdpa`, `tuner_type: lora`, `seed`, `report_to: [mlflow]`, and `enable_thinking: false` (the thinking-off template key: `swift/arguments/base_args/template_args.py:148`; it governs inference, including OPSD vLLM rollouts, and its default `None` follows the template, i.e. thinking on for hybrid models such as Qwen3.5). For training targets ms-swift's `add_non_thinking_prefix` (default `true`, `template_args.py:150`) adds the empty-think prefix; configs must not set it to false. `cxv train run` refuses a file missing any of these, with a wrong fixed value (`use_hf` not true, `report_to` without `mlflow`, `enable_thinking` not false), or one that sets a key it injects (§3.3). It also refuses `hub_token` (a secret; it comes from env), `cached_dataset`, `cached_val_dataset` (pre-tokenised inputs outside the approved `vN`), `push_to_hub` (Hub pushes go through `cxv`) and `resume_from_checkpoint` (an unrecorded starting point), and any scientific-notation string such as `1e-4` (PyYAML reads it as text; write `1.0e-4`). `report_to` must be a YAML list. A file that sets `teacher_tag_key` must also set `remove_unused_columns: false`. Repository convention (enforced by `tests/test_swift_configs.py`, not by `check_swift_config`): every `configs/swift/**/*.yaml` lists `plugins/gb10_conv3d_no_cudnn.py` in `external_plugins` (`base_args.py:128`), and every `external_plugins` entry is a file under `plugins/`: NGC 26.09's cuDNN has no Conv3d engine on sm_121, and ms-swift runs a dummy image through the Qwen3.5/Qwen4 vision tower on text batches (`swift/template/base.py:2591-2596`). Host-side check: `cx_voice.common.swift_config.check_swift_config` (`REQUIRED_SWIFT_KEYS`, `INJECTED_SWIFT_KEYS`, `REFUSED_SWIFT_KEYS`); host code never imports `swift`.
 
 ### 3.3 Keys injected by `cxv train run`
 
@@ -146,6 +146,7 @@ gradient_checkpointing: true
 save_steps: 200
 seed: 42
 report_to: [mlflow]
+external_plugins: [plugins/gb10_conv3d_no_cudnn.py]   # GB10: Conv3d without cuDNN (gb10-notes.md)
 
 # configs/swift/opsd-qwen35-4b.yaml   (swift rlhf --rlhf_type gkd; ms-swift examples/train/rlhf/opsd/opsd.sh)
 rlhf_type: gkd
@@ -181,6 +182,7 @@ gradient_checkpointing: true
 deepspeed: zero0
 seed: 42
 report_to: [mlflow]
+external_plugins: [plugins/gb10_conv3d_no_cudnn.py]   # GB10: Conv3d without cuDNN (gb10-notes.md)
 
 # configs/swift/placeholders/*-qwen4-35b.yaml (not matched by configs/swift/*.yaml, so not runnable): same keys; model Qwen/Qwen4-35B-A3B, FP8 or 4-bit base,
 # lora_rank 8-16, experts_impl grouped_mm, router_aux_loss_coef 1e-3 (ms-swift examples/models/qwen4_moe/).

@@ -19,3 +19,4 @@ gradient_checkpointing: true                # swift/trainers/arguments.py:135
 save_steps: 200                             # HF TrainingArguments field, inherited: swift/trainers/arguments.py:335
 seed: 42                                    # swift/arguments/base_args/base_args.py:139
 report_to: [mlflow]                         # swift/trainers/arguments.py:150
+external_plugins: [plugins/gb10_conv3d_no_cudnn.py]   # swift/arguments/base_args/base_args.py:128; GB10 cuDNN Conv3d gap (gb10-notes.md)

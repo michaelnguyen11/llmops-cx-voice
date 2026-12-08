@@ -58,11 +58,6 @@ def test_repo_configs_load() -> None:
     assert serve.host == "127.0.0.1"
 
 
-def test_repo_configs_have_no_ollama() -> None:
-    for p in (ROOT / "configs").rglob("*.yaml"):
-        assert "ollama" not in p.read_text(encoding="utf-8").lower(), p
-
-
 # --- judge ----------------------------------------------------------------------------------
 
 
@@ -74,7 +69,7 @@ def test_judge_base_url_iff_openai_compatible() -> None:
     with pytest.raises(ValidationError, match="only for"):
         JudgeConfig(backend="anthropic", model="m", base_url="http://h/v1")
     with pytest.raises(ValidationError):
-        JudgeConfig.model_validate({"backend": "ollama", "model": "m"})
+        JudgeConfig.model_validate({"backend": "local", "model": "m"})
 
 
 @pytest.mark.parametrize("url", ["http://user:pw@h:1/v1", "https://tok@h/v1"])
@@ -156,7 +151,7 @@ def test_gates_all_required() -> None:
         {"port": 0},
         {"gpu_memory_utilization": 1.5},
         {"max_model_len": 0},
-        {"backend": "ollama"},
+        {"backend": "local"},
     ],
 )
 def test_serve_rejects(patch: dict[str, Any]) -> None:

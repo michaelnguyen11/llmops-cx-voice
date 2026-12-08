@@ -6,5 +6,5 @@
 | [gb10-notes.md](gb10-notes.md) | Verified facts about the GB10 (ARM64, sm_121, unified memory) and library versions |
 | [mlflow.md](mlflow.md) | MLflow server: start, stop, backup, restore |
 | [secrets-and-tracking.md](secrets-and-tracking.md) | `.env`, tokens and how runs reach MLflow |
-| queue-and-watchdog.md (R.9) | One-GPU queue, memory watchdog and GPU container launcher (ADR-011) |
-| serve.md (R.9) | `cx-voice-serve` (`swift deploy`): start, switch stage, roll back |
+| [queue-and-watchdog.md](queue-and-watchdog.md) | One-GPU queue, memory watchdog and GPU container launcher (ADR-011) |
+| [serve.md](serve.md) | `cx-voice-serve` (`swift deploy`): start, stop, switch stage, roll back |

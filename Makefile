@@ -4,8 +4,8 @@ setup:            ## Create the host dev environment (no ms-swift on the host)
 	uv sync --extra dev
 
 lint:             ## Ruff + mypy
-	uv run ruff check src tests
-	uv run ruff format --check src tests
+	uv run ruff check src tests plugins scripts
+	uv run ruff format --check src tests plugins scripts
 	uv run mypy src
 
 test:             ## CPU unit + contract tests

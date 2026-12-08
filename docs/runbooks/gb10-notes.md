@@ -66,3 +66,71 @@ Get or re-check a digest without pulling: `docker buildx imagetools inspect nvcr
 
 - On the GB10 the GPU allocates from the same unified memory as the CPU, and those allocations may not be charged to the container cgroup. `--memory` / `--memory-swap` may therefore not cap vLLM or training. [unverified: measure with a deliberate over-allocation before relying on it]
 - The `cx-voice-serve` container is not watched by the watchdog (it runs only while no job runs). The `MemAvailable` floor kill during jobs is the real guard.
+
+## Verified on 2026-12-08 (R.8)
+
+Versions in the `cx-voice-swift` image, read from the built image by `scripts/gb10/install-ms-swift.sh`
+and the smoke run.
+
+| Component | Version | Notes |
+|---|---|---|
+| Base | `nvcr.io/nvidia/vllm:26.09-py3@sha256:557747337846eecf34486866f3d992383c6f8af869fdb0e365b5093fcaee02c2` | pinned in `docker/swift.Dockerfile` |
+| Image | `cx-voice-swift:latest`, id `sha256:c0c5cf2aa66b865695f62229dc8e4c8576b91dc3a9a0d4a67ec1a5b3e8413a87` | |
+| Python | 3.12.3 | |
+| torch | 2.14.0a0+b2c75dd062.nv26.09 | CUDA 13.4 (forward compatibility); kernel driver 580.159.03 |
+| Device | NVIDIA GB10, capability (12, 1) | sm_121 |
+| cuDNN | 9.26 (92600) | no Conv3d engine on sm_121, see below |
+| vLLM | 0.29.0+5013de39.nv26.9 | |
+| transformers | 5.16.1 | does not know `qwen4_moe`, see below |
+| peft | 0.22.0 | |
+| trl | 0.29.1 | ms-swift dependency, inside the image only |
+| accelerate | 1.16.0 | |
+| flash-attn | 2.8.3.post1 | |
+| triton | 3.8.0 nv26.9 | |
+| flashinfer | 0.6.18.post1 | |
+| deepspeed | not installed | |
+| ms-swift | 4.7.0.dev0 @ `93e0f54f4866bc09569d69e2901989f675ffce25` | `MS_SWIFT_REF` in `docker/swift.Dockerfile` |
+| mlflow-skinny | 3.18.0 | |
+| qwen_vl_utils | 0.0.14 | needed by the Qwen3.5/Qwen4 loaders |
+
+**Constraints.** The build writes the frozen packages as `name==version`. NGC records torch and
+vLLM as `file://` wheels that are removed from the image, so copying `pip freeze` lines broke the
+first build. The build fails if any of the 21 protected packages change.
+
+**cuDNN and Conv3d.** cuDNN 9.26 has no Conv3d engine on sm_121 for bf16/fp16 forward, and none
+for backward in any dtype (`GET was unable to find an engine`). ms-swift runs a dummy image through
+the Qwen3.5/Qwen4 vision tower on text batches (`swift/template/base.py:2591-2596`), so text SFT
+failed at step 1. Fixed by `plugins/gb10_conv3d_no_cudnn.py`, loaded through `external_plugins`:
+Conv3d only, cuDNN off for forward and backward. Gradients match a CPU fp32 reference within bf16
+tolerance (0.3% relative). Remove the plugin when NGC cuDNN supports Conv3d on sm_121.
+
+**Qwen3.5/Qwen4 loaders** need `qwen_vl_utils>=0.0.14` (`swift/model/models/qwen.py:1159`).
+
+**transformers and Qwen4.** transformers 5.16.1 does not know `qwen4_moe`. ms-swift's Qwen4 best
+practice asks for `transformers>=5.26.0` (`docs/source_en/BestPractices/Qwen4-MoE-Best-Practice.md:15`).
+Open for M7: NGC transformers is frozen with vLLM.
+
+**vLLM on unified memory.** vLLM failed at startup (`CUBLAS_STATUS_INTERNAL_ERROR` in
+`determine_available_memory`) with 94 GB of page cache and 16 GB free. It passed after
+`sudo sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches'`. The install script uses `sudo -n` and prints
+a note when it cannot drop the cache. A sudoers entry for that one command would avoid the note;
+this is an owner decision.
+
+**Container user.** Containers must run as the user (`--user`). A root container wrote root-owned
+files into `~/.cache/huggingface`. The verify steps now run as the user.
+
+**Smoke (R.8).** `swift sft`, 10 LoRA steps, Qwen3.5-0.8B at `2fc06364715b967f1860aea9cf38778875588b17`,
+50 synthetic rows, through `cxv queue`:
+
+- done in 42 s wall (11 s training); loss 1.45 to 0.50 (train_loss 1.249);
+- peak host memory used 16.6 GB (minimum MemAvailable 105 GB); torch reported 1.97 GiB;
+- MLflow experiment `cx-voice`, run `smoke-sft-20261208T105806Z` (`b6d47f4921b14a4c81d02ec0ce4e4873`).
+
+Run it with `CXV_DOCKER_CMD="sg docker -c" scripts/gb10/smoke-swift-sft.sh`.
+
+**Run status.** A run started by swift's MLflow callback, with no `MLFLOW_RUN_ID` passed, stays
+FINISHED even if training crashes. `cxv train run` (task 2.1) passes the run id, so the worker can
+mark it FAILED.
+
+**Thinking.** The vLLM raw-prompt generation in the smoke started with `<think>`. Training and
+serving set `enable_thinking` to false.
