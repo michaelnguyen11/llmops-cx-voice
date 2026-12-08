@@ -1,0 +1,459 @@
+"""Unit and golden tests for cx_voice.data.format (task 1.6)."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from cx_voice.common.config import DataConfig, SplitConfig
+from cx_voice.common.schemas import Conversation, EvalItem, OPSDRow, SFTRow, Turn
+from cx_voice.data.format import (
+    STUDENT_SYSTEM,
+    FormatReport,
+    FormattedDataset,
+    FrozenEvalError,
+    format_dataset,
+    history_messages,
+    load_persona,
+    mix_counts,
+    opsd_voice_rows,
+    sft_rows,
+    split_of,
+    to_swift_tool,
+    write_dataset,
+)
+
+FIXTURES = Path(__file__).parent / "fixtures"
+GOLDEN = FIXTURES / "format_golden"
+PERSONA = "Plain, short, specific. Never claim to be human."
+GOLD_FILES = [
+    "sft/train.jsonl",
+    "sft/dev.jsonl",
+    "opsd/voice.jsonl",
+    "opsd/base.jsonl",
+    "eval/eval-v1.jsonl",
+    "manifest.json",
+]
+
+
+def make_cfg(dev: float = 0.3, eval_: float = 0.3, seed: int = 42) -> DataConfig:
+    src: dict[str, Any] = {
+        "abcd": {"role": "voice", "url": "https://example.com/abcd", "license": "MIT"},
+        "twitter": {"role": "voice", "hf_id": "x/twitter"},
+        "ubuntu": {"role": "voice", "hf_id": "x/ubuntu"},
+        "xlam": {"role": "base", "hf_id": "x/xlam"},
+        "bitext": {"role": "negative", "hf_id": "x/bitext"},
+    }
+    return DataConfig.model_validate(
+        {
+            "output_repo": "org/data",
+            "sources": src,
+            "score": {"judge": {"backend": "anthropic", "model": "m"}},
+            "split": {"dev": dev, "eval": eval_, "seed": seed},
+        }
+    )
+
+
+def load_convs() -> list[Conversation]:
+    lines = (FIXTURES / "format_input.jsonl").read_text().splitlines()
+    return [Conversation.model_validate_json(ln) for ln in lines]
+
+
+def run(
+    convs: list[Conversation] | None = None, cfg: DataConfig | None = None
+) -> tuple[FormattedDataset, FormatReport]:
+    rep = FormatReport()
+    ds = format_dataset(
+        convs or load_convs(), cfg or make_cfg(), eval_version=1, persona=PERSONA, report=rep
+    )
+    return ds, rep
+
+
+def conv_of(row_id: str) -> str:
+    return row_id.split("#", 1)[0]
+
+
+def mk(cid: str, *turns: tuple[str, str], source: str = "abcd", **kw: Any) -> Conversation:
+    return Conversation.model_validate(
+        {
+            "conversation_id": f"{source}:{cid}",
+            "source": source,
+            "license": "MIT",
+            "language": "en",
+            "turns": [{"role": r, "text": t} for r, t in turns],
+            **kw,
+        }
+    )
+
+
+# --- split -----------------------------------------------------------------------------------
+
+
+def test_no_conversation_in_more_than_one_split() -> None:
+    ds, _ = run()
+    seen: dict[str, str] = {}
+    groups: dict[str, list[Any]] = {
+        "train": [*ds.sft_train, *ds.opsd_voice, *ds.opsd_base],
+        "dev": list(ds.sft_dev),
+        "eval": list(ds.eval_items),
+    }
+    for split, rows in groups.items():
+        for r in rows:
+            assert seen.setdefault(conv_of(r.id), split) == split
+    assert set(seen.values()) == {"train", "dev", "eval"}
+
+
+def test_split_counts_cover_every_conversation_once() -> None:
+    ds, rep = run()
+    assert sum(sum(v.values()) for v in ds.split_counts.values()) == len(load_convs())
+    assert sum(rep.conversations.values()) == rep.seen == len(load_convs())
+
+
+def test_dialogue_key_groups_share_a_split() -> None:
+    cfg = make_cfg().split
+    by_key: dict[str, set[str]] = {}
+    for c in load_convs():
+        if c.source == "ubuntu":
+            key = str((c.meta or {})["dialogue_key"])
+            by_key.setdefault(key, set()).add(split_of(c, cfg))
+    assert all(len(s) == 1 for s in by_key.values())
+    # the key, not the id, decides: same key, different ids -> same split for any seed
+    for seed in range(20):
+        sc = SplitConfig(dev=0.3, eval=0.3, seed=seed)
+        a = mk("a", ("customer", "x"), ("agent", "y"), source="ubuntu", meta={"dialogue_key": "k"})
+        b = mk("b", ("customer", "x"), ("agent", "y"), source="ubuntu", meta={"dialogue_key": "k"})
+        assert split_of(a, sc) == split_of(b, sc)
+
+
+def test_split_fractions_roughly_hold() -> None:
+    sc = SplitConfig(dev=0.1, eval=0.2, seed=1)
+    counts = {"train": 0, "dev": 0, "eval": 0}
+    for i in range(4000):
+        counts[split_of(mk(str(i), ("customer", "a"), ("agent", "b")), sc)] += 1
+    assert abs(counts["eval"] / 4000 - 0.2) < 0.03
+    assert abs(counts["dev"] / 4000 - 0.1) < 0.03
+
+
+def test_seed_changes_the_split() -> None:
+    convs = [mk(str(i), ("customer", "a"), ("agent", "b")) for i in range(200)]
+    a = [split_of(c, SplitConfig(seed=1, dev=0.3, eval=0.3)) for c in convs]
+    b = [split_of(c, SplitConfig(seed=2, dev=0.3, eval=0.3)) for c in convs]
+    assert a != b
+
+
+# --- SFT -------------------------------------------------------------------------------------
+
+
+def test_sft_rows_shape() -> None:
+    ds, _ = run()
+    rows = ds.sft_train + ds.sft_dev
+    assert rows
+    for r in rows:
+        assert r.messages[0].role == "system" and r.messages[0].content == STUDENT_SYSTEM
+        assert r.messages[1].role == "user"
+        assert r.messages[-1].role == "assistant" and r.messages[-1].content.strip()
+        assert all(m.role != "system" for m in r.messages[1:])
+        dumped = r.model_dump(mode="json", exclude_none=True)
+        assert not {"reasoning", "reasoning_content", "thinking"} & dumped.keys()
+        assert r.source in {"abcd", "twitter", "ubuntu"}
+
+
+def test_sft_skips_macro_empty_and_action_only_targets() -> None:
+    macro = mk(
+        "m",
+        ("customer", "hello"),
+        ("agent", "Generic template."),
+        ("customer", "ok"),
+        ("agent", "A real answer."),
+        meta={"macro_turns": [1]},
+    )
+    action = Conversation(
+        conversation_id="abcd:act",
+        source="abcd",
+        license="MIT",
+        language="en",
+        turns=[
+            Turn(role="customer", text="hi"),
+            Turn(role="agent", text="", action={"name": "pull-up-account"}),
+            Turn(role="agent", text="Done, what next?"),
+        ],
+    )
+    rep = FormatReport()
+    rows = sft_rows(macro, rep)
+    assert [r.id for r in rows] == ["abcd:m#3"]
+    # the macro turn stays as context
+    assert any(m.content == "Generic template." for m in rows[0].messages)
+    assert [r.id for r in sft_rows(action, rep)] == ["abcd:act#2"]
+    assert rep.skipped["macro_target"] == 1 and rep.skipped["empty_target"] == 1
+
+
+def test_history_starts_with_customer_and_merges() -> None:
+    turns = [
+        Turn(role="agent", text="Hi!"),
+        Turn(role="customer", text="one"),
+        Turn(role="customer", text="two"),
+        Turn(role="tool", text="{}"),
+        Turn(role="agent", text="reply"),
+    ]
+    msgs = history_messages(turns)
+    assert [(m.role, m.content) for m in msgs] == [
+        ("system", STUDENT_SYSTEM),
+        ("user", "one\ntwo"),
+        ("assistant", "reply"),
+    ]
+
+
+def test_sft_rows_carry_license_and_score() -> None:
+    ds, _ = run()
+    lic = {r.source: r.license for r in ds.sft_train + ds.sft_dev}
+    assert lic["twitter"] == "CC-BY-NC-SA-4.0" and lic["ubuntu"] == "unknown"
+
+
+def test_turn_scores_per_turn_and_low_score_filter() -> None:
+    c = mk(
+        "s",
+        ("customer", "a"),
+        ("agent", "b"),
+        ("customer", "c"),
+        ("agent", "d"),
+        ("customer", "e"),
+        ("agent", "f"),
+        meta={"turn_scores": {"1": 0.9, "3": 0.3}},
+    )
+    rep = FormatReport()
+    rows = sft_rows(c, rep, 0.6)
+    assert [(r.id, r.score) for r in rows] == [("abcd:s#1", 0.9), ("abcd:s#5", None)]
+    assert rep.skipped["low_score_target"] == 1
+    # the low-score turn stays as context of the later row
+    assert any(m.content == "d" for m in rows[1].messages)
+    # no filter without a threshold
+    assert len(sft_rows(c, FormatReport())) == 3
+
+
+def test_post_action_reply_is_a_target() -> None:
+    c = mk(
+        "p",
+        ("customer", "where is it"),
+        ("agent", "checking"),
+        ("tool", "carrier: shipped"),
+        ("agent", "it shipped today"),
+        ("tool", "orphan"),
+    )
+    rows = sft_rows(c, FormatReport())
+    assert [r.id for r in rows] == ["abcd:p#1", "abcd:p#3"]
+    roles = [m.role for m in rows[1].messages]
+    assert roles == ["system", "user", "assistant", "tool", "assistant"]
+    assert rows[1].messages[-1].content == "it shipped today"
+
+
+def test_opsd_prompt_skipped_before_unusable_reply() -> None:
+    def prompts(t1: str = "b", meta: dict[str, Any] | None = None) -> int:
+        c = mk("o", ("customer", "a"), ("agent", t1), ("customer", "c"), ("agent", "d"), meta=meta)
+        return len(opsd_voice_rows(c, PERSONA, FormatReport(), 0.6))
+
+    assert prompts() == 2
+    assert prompts(t1="") == 1
+    assert prompts(meta={"macro_turns": [1]}) == 1
+    assert prompts(meta={"turn_scores": {"3": 0.1}}) == 1
+
+
+# --- OPSD ------------------------------------------------------------------------------------
+
+
+def test_opsd_voice_has_teacher_prompt_and_no_gold_reply() -> None:
+    ds, _ = run()
+    convs = {c.conversation_id: c for c in load_convs()}
+    assert ds.opsd_voice
+    for r in ds.opsd_voice:
+        assert r.teacher_id == "voice" and r.tools is None
+        assert r.messages[-1].role == "user"
+        assert r.teacher_prompt is not None and PERSONA in r.teacher_prompt
+        assert r.messages[-1].content in r.teacher_prompt
+        conv = convs[conv_of(r.id)]
+        i = int(r.id.split("#")[1])
+        gold = conv.turns[i + 1].text
+        earlier = [t.text for t in conv.turns[: i + 1]]
+        if gold not in earlier:
+            assert gold not in json.dumps(r.model_dump(mode="json"))
+        assert PERSONA not in json.dumps([m.model_dump() for m in r.messages])
+
+
+def test_opsd_base_rows_have_tools_and_no_answers() -> None:
+    ds, _ = run()
+    assert ds.opsd_base
+    for r in ds.opsd_base:
+        assert r.teacher_id == "base" and r.teacher_prompt is None
+        assert [m.role for m in r.messages] == ["user"]
+        assert r.tools and r.tools[0]["type"] == "function"
+        assert "arguments" not in json.dumps(r.model_dump(mode="json"))
+        assert r.license == "CC-BY-4.0"
+
+
+def test_to_swift_tool() -> None:
+    tool = {
+        "name": "w",
+        "description": "d",
+        "parameters": {
+            "city": {"type": "str"},
+            "ids": {"type": "List[int]"},
+            "n": {"type": "int", "default": 1},
+            "x": {"type": "weird"},
+        },
+    }
+    fn = to_swift_tool(tool)["function"]
+    assert fn["name"] == "w"
+    p = fn["parameters"]
+    assert p["type"] == "object" and p["required"] == ["city", "ids", "x"]
+    assert p["properties"]["city"]["type"] == "string"
+    assert p["properties"]["ids"]["type"] == "array"
+    assert p["properties"]["n"] == {"type": "integer", "default": 1}
+    assert p["properties"]["x"]["type"] == "weird"
+
+
+def test_mix_counts() -> None:
+    w = {"voice": 0.7, "base": 0.3}
+    assert mix_counts({"voice": 70, "base": 100}, w) == {"voice": 70, "base": 30}
+    assert mix_counts({"voice": 10, "base": 100}, w) == {"voice": 10, "base": 4}
+    assert mix_counts({"voice": 5, "base": 0}, w) == {"voice": 0, "base": 0}
+    assert mix_counts({"voice": 5, "base": 5}, {"voice": 1.0, "base": 0.0}) == {
+        "voice": 5,
+        "base": 0,
+    }
+
+
+def test_mix_applied_and_recorded() -> None:
+    ds, _ = run()
+    m = ds.mix
+    assert m["actual"] == {"voice": len(ds.opsd_voice), "base": len(ds.opsd_base)}
+    assert m["actual"]["voice"] <= m["available"]["voice"]
+    assert m["actual"]["base"] <= m["available"]["base"]
+    share = m["actual"]["voice"] / (m["actual"]["voice"] + m["actual"]["base"])
+    assert share == pytest.approx(0.7, abs=0.08)
+
+
+def test_mix_sampling_is_seeded() -> None:
+    cfg1 = make_cfg(dev=0.05, eval_=0.05, seed=1)
+    cfg2 = make_cfg(dev=0.05, eval_=0.05, seed=2)
+    a, _ = run(cfg=cfg1)
+    b, _ = run(cfg=cfg1)
+    c, _ = run(cfg=cfg2)
+    assert [r.id for r in a.opsd_base] == [r.id for r in b.opsd_base]
+    assert [r.id for r in a.opsd_base] != [r.id for r in c.opsd_base]
+
+
+# --- eval ------------------------------------------------------------------------------------
+
+
+def test_eval_items_cover_voice_tool_and_slop() -> None:
+    ds, _ = run()
+    assert {i.kind for i in ds.eval_items} == {"voice", "tool", "slop_negative"}
+    for i in ds.eval_items:
+        assert i.context[-1].role != "assistant" and i.reference.strip()
+        if i.kind == "tool":
+            assert i.expected_tool_call and i.expected_tool_call["calls"]
+            assert i.id.startswith("xlam:")
+        if i.kind == "slop_negative":
+            assert i.id.startswith("bitext:") and "frustration" in i.reference
+        if i.kind == "voice":
+            assert i.id.split(":")[0] in {"abcd", "twitter", "ubuntu"}
+
+
+def test_bitext_never_in_sft_or_opsd(tmp_path: Path) -> None:
+    ds, _ = run()
+    for r in [*ds.sft_train, *ds.sft_dev, *ds.opsd_voice, *ds.opsd_base]:
+        assert not r.id.startswith("bitext:") and r.source != "bitext"
+    write_dataset(ds, tmp_path)
+    for rel in ("sft/train.jsonl", "sft/dev.jsonl", "opsd/voice.jsonl", "opsd/base.jsonl"):
+        text = (tmp_path / rel).read_text()
+        assert "bitext" not in text and "frustration" not in text
+
+
+def test_eval_conversations_never_train() -> None:
+    ds, _ = run()
+    eval_ids = {conv_of(i.id) for i in ds.eval_items}
+    train_ids = {conv_of(r.id) for r in ds.sft_train + ds.sft_dev + ds.opsd_voice + ds.opsd_base}
+    assert not eval_ids & train_ids
+
+
+# --- determinism, writer, golden -------------------------------------------------------------
+
+
+def test_deterministic_and_input_order_free(tmp_path: Path) -> None:
+    convs = load_convs()
+    write_dataset(run(convs)[0], tmp_path / "a")
+    write_dataset(run(list(reversed(convs)))[0], tmp_path / "b")
+    for rel in GOLD_FILES:
+        assert (tmp_path / "a" / rel).read_bytes() == (tmp_path / "b" / rel).read_bytes()
+
+
+def test_golden_files(tmp_path: Path) -> None:
+    write_dataset(run()[0], tmp_path)
+    if os.environ.get("UPDATE_GOLDEN"):
+        for rel in GOLD_FILES:
+            (GOLDEN / rel).parent.mkdir(parents=True, exist_ok=True)
+            (GOLDEN / rel).write_bytes((tmp_path / rel).read_bytes())
+    for rel in GOLD_FILES:
+        assert (tmp_path / rel).read_text() == (GOLDEN / rel).read_text(), rel
+
+
+def test_manifest_content(tmp_path: Path) -> None:
+    ds, _ = run()
+    man = write_dataset(ds, tmp_path)
+    assert json.loads((tmp_path / "manifest.json").read_text()) == man
+    assert man["seed"] == 42 and len(man["config_hash"]) == 12 and man["eval_version"] == 1
+    assert man["files"]["sft/train.jsonl"]["rows"] == len(ds.sft_train)
+    assert man["files"]["eval/eval-v1.jsonl"]["by_kind"]
+    assert man["roles"]["bitext"] == "negative"
+    assert man["licenses"]["twitter"] == ["CC-BY-NC-SA-4.0"]
+    assert man["mix"]["actual"] == {"voice": len(ds.opsd_voice), "base": len(ds.opsd_base)}
+    assert man["config_hash"] != run(cfg=make_cfg(seed=7))[0].config_hash
+
+
+def test_every_written_row_validates(tmp_path: Path) -> None:
+    write_dataset(run()[0], tmp_path)
+    models: dict[str, Any] = {
+        "sft/train.jsonl": SFTRow,
+        "sft/dev.jsonl": SFTRow,
+        "opsd/voice.jsonl": OPSDRow,
+        "opsd/base.jsonl": OPSDRow,
+        "eval/eval-v1.jsonl": EvalItem,
+    }
+    for rel, model in models.items():
+        for ln in (tmp_path / rel).read_text().splitlines():
+            model.model_validate_json(ln)
+
+
+def test_eval_is_frozen(tmp_path: Path) -> None:
+    ds, _ = run()
+    write_dataset(ds, tmp_path)
+    write_dataset(ds, tmp_path)  # identical rewrite is fine
+    other, _ = run(cfg=make_cfg(seed=7))
+    with pytest.raises(FrozenEvalError):
+        write_dataset(other, tmp_path)
+
+
+def test_unknown_source_is_an_error() -> None:
+    cfg = make_cfg()
+    cfg.sources.pop("abcd")
+    with pytest.raises(ValueError, match="abcd"):
+        run(cfg=cfg)
+
+
+def test_report_metrics() -> None:
+    _, rep = run()
+    m = rep.as_metrics()
+    assert m["format.seen"] == len(load_convs())
+    assert m["format.rows.sft/train.jsonl"] > 0
+    assert m.get("format.skipped.macro_target", 0) >= 0
+    assert all(isinstance(v, int | float) for v in m.values())
+
+
+def test_load_persona_strips_comment(tmp_path: Path) -> None:
+    p = tmp_path / "persona.md"
+    p.write_text("<!-- hidden -->\nBe brief.\n")
+    assert load_persona(p) == "Be brief."
+    assert "<!--" not in load_persona(Path(__file__).parents[2] / "resources" / "persona.md")
