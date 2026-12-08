@@ -89,7 +89,7 @@ flowchart TB
 | Package / tool | Responsibility | Main libraries |
 |---|---|---|
 | `common` | Typed configs (data, gates, serve), record schemas, Hub and MLflow clients, lineage | pydantic, huggingface_hub, mlflow |
-| `data` | Loaders, cleaning, Presidio redaction, de-macro, scoring, ms-swift formatting, splits, publish | datasets, presidio, datasketch |
+| `data` | Loaders, cleaning, Presidio redaction, de-macro, scoring, ms-swift formatting, splits, publish | datasets, presidio |
 | `train` | `cxv train run`: approved-data check, inject run keys into a swift YAML, MLflow parent run, queue submit; `privileged.py` builds `teacher_prompt` | (calls ms-swift in the image) |
 | `eval` | L1 checks, L2 pairwise judge, calibration, gate decision | anthropic / openai client, mlflow, numpy, scipy |
 | `publish` | `cxv publish` (swift export + Hub tag + model card), `cxv serve` (aliases + serve restart) | huggingface_hub, mlflow |

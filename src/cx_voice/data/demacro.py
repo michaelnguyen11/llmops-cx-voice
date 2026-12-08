@@ -8,8 +8,9 @@ Rules per source role (spec 3.4, ``SourceRole``)
 ``voice`` (ABCD, Twitter, Ubuntu, CX): every rule below.
     1. Template macros: an agent turn (without an ``action``) whose normalised text occurs more
        than ``macro_min_count`` (K, default 20) times across all voice conversations is a macro.
-       Normalisation: lower case, URLs and @handles removed, names after greetings / "my name
-       is" / mid-sentence capitalised words dropped, digit runs to ``0``, punctuation and
+       Normalisation: lower case, URLs and @handles removed, names after greetings and
+       "my name is" / "this is" dropped (no general proper-noun rule, so "restart Chrome" and
+       "restart Firefox" stay distinct), digit runs to ``0``, punctuation and
        whitespace collapsed. Short genuine replies ("Sure, done!") survive until they pass K.
     2. Seed phrases: an agent turn containing a known slop phrase (:data:`SEED_PHRASES`).
     3. Handling: a macro turn is **marked, not removed**. Its index goes into
@@ -25,7 +26,10 @@ Rules per source role (spec 3.4, ``SourceRole``)
 
 Method notes: the MinHash is one-permutation hashing (128 bins, rotation densification, 16 bands
 of 8 rows), pure Python, seeded, so no dependency is needed and runs are bit-for-bit repeatable.
-Similarity is estimated from the signature (std about 0.03 near the threshold). Clustering is
+The signature only finds candidates (and prefilters at threshold minus 0.15, which is generous
+for a std of 0.03 at 128 bins, more for short texts); every candidate pair is then verified with
+the exact Jaccard of the shingle sets, so a drop always has true J >= threshold. Recall for short
+texts (tens of words) is lower, never precision. Clustering is
 greedy against representatives, processed longest first, so there is no chaining. Conversations
 with fewer than :data:`MIN_SHINGLES` shingles are compared by exact normalised text only.
 
@@ -53,12 +57,15 @@ from cx_voice.common.schemas import Conversation, Turn
 DEFAULT_MACRO_MIN_COUNT = 20
 """K: a normalised agent reply seen more than this many times is a macro (not in the config)."""
 DEFAULT_TOP_N = 20
+LONG_REPLY_WORDS = 40
 SEED = 0x5EED
 MIN_SHINGLES = 8
 SHINGLE_WORDS = 3
 BINS = 128
 ROWS = 8
 BANDS = BINS // ROWS
+PREFILTER_MARGIN = 0.15
+"""Signature estimate must reach threshold minus this before the exact Jaccard check."""
 _M64 = (1 << 64) - 1
 
 SEED_PHRASES: tuple[str, ...] = (
@@ -89,7 +96,6 @@ _URL = re.compile(r"(?:https?://|\bwww\.)\S+", re.IGNORECASE)
 _HANDLE = re.compile(r"(?<![\w+\-])@\w+")
 _GREET_NAME = re.compile(r"\b((?i:hi|hello|hey|dear|thanks|thank you))[,]?\s+[A-Z][a-z]+")
 _INTRO_NAME = re.compile(r"\b((?i:my name is|this is))\s+[A-Z][a-z]+")
-_MID_CAP = re.compile(r"(?<=[a-z0-9,] )[A-Z][a-z]+")
 _DIGITS = re.compile(r"\d+")
 _PUNCT = re.compile(r"[^\w\s]|_")
 
@@ -99,7 +105,6 @@ def normalise_template(text: str) -> str:
     t = _HANDLE.sub(" ", _URL.sub(" ", text))
     t = _GREET_NAME.sub(r"\1", t)
     t = _INTRO_NAME.sub(r"\1", t)
-    t = _MID_CAP.sub(" ", t)
     t = _DIGITS.sub("0", t.lower())
     return " ".join(_PUNCT.sub(" ", t).split())
 
@@ -130,6 +135,10 @@ class DemacroReport:
     dropped: Counter[str] = field(default_factory=Counter)
     dup_clusters: int = 0
     """Clusters (near-dup, dialogue_key or exact) that lost at least one member."""
+    seed_hits_long: int = 0
+    """Seed-phrase marks on replies over :data:`LONG_REPLY_WORDS` words (false-positive risk)."""
+    macro_min_count: int = DEFAULT_MACRO_MIN_COUNT
+    minhash_threshold: float = 0.0
     top_templates: list[tuple[str, int]] = field(default_factory=list)
     """Most frequent macro templates, normalised text and count."""
 
@@ -140,6 +149,9 @@ class DemacroReport:
             "demacro.kept": self.kept,
             "demacro.dropped": sum(self.dropped.values()),
             "demacro.dup_clusters": self.dup_clusters,
+            "demacro.seed_hits_long": self.seed_hits_long,
+            "demacro.macro_min_count": self.macro_min_count,
+            "demacro.minhash_threshold": self.minhash_threshold,
         }
         out.update({f"demacro.macro_turns.{k}": v for k, v in sorted(self.macro_turns.items())})
         kinds = self.macro_turns_by_kind.items()
@@ -184,6 +196,8 @@ def _mark_macros(
         elif _is_seed(text, seeds):
             marked.append(i)
             report.macro_turns_by_kind[KIND_SEED] += 1
+            if len(text.split()) > LONG_REPLY_WORDS:
+                report.seed_hits_long += 1
     if not marked:
         return conv
     report.macro_turns[conv.source] += len(marked)
@@ -261,25 +275,35 @@ def _rank(it: _Item) -> tuple[int, str]:
     return (-it.size, it.conv.conversation_id)
 
 
+def _jaccard(a: set[int], b: set[int]) -> float:
+    return len(a & b) / len(a | b) if (a or b) else 1.0
+
+
 def _near_dups(items: list[_Item], threshold: float, report: DemacroReport) -> set[int]:
-    """Indices of items dropped as near-duplicates of a longer (or earlier-id) representative."""
+    """Indices of items dropped as duplicates of a longer (or earlier-id) representative.
+
+    Identical normalised text counts as ``exact_duplicate``; LSH candidates that pass an exact
+    Jaccard check on their shingle sets count as ``near_duplicate``.
+    """
     dropped: set[int] = set()
     exact: dict[str, int] = {}
     buckets: dict[tuple[int, bytes], list[int]] = {}
-    sigs: dict[int, array[int]] = {}
+    by_index: dict[int, _Item] = {}
     clusters: set[int] = set()
     for it in sorted(items, key=_rank):
         rep = exact.get(it.exact)
+        reason = DROP_EXACT_DUP
         if rep is None and it.sig is not None:
-            rep = _lsh_match(it.sig, buckets, sigs, threshold)
+            rep = _lsh_match(it, buckets, by_index, threshold)
+            reason = DROP_NEAR_DUP
         if rep is not None:
             dropped.add(it.index)
             clusters.add(rep)
-            report.dropped[DROP_NEAR_DUP] += 1
+            report.dropped[reason] += 1
             continue
         exact[it.exact] = it.index
         if it.sig is not None:
-            sigs[it.index] = it.sig
+            by_index[it.index] = it
             for key in _bands(it.sig):
                 buckets.setdefault(key, []).append(it.index)
     report.dup_clusters += len(clusters)
@@ -287,21 +311,29 @@ def _near_dups(items: list[_Item], threshold: float, report: DemacroReport) -> s
 
 
 def _lsh_match(
-    sig: array[int],
+    it: _Item,
     buckets: Mapping[tuple[int, bytes], list[int]],
-    sigs: Mapping[int, array[int]],
+    reps: Mapping[int, _Item],
     threshold: float,
 ) -> int | None:
+    """Best representative with exact shingle Jaccard >= threshold among LSH candidates."""
+    assert it.sig is not None
+    mine: set[int] | None = None
     seen: set[int] = set()
     best: tuple[float, int] | None = None
-    for key in _bands(sig):
+    for key in _bands(it.sig):
         for cand in buckets.get(key, ()):
             if cand in seen:
                 continue
             seen.add(cand)
-            s = _similarity(sig, sigs[cand])
-            if s >= threshold and (best is None or (s, -cand) > (best[0], -best[1])):
-                best = (s, cand)
+            rep = reps[cand]
+            assert rep.sig is not None
+            if _similarity(it.sig, rep.sig) < threshold - PREFILTER_MARGIN:
+                continue
+            mine = _shingles(it.exact.split()) if mine is None else mine
+            j = _jaccard(mine, _shingles(rep.exact.split()))
+            if j >= threshold and (best is None or (j, -cand) > (best[0], -best[1])):
+                best = (j, cand)
     return None if best is None else best[1]
 
 
@@ -370,6 +402,8 @@ def demacro_all(
     rep = report if report is not None else DemacroReport()
     all_convs = list(convs)
     rep.seen += len(all_convs)
+    rep.macro_min_count = macro_min_count
+    rep.minhash_threshold = cfg.minhash_threshold
     voice = [c for c in all_convs if roles[c.source] == "voice"]
     counts = count_templates(voice)
     rep.top_templates = [(t, n) for t, n in counts.most_common() if n > macro_min_count][:top_n]

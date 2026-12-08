@@ -9,7 +9,15 @@ import pytest
 
 from cx_voice.common.config import DemacroConfig, SourceRole
 from cx_voice.common.schemas import Conversation, Turn
-from cx_voice.data.demacro import DemacroReport, demacro_all, normalise_template
+from cx_voice.data.demacro import (
+    DemacroReport,
+    _shingles,
+    demacro_all,
+    minhash_signature,
+    normalise_template,
+)
+
+GOLDEN = (4184647963224365819, 12665708662505718288, 2076685955711690006, 9591230835080100479)
 
 CFG = DemacroConfig()
 ROLES: dict[str, SourceRole] = {
@@ -203,3 +211,78 @@ def test_metrics_are_flat_floats() -> None:
     m = rep.as_metrics()
     assert m["demacro.seen"] == 1
     assert m["demacro.dropped.all_agent_turns_macro"] == 1
+
+
+def test_normalise_keeps_product_names_distinct() -> None:
+    assert normalise_template("Please restart Chrome") != normalise_template(
+        "Please restart Firefox"
+    )
+    assert normalise_template("Contact Apple Support") == "contact apple support"
+
+
+def _words(seed: int, n: int) -> list[str]:
+    return uniq(seed, n).split()
+
+
+def test_pair_below_threshold_both_kept() -> None:
+    a_words = _words(1, 100)
+    b_words = a_words[:80] + _words(2, 20)
+    ja = _shingles_of(a_words)
+    jb = _shingles_of(b_words)
+    assert 0.6 <= len(ja & jb) / len(ja | jb) <= 0.7
+    a = conv("a", ("customer", " ".join(a_words)), ("agent", "x"))
+    b = conv("b", ("customer", " ".join(b_words)), ("agent", "x"))
+    assert sorted(ids(run([a, b]))) == ["twitter:a", "twitter:b"]
+
+
+def _shingles_of(words: list[str]) -> set[int]:
+    return _shingles(words)
+
+
+def test_short_texts_only_exact_matches_drop() -> None:
+    assert (
+        minhash_signature(["one", "two", "three", "four", "five", "six", "seven", "eight"]) is None
+    )
+    mk = lambda cid, t: conv(cid, ("customer", t), ("agent", "fine"))  # noqa: E731
+    a = mk("a", "my wifi is down since this morning please help")
+    b = mk("b", "my wifi is down since this morning please help")
+    c = mk("c", "my wifi is down since this morning please advise")
+    rep = DemacroReport()
+    out = run([a, b, c], k=5, rep=rep)
+    assert ids(out) == ["twitter:a", "twitter:c"]
+    assert rep.dropped["exact_duplicate"] == 1
+    assert rep.dropped["near_duplicate"] == 0
+
+
+def test_identical_long_text_counts_as_exact_duplicate() -> None:
+    text = uniq(7, 60)
+    rep = DemacroReport()
+    run(
+        [
+            conv("a", ("customer", text), ("agent", "x")),
+            conv("b", ("customer", text), ("agent", "x")),
+        ],
+        rep=rep,
+    )
+    assert rep.dropped["exact_duplicate"] == 1
+
+
+def test_minhash_signature_golden() -> None:
+    sig = minhash_signature(uniq(3, 30).split())
+    assert sig is not None
+    assert len(sig) == 128
+    assert (sig[0], sig[1], sig[64], sig[127]) == GOLDEN
+
+
+def test_long_seed_hits_and_parameters_in_metrics() -> None:
+    long_reply = "Rest assured that we will look into this. " + uniq(9, 45)
+    rep = DemacroReport()
+    run(
+        [conv("1", ("customer", "q"), ("agent", long_reply), ("customer", "r"), ("agent", "ok"))],
+        k=7,
+        rep=rep,
+    )
+    m = rep.as_metrics()
+    assert m["demacro.seed_hits_long"] == 1
+    assert m["demacro.macro_min_count"] == 7
+    assert m["demacro.minhash_threshold"] == 0.85
