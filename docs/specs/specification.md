@@ -22,9 +22,9 @@ One entry point, `cxv`, built with Typer. Every command takes `--config` and wri
 | `cxv eval l1` | Run L1 checks | checkpoint ref, eval set | L1 report | FR-E1 |
 | `cxv eval l2` | Run the pairwise judge via Ollama | candidate + champion refs | L2 report, MLflow traces | FR-E2 |
 | `cxv eval calibrate` | Judge vs human agreement and bias tests | human label set | Calibration report | FR-E3 |
-| `cxv gate run` | L1 → L2 → decision against `gates/thresholds.yaml` | candidate ref | Pass: MLflow alias `candidate`; fail: exit 2 | FR-E4, FR-E5 |
-| `cxv publish` | Merge, GGUF export, Modelfile, push | candidate ref | Model tag `vK` on the Hub | FR-P1, FR-P2 |
-| `cxv serve set-stage <stage> <vK>` | Move an MLflow alias and (re)create the Ollama model | stage, version | MLflow alias `<stage>`; `cx-voice:<stage>` in Ollama | FR-P3, FR-P4 |
+| `cxv gate run` | L1 → L2 → decision against `gates/thresholds.yaml` | candidate ref | Pass: MLflow model version registered against the checkpoint's Hub repo + commit SHA (idempotent per SHA), alias `candidate`; fail: exit 2. Sets only `candidate` | FR-E4, FR-E5 |
+| `cxv publish` | Merge, GGUF export, Modelfile, push, tag `vK`, then tag the `candidate` registered version `hub_tag=vK` | candidate ref | Model tag `vK` on the Hub; MLflow version tag `hub_tag=vK` | FR-P1, FR-P2 |
+| `cxv serve set-stage <stage> <vK>` | Resolve `vK` to its registered version (must have a model card), move the alias and (re)create the Ollama model. Sets only `uat` / `champion` | stage (`uat`, `champion`), version | MLflow alias `<stage>`; `cx-voice:<stage>` in Ollama | FR-P3, FR-P4 |
 | `cxv feedback export` | Export reviewed UAT feedback as a source dataset | date range | Feedback dataset on the Hub | FR-U4 |
 | `cxv queue submit <cmd>` | Queue any GPU command | command line | Job ID | FR-O1 |
 
