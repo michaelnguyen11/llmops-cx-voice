@@ -1,0 +1,12 @@
+# Rendered by host-setup.sh to /etc/mlflow/basic_auth.ini (root:mlflow 0640).
+# The admin account is created on first start from these values; they come from
+# /etc/mlflow/mlflow.env (MLFLOW_ADMIN_USER / MLFLOW_ADMIN_PASSWORD). After the first start,
+# change the admin password through the API (see docs/runbooks/mlflow.md).
+[mlflow]
+# New users can read everything but write nothing until an admin grants it.
+# Use NO_PERMISSIONS to hide experiments by default.
+default_permission = @DEFAULT_PERMISSION@
+database_uri = @AUTH_DB_URI@
+admin_username = @ADMIN_USER@
+admin_password = @ADMIN_PASSWORD@
+authorization_function = mlflow.server.auth:authenticate_request_basic_auth
