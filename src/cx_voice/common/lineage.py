@@ -1,4 +1,4 @@
-"""Lineage record written to every model card and W&B run (NFR-1, NFR-2)."""
+"""Lineage record written to every model card, MLflow run and registry version (NFR-1, NFR-2)."""
 
 from __future__ import annotations
 

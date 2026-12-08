@@ -35,7 +35,7 @@ def check_tag(tag: str) -> str:
 
 
 def hf_reference(repo_id: str, repo_type: RepoType, revision: str) -> str:
-    """``hf://`` URI pinned to a revision, used for W&B reference artifacts."""
+    """``hf://`` URI pinned to a revision, for MLflow dataset sources and manifests."""
     prefix = "datasets/" if repo_type == "dataset" else ""
     return f"hf://{prefix}{repo_id}@{revision}"
 

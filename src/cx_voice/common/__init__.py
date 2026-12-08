@@ -1,1 +1,1 @@
-"""Config models, data contracts, Hub and W&B clients, lineage (M0)."""
+"""Config models, data contracts, Hub and MLflow clients, lineage (M0)."""
