@@ -48,7 +48,7 @@ How to work:
 - Act as orchestrator. Plan per milestone (M0 → M6), then delegate each task ID to the subagent in .claude/agents/ that matches its complexity: ml-engineer/architect (Opus) for OPD, judge statistics, calibration and contract changes; implementer/verifier (Sonnet) for standard features and verification; test-writer/chore (Haiku) for tests, configs, docs and lint. Never run all tasks on one model.
 - Run independent tasks in parallel subagents when they touch different owned paths (see workstreams.md).
 - After each task: have the verifier run `make lint test` and check the spec; after each milestone: architect review, then update the Status column in docs/plans/implementation-plan.md.
-- Follow the hard rules in CLAUDE.md (contracts, no unsloth+trl in one process, no data/weights in git, one GPU job via cxv queue, thinking off).
+- Follow the hard rules in CLAUDE.md (contracts, Unsloth never with the OPD stack, no data/weights in git, one GPU job via cxv queue, thinking off).
 - Ask me before: changing a contract, pinning library versions that differ from the plan, creating Hugging Face or MLflow resources, or running any GPU job longer than 2 hours.
 
 Start with M0. First show me the M0 plan with the agent assigned to each task, then proceed.

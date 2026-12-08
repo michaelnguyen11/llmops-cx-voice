@@ -15,7 +15,7 @@ Every change references a task ID (for example `1.3`) and the FR it serves.
 ## Hard rules
 
 - **Contracts are shared.** `src/cx_voice/common/schemas.py` and `common/config.py` are the interface between workstreams. Change them only in their own PR that also updates `docs/specs/specification.md`; announce it in the PR title (`contract:`).
-- **Never import `unsloth` and `trl` in the same process.** SFT runs in the `sft` container, OPD in the `opd` container.
+- **Unsloth never shares a process or image with the OPD stack.** SFT (Unsloth, which itself imports its own pinned `trl`) runs only in the `sft` container; OPD (`DistillationTrainer`, `trl` 1.19) runs only in the `opd` container. The `opd` image build fails if `unsloth` is installed.
 - **No data or weights in git.** Datasets and models live on the Hugging Face Hub (private repos, git tags `vN`/`vK`); runs, reports, aliases and traces live in the self-hosted MLflow server.
 - **One GPU, one job.** GPU work goes through `cxv queue`; never start training while Ollama serves, and keep the memory watchdog on. An out-of-memory hangs the whole GB10.
 - **Gates are code.** Thresholds live in `configs/gates/thresholds.yaml`; aliases (`candidate`, `uat`, `champion`) are set only by `cxv gate` / `cxv serve`.

@@ -84,3 +84,17 @@ Goal: show the watchdog kills a job before free memory reaches the floor, and th
 8. Optional KillMode check: submit a sleeper, then `systemctl --user restart cxv-queue`; the sleeper must be gone afterwards.
 
 Recovery if the floor was left too high: jobs will be killed immediately; restore the value and restart the service.
+
+### Drill results (GB10, 2026-12-08)
+
+Run with `cxv queue worker --once` and `CXV_MEM_FLOOR_GB` set only in the worker's environment
+(the repo `.env` was not changed). Ollama was stopped; the opd image was `sha256:421a66f2eb36`.
+
+| Drill | Floor | Result |
+|---|---|---|
+| Native sleeper, floor above MemAvailable | 116 GiB (111 available) | killed in 0.6 s, exit -9, note `killed by memory watchdog at 110.97 GiB available` |
+| Container sleeper (`--image opd`), same floor | 116 GiB | killed in 0.3 s, exit -9; no labelled container left |
+| Real allocation in a container: 1 GiB every 0.2 s | 70 GiB (110 available) | killed at 41 GiB allocated, 69.83 GiB available; MemAvailable never went below 70.1 (0.5 s samples) and started recovering within 0.5 s, back to 110 GiB in about 7 s; no container or process left |
+
+The host stayed responsive throughout. Repeat the drill after any change to `ops/watchdog.py`,
+`ops/queue.py` or `ops/launcher.py`.
