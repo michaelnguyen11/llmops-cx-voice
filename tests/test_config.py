@@ -27,6 +27,9 @@ from cx_voice.common.config import (
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIGS = ROOT / "configs"
+# Frozen byte-copies of the configs read by the golden hash tests. Editing configs/ (for example
+# pinning a model revision) must not change the pinned hashes, so those tests read these instead.
+FIXTURE_CONFIGS = ROOT / "tests" / "fixtures" / "configs"
 
 # Which typed model each repo YAML must validate against: (section or None for top level).
 SECTIONS: dict[str, tuple[str | None, type[BaseModel]]] = {
@@ -269,29 +272,45 @@ def test_load_without_expansion_keeps_template(monkeypatch: pytest.MonkeyPatch) 
 # --- resolved config and hash stability ---------------------------------------------------
 
 
-def _repo_train_configs() -> tuple[ModelConfig, SFTConfig, OPDConfig]:
+def _fixture_train_configs() -> tuple[ModelConfig, SFTConfig, OPDConfig]:
     return (
-        load_section(CONFIGS / "models/gemma4-e4b.yaml", "model", ModelConfig),
-        load_section(CONFIGS / "train/sft.yaml", "sft", SFTConfig),
-        load_section(CONFIGS / "train/opd.yaml", "opd", OPDConfig),
+        load_section(FIXTURE_CONFIGS / "models/gemma4-e4b.yaml", "model", ModelConfig),
+        load_section(FIXTURE_CONFIGS / "train/sft.yaml", "sft", SFTConfig),
+        load_section(FIXTURE_CONFIGS / "train/opd.yaml", "opd", OPDConfig),
     )
 
 
 def test_config_hash_golden_values() -> None:
-    """Pinned from the pre-0.3 implementation; a change here breaks run lineage."""
-    model, sft, opd = _repo_train_configs()
+    """Pinned from the pre-0.3 implementation; a change here breaks run lineage.
+
+    Reads tests/fixtures/configs, not configs/, so editing the real configs does not move the pin.
+    """
+    model, sft, opd = _fixture_train_configs()
     assert config_hash(model, sft, opd) == "5735eece37e5"
     assert config_hash(LoraConfig()) == "6c6b0b1638ab"
 
 
+def test_real_configs_load_and_hash() -> None:
+    """Non-golden: the real configs/ validate and hash without error (values not pinned)."""
+    model, sft, opd = (
+        load_section(CONFIGS / "models/gemma4-e4b.yaml", "model", ModelConfig),
+        load_section(CONFIGS / "train/sft.yaml", "sft", SFTConfig),
+        load_section(CONFIGS / "train/opd.yaml", "opd", OPDConfig),
+    )
+    digest = config_hash(model, sft, opd)
+    assert len(digest) == 12
+    int(digest, 16)  # raises if not hex
+    assert resolve_config(model=model, sft=sft, opd=opd)["config_hash"] == digest
+
+
 def test_config_hash_is_order_sensitive_and_value_sensitive() -> None:
-    model, sft, _ = _repo_train_configs()
+    model, sft, _ = _fixture_train_configs()
     assert config_hash(model, sft) != config_hash(sft, model)
     assert config_hash(sft) != config_hash(sft.model_copy(update={"seed": 7}))
 
 
 def test_resolve_config_matches_tracker_contract() -> None:
-    model, sft, opd = _repo_train_configs()
+    model, sft, opd = _fixture_train_configs()
     resolved = resolve_config(model=model, sft=sft, opd=opd)
     assert list(resolved) == ["model", "sft", "opd", "config_hash"]
     assert resolved["config_hash"] == config_hash(model, sft, opd) == "5735eece37e5"
@@ -314,7 +333,7 @@ def test_resolved_data_config_is_expanded() -> None:
 
 @pytest.mark.parametrize("suffix", [".yaml", ".yml", ".json"])
 def test_write_resolved_round_trips(tmp_path: Path, suffix: str) -> None:
-    model, sft, opd = _repo_train_configs()
+    model, sft, opd = _fixture_train_configs()
     out = tmp_path / "run" / f"resolved{suffix}"
     written = write_resolved(out, model=model, sft=sft, opd=opd)
     text = out.read_text(encoding="utf-8")
