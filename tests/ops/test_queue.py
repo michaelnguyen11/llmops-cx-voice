@@ -279,3 +279,38 @@ def test_mlflow_failure_while_ending_run_is_noted(queue: JobQueue, make_deps: Ma
     job = queue.submit(sh("exit 1"), env={"MLFLOW_RUN_ID": "r"})
     queue.worker(make_deps(fail_run=boom), once=True)
     assert "not marked failed" in queue.status(job.job_id).note
+
+
+def test_container_is_killed_after_client_exits_cleanly(
+    queue: JobQueue, make_deps: MakeDeps, docker_dir: Path
+) -> None:
+    (docker_dir / "containers").write_text("leftover1\n")  # still listed (ps -a) after exit 0
+    job = queue.submit(["swift", "sft", "x.yaml"], image="swift")
+    queue.worker(make_deps(), once=True)
+    assert queue.status(job.job_id).status == DONE
+    assert "leftover1" in (docker_dir / "kills").read_text()
+
+
+def test_cancel_after_clean_exit_keeps_done(queue: JobQueue, make_deps: MakeDeps) -> None:
+    # the job asks for its own cancel marker, then exits 0 before the worker ever sends SIGTERM
+    job = queue.submit(sh(f"touch {queue.jobs_dir}/$CXV_JOB_ID/cancel"))
+    queue.worker(make_deps(), once=True)
+    assert queue.status(job.job_id).status == DONE
+
+
+def test_unreadable_job_file_is_skipped_and_reported(queue: JobQueue) -> None:
+    good = queue.submit(["true"])
+    bad = queue.submit(["true"])
+    (queue._job_dir(bad.job_id) / "job.json").write_text("{not json")
+    assert [j.job_id for j in queue.list()] == [good.job_id]
+    assert queue.unreadable == [bad.job_id]
+
+
+def test_serve_not_restored_during_shutdown(
+    queue: JobQueue, make_deps: MakeDeps, serve: FakeServe
+) -> None:
+    job = queue.submit(["true"])
+    queue.request_shutdown()
+    queue._claim_next()
+    queue._restore_serve(queue.status(job.job_id), make_deps(uat=True))
+    assert serve.events == []

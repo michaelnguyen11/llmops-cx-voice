@@ -13,7 +13,7 @@ ExecStart=@REPO@/.venv/bin/cxv queue worker
 # mixed: SIGTERM the worker only (it stops the running job gracefully and restores serve),
 # then SIGKILL the whole cgroup on timeout, so job process groups never outlive the service.
 KillMode=mixed
-TimeoutStopSec=30
+TimeoutStopSec=60
 Restart=on-failure
 # Exit 3 means another worker holds the lock: do not restart-loop on it.
 RestartPreventExitStatus=3

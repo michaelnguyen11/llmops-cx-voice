@@ -98,7 +98,7 @@ def kill_job_containers(prefix: list[str], job_id: str, run: Runner = subprocess
     flt = f"label={JOB_LABEL}={job_id}"
     try:
         listed = run(
-            docker_argv(prefix, ["ps", "-q", "--filter", flt]),
+            docker_argv(prefix, ["ps", "-aq", "--filter", flt]),
             capture_output=True, text=True, check=True, timeout=30,
         ).stdout  # fmt: skip
         ids = str(listed).split()
@@ -141,6 +141,8 @@ class JobQueue:
         self.jobs_dir = self.root / "jobs"
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self._shutdown = threading.Event()
+        self._term_sent = False  # we SIGTERMed the job for cancel or shutdown
+        self.unreadable: builtins.list[str] = []
 
     # --- spool ---
     def _job_dir(self, job_id: str) -> Path:
@@ -164,8 +166,16 @@ class JobQueue:
     def _save(self, job: Job) -> None:
         path = self._job_dir(job.job_id) / "job.json"
         tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(asdict(job), indent=2))
+        with tmp.open("w") as fh:
+            fh.write(json.dumps(asdict(job), indent=2))
+            fh.flush()
+            os.fsync(fh.fileno())
         tmp.replace(path)
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
 
     def status(self, job_id: str) -> Job:
         path = self._job_dir(job_id) / "job.json"
@@ -174,8 +184,17 @@ class JobQueue:
         return Job.from_json(path.read_text())
 
     def list(self) -> builtins.list[Job]:
+        """Jobs oldest first. Unreadable job files are skipped and named in ``unreadable``."""
         ids = sorted(p.name for p in self.jobs_dir.iterdir() if (p / "job.json").is_file())
-        return [self.status(i) for i in ids]
+        jobs: builtins.list[Job] = []
+        self.unreadable = []
+        for job_id in ids:
+            try:
+                jobs.append(self.status(job_id))
+            except (OSError, ValueError, TypeError, KeyError):
+                log.error("unreadable job file for %s; skipped", job_id)
+                self.unreadable.append(job_id)
+        return jobs
 
     def submit(
         self,
@@ -297,6 +316,8 @@ class JobQueue:
             self._add_note(job, f"mlflow run {run_id} not marked failed ({type(exc).__name__})")
 
     def _restore_serve(self, job: Job, deps: WorkerDeps) -> None:
+        if self._shutdown.is_set():
+            return  # worker is stopping: do not start a model on the way out
         try:
             wanted = deps.uat_exists()
         except Exception as exc:  # noqa: BLE001 - MLflow down: stay stopped, say why
@@ -357,7 +378,8 @@ class JobQueue:
         finally:
             dog.stop()
             _signal_group(proc.pid, signal.SIGKILL)  # nothing may outlive its job
-            if dog.triggered or dog.error or self._stopped(job.job_id):
+            # A docker client that exits (any reason) does not prove its container is gone.
+            if job.image is not None or dog.triggered or dog.error or self._stopped(job.job_id):
                 kill_job_containers(prefix, job.job_id, deps.runner)
         job.killed_by_watchdog = dog.triggered
         job.peak_used_gb, job.min_available_gb = dog.peak_used_gb, dog.min_available_gb
@@ -369,6 +391,7 @@ class JobQueue:
     def _wait(self, proc: subprocess.Popen[bytes], job_id: str, grace_s: float) -> int:
         """Wait; on cancel or shutdown SIGTERM the group, SIGKILL after the grace period."""
         term_at: float | None = None
+        self._term_sent = False
         while True:
             try:
                 return proc.wait(timeout=POLL_S)
@@ -377,6 +400,7 @@ class JobQueue:
             if term_at is None:
                 if self._stopped(job_id):
                     term_at = time.monotonic()
+                    self._term_sent = True
                     _signal_group(proc.pid, signal.SIGTERM)
             elif time.monotonic() - term_at > grace_s:
                 _signal_group(proc.pid, signal.SIGKILL)
@@ -388,9 +412,9 @@ class JobQueue:
         elif dog.error:
             blind = "watchdog blind: meminfo unreadable"
             self._finish(job, FAILED, blind if dog.blind else "watchdog error")
-        elif self._cancel_path(job.job_id).exists():
+        elif self._term_sent and self._cancel_path(job.job_id).exists():
             self._finish(job, CANCELLED, "cancelled while running")
-        elif self._shutdown.is_set():
+        elif self._term_sent and self._shutdown.is_set():
             self._finish(job, FAILED, "interrupted by worker shutdown")
         else:
             self._finish(job, DONE if job.exit_code == 0 else FAILED)

@@ -20,7 +20,7 @@ case "$1 $2" in
   "image inspect")
     [[ -e "$d/no_image" ]] && exit 1
     echo "{image_id}" ;;
-  "ps -q")
+  "ps -q"|"ps -aq")
     case "$*" in
       *cxv.job=*) [[ -e "$d/containers" ]] && cat "$d/containers" ;;
       *compose.project*) [[ -e "$d/serve_containers" ]] && cat "$d/serve_containers" ;;

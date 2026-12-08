@@ -68,7 +68,7 @@ class ComposeServe:
             raise ServeError(f"ctl.sh {mode} failed: {type(exc).__name__}") from exc
 
     def _containers(self) -> str:
-        args = ["ps", "-q", "--filter", f"label=com.docker.compose.project={COMPOSE_PROJECT}"]
+        args = ["ps", "-aq", "--filter", f"label=com.docker.compose.project={COMPOSE_PROJECT}"]
         argv = docker_argv(docker_prefix(self._environ), args)
         try:
             out = self._run(argv, check=True, capture_output=True, text=True, timeout=30)

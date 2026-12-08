@@ -157,16 +157,23 @@ def test_ctl_down_uses_compose_project_and_no_secret_on_cmdline(
     assert "deploy/serve/compose.yaml" in call and "secret_value" not in call
 
 
-def test_ctl_up_passes_serve_yaml_values_and_sg_style_prefix(
-    tmp_path: Path, fake_docker: Path
-) -> None:
+def test_ctl_with_sg_prefix_runs_docker_compose(tmp_path: Path, fake_docker: Path) -> None:
+    """`sg docker -c STRING` runs STRING with sh: it must start with `docker compose`."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    sg = bindir / "sg"
+    sg.write_text('#!/bin/sh\nexec sh -c "$3"\n')
+    docker = bindir / "docker"
+    docker.write_text(fake_docker.read_text())
+    for p in (sg, docker):
+        p.chmod(p.stat().st_mode | stat.S_IXUSR)
     env = ctl_env(tmp_path, fake_docker)
-    env["CXV_DOCKER_CMD"] = f"{fake_docker} -c"
-    r = _run_ctl(["up"], env)
+    env.update({"CXV_DOCKER_CMD": "sg docker -c", "PATH": f"{bindir}:{os.environ['PATH']}"})
+    r = _run_ctl(["down"], env)
     assert r.returncode == 0, r.stderr
-    lines = (tmp_path / "calls").read_text().splitlines()
-    assert len(lines) == 1 and lines[0].startswith("-c ")  # whole command line as one string
-    assert "up -d" in lines[0]
+    (line,) = (tmp_path / "calls").read_text().splitlines()
+    assert line.startswith("compose --env-file ") and "-p cx-voice-serve" in line
+    assert line.endswith("down")  # fake docker records its own argv: it was run as `docker`
 
 
 def test_ctl_rejects_unknown_mode(tmp_path: Path, fake_docker: Path) -> None:

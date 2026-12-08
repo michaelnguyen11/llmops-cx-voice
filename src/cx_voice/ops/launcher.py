@@ -70,9 +70,9 @@ def docker_prefix(environ: Mapping[str, str]) -> list[str]:
 
 
 def docker_argv(prefix: list[str], args: list[str]) -> list[str]:
-    """``prefix + args``; for a ``... -c`` prefix (``sg docker -c``) the args become one string."""
-    if prefix[-1] == "-c":
-        return [*prefix, shlex.join(args)]
+    """``prefix + args``; a ``... -c`` prefix (``sg docker -c``) gets one ``docker ...`` string."""
+    if prefix[-1] == "-c":  # sg runs the string with /bin/sh: it must name the binary
+        return [*prefix, shlex.join(["docker", *args])]
     return [*prefix, *args]
 
 
@@ -194,7 +194,23 @@ def prepare_mount_dirs(settings: Settings, base: Mapping[str, str]) -> tuple[Pat
     return cache, hf, runs
 
 
-def _mounts(repo: Path, cache: Path, hf: Path, runs: Path) -> list[str]:
+def hidden_env_files(repo: Path, base: Mapping[str, str]) -> list[Path]:
+    """Repo ``.env`` and a ``CXV_ENV_FILE`` target inside the repo: masked in the container."""
+    root = repo.resolve()
+    found = [root / ".env"]
+    explicit = base.get("CXV_ENV_FILE")
+    if explicit:
+        target = Path(explicit).expanduser().resolve()
+        if target.is_relative_to(root) and target not in found:
+            found.append(target)
+    return found
+
+
+def _mounts(repo: Path, cache: Path, hf: Path, runs: Path, hidden: list[Path]) -> list[str]:
+    root = repo.resolve()
+    masks = [
+        a for p in hidden for a in ("-v", f"/dev/null:{CONTAINER_REPO}/{p.relative_to(root)}:ro")
+    ]
     return [
         "-v", f"{repo}:{CONTAINER_REPO}",
         "-v", f"{repo / 'configs'}:{CONTAINER_REPO}/configs:ro",
@@ -202,6 +218,7 @@ def _mounts(repo: Path, cache: Path, hf: Path, runs: Path) -> list[str]:
         "-v", f"{cache}:{CONTAINER_CACHE}",
         "-v", f"{hf}:{CONTAINER_HF}",
         "-v", f"{runs}:{runs}",
+        *masks,  # the host .env must not be readable inside the container
     ]  # fmt: skip
 
 
@@ -226,7 +243,7 @@ def docker_run_args(
         "--label", f"{JOB_LABEL}={job_id}",
         "--user", f"{os.getuid()}:{os.getgid()}",
         "--memory", limit, "--memory-swap", limit,
-        *_mounts(repo, cache, hf, runs),
+        *_mounts(repo, cache, hf, runs, hidden_env_files(repo, base)),
     ]  # fmt: skip
     fixed = container_env(job_id, image_id, git, runs)
     for name, value in fixed.items():
