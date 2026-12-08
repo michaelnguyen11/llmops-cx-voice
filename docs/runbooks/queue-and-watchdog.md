@@ -10,13 +10,12 @@ Secrets and settings live in the gitignored `.env` at the repo root (copy `.env.
 
 ```bash
 uv sync                                   # creates .venv with the cxv entry point
-sudo install -d -o "$USER" /var/cache/cx-voice   # or set CXV_CACHE_DIR in .env
 deploy/systemd/install.sh                 # optional args: [REPO_PATH] [USER]
 ```
 
 `install.sh` renders `deploy/systemd/cxv-queue.service` (substituting `@REPO@`, default the checkout path, and `@USER@`, default the current user) to `/tmp/cxv-queue.service`, prints it, then prints the `sudo` commands. Review and run them yourself. They copy the unit, install the Ollama `KillMode=mixed` drop-in, reload systemd, restart Ollama and enable the queue. Afterwards `systemctl show ollama cxv-queue -p KillMode` must print `KillMode=mixed` twice.
 
-The worker's user needs rights to run `systemctl stop/start ollama` (a polkit rule or sudoers entry, or set the user to root).
+The queue state lives in `~/.cache/cx-voice` (override with `CXV_CACHE_DIR`; `~` is expanded by the code), so no root-owned paths are needed. The only privilege the worker user needs is to run `systemctl stop/start ollama` (a polkit rule or sudoers entry, or run the unit as root).
 
 ## Submit and inspect a job
 
@@ -25,7 +24,7 @@ uv run cxv queue submit -- python -m some.module --arg 1   # prints the job id
 uv run cxv queue list
 uv run cxv queue status <job_id>
 uv run cxv queue cancel <job_id>     # queued: cancelled; running: SIGTERM to its group
-tail -f /var/cache/cx-voice/queue/jobs/<job_id>/output.log
+tail -f ~/.cache/cx-voice/queue/jobs/<job_id>/output.log
 ```
 
 Always put `--` before the command. Without a systemd worker, run `uv run cxv queue worker --once` to drain the queue in the foreground. A second worker exits with code 3 (lock held).

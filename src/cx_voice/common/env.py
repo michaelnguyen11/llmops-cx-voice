@@ -16,6 +16,8 @@ from pydantic import BaseModel, SecretStr
 
 ENV_FILE_VAR = "CXV_ENV_FILE"
 
+DEFAULT_CACHE_DIR = "~/.cache/cx-voice"
+
 REQUIRED = ("HF_TOKEN", "HF_ORG", "MLFLOW_TRACKING_URI")
 
 
@@ -43,7 +45,14 @@ class Settings(BaseModel, frozen=True):
     mlflow_experiment_name: str = "cx-voice"
     ollama_host: str = "http://127.0.0.1:11434"
     cxv_mem_floor_gb: float = 18.0
-    cxv_cache_dir: Path = Path("~/.cache/cx-voice").expanduser()
+    cxv_cache_dir: Path = Path(DEFAULT_CACHE_DIR).expanduser()
+
+
+def cache_dir(environ: Mapping[str, str] | None = None) -> Path:
+    """The cache root: ``CXV_CACHE_DIR`` or the default. Needs no secrets, so the queue and
+    other ops code can use it without ``load_settings``."""
+    environ = os.environ if environ is None else environ
+    return Path(environ.get("CXV_CACHE_DIR") or DEFAULT_CACHE_DIR).expanduser()
 
 
 def parse_env_file(path: Path) -> dict[str, str]:
@@ -114,7 +123,7 @@ def load_settings(
     if "CXV_MEM_FLOOR_GB" in merged:
         optional["cxv_mem_floor_gb"] = _float("CXV_MEM_FLOOR_GB", merged["CXV_MEM_FLOOR_GB"])
     if "CXV_CACHE_DIR" in merged:
-        optional["cxv_cache_dir"] = Path(merged["CXV_CACHE_DIR"]).expanduser()
+        optional["cxv_cache_dir"] = cache_dir(merged)
     for var in ("MLFLOW_TRACKING_USERNAME", "MLFLOW_TRACKING_PASSWORD", "CXV_PSEUDONYM_SALT"):
         if merged.get(var):
             optional[var.lower()] = SecretStr(merged[var])

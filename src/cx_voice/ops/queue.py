@@ -21,20 +21,16 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Protocol
 
+from cx_voice.common.env import cache_dir
 from cx_voice.ops.watchdog import MemoryWatchdog
 
 log = logging.getLogger("cx_voice.ops.queue")
 
-DEFAULT_CACHE_DIR = "/var/cache/cx-voice"
 OLLAMA_SERVICE = "ollama"
 UAT_MODEL = "cx-voice:uat"
 
 QUEUED, RUNNING, DONE, FAILED, CANCELLED = "queued", "running", "done", "failed", "cancelled"
 EXIT_REFUSED = 3
-
-
-def cache_dir() -> Path:
-    return Path(os.environ.get("CXV_CACHE_DIR", DEFAULT_CACHE_DIR))
 
 
 class ServiceControl(Protocol):

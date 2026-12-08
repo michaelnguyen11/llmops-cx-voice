@@ -6,6 +6,7 @@ import pytest
 from typer.testing import CliRunner
 
 from cx_voice.cli import app
+from cx_voice.common.env import cache_dir
 from cx_voice.ops.queue import CANCELLED, DONE, FAILED, QUEUED, JobQueue
 from cx_voice.ops.watchdog import MemoryWatchdog
 
@@ -131,3 +132,11 @@ def test_cli_submit_list_status_cancel(tmp_path: Path, monkeypatch: pytest.Monke
     assert "queued" in r.invoke(app, ["queue", "status", job_id]).output
     assert "cancelled" in r.invoke(app, ["queue", "cancel", job_id]).output
     assert r.invoke(app, ["queue", "status", "nope"]).exit_code == 1
+
+
+def test_cache_dir_default_is_user_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("CXV_CACHE_DIR", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert cache_dir() == tmp_path / ".cache" / "cx-voice"
+    monkeypatch.setenv("CXV_CACHE_DIR", "~/x")
+    assert cache_dir() == tmp_path / "x"
