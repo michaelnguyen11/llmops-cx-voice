@@ -42,7 +42,7 @@ JSONL rows pushed to the dataset repo. Training files use **ms-swift's dataset f
 | `license`* | string | SPDX-style id or `unknown` |
 | `turns`* | list | At least one; `{role: customer\|agent\|tool, text, ts?, action?}` |
 | `intent` | string | Optional |
-| `meta` | object | Optional. Loader keys such as `dialogue_key`. De-macro (1.4) adds `macro_turns`: sorted 0-based indices into `turns` of agent turns flagged as macros. 1.6 must not use them as SFT targets; they may stay as context and in OPSD prompts |
+| `meta` | object | Optional. Loader keys such as `dialogue_key`. De-macro (1.4) adds `macro_turns`: sorted 0-based indices into `turns` of agent turns flagged as macros. 1.6 must not use them as SFT targets; they may stay as context, but an OPSD prompt is not built for a macro turn. The scorer (1.5) adds `turn_scores`: `{"<turn index>": float}` (string keys, as the data goes through JSON) for agent turns, scores 0-1. 1.6 skips targets below `score.min_score` (counted `low_score_target`, the turn stays as context) and sets `SFTRow.score` from the turn's own score (none if unscored) |
 | `language`* | string | ISO 639-1, lowercase two letters (`^[a-z]{2}$`) |
 
 ### 2.2 SFT row → `sft/{train,dev}.jsonl`
@@ -138,6 +138,8 @@ The resolved file goes to `$CXV_RUNS_DIR/<run_id>/resolved.yaml` and is logged a
 URL/handle stripping is also skipped for any conversation that has an `action` turn. Turns with an `action` are never merged.
 
 De-macro (`cx_voice.data.demacro`, FR-D4, runs after redaction): `voice` gets template/seed-phrase macro marking (`meta.macro_turns`), `dialogue_key` collapse and MinHash near-duplicate removal at `demacro.minhash_threshold`; `base` gets exact-duplicate removal only; `negative` is untouched (the rows are the slop examples used in eval).
+
+Format (`cx_voice.data.format`, FR-D6, FR-D7, FR-D9): split by conversation (groups sharing `meta.dialogue_key` stay together), then SFT, OPSD and eval files. `sources.<name>.weight` is not applied yet: the voice/base mix follows `mix.opd_prompts` only.
 
 
 ```yaml
