@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from cx_voice.common.config import CleanConfig
+from cx_voice.common.config import CleanConfig, SourceConfig
 from cx_voice.common.schemas import Conversation, Turn
 from cx_voice.data.clean import (
     CleanReport,
@@ -14,6 +14,7 @@ from cx_voice.data.clean import (
     clean_conversation,
     is_promo,
     normalise_whitespace,
+    roles_by_source,
     strip_signoff,
 )
 
@@ -49,6 +50,8 @@ def texts(c: Conversation | None) -> list[tuple[str, str]]:
         ("go to www.acme.com/help now", "go to now"),
         ("track it: t.co/abc123", "track it:"),
         ("nothing to strip", "nothing to strip"),
+        ("meet @5pm ok", "meet @5pm ok"),
+        ("awww.thanks a lot", "awww.thanks a lot"),
         ("  too   many\t spaces \r\n\r\n\r\n\r\nend ", "too many spaces\n\nend"),
     ],
 )
@@ -78,6 +81,13 @@ def test_customer_text_rules(raw: str, expected: str) -> None:
         ("Call 24-7 support", "Call 24-7 support"),
         ("It is a well-known issue", "It is a well-known issue"),
         ("Best of luck", "Best of luck"),
+        ("Pick it up at Best Buy", "Pick it up at Best Buy"),
+        ("Fixed. Thanks, Mike ^JD", "Fixed."),
+        ("Fixed -JD", "Fixed"),
+        ("Fixed *TW", "Fixed"),
+        ("Fixed /CK", "Fixed"),
+        ("Fixed ~MK.", "Fixed"),
+        ("and/or", "and/or"),
         ("Thanks, Mike. We will call you", "Thanks, Mike. We will call you"),
     ],
 )
@@ -127,10 +137,13 @@ def test_handle_then_signoff_leaves_empty_turn_that_is_dropped() -> None:
         ("Use code SAVE20 for 20% off", True),
         ("Don't miss our limited-time offer", True),
         ("Shop now at the store", True),
-        ("Follow us for a chance to win deals", True),
+        ("Follow us for a chance to win", True),
         ("We are sorry about your order", False),
         ("I can offer you a refund", False),
         ("The sale was cancelled, here is why", False),
+        ("I've added a 20% off credit to your account for the trouble", False),
+        ("Please follow us so we can DM you and we will offer a fix", False),
+        ("Follow us for a giveaway", True),
     ],
 )
 def test_is_promo(text: str, promo: bool) -> None:
@@ -197,8 +210,12 @@ def test_tool_turns_untouched_and_not_merged() -> None:
         license="CC-BY-4.0",
         language="en",
         turns=[
-            Turn(role="customer", text="weather @home?"),
-            Turn(role="agent", text="", action={"name": "get_weather"}),
+            Turn(
+                role="customer", text="Get tweets of @elonmusk and fetch https://example.com/page"
+            ),
+            Turn(
+                role="agent", text="", action={"name": "get_tweets", "args": {"user": "@elonmusk"}}
+            ),
             Turn(role="tool", text='{"url": "https://w.example/x", "t": 3}'),
             Turn(role="tool", text="  second  "),
             Turn(role="agent", text="It is warm."),
@@ -207,8 +224,8 @@ def test_tool_turns_untouched_and_not_merged() -> None:
     out = clean_conversation(c, CFG, role="base")
     assert out is not None
     assert [t.role for t in out.turns] == ["customer", "agent", "tool", "tool", "agent"]
-    assert out.turns[0].text == "weather?"
-    assert out.turns[1].action == {"name": "get_weather"}
+    assert out.turns[0].text == "Get tweets of @elonmusk and fetch https://example.com/page"
+    assert out.turns[1].action == {"name": "get_tweets", "args": {"user": "@elonmusk"}}
     assert out.turns[2].text == '{"url": "https://w.example/x", "t": 3}'
     assert out.turns[3].text == "  second  "
 
@@ -299,15 +316,17 @@ def test_non_voice_roles_skip_min_agent_turns(role: Any) -> None:
     assert clean_conversation(c, CFG, role=role) is not None
 
 
-@pytest.mark.parametrize("role", ["base", "negative"])
-def test_non_voice_roles_skip_promo_and_signoffs(role: Any) -> None:
+@pytest.mark.parametrize(
+    ("role", "customer"), [("base", "Any deals? @me"), ("negative", "Any deals?")]
+)
+def test_non_voice_roles_skip_promo_and_signoffs(role: Any, customer: str) -> None:
     c = conv(
         ("customer", "Any deals? @me"),
         ("agent", "Use code SAVE for 20% off. Thanks, Mike"),
         source="bitext",
     )
     assert texts(clean_conversation(c, CFG, role=role)) == [
-        ("customer", "Any deals?"),
+        ("customer", customer),
         ("agent", "Use code SAVE for 20% off. Thanks, Mike"),
     ]
 
@@ -328,6 +347,8 @@ def test_deterministic_and_idempotent() -> None:
         ("agent", "yes ^JD"),
         ("customer", "k"),
         ("agent", "two -Ana"),
+        ("customer", "k"),
+        ("agent", "Fixed. Thanks, Mike ^JD"),
     )
     once = clean_conversation(c, CFG)
     assert once is not None
@@ -335,11 +356,37 @@ def test_deterministic_and_idempotent() -> None:
     assert clean_conversation(once, CFG) == once
 
 
+def test_handles_kept_when_conversation_has_action_turn() -> None:
+    c = Conversation(
+        conversation_id="abcd:9",
+        source="abcd",
+        license="MIT",
+        language="en",
+        turns=[
+            Turn(role="customer", text="look up @bob at https://a.io"),
+            Turn(role="agent", text="ok", action={"name": "lookup", "args": {"u": "@bob"}}),
+            Turn(role="customer", text="and?"),
+            Turn(role="agent", text="done"),
+        ],
+    )
+    out = clean_conversation(c, CFG)
+    assert out is not None
+    assert out.turns[0].text == "look up @bob at https://a.io"
+
+
+def test_roles_by_source() -> None:
+    srcs = {
+        "abcd": SourceConfig(role="voice", url="https://x.io/a"),
+        "xlam": SourceConfig(role="base", hf_id="a/b"),
+    }
+    assert roles_by_source(srcs) == {"abcd": "voice", "xlam": "base"}
+
+
 def test_clean_all_and_metrics() -> None:
     good = conv(("customer", "hi @a"), ("agent", "a ^JD"), ("customer", "k"), ("agent", "b"))
     bad = conv(("customer", "hi"), ("agent", "a"))
     rep = CleanReport()
-    kept = clean_all([good, bad], CFG, roles=lambda _c: "voice", report=rep)
+    kept = clean_all([good, bad], CFG, roles={"twitter": "voice"}, report=rep)
     assert len(kept) == 1
     m = rep.as_metrics()
     assert m["clean.seen"] == 2

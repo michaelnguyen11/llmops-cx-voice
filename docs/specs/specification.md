@@ -124,6 +124,19 @@ The resolved file goes to `$CXV_RUNS_DIR/<run_id>/resolved.yaml` and is logged a
 
 ### 3.4 Repository configs
 
+**Cleaning rules per source role** (`data.clean`, `cx_voice.data.clean`, FR-D2). Rule scope follows `sources.<name>.role`:
+
+| Rule | `voice` | `base` (xLAM) | `negative` (Bitext) |
+|---|---|---|---|
+| Strip URLs and @handles (customer/agent turns; tool turns never rewritten) | yes | no (they must match tool-call arguments) | yes |
+| Strip agent sign-offs, drop promo turns | yes | no | no |
+| Normalise whitespace, drop empty turns, merge same-role turns | yes | yes | yes |
+| Drop if no customer turn | yes | yes | yes |
+| `min_agent_turns` | yes | no, needs at least 1 agent turn | no, needs at least 1 agent turn |
+
+URL/handle stripping is also skipped for any conversation that has an `action` turn. Turns with an `action` are never merged.
+
+
 ```yaml
 # configs/swift/sft-qwen35-4b.yaml   (swift sft)
 model: Qwen/Qwen3.5-4B

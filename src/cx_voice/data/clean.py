@@ -16,18 +16,19 @@ Tool turns are never rewritten (their text is tool output: URLs and ids there ar
 
 Source roles (spec 3.4, ``SourceRole``): ``voice`` sources get every rule. ``base`` (xLAM) and
 ``negative`` (Bitext) rows are not human agent voice, so they skip the voice-only rules (promo,
-sign-offs, ``min_agent_turns``); they still lose handles/URLs in customer/agent text, and must
-keep one customer turn and one agent turn.
+sign-offs, ``min_agent_turns``); handles/URLs are kept for ``base`` and for any conversation with
+an action turn (they must match the tool-call arguments). ``negative`` text still loses them.
+Both keep a customer turn and an agent turn as the minimum.
 """
 
 from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
-from cx_voice.common.config import CleanConfig, SourceRole
+from cx_voice.common.config import CleanConfig, SourceConfig, SourceRole
 from cx_voice.common.schemas import Conversation, Turn
 
 DROP_NO_CUSTOMER = "no_customer_turn"
@@ -64,18 +65,20 @@ class CleanReport:
 # http(s)/www links, then well-known shorteners without a scheme. Trailing punctuation is kept.
 _END = r"[^\s<>\"'.,;:!?)\]]"
 _URL = re.compile(
-    rf"(?:https?://|www\.)[^\s<>\"']*{_END}"
+    rf"(?:https?://|\bwww\.)[^\s<>\"']*{_END}"
     rf"|\b(?:t\.co|bit\.ly|goo\.gl|ow\.ly)/[^\s<>\"']*{_END}",
     re.IGNORECASE,
 )
-# An @ not glued to a preceding word char, so e-mail addresses (a@b.com) are untouched.
-_HANDLE = re.compile(r"(?<![\w+\-])@\w{1,50}")
+# An @ not glued to a preceding word char (so a@b.com is untouched) and followed by a letter or
+# underscore (so "@5pm" is not a handle).
+_HANDLE = re.compile(r"(?<![\w+\-])@[A-Za-z_]\w{0,49}")
 
 # Trailing sign-offs, agent turns only; matched at the very end of the text.
 _SIGNOFF_CARET = re.compile(r"\s*\^\s*[A-Za-z]{1,4}\s*$")  # "^JD"
-_SIGNOFF_DASH = re.compile(r"(?:^|(?<=\s))[-–—~]\s?[A-Z][a-z]{1,11}\.?\s*$")  # "-Ana"
+# "-Ana", "~Ana", "-JD", "*TW", "/CK": a marker after whitespace, then a name or 2-3 initials.
+_SIGNOFF_DASH = re.compile(r"(?:^|(?<=\s))[-–—~*/]\s?(?:[A-Z][a-z]{1,11}|[A-Z]{2,3})\.?\s*$")
 _SIGNOFF_WORD = re.compile(
-    r"(?:^|(?<=[\s.!?]))(?i:best regards|kind regards|warm regards|regards|best wishes|best|"
+    r"(?:^|(?<=[\s.!?]))(?i:best regards|kind regards|warm regards|regards|best wishes|"
     r"thanks|thank you|cheers|sincerely|cordially)\s*,?\s+([A-Z][a-z]{1,11})\.?\s*$",
 )
 # Words that follow "Thanks" but are not a name ("Thank you Sir").
@@ -85,9 +88,9 @@ _NOT_A_NAME = frozenset({"again", "everyone", "sir", "madam", "team", "much", "a
 _PROMO = re.compile(
     r"\bgive-?aways?\b|\bsweepstakes\b|\benter (?:to|for a chance to) win\b"
     r"|\bpromo(?:tion(?:al)?)? code\b|\buse code\b|\bcoupon code\b"
-    r"|\b\d{1,3}\s?% off\b|\blimited[- ]time (?:offer|deal)\b|\bsale ends\b"
+    r"|\blimited[- ]time (?:offer|deal)\b|\bsale ends\b"
     r"|\bshop now\b|\bnew arrivals?\b|\bsubscribe to our newsletter\b"
-    r"|\bsign up for our newsletter\b|\bfollow us\b.*\b(?:win|offer|deal)s?\b"
+    r"|\bsign up for our newsletter\b|\bfollow us\b.*\b(?:win|giveaway)\b"
     r"|\bretweet to win\b|\bcheck out our (?:new|latest)\b|\bdon'?t miss (?:out|our)\b",
     re.IGNORECASE,
 )
@@ -110,11 +113,19 @@ def is_promo(text: str) -> bool:
 
 
 def strip_signoff(text: str) -> str:
-    """Remove one trailing sign-off ("^JD", "-Ana", "Thanks, Mike"); "Thanks!" stays.
+    """Remove trailing sign-offs ("^JD", "-Ana", "Thanks, Mike"); "Thanks!" stays.
 
     False positives: "Thank you Chase" (a bank name) loses its last word, and any trailing
     " -Word" is read as a signature.
     """
+    prev = None
+    while prev != text:  # repeat so that stacked sign-offs go in one call (idempotence)
+        prev = text
+        text = _strip_one_signoff(text)
+    return text
+
+
+def _strip_one_signoff(text: str) -> str:
     for rx in (_SIGNOFF_CARET, _SIGNOFF_DASH):
         new = rx.sub("", text)
         if new != text:
@@ -139,11 +150,13 @@ def _strip(text: str, rx: re.Pattern[str], key: str, report: CleanReport) -> str
     return _SPACE_BEFORE_PUNCT.sub("", new)  # "weather @x?" -> "weather?"
 
 
-def _clean_text(turn: Turn, cfg: CleanConfig, voice: bool, report: CleanReport) -> str:
+def _clean_text(
+    turn: Turn, cfg: CleanConfig, voice: bool, keep_refs: bool, report: CleanReport
+) -> str:
     text = turn.text
-    if "urls" in cfg.strip:
+    if "urls" in cfg.strip and not keep_refs:
         text = _strip(text, _URL, CHANGE_URLS, report)
-    if "handles" in cfg.strip:
+    if "handles" in cfg.strip and not keep_refs:
         text = _strip(text, _HANDLE, CHANGE_HANDLES, report)
     text = normalise_whitespace(text)
     if voice and turn.role == "agent" and "signoffs" in cfg.strip:
@@ -157,7 +170,7 @@ def _clean_text(turn: Turn, cfg: CleanConfig, voice: bool, report: CleanReport) 
 
 
 def _clean_turns(
-    turns: Iterable[Turn], cfg: CleanConfig, voice: bool, report: CleanReport
+    turns: list[Turn], cfg: CleanConfig, voice: bool, keep_refs: bool, report: CleanReport
 ) -> list[Turn]:
     out: list[Turn] = []
     for turn in turns:
@@ -167,7 +180,7 @@ def _clean_turns(
         if voice and turn.role == "agent" and cfg.drop_promo and is_promo(turn.text):
             report.changed[CHANGE_PROMO] += 1
             continue
-        text = _clean_text(turn, cfg, voice, report)
+        text = _clean_text(turn, cfg, voice, keep_refs, report)
         if not text and turn.action is None:
             report.changed[CHANGE_EMPTY] += 1
             continue
@@ -220,7 +233,10 @@ def clean_conversation(
     rep = report if report is not None else CleanReport()
     rep.seen += 1
     voice = role == "voice"
-    turns = _merge(_clean_turns(conv.turns, cfg, voice, rep), rep)
+    # Handles and URLs in the request must match the tool-call arguments: keep them for base
+    # sources and for any conversation with an action turn.
+    keep_refs = role == "base" or any(t.action is not None for t in conv.turns)
+    turns = _merge(_clean_turns(conv.turns, cfg, voice, keep_refs, rep), rep)
     reason = _drop_reason(turns, cfg, voice)
     if reason is not None:
         rep.dropped[reason] += 1
@@ -229,14 +245,19 @@ def clean_conversation(
     return conv.model_copy(update={"turns": turns})
 
 
+def roles_by_source(sources: Mapping[str, SourceConfig]) -> dict[str, SourceRole]:
+    """Source name to role, from ``DataConfig.sources``."""
+    return {name: src.role for name, src in sources.items()}
+
+
 def clean_all(
     convs: Iterable[Conversation],
     cfg: CleanConfig,
     *,
-    roles: Callable[[Conversation], SourceRole],
+    roles: Mapping[str, SourceRole],
     report: CleanReport | None = None,
 ) -> list[Conversation]:
-    """Clean many conversations; ``roles`` maps a conversation to its source role."""
+    """Clean many conversations; ``roles`` maps source name to role (:func:`roles_by_source`)."""
     rep = report if report is not None else CleanReport()
-    kept = (clean_conversation(c, cfg, role=roles(c), report=rep) for c in convs)
+    kept = (clean_conversation(c, cfg, role=roles[c.source], report=rep) for c in convs)
     return [c for c in kept if c is not None]
