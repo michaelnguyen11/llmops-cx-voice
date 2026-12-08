@@ -1,0 +1,276 @@
+"""Typed configs, env expansion, thinking rejection and config_hash (spec 3, ADR-010) [R.4]."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from pydantic import BaseModel, ValidationError
+
+from cx_voice.common.config import (
+    DataConfig,
+    GateThresholds,
+    JudgeConfig,
+    ServeConfig,
+    config_hash,
+    expand_env,
+    load_data_config,
+    load_gates,
+    load_serve_config,
+    load_yaml,
+    resolve_config,
+    write_resolved,
+)
+from cx_voice.common.swift_config import check_swift_config
+
+ROOT = Path(__file__).resolve().parents[2]
+FIXTURES = ROOT / "tests" / "fixtures" / "configs"
+ENV = {"HF_ORG": "acme", "CXV_JUDGE_MODEL": "claude-judge"}
+
+# Pinned: SHA-256 of the fixture swift dict + data + gates. A change means every lineage
+# hash changes; update only with a contract PR that says so.
+GOLDEN_HASH = "cba830fab5a3"
+
+
+def _write(tmp_path: Path, data: Any, name: str = "c.yaml") -> Path:
+    p = tmp_path / name
+    p.write_text(yaml.safe_dump(data), encoding="utf-8")
+    return p
+
+
+# --- repository configs load ----------------------------------------------------------------
+
+
+def test_repo_configs_load() -> None:
+    data = load_data_config(ROOT / "configs/data/phase-minus-1.yaml", env=ENV)
+    assert data.output_repo == "acme/cx-voice-data"
+    assert data.score.judge.model == "claude-judge"
+    assert set(data.sources) == {"abcd", "twitter", "ubuntu", "xlam", "bitext"}
+    gates = load_gates(ROOT / "configs/gates/thresholds.yaml", env=ENV)
+    assert gates.l2.judge.backend == "anthropic"
+    serve = load_serve_config(ROOT / "configs/serve/serve.yaml", env=ENV)
+    assert serve.model_name("uat") == "cx-voice-uat"
+    assert serve.host == "127.0.0.1"
+
+
+def test_repo_configs_have_no_ollama() -> None:
+    for p in (ROOT / "configs").rglob("*.yaml"):
+        assert "ollama" not in p.read_text(encoding="utf-8").lower(), p
+
+
+# --- judge ----------------------------------------------------------------------------------
+
+
+def test_judge_base_url_iff_openai_compatible() -> None:
+    JudgeConfig(backend="anthropic", model="m")
+    JudgeConfig(backend="openai_compatible", model="m", base_url="http://h:1/v1")
+    with pytest.raises(ValidationError, match="required"):
+        JudgeConfig(backend="openai_compatible", model="m")
+    with pytest.raises(ValidationError, match="only for"):
+        JudgeConfig(backend="anthropic", model="m", base_url="http://h/v1")
+    with pytest.raises(ValidationError):
+        JudgeConfig.model_validate({"backend": "ollama", "model": "m"})
+
+
+# --- data -----------------------------------------------------------------------------------
+
+
+def _data(**patch: Any) -> dict[str, Any]:
+    d: dict[str, Any] = {
+        "output_repo": "acme/cx-voice-data",
+        "sources": {"abcd": {"role": "voice", "url": "https://x.org/abcd"}},
+        "score": {"judge": {"backend": "anthropic", "model": "m"}},
+    }
+    d.update(patch)
+    return d
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"typo": 1},
+        {"score": {"judge_model": "m"}},  # old key replaced by score.judge
+        {"sources": {"a": {"role": "voice"}}},  # no location
+        {"sources": {"a": {"role": "voice", "url": "https://x", "hf_id": "a/b"}}},
+        {"sources": {"a": {"role": "teacher", "hf_id": "a/b"}}},
+        {"mix": {"opd_prompts": {"voice": 0.7, "base": 0.2}}},
+        {"mix": {"opd_prompts": {"voice": 1.2, "base": -0.2}}},
+        {"mix": {"opd_prompts": {"voice": 0.5, "judge": 0.5}}},
+        {"split": {"dev": 0.5, "eval": 0.5}},
+        {"clean": {"strip": ["emojis"]}},
+        {"redact": {"engine": "regex"}},
+        {"output_repo": "no-org"},
+    ],
+)
+def test_data_config_rejects(patch: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        DataConfig.model_validate(_data(**patch))
+
+
+# --- gates ----------------------------------------------------------------------------------
+
+
+def _gates() -> dict[str, Any]:
+    return yaml.safe_load((FIXTURES / "gates.yaml").read_text(encoding="utf-8"))  # type: ignore[no-any-return]
+
+
+@pytest.mark.parametrize("key", ["pii_leaks_max", "claims_human_max"])
+def test_l1_hard_limits_pinned_at_zero(key: str) -> None:
+    g = _gates()
+    g["l1"][key] = 1
+    with pytest.raises(ValidationError, match="hard limits"):
+        GateThresholds.model_validate(g)
+
+
+def test_gates_all_required() -> None:
+    g = _gates()
+    del g["l2"]["judge"]
+    with pytest.raises(ValidationError):
+        GateThresholds.model_validate(g)
+    g = _gates()
+    del g["l1"]["ifeval_drop_max"]
+    with pytest.raises(ValidationError):
+        GateThresholds.model_validate(g)
+
+
+# --- serve ----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"served_model_name": "cx-voice"},
+        {"served_model_name": "cx-{model}-{stage}"},
+        {"served_model_name": "{stage}-{stage}"},
+        {"port": 0},
+        {"gpu_memory_utilization": 1.5},
+        {"max_model_len": 0},
+        {"backend": "ollama"},
+    ],
+)
+def test_serve_rejects(patch: dict[str, Any]) -> None:
+    base = {"max_model_len": 8192, "gpu_memory_utilization": 0.6}
+    with pytest.raises(ValidationError):
+        ServeConfig.model_validate({**base, **patch})
+
+
+def test_serve_defaults() -> None:
+    s = ServeConfig(max_model_len=10, gpu_memory_utilization=0.5)
+    assert (s.host, s.port, s.image) == ("127.0.0.1", 8000, "cx-voice-swift:latest")
+    assert s.model_name("champion") == "cx-voice-champion"
+
+
+# --- env expansion --------------------------------------------------------------------------
+
+
+def test_expand_env_recurses() -> None:
+    out = expand_env({"a": ["${HF_ORG}/x", 1], "b": {"c": "${HF_ORG}"}}, ENV)
+    assert out == {"a": ["acme/x", 1], "b": {"c": "acme"}}
+
+
+@pytest.mark.parametrize(
+    "name", ["HF_TOKEN", "ANTHROPIC_API_KEY", "MLFLOW_TRACKING_PASSWORD", "X_SECRET", "hf_token"]
+)
+def test_expand_env_refuses_secret_names(name: str) -> None:
+    with pytest.raises(ValueError, match="secret-like"):
+        expand_env(f"${{{name}}}", {name: "s3cr3t"})
+
+
+def test_expand_env_missing_or_empty() -> None:
+    with pytest.raises(ValueError, match="not set"):
+        expand_env("${NOPE}", {})
+    with pytest.raises(ValueError, match="not set"):
+        expand_env("${HF_ORG}", {"HF_ORG": ""})
+
+
+def test_load_yaml_names_file_and_keeps_template(tmp_path: Path) -> None:
+    p = _write(tmp_path, {"data": {"output_repo": "${HF_ORG}/d"}})
+    with pytest.raises(ValueError, match=str(p)):
+        load_yaml(p, env={})
+    assert load_yaml(p, expand=False)["data"]["output_repo"] == "${HF_ORG}/d"
+
+
+# --- thinking -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"thinking": True},
+        {"serve": {"enable_thinking": True}},
+        {"a": [{"b": {"thinking": True}}]},
+    ],
+)
+def test_thinking_true_rejected_anywhere(tmp_path: Path, data: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="thinking must be off"):
+        load_yaml(_write(tmp_path, data), expand=False)
+
+
+def test_thinking_false_allowed(tmp_path: Path) -> None:
+    assert load_yaml(_write(tmp_path, {"enable_thinking": False}))["enable_thinking"] is False
+
+
+def test_load_section_rejects_extra_top_level(tmp_path: Path) -> None:
+    p = _write(tmp_path, {"serve": {"max_model_len": 1, "gpu_memory_utilization": 0.5}, "x": 1})
+    with pytest.raises(ValueError, match="unexpected top-level"):
+        load_serve_config(p)
+
+
+# --- config_hash ----------------------------------------------------------------------------
+
+
+def _golden_parts() -> tuple[dict[str, Any], DataConfig, GateThresholds]:
+    swift = load_yaml(FIXTURES / "swift-resolved.yaml", env=ENV)
+    assert check_swift_config({k: v for k, v in swift.items() if k not in _INJECTED}) == []
+    return (
+        swift,
+        load_data_config(FIXTURES / "data.yaml", env=ENV),
+        load_gates(FIXTURES / "gates.yaml", env=ENV),
+    )
+
+
+_INJECTED = {"dataset", "val_dataset", "output_dir", "run_name", "logging_dir"}
+
+
+def test_config_hash_golden() -> None:
+    assert config_hash(*_golden_parts()) == GOLDEN_HASH
+
+
+def test_config_hash_algorithm() -> None:
+    swift, data, gates = _golden_parts()
+    payload = json.dumps(
+        [swift, data.model_dump(mode="json"), gates.model_dump(mode="json")], sort_keys=True
+    )
+    assert config_hash(swift, data, gates) == hashlib.sha256(payload.encode()).hexdigest()[:12]
+
+
+def test_config_hash_key_order_free_but_part_order_sensitive() -> None:
+    swift, data, gates = _golden_parts()
+    reordered = dict(reversed(list(swift.items())))
+    assert config_hash(reordered, data, gates) == config_hash(swift, data, gates)
+    assert config_hash(gates, data, swift) != config_hash(swift, data, gates)
+    assert config_hash({**swift, "seed": 43}, data, gates) != config_hash(swift, data, gates)
+
+
+def test_config_hash_needs_parts_and_json_values() -> None:
+    with pytest.raises(ValueError):
+        config_hash()
+    with pytest.raises(TypeError):
+        config_hash({"p": Path("/x")})
+
+
+def test_resolve_and_write(tmp_path: Path) -> None:
+    swift, data, gates = _golden_parts()
+    parts: dict[str, dict[str, Any] | BaseModel] = {"swift": swift, "data": data, "gates": gates}
+    resolved = resolve_config(**parts)
+    assert resolved["config_hash"] == GOLDEN_HASH
+    written = write_resolved(tmp_path / "out" / "resolved.yaml", **parts)
+    assert yaml.safe_load((tmp_path / "out" / "resolved.yaml").read_text()) == written
+    with pytest.raises(ValueError, match="reserved"):
+        resolve_config(config_hash=swift)
+    with pytest.raises(ValueError, match=r"\.yaml"):
+        write_resolved(tmp_path / "r.txt", swift=swift)

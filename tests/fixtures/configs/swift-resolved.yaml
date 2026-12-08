@@ -1,0 +1,23 @@
+# Frozen fixture for the golden config_hash test: a resolved ms-swift SFT file after key
+# injection (spec 3.3). Do not edit; a change here changes the pinned hash.
+model: Qwen/Qwen3.5-4B
+model_revision: 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a
+use_hf: true
+torch_dtype: bfloat16
+attn_impl: sdpa
+tuner_type: lora
+enable_thinking: false
+lora_rank: 8
+lora_alpha: 16
+target_modules: all-linear
+loss_scale: last_round
+max_length: 512
+num_train_epochs: 1
+learning_rate: 1.0e-4
+seed: 42
+report_to: [mlflow]
+dataset: [/runs/r1/inputs/sft/train.jsonl]
+val_dataset: [/runs/r1/inputs/sft/dev.jsonl]
+output_dir: /runs/r1
+run_name: r1-sft
+logging_dir: /runs/r1/logs

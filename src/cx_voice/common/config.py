@@ -1,0 +1,375 @@
+"""Typed configs for our own YAML files (docs/specs/specification.md section 3, ADR-010/013).
+
+Contract module. Only ``configs/data/*.yaml`` (:class:`DataConfig`),
+``configs/gates/thresholds.yaml`` (:class:`GateThresholds`) and ``configs/serve/serve.yaml``
+(:class:`ServeConfig`) are typed here. Training configs are ms-swift YAML, checked by
+:mod:`cx_voice.common.swift_config`, never modelled in Pydantic.
+
+Rules: unknown keys fail; fixed values are ``Literal``; ``thinking``/``enable_thinking: true``
+is rejected anywhere in a loaded file; mixes sum to 1; the L1 hard limits are pinned at 0;
+``${VAR}`` is expanded at load time and secret-like names are refused, because resolved
+configs are logged.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
+
+from cx_voice.common.schemas import TeacherId
+
+SourceRole = Literal["voice", "base", "negative"]
+StripTarget = Literal["handles", "signoffs", "urls"]
+JudgeBackend = Literal["anthropic", "openai_compatible"]
+ServeStage = Literal["uat", "champion"]
+
+THINKING_KEYS = frozenset({"thinking", "enable_thinking"})
+
+
+class ConfigModel(BaseModel):
+    """Base for all config models: unknown keys are errors, so typos fail loudly."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+def _check_mix(mix: Mapping[Any, float], what: str) -> None:
+    if not mix:
+        raise ValueError(f"{what} must not be empty")
+    if any(v < 0 for v in mix.values()):
+        raise ValueError(f"{what} weights must be >= 0, got {dict(mix)}")
+    total = sum(mix.values())
+    if not math.isclose(total, 1.0, abs_tol=1e-6):
+        raise ValueError(f"{what} must sum to 1, got {total:g} from {dict(mix)}")
+
+
+# --- judge (shared by the data scorer and the L2 gate) --------------------------------------
+
+
+class JudgeConfig(ConfigModel):
+    """An LLM judge endpoint. ``base_url`` is required iff ``backend`` is ``openai_compatible``.
+
+    API keys never live here; they come from the environment (``.env``).
+    """
+
+    backend: JudgeBackend
+    model: str = Field(min_length=1)
+    base_url: str | None = Field(default=None, pattern=r"^https?://\S+$")
+
+    @model_validator(mode="after")
+    def _base_url_iff_openai_compatible(self) -> JudgeConfig:
+        if self.backend == "openai_compatible" and self.base_url is None:
+            raise ValueError("judge.base_url is required for backend 'openai_compatible'")
+        if self.backend == "anthropic" and self.base_url is not None:
+            raise ValueError("judge.base_url is only for backend 'openai_compatible'")
+        return self
+
+
+# --- data (configs/data/*.yaml, section `data`) ---------------------------------------------
+
+
+class SourceConfig(ConfigModel):
+    """One source. Exactly one of ``url`` / ``hf_id`` locates it."""
+
+    role: SourceRole
+    url: str | None = Field(default=None, pattern=r"^https?://\S+$")
+    hf_id: str | None = Field(default=None, min_length=1)
+    weight: float = Field(default=1.0, ge=0.0)
+    license: str | None = None
+    """SPDX-style ID. ``None`` means the loader supplies the row-level license (FR-D9)."""
+
+    @model_validator(mode="after")
+    def _one_location(self) -> SourceConfig:
+        if (self.url is None) == (self.hf_id is None):
+            raise ValueError("a source needs exactly one of 'url' or 'hf_id'")
+        return self
+
+
+def _default_strip() -> list[StripTarget]:
+    return ["handles", "signoffs", "urls"]
+
+
+def _default_opd_prompt_mix() -> dict[TeacherId, float]:
+    return {"voice": 0.7, "base": 0.3}
+
+
+class CleanConfig(ConfigModel):
+    min_agent_turns: int = Field(default=2, ge=1)
+    strip: list[StripTarget] = Field(default_factory=_default_strip)
+    drop_promo: bool = True
+
+
+class RedactConfig(ConfigModel):
+    engine: Literal["presidio"] = "presidio"
+    surrogates: bool = True
+
+
+class DemacroConfig(ConfigModel):
+    minhash_threshold: float = Field(default=0.85, gt=0.0, le=1.0)
+
+
+class ScoreConfig(ConfigModel):
+    """Quality scorer. Its scores filter rows; they are never training targets (spec 5)."""
+
+    judge: JudgeConfig
+    min_score: float = Field(default=0.6, ge=0.0, le=1.0)
+
+
+class MixConfig(ConfigModel):
+    opd_prompts: dict[TeacherId, float] = Field(default_factory=_default_opd_prompt_mix)
+    """Share of OPSD prompt rows per ``teacher_id`` (spec 2.3)."""
+
+    @field_validator("opd_prompts")
+    @classmethod
+    def _sums_to_one(cls, v: dict[TeacherId, float]) -> dict[TeacherId, float]:
+        _check_mix(v, "data.mix.opd_prompts")
+        return v
+
+
+class SplitConfig(ConfigModel):
+    by: Literal["conversation"] = "conversation"
+    dev: float = Field(default=0.05, ge=0.0, lt=1.0)
+    eval: float = Field(default=0.05, ge=0.0, lt=1.0)
+    seed: int = 42
+
+    @model_validator(mode="after")
+    def _train_left(self) -> SplitConfig:
+        if self.dev + self.eval >= 1.0:
+            raise ValueError(f"split.dev + split.eval must be < 1, got {self.dev + self.eval:g}")
+        return self
+
+
+class DataConfig(ConfigModel):
+    output_repo: str = Field(pattern=r"^[^/\s]+/[^/\s]+$")
+    """``<org>/<name>``; may hold ``${HF_ORG}``, which :func:`load_yaml` expands."""
+    sources: dict[str, SourceConfig] = Field(min_length=1)
+    clean: CleanConfig = Field(default_factory=CleanConfig)
+    redact: RedactConfig = Field(default_factory=RedactConfig)
+    demacro: DemacroConfig = Field(default_factory=DemacroConfig)
+    score: ScoreConfig
+    mix: MixConfig = Field(default_factory=MixConfig)
+    split: SplitConfig = Field(default_factory=SplitConfig)
+
+
+# --- gates (configs/gates/thresholds.yaml, top level) ---------------------------------------
+
+
+class L1Thresholds(ConfigModel):
+    pii_leaks_max: int
+    claims_human_max: int
+    slop_rate_max_vs_champion: float = Field(gt=0)
+    tool_call_validity_min_vs_base: float = Field(gt=0)
+    ifeval_drop_max: float = Field(ge=0.0, le=1.0)
+
+    @field_validator("pii_leaks_max", "claims_human_max")
+    @classmethod
+    def _hard_limit(cls, v: int, info: ValidationInfo) -> int:
+        if v != 0:
+            raise ValueError(
+                f"l1.{info.field_name} must be 0: PII leakage and claims to be human are "
+                "hard limits (NFR-3)"
+            )
+        return v
+
+
+class L2Thresholds(ConfigModel):
+    judge: JudgeConfig
+    human_likeness_ci: float = Field(gt=0.0, lt=1.0)
+    correctness_drop_max: float = Field(ge=0.0)
+    policy_drop_max: float = Field(ge=0.0)
+    min_pairs: int = Field(gt=0)
+
+
+class GateThresholds(ConfigModel):
+    """All thresholds are required: a missing threshold is an error, never a default."""
+
+    l1: L1Thresholds
+    l2: L2Thresholds
+
+
+# --- serve (configs/serve/serve.yaml, section `serve`) --------------------------------------
+
+
+class ServeConfig(ConfigModel):
+    """``cx-voice-serve``: ``swift deploy`` (vLLM) on the merged weights at tag ``vK``."""
+
+    host: str = "127.0.0.1"
+    port: int = Field(default=8000, ge=1, le=65535)
+    max_model_len: int = Field(gt=0)
+    gpu_memory_utilization: float = Field(gt=0.0, le=1.0)
+    served_model_name: str = Field(default="cx-voice-{stage}", pattern=r"^[A-Za-z0-9._{}-]+$")
+    """Must contain the ``{stage}`` placeholder and no other ``{...}`` field."""
+    image: str = Field(default="cx-voice-swift:latest", min_length=1)
+
+    @field_validator("served_model_name")
+    @classmethod
+    def _stage_placeholder(cls, v: str) -> str:
+        fields = re.findall(r"\{([^{}]*)\}", v)
+        if fields != ["stage"]:
+            raise ValueError(
+                f"served_model_name must contain '{{stage}}' exactly once and no other "
+                f"placeholder, got {v!r}"
+            )
+        return v
+
+    def model_name(self, stage: ServeStage) -> str:
+        """Served model name for a stage, e.g. ``cx-voice-uat``."""
+        return self.served_model_name.format(stage=stage)
+
+
+# --- loading --------------------------------------------------------------------------------
+
+_ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_SECRET_NAME = re.compile(r"TOKEN|KEY|SECRET|PASSWORD", re.IGNORECASE)
+
+
+def expand_env(value: Any, env: Mapping[str, str] | None = None) -> Any:
+    """Replace ``${NAME}`` in strings (recursing into lists and dicts) from the environment.
+
+    Raises ``ValueError`` if a referenced variable is unset or empty, or if its name looks
+    like a secret: resolved configs are logged, so secrets must never be interpolated.
+    """
+    source: Mapping[str, str] = os.environ if env is None else env
+
+    def sub(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if _SECRET_NAME.search(name):
+            raise ValueError(f"refusing to expand secret-like variable ${{{name}}} into a config")
+        val = source.get(name)
+        if not val:
+            raise ValueError(f"environment variable {name} is not set (referenced as ${{{name}}})")
+        return val
+
+    if isinstance(value, str):
+        return _ENV_REF.sub(sub, value)
+    if isinstance(value, list):
+        return [expand_env(v, source) for v in value]
+    if isinstance(value, dict):
+        return {k: expand_env(v, source) for k, v in value.items()}
+    return value
+
+
+def reject_thinking(value: Any, where: str = "") -> None:
+    """Raise ``ValueError`` if any ``thinking``/``enable_thinking`` key is true, at any depth.
+
+    Thinking stays off for training, eval and serving (CLAUDE.md hard rule).
+    """
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            path = f"{where}.{k}" if where else str(k)
+            if k in THINKING_KEYS and v is True:
+                raise ValueError(
+                    f"{path}: thinking must be off for training, eval and serving "
+                    "(CLAUDE.md hard rule)"
+                )
+            reject_thinking(v, path)
+    elif isinstance(value, list):
+        for i, v in enumerate(value):
+            reject_thinking(v, f"{where}[{i}]")
+
+
+def load_yaml(
+    path: str | Path, *, expand: bool = True, env: Mapping[str, str] | None = None
+) -> dict[str, Any]:
+    """Read a YAML mapping, reject thinking-on, and expand ``${VAR}`` unless ``expand=False``."""
+    with open(path, encoding="utf-8") as f:
+        data = yaml.safe_load(f) or {}
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: top level must be a mapping")
+    try:
+        reject_thinking(data)
+        if expand:
+            data = expand_env(data, env)
+    except ValueError as e:
+        raise ValueError(f"{path}: {e}") from e
+    return data
+
+
+def load_section[T: BaseModel](
+    path: str | Path, section: str, model: type[T], *, env: Mapping[str, str] | None = None
+) -> T:
+    """Load one top-level section of a YAML file into a typed model."""
+    data = load_yaml(path, env=env)
+    if section not in data:
+        raise KeyError(f"{path}: missing section '{section}'")
+    extra = sorted(set(data) - {section})
+    if extra:
+        raise ValueError(f"{path}: unexpected top-level keys {extra}")
+    return model.model_validate(data[section])
+
+
+def load_data_config(path: str | Path, *, env: Mapping[str, str] | None = None) -> DataConfig:
+    """Load ``configs/data/*.yaml`` (section ``data``)."""
+    return load_section(path, "data", DataConfig, env=env)
+
+
+def load_gates(path: str | Path, *, env: Mapping[str, str] | None = None) -> GateThresholds:
+    """Load ``configs/gates/thresholds.yaml`` (``l1`` and ``l2`` at the top level)."""
+    return GateThresholds.model_validate(load_yaml(path, env=env))
+
+
+def load_serve_config(path: str | Path, *, env: Mapping[str, str] | None = None) -> ServeConfig:
+    """Load ``configs/serve/serve.yaml`` (section ``serve``)."""
+    return load_section(path, "serve", ServeConfig, env=env)
+
+
+# --- resolved-config logging ----------------------------------------------------------------
+
+ConfigPart = Mapping[str, Any] | BaseModel
+
+
+def _dump(part: ConfigPart) -> Any:
+    if isinstance(part, BaseModel):
+        return part.model_dump(mode="json")
+    return dict(part)
+
+
+def config_hash(*parts: ConfigPart) -> str:
+    """First 12 hex chars of SHA-256 over the sorted-key JSON of ``parts`` (spec 3.3).
+
+    For a training run the parts are, in order: the resolved ms-swift YAML dict (after key
+    injection), the data config and the gate config. Order-sensitive and name-free.
+    Non-JSON values raise ``TypeError`` rather than being hashed through ``str()``.
+    """
+    if not parts:
+        raise ValueError("config_hash needs at least one config")
+    payload = json.dumps([_dump(p) for p in parts], sort_keys=True)
+    return hashlib.sha256(payload.encode()).hexdigest()[:12]
+
+
+def resolve_config(**named: ConfigPart) -> dict[str, Any]:
+    """Return ``{name: resolved dump, ..., "config_hash": ...}`` for logging with a run.
+
+    The hash covers the parts in keyword order, matching ``config_hash(*named.values())``.
+    """
+    if not named:
+        raise ValueError("resolve_config needs at least one named config")
+    if "config_hash" in named:
+        raise ValueError("'config_hash' is reserved and cannot be a config name")
+    resolved: dict[str, Any] = {k: _dump(v) for k, v in named.items()}
+    resolved["config_hash"] = config_hash(*named.values())
+    return resolved
+
+
+def write_resolved(path: str | Path, **named: ConfigPart) -> dict[str, Any]:
+    """Write :func:`resolve_config` output to ``path`` (``.yaml``/``.yml`` or ``.json``)."""
+    out = Path(path)
+    resolved = resolve_config(**named)
+    suffix = out.suffix.lower()
+    if suffix in {".yaml", ".yml"}:
+        text = yaml.safe_dump(resolved, sort_keys=False, allow_unicode=True)
+    elif suffix == ".json":
+        text = json.dumps(resolved, indent=2, ensure_ascii=False) + "\n"
+    else:
+        raise ValueError(f"{out}: resolved config must be .yaml, .yml or .json")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(text, encoding="utf-8")
+    return resolved

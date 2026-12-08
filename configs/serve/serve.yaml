@@ -1,0 +1,8 @@
+# cx-voice-serve: swift deploy (vLLM) on merged/ at tag vK. Typed: ServeConfig (spec 3.4).
+serve:
+  host: 127.0.0.1
+  port: 8000
+  max_model_len: 8192
+  gpu_memory_utilization: 0.6
+  served_model_name: "cx-voice-{stage}"
+  image: cx-voice-swift:latest
