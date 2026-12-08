@@ -14,10 +14,10 @@ CX Voice is one Python package (`cx_voice`, CLI `cxv`) that runs a five-step loo
 1. **Dataset pipeline** — public (later real) conversations → cleaned, redacted, versioned dataset on the Hugging Face Hub.
 2. **Fine-tuning** — Unsloth SFT trains a voice LoRA; TRL on-policy distillation trains the student.
 3. **Evaluation gates** — L1 automated checks, L2 calibrated LLM judge, L3 blind human review.
-4. **Publishing and serving** — merged weights and GGUF on the Hub; W&B aliases mark stages; Ollama serves the `uat` model.
+4. **Publishing and serving** — merged weights and GGUF on the Hub; MLflow aliases mark stages; Ollama serves the `uat` model.
 5. **UAT and feedback** — reviewers rate and edit drafts; feedback flows into the next dataset version.
 
-The repo stores code and config only. Data and weights live on the Hugging Face Hub; runs, gate reports, aliases and traces live in Weights & Biases.
+The repo stores code and config only. Data and weights live on the Hugging Face Hub; runs, gate reports, aliases and traces live on a self-hosted MLflow 3 server on the GB10.
 
 ## 2. System context
 
@@ -27,10 +27,10 @@ flowchart LR
         CLI["cxv CLI + job queue"]
         OLL["Ollama"]
         UAT["UAT app"]
+        WB["MLflow server<br/>runs · registry · traces"]
     end
     SRC["Public datasets<br/>(ABCD, Twitter, Ubuntu, xLAM, Bitext)"]
     HUB["Hugging Face Hub<br/>private dataset + model repos"]
-    WB["Weights & Biases<br/>runs · artifacts · aliases · Weave"]
     ENG["ML engineer"]
     REV["Reviewers"]
 
@@ -79,13 +79,13 @@ flowchart TB
 
 | Package | Responsibility | Main libraries |
 |---|---|---|
-| `common` | Pydantic config models, Hub client, W&B client, lineage records, logging | pydantic, huggingface_hub, wandb |
+| `common` | Pydantic config models, Hub client, MLflow client, lineage records, logging | pydantic, huggingface_hub, mlflow |
 | `data` | Loaders, cleaning, redaction, de-macro, scoring, formatting, splitting, publishing | datasets, presidio, datasketch |
 | `train` | SFT voice LoRA; OPD student with two teachers | unsloth (SFT), trl + peft (OPD) |
-| `eval` | L1 checks, L2 pairwise judge, judge calibration, gate decision | weave, ollama client |
+| `eval` | L1 checks, L2 pairwise judge, judge calibration, gate decision | mlflow, ollama client |
 | `publish` | LoRA merge, GGUF export, Modelfile render, Ollama create, smoke test | unsloth / llama.cpp convert, ollama |
 | `ops` | One-GPU FIFO queue, memory watchdog | psutil, systemd |
-| `uat` | Blind review and draft editing, feedback capture | FastAPI, weave |
+| `uat` | Blind review and draft editing, feedback capture | FastAPI, mlflow |
 
 ## 4. Repository layout
 
@@ -131,7 +131,7 @@ sequenceDiagram
     participant P as cxv data
     participant O as Ollama (scorer)
     participant H as HF Hub
-    participant W as W&B
+    participant W as MLflow
     Eng->>Q: cxv data build --config data/phase-minus-1.yaml
     Q->>P: run
     P->>P: load → clean → redact → de-macro
@@ -139,7 +139,7 @@ sequenceDiagram
     O-->>P: scores
     P->>P: format → split
     P->>H: push dataset, tag vN, dataset card
-    P->>W: log artifact cx-voice-data:vN (ref to Hub revision)
+    P->>W: log dataset input (Hub repo, tag vN)
     Eng->>W: review sample report
     Eng->>H: tag vN approved (cxv data approve vN)
 ```
@@ -153,13 +153,13 @@ sequenceDiagram
     participant S as cxv train sft (Unsloth)
     participant D as cxv train opd (TRL)
     participant H as HF Hub
-    participant W as W&B
+    participant W as MLflow
     Eng->>Q: cxv train sft + opd --model gemma4-e4b --data vN
     Q->>S: run (Ollama stopped)
     S->>H: pull dataset vN (must be approved)
     S->>S: train voice LoRA
     S->>H: push voice LoRA
-    S->>W: log run, metrics, samples
+    S->>W: log child run (SFT), metrics, samples
     Q->>D: run
     D->>H: pull base, voice LoRA, OPD prompts
     loop each OPD step
@@ -169,7 +169,7 @@ sequenceDiagram
         D->>D: L1 quick checks on checkpoints
     end
     D->>H: push student LoRA as candidate checkpoint
-    D->>W: log run, link to SFT run
+    D->>W: log child run (OPD) under the parent run
 ```
 
 ### 6.3 Gates, publishing and UAT
@@ -180,50 +180,51 @@ sequenceDiagram
     participant G as cxv gate
     participant O as Ollama
     participant H as HF Hub
-    participant W as W&B
+    participant W as MLflow
     participant P as cxv publish
     participant U as UAT app
     actor R as Reviewer
     Eng->>G: cxv gate run --candidate <run>
     G->>G: L1 checks
     G->>O: L2 judge pairs (both orders)
-    G->>W: gate report + Weave traces
+    G->>W: gate report + MLflow traces
     alt pass
         G->>P: merge + GGUF
         P->>H: push merged + GGUF + Modelfile, tag vK
-        G->>W: alias candidate → vK
-        Eng->>W: alias uat → vK (after review)
+        G->>W: MLflow alias candidate → vK
+        Eng->>W: MLflow alias uat → vK (after review)
         P->>O: ollama create cx-voice:uat
         U->>O: smoke test
     else fail
         G->>W: failure report, back to training
     end
     R->>U: review / edit drafts
-    U->>W: Weave trace per decision
+    U->>W: MLflow trace per decision (feedback)
     U->>H: monthly feedback export → next dataset version
 ```
 
 ## 7. Configuration, naming and lineage
 
-- **Configs** are YAML files validated by Pydantic models in `cx_voice.common.config`. A run's full resolved config is logged to W&B and stored with every output.
-- **Versions** are Hub git tags (`vN` for datasets, `vK` for models). W&B artifacts reference those revisions; W&B aliases (`approved`, `candidate`, `uat`, `champion`) mark stages.
-- **Lineage record** (written to every model card and W&B run): dataset repo and revision, base model and revision, config hash, container digest, seed, parent run IDs, gate report ID.
+- **Configs** are YAML files validated by Pydantic models in `cx_voice.common.config`. A run's full resolved config is logged to MLflow and stored with every output.
+- **Versions** are Hub git tags (`vN` for datasets, `vK` for models). MLflow dataset inputs and registry versions reference those revisions; MLflow aliases (`candidate`, `uat`, `champion`) mark stages, and `approved` is an MLflow tag on the dataset-build run plus the Hub tag.
+- **Lineage record** (written to every model card and MLflow run): dataset repo and revision, base model and revision, config hash, container digest, seed, parent run IDs, gate report ID.
 
 | Thing | Name |
 |---|---|
 | Dataset repo | `<hf-org>/cx-voice-data` |
 | Model repo | `<hf-org>/cx-voice-<base>` e.g. `cx-voice-gemma4-e4b` |
-| W&B project | `cx-voice` |
+| MLflow experiment | `cx-voice` |
+| MLflow registered model | `cx-voice-<base>`, one per track; versions point at Hub `vK` |
 | Ollama model | `cx-voice:<stage>` e.g. `cx-voice:uat` |
 
 ## 8. Security and privacy
 
-- HF repos are private; HF and W&B tokens sit in the gitignored repo `.env` (chmod 600) on the GB10.
+- HF repos are private; HF tokens and MLflow credentials sit in the gitignored repo `.env` (chmod 600) on the GB10. The MLflow server is self-hosted on the GB10 behind basic auth.
 - Redaction runs on public data too, so the same path is proven before real data.
 - PII canaries are planted in training data and searched for in outputs (L1).
 - The UAT app is on the office network, behind login.
 - Model cards record dataset licenses; models trained on non-commercial data are internal-only.
-- Open question: whether real CX data may go to HF Hub and W&B, or must stay on the GB10.
+- Open question: whether real CX data may go to HF Hub, or must stay on the GB10.
 
 ## 9. Architecture decisions
 
@@ -232,8 +233,9 @@ sequenceDiagram
 | 001 | SFT voice teacher, then on-policy distillation; no DPO | Dense, on-policy signal; protects capability; proven for human-like chat |
 | 002 | Unsloth for SFT and GGUF; TRL + PEFT for OPD; separate containers | Best speed on the GB10 for SFT; TRL holds the tested OPD trainer; Unsloth patches TRL |
 | 003 | Hugging Face Hub for datasets and models | Versioned by git tags, private repos, no server to run |
-| 004 | W&B for runs, artifacts, aliases and Weave traces; no MLflow | One hosted tool for tracking and stages; MLflow was more than we need now |
+| 004 | Superseded by ADR-009 | One hosted tool for tracking and stages; MLflow was more than we need now |
 | 005 | Ollama for local serving of GGUF | Simple, one model per stage, also hosts the judge |
 | 006 | One-GPU FIFO queue + memory watchdog | Out-of-memory hangs the whole GB10 |
 | 007 | Gate thresholds as reviewed config | Gates are code; no manual promotion |
 | 008 | Synchronous `DistillationTrainer` | Async trainers expect separate GPUs |
+| 009 | Self-hosted MLflow 3 for runs, registry, aliases and traces | Own hardware; one tool for runs, registry, traces and human feedback |

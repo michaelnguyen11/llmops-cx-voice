@@ -11,20 +11,20 @@ Requirement IDs (FR-*, NFR-*) refer to the [PRD](../product/prd.md).
 
 ## 1. CLI
 
-One entry point, `cxv`, built with Typer. Every command takes `--config` and writes a JSON result to stdout plus a W&B run. Exit codes: `0` success, `1` error, `2` gate failed, `3` refused (precondition not met).
+One entry point, `cxv`, built with Typer. Every command takes `--config` and writes a JSON result to stdout plus an MLflow run. Exit codes: `0` success, `1` error, `2` gate failed, `3` refused (precondition not met).
 
 | Command | Does | Main inputs | Output | FR |
 |---|---|---|---|---|
-| `cxv data build` | Load, clean, redact, de-macro, score, format, split, publish | `configs/data/*.yaml` | Dataset tag `vN` on the Hub + W&B artifact | FR-D1–D9 |
-| `cxv data approve <vN>` | Tag a dataset version approved after the sample review | version | W&B alias `approved` | FR-T3 |
-| `cxv train sft` | Train the voice LoRA (Unsloth) | model config, `train/sft.yaml`, dataset version | Voice LoRA on the Hub, W&B run | FR-T1 |
-| `cxv train opd` | Train the student LoRA (TRL) | model config, `train/opd.yaml`, voice LoRA ref | Candidate checkpoint, W&B run | FR-T2, FR-T4 |
+| `cxv data build` | Load, clean, redact, de-macro, score, format, split, publish | `configs/data/*.yaml` | Dataset tag `vN` on the Hub + MLflow run (dataset input) | FR-D1–D9 |
+| `cxv data approve <vN>` | Tag a dataset version approved after the sample review | version | MLflow tag `approved` on the build run, plus Hub tag | FR-T3 |
+| `cxv train sft` | Train the voice LoRA (Unsloth) | model config, `train/sft.yaml`, dataset version | Voice LoRA on the Hub, MLflow run | FR-T1 |
+| `cxv train opd` | Train the student LoRA (TRL) | model config, `train/opd.yaml`, voice LoRA ref | Candidate checkpoint, MLflow run | FR-T2, FR-T4 |
 | `cxv eval l1` | Run L1 checks | checkpoint ref, eval set | L1 report | FR-E1 |
-| `cxv eval l2` | Run the pairwise judge via Ollama | candidate + champion refs | L2 report, Weave traces | FR-E2 |
+| `cxv eval l2` | Run the pairwise judge via Ollama | candidate + champion refs | L2 report, MLflow traces | FR-E2 |
 | `cxv eval calibrate` | Judge vs human agreement and bias tests | human label set | Calibration report | FR-E3 |
-| `cxv gate run` | L1 → L2 → decision against `gates/thresholds.yaml` | candidate ref | Pass: alias `candidate`; fail: exit 2 | FR-E4, FR-E5 |
+| `cxv gate run` | L1 → L2 → decision against `gates/thresholds.yaml` | candidate ref | Pass: MLflow alias `candidate`; fail: exit 2 | FR-E4, FR-E5 |
 | `cxv publish` | Merge, GGUF export, Modelfile, push | candidate ref | Model tag `vK` on the Hub | FR-P1, FR-P2 |
-| `cxv serve set-stage <stage> <vK>` | Move a W&B alias and (re)create the Ollama model | stage, version | `cx-voice:<stage>` in Ollama | FR-P3, FR-P4 |
+| `cxv serve set-stage <stage> <vK>` | Move an MLflow alias and (re)create the Ollama model | stage, version | MLflow alias `<stage>`; `cx-voice:<stage>` in Ollama | FR-P3, FR-P4 |
 | `cxv feedback export` | Export reviewed UAT feedback as a source dataset | date range | Feedback dataset on the Hub | FR-U4 |
 | `cxv queue submit <cmd>` | Queue any GPU command | command line | Job ID | FR-O1 |
 
@@ -82,7 +82,7 @@ The eval set is frozen per version (`eval-vE`). New items create a new eval vers
 
 | Field | Type | Notes |
 |---|---|---|
-| `trace_id`* | string | Weave trace ID |
+| `trace_id`* | string | MLflow trace ID |
 | `model_version`* | string | `vK` |
 | `mode`* | enum | `blind_review`, `draft_edit` |
 | `decision`* | enum | `prefer_model`, `prefer_human`, `tie`, `send`, `edit`, `reject` |
@@ -150,9 +150,10 @@ Values above are starting points; Phase −1 sets the real thresholds from the s
 | Eval set version | git tag `eval-vE` in the dataset repo | `eval-v1` |
 | Model repo | `<hf-org>/cx-voice-<base>` | `cx-voice-gemma4-e4b` |
 | Model version | git tag `vK`, containing `adapter/`, `merged/`, `gguf/`, `Modelfile`, `README.md` | `v2` |
-| W&B project | `cx-voice` | |
-| W&B artifacts | `dataset`, `model`, referencing Hub revisions | `model:v2` |
-| W&B aliases | `approved` (data), `candidate`, `uat`, `champion` (model) | |
+| MLflow experiment | `cx-voice` | |
+| MLflow dataset input | HF dataset repo + tag `vN`, via `mlflow.log_input` | `cx-voice-data` `v3` |
+| MLflow registered model | `cx-voice-<base>`, one version per `vK` (lineage manifest + model card; weights stay on the Hub) | `cx-voice-gemma4-e4b` version 2 |
+| MLflow aliases | `approved` (data; MLflow tag plus Hub tag), `candidate`, `uat`, `champion` (model) | |
 | Ollama model | `cx-voice:<stage>` | `cx-voice:uat` |
 
 ## 5. Evaluation gates
@@ -174,7 +175,8 @@ Values above are starting points; Phase −1 sets the real thresholds from the s
 - Judge: a stronger model from a different family than the student, served by Ollama (for example Qwen4-35B-A3B GGUF for a Gemma student).
 - Human-likeness: given context, the real reply and the model reply in random order, the judge picks which one a human agent wrote. Each pair runs in both orders; disagreements count as ties.
 - Correctness and policy: rubric scores (1–5) against the reference and policy notes.
-- Every call is a Weave trace with inputs, verdict and rationale.
+- Every call is an MLflow trace with inputs, verdict and rationale.
+- The judge may use `mlflow.genai.evaluate` with custom scorers, as long as both-order pairing and bootstrap intervals stay.
 - Report: win rate vs champion with a 95% bootstrap interval; correctness and policy deltas.
 
 ### Calibration (before first use, and when judge, prompt or rubric changes)
@@ -191,19 +193,19 @@ Values above are starting points; Phase −1 sets the real thresholds from the s
 | ID | Requirement | How it is met |
 |---|---|---|
 | NFR-1 | Reproducible runs | Config hash, dataset revision, container digest and seed logged; `cxv` rejects dirty git trees for release runs |
-| NFR-2 | Lineage | Lineage record in model card and W&B run |
+| NFR-2 | Lineage | Lineage record in model card and MLflow run |
 | NFR-3 | Safety | L1 PII and claims-to-be-human checks are hard limits |
 | NFR-4 | No OOM hangs | Watchdog + per-process memory cap on every GPU job |
 | NFR-5 | 4B cycle < 1 day | Packing, Unsloth kernels, flash-linear-attention for Qwen |
-| NFR-6 | Secrets | HF and W&B tokens in the gitignored repo `.env`; never logged |
+| NFR-6 | Secrets | HF token and MLflow credentials in the gitignored repo `.env`; never logged |
 | NFR-7 | Licensing | Row-level license; model card lists licenses and marks internal-only |
 
 ## 7. Acceptance criteria for Phase −1 (release R0)
 
-- [ ] `cxv data build` produces `cx-voice-data:v1` from all five sources, with a dataset card and W&B artifact.
-- [ ] `cxv train sft` and `cxv train opd` complete for Gemma 4 E4B on the GB10 with no OOM, logged to W&B.
-- [ ] `cxv gate run` produces L1 and L2 reports against the stock-model baseline, with Weave traces.
+- [ ] `cxv data build` produces `cx-voice-data:v1` from all five sources, with a dataset card and a dataset input logged to MLflow.
+- [ ] `cxv train sft` and `cxv train opd` complete for Gemma 4 E4B on the GB10 with no OOM, logged to MLflow.
+- [ ] `cxv gate run` produces L1 and L2 reports against the stock-model baseline, with MLflow traces.
 - [ ] `cxv publish` pushes merged weights, GGUF and Modelfile to `cx-voice-gemma4-e4b:v1`.
-- [ ] `cxv serve set-stage uat v1` makes `cx-voice:uat` answer the UAT app's smoke test.
+- [ ] `cxv serve set-stage uat v1` sets the MLflow alias uat and makes `cx-voice:uat` answer the UAT app's smoke test.
 - [ ] A reviewer completes 20 blind reviews and 20 draft edits; `cxv feedback export` produces a feedback dataset.
-- [ ] A rollback (`cxv serve set-stage uat <previous>`) completes in under 5 minutes.
+- [ ] A rollback (`cxv serve set-stage uat <previous>`) moves the MLflow alias uat back and completes in under 5 minutes.

@@ -102,7 +102,7 @@ def publish(candidate: Annotated[str, typer.Option()] = "candidate") -> None:
 
 @serve_app.command("set-stage")
 def serve_set_stage(stage: str, version: str) -> None:
-    """Move a W&B alias and (re)create cx-voice:<stage> in Ollama."""
+    """Move an MLflow registry alias and (re)create cx-voice:<stage> in Ollama."""
     _todo("5.3")
 
 
