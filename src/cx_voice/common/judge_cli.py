@@ -7,13 +7,18 @@ every stored verdict records its backend).
 
 How one call runs (flags checked against ``claude --help``, version 2.1.337)
 ---------------------------------------------------------------------------
+``--system-prompt-file`` is hidden from ``--help`` (registered with ``hideHelp()`` in the
+2.1.337 binary); re-check it by hand when the CLI is upgraded.
+
 ``claude -p --output-format json --json-schema <schema> --model M --system-prompt-file <rubric file>
 --effort low --tools "" --strict-mcp-config --setting-sources "" --disable-slash-commands
 --no-session-persistence``; the prompt goes on stdin; the process runs in a neutral temp dir
 with list argv (never a shell). The rubric is written to the temp dir and passed as a file.
 
-* **Interrupts.** Children run in their own process group and are tracked; on Ctrl-C or any
-  exception no new call starts and the running ones are killed before the error propagates.
+* **Interrupts.** Children run in their own process group and are tracked; on Ctrl-C, SIGTERM,
+  SIGHUP or any exception no new call starts and the running ones are killed before the error
+  propagates. That covers the preflight calls (``--version``, ``auth status``) too. SIGTERM and
+  SIGHUP are turned into ``KeyboardInterrupt`` while a run is in progress (main thread only).
 * **No ``--bare``.** Its help says auth is then strictly ``ANTHROPIC_API_KEY`` / ``apiKeyHelper``
   and OAuth (the subscription login) is never read.
 * **Child env** drops ``ANTHROPIC_*`` (key, auth token, profile, base url), every ``CLAUDE*``
@@ -52,7 +57,7 @@ import signal
 import subprocess
 import tempfile
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -370,6 +375,11 @@ class ClaudeCliJudge:
             _kill_group(child)
             child.communicate()
             raise
+        except BaseException:  # Ctrl-C / SIGTERM while waiting: never leave the child running
+            _kill_group(child)
+            with contextlib.suppress(Exception):
+                child.wait(timeout=5)
+            raise
         finally:
             with self._lock:
                 self._children.discard(child)
@@ -554,27 +564,28 @@ class ClaudeCliJudge:
         )
         if not pending:
             return results
-        self.check_ready()
-        self._stop.clear()
-        self._stop_error = None
-        self._failures = 0
-        done = 0
-        pool = ThreadPoolExecutor(max_workers=self.concurrency)
-        try:
-            futures = [pool.submit(self._one, i) for i in pending]
-            for fut in as_completed(futures):
-                v = fut.result()
-                if v is not None:
-                    results[v.custom_id] = v
-                done += 1
-                if done % 100 == 0:
-                    log.info("judge: claude_cli %d/%d calls finished", done, len(pending))
-        except BaseException:  # Ctrl-C or a bug: no new claude children, kill the running ones
-            self._stop.set()
-            self._kill_children()
-            pool.shutdown(wait=True, cancel_futures=True)
-            raise
-        pool.shutdown(wait=True)
+        with _signals_as_interrupt():
+            self.check_ready()
+            self._stop.clear()
+            self._stop_error = None
+            self._failures = 0
+            done = 0
+            pool = ThreadPoolExecutor(max_workers=self.concurrency)
+            try:
+                futures = [pool.submit(self._one, i) for i in pending]
+                for fut in as_completed(futures):
+                    v = fut.result()
+                    if v is not None:
+                        results[v.custom_id] = v
+                    done += 1
+                    if done % 100 == 0:
+                        log.info("judge: claude_cli %d/%d calls finished", done, len(pending))
+            except BaseException:  # Ctrl-C, SIGTERM or a bug: no new children, kill running ones
+                self._stop.set()
+                self._kill_children()
+                pool.shutdown(wait=True, cancel_futures=True)
+                raise
+            pool.shutdown(wait=True)
         if self._stop_error is not None:
             raise self._stop_error
         return results
@@ -593,6 +604,37 @@ def _limit_error(reset: str | None) -> JudgeLimitReached:
 
 
 def _kill_group(child: subprocess.Popen[str]) -> None:
-    """SIGKILL the child's whole process group (it was started with ``start_new_session``)."""
+    """SIGKILL the child's whole process group (it was started with ``start_new_session``).
+
+    Skipped once the child has been reaped: its PID (and so its group id) may then belong to an
+    unrelated process. Same check as :meth:`subprocess.Popen.send_signal`.
+    """
+    if child.poll() is not None:
+        return
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(child.pid, signal.SIGKILL)
+
+
+def _raise_interrupt(signum: int, frame: Any) -> None:
+    raise KeyboardInterrupt(f"signal {signum}")
+
+
+@contextlib.contextmanager
+def _signals_as_interrupt() -> Iterator[None]:
+    """Turn SIGTERM and SIGHUP into ``KeyboardInterrupt`` for the duration of a run.
+
+    So ``kill <pid>`` or a closed terminal stops the run the same way Ctrl-C does: no new calls,
+    running children killed. Only the main thread may install handlers; elsewhere this is a no-op.
+    The previous handlers are restored afterwards.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGHUP)}
+    for sig in previous:
+        signal.signal(sig, _raise_interrupt)
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
