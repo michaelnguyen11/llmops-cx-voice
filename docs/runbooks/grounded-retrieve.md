@@ -41,3 +41,15 @@ After `retrieve`, `cxv data build` on a grounded config asks the judge (same bac
 - Judge store: `$CXV_RUNS_DIR/label/judge-<digest>`; the digest covers model, `resources/grounding_rubric.md`, schema, effort and max tokens, so a rubric edit starts a new store. Re-runs and resumes reuse finished verdicts; a usage limit stops the run and it resumes later.
 - Plan line before the run: number of calls and the wall-time estimate (10 s/call assumed, `--judge-concurrency` way). Metrics `label.*` (labelled, failures by reason, chunk label counts, tokens, wall seconds) go to the manifest (`build.grounded.label`) and MLflow.
 - Pilot numbers: `reports/data/grounded-label-sample.md`.
+
+## Citation markers (task G.5, ADR-018)
+
+`cx_voice.data.cite` puts `[n]` markers on grounded SFT targets (real human replies). Not wired into `cxv data build` yet: G.4's variant builder calls it.
+
+- Claude never returns reply text. Code splits the reply into sentences (`split_sentences`, exact offsets; no split inside `2.0`, after `U.S.`, `e.g.`, `Dr.`, single initials or a leading list number; `!`, `?` and line breaks always split), Claude returns `{"citations": [{"sentence": i, "chunks": [n, ...]}]}`, code inserts the markers (`insert_markers`).
+- Marker form: one space then `[n]` per chunk before the sentence's closing punctuation: `"... online [1][2]."`. `strip_citations` removes exactly that, so the reply comes back byte for byte (checked on every row).
+- Only `supports` chunks may be cited (labels from G.3, passed with the chunks in `rag_context` order). Eval references keep the plain human reply; only training targets get markers.
+- Drops, counted by reason: `preexisting_bracket` (the reply already matches `[n]`; no call made), `no_supports`, `no_sentences`, `schema_invalid`, `bad_sentence`, `chunk_out_of_range`, `cites_unsupported`, `no_citation`, `marker_check_failed`, plus the judge's own failure reason (timeout, ...).
+- Call from G.4: build `CiteItem(key, reply, rag_context, labels, context)` per grounded target (`key` unique, batch-safe, e.g. `score.custom_id_for`), `judge = make_cite_judge(cfg.score, runs_dir / "cite" / cite_run_name(cfg.score), ...)`, `results, report = run_cite_stage(items, cfg.score, judge, on_plan=log)`; keep rows whose `result.cited` is not `None`; log `report.as_metrics()` (`cite.*`).
+- Judge store `$CXV_RUNS_DIR/cite/judge-<digest>` (digest covers model, `resources/citation_rubric.md`, schema); re-runs reuse finished verdicts. Same backend as the scorer (`claude_cli`, thinking off).
+- Pilot numbers: `reports/data/grounded-cite-sample.md`.
