@@ -365,9 +365,16 @@ class Tracker:
 
     def _end_if_running(self, run_id: str, status: int) -> bool:
         with self._guard("end_run_if_running"):
-            if self.client.get_run(run_id).info.status != RunStatus.to_string(RunStatus.RUNNING):
-                return False
-            self.client.set_terminated(run_id, RunStatus.to_string(status))
+            try:
+                current = self.client.get_run(run_id).info.status
+                if current != RunStatus.to_string(RunStatus.RUNNING):
+                    return False
+                self.client.set_terminated(run_id, RunStatus.to_string(status))
+            except MlflowException as exc:
+                gone = "RESOURCE_DOES_NOT_EXIST" in str(exc.error_code)
+                if gone or "lifecycle_stage" in str(exc) or "deleted" in str(exc).lower():
+                    return False  # missing or deleted run: nothing left to close
+                raise
         return True
 
     @contextmanager

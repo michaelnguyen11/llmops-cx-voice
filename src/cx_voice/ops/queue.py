@@ -149,6 +149,7 @@ def kill_job_containers(prefix: list[str], job_id: str, run: Runner = subprocess
     Killing the ``docker run`` client does not stop its container.
     """
     flt = f"label={JOB_LABEL}={job_id}"
+    ids: list[str] = []
     try:
         listed = run(
             docker_argv(prefix, ["ps", "-aq", "--filter", flt]),
@@ -160,7 +161,7 @@ def kill_job_containers(prefix: list[str], job_id: str, run: Runner = subprocess
                 docker_argv(prefix, ["kill", *ids]),
                 capture_output=True, text=True, check=False, timeout=30, env=clean_env(),
             )  # fmt: skip
-    except (OSError, subprocess.SubprocessError):
+    except Exception:  # noqa: BLE001 - the kill path must never raise
         log.warning("could not list or kill containers of job %s", job_id)
         return []
     return ids

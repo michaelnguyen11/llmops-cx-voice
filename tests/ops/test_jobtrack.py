@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping, MutableMapping
 from pathlib import Path
 
 import pytest
@@ -13,9 +14,18 @@ from fakes import write_meminfo
 
 from cx_voice.common.env import Settings
 from cx_voice.common.tracking import Tracker
-from cx_voice.ops import jobtrack
+from cx_voice.ops import jobtrack, launcher
+from cx_voice.ops import queue as queue_mod
 from cx_voice.ops.jobtrack import GpuPoller, GpuUnavailable, JobSampler, cmd_kind
-from cx_voice.ops.queue import CANCELLED, DONE, FAILED, RUNNING, JobQueue, WorkerDeps
+from cx_voice.ops.queue import (
+    CANCELLED,
+    DONE,
+    FAILED,
+    RUNNING,
+    JobQueue,
+    WorkerDeps,
+    kill_job_containers,
+)
 from cx_voice.ops.watchdog import MemoryWatchdog
 
 MakeDeps = Callable[..., WorkerDeps]
@@ -484,3 +494,74 @@ def test_no_new_probe_while_the_previous_child_lives(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(jobtrack, "_child", Alive())
     monkeypatch.setattr(jobtrack.subprocess, "Popen", no_spawn)
     assert jobtrack.nvidia_smi_util() is None
+
+
+class FlakyEnv(MutableMapping[str, str]):
+    """An environ whose iteration raises ``KeyError`` ``fails`` times (a racing writer)."""
+
+    def __init__(self, data: dict[str, str], fails: int) -> None:
+        self.data, self.fails = data, fails
+
+    def __iter__(self) -> Iterator[str]:
+        if self.fails > 0:
+            self.fails -= 1
+            raise KeyError("MLFLOW_TRACKING_PASSWORD")
+        return iter(dict(self.data))
+
+    def __getitem__(self, key: str) -> str:
+        return self.data[key]
+
+    def __setitem__(self, key: str, value: str) -> None:
+        self.data[key] = value
+
+    def __delitem__(self, key: str) -> None:
+        del self.data[key]
+
+    def __len__(self) -> int:
+        return len(self.data)
+
+
+ENV = {"PATH": "/bin", "HOME": "/h", "MLFLOW_TRACKING_PASSWORD": "s3cret", "OTHER": "x"}
+
+
+def test_clean_env_retries_a_racing_environ(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(os, "environ", FlakyEnv(dict(ENV), fails=2))
+    assert launcher.clean_env() == {"PATH": "/bin", "HOME": "/h", "OTHER": "x"}
+
+
+def test_clean_env_falls_back_to_the_allowlist_never_the_full_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(os, "environ", FlakyEnv(dict(ENV), fails=99))
+    assert launcher.clean_env() == {"PATH": "/bin", "HOME": "/h"}
+
+
+def _recording_runner(calls: list[tuple[list[str], dict[str, str]]]) -> Callable[..., object]:
+    def run(argv: list[str], **kw: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        calls.append((argv, kw["env"]))
+        return subprocess.CompletedProcess(argv, 0, stdout="abc123\n" if "ps" in argv else "")
+
+    return run
+
+
+def test_kill_still_happens_when_the_environment_races(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[list[str], dict[str, str]]] = []
+    monkeypatch.setattr(os, "environ", FlakyEnv(dict(ENV), fails=1))
+    ids = kill_job_containers(["docker"], "j1", _recording_runner(calls))
+    assert ids == ["abc123"] and any("kill" in argv for argv, _ in calls)
+    assert all("MLFLOW_TRACKING_PASSWORD" not in env for _, env in calls)
+
+
+def test_kill_job_containers_never_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom() -> dict[str, str]:
+        raise KeyError("MLFLOW_X")
+
+    monkeypatch.setattr(queue_mod, "clean_env", boom)
+    assert kill_job_containers(["docker"], "j1", _recording_runner([])) == []
+
+
+def test_deleted_run_counts_as_closed(local_tracker: Tracker) -> None:
+    assert local_tracker.kill_run_if_running("does-not-exist") is False
+    run_id = local_tracker.create_gpu_job_run("gone")
+    local_tracker.client.delete_run(run_id)
+    assert local_tracker.fail_run_if_running(run_id) is False

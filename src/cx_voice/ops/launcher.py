@@ -68,8 +68,18 @@ class LaunchError(RuntimeError):
 def clean_env() -> dict[str, str]:
     """This process's environment without ``MLFLOW_*``: ``Tracker`` puts credentials in
     ``os.environ`` while a call runs, and helper processes (docker, git, nvidia-smi) must not
-    inherit them."""
-    return {k: v for k, v in os.environ.items() if not k.startswith("MLFLOW_")}
+    inherit them.
+
+    Never raises. Another thread may add or remove ``MLFLOW_*`` keys while we copy, which can
+    raise ``KeyError`` or ``RuntimeError``: retry a few times, then fall back to the allowlisted
+    ``HOST_BASE_ENV`` variables read one by one (never the unfiltered environment).
+    """
+    for _ in range(5):
+        try:
+            return {k: v for k, v in dict(os.environ).items() if not k.startswith("MLFLOW_")}
+        except (KeyError, RuntimeError):
+            continue
+    return {n: v for n in HOST_BASE_ENV if (v := os.environ.get(n))}
 
 
 def docker_prefix(environ: Mapping[str, str]) -> list[str]:
