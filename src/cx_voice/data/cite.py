@@ -31,9 +31,22 @@ off). Rows that fail are dropped and counted by reason (:data:`DROP_REASONS`); t
 variant builder) keeps only rows with ``CiteResult.cited`` set. Eval references are not passed
 through here: they keep the plain human reply.
 
-For G.4: build a :class:`CiteItem` per grounded target (reply, ``rag_context`` chunks in order and
-their G.3 labels in the same order), make a judge with :func:`make_cite_judge`, then call
-:func:`run_cite_stage` and use ``result.cited`` of each :class:`CiteResult`.
+For G.4: build a :class:`CiteItem` per grounded target (reply, the ``rag_context`` chunks in
+their final order and the G.3 label of each chunk keyed by chunk id), make a judge with
+:func:`make_cite_judge`, then call :func:`run_cite_stage` and use ``result.cited`` of each
+:class:`CiteResult`.
+
+**Order rule.** ``[n]`` is the position in ``rag_context``, so call cite AFTER the final shuffle
+(supports plus distractors). Every result carries ``chunk_ids``, the ids in the order Claude saw
+them; the caller must check each kept result with :func:`assert_matches` against the row's
+``rag_context`` before writing the row. Verdicts are cached per prompt, so changing the
+distractor seed or the chunk order changes the prompt and throws the cite cache away.
+
+Known limitations of the splitter (accepted): a sentence ending in a single capital letter or
+single-letter word (``Option A.``) is not split; full-width punctuation (``\u3002``,
+``\uff01``) does not end a sentence; a closing punctuation run that sits inside brackets gets
+the marker before it (``(see form [1].)``); a reply with no terminal punctuation takes the
+marker at its end.
 """
 
 from __future__ import annotations
@@ -47,7 +60,7 @@ from pathlib import Path
 from typing import Any, Final
 
 import anthropic
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from cx_voice.common.config import ScoreConfig
 from cx_voice.common.judge import (
@@ -71,7 +84,7 @@ from cx_voice.common.judge_cli import (
     ClaudeCliJudge,
     estimate_cli_run,
 )
-from cx_voice.common.schemas import CITATION_RE, RagChunk, citation_numbers, strip_citations
+from cx_voice.common.schemas import CITATION_RE, URL_RE, RagChunk, citation_numbers, strip_citations
 
 RUBRIC_PATH: Final = Path(__file__).resolve().parents[3] / "resources" / "citation_rubric.md"
 CITE_MAX_TOKENS: Final = 512
@@ -81,10 +94,12 @@ SUPPORTS: Final = "supports"
 
 DROP_REASONS: Final[tuple[str, ...]] = (
     "preexisting_bracket",
+    "has_url",
     "no_supports",
     "no_sentences",
     "schema_invalid",
     "bad_sentence",
+    "bad_verdict",
     "chunk_out_of_range",
     "cites_unsupported",
     "no_citation",
@@ -103,6 +118,7 @@ CITE_SCHEMA: dict[str, Any] = {
                     "sentence": {"type": "integer", "description": "Sentence number Si."},
                     "chunks": {
                         "type": "array",
+                        "minItems": 1,
                         "items": {"type": "integer", "description": "Chunk number Cn."},
                     },
                 },
@@ -117,16 +133,16 @@ CITE_SCHEMA: dict[str, Any] = {
 
 
 class SentenceCitation(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     sentence: int
-    chunks: list[int]
+    chunks: list[int] = Field(min_length=1)
 
 
 class CiteVerdict(BaseModel):
     """Validated judge answer: which sentence (1-based) cites which chunks (1-based)."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     citations: list[SentenceCitation]
 
@@ -142,7 +158,7 @@ class CiteFailure(ValueError):
 # --- sentence splitter -----------------------------------------------------------------------
 
 ABBREVIATIONS: Final = frozenset(
-    {"mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "no", "inc", "ltd", "co", "dept"}
+    {"mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "inc", "ltd", "co", "dept"}
 )
 """Words (lower case, without the dot) after which a single ``.`` is not a sentence end."""
 _END: Final = re.compile(r"([.!?]+[\"'”’)\]]*)(?:(\s+)|$)|(\s*\n\s*)")
@@ -242,27 +258,40 @@ def insert_markers(text: str, spans: Sequence[Span], citations: Mapping[int, Seq
 class CiteItem:
     """One grounded target to mark up.
 
-    ``chunks`` is the row's ``rag_context`` in order and ``labels`` the G.3 label of each chunk
-    in the same order (``supports`` / ``partial`` / ``irrelevant``).
+    ``chunks`` is the row's ``rag_context`` in its FINAL order; ``labels`` maps every chunk id to
+    its G.3 label (``supports`` / ``partial`` / ``irrelevant``). Chunk ids must be unique.
     """
 
     key: str
     reply: str
     chunks: Sequence[RagChunk]
-    labels: Sequence[str]
+    labels: Mapping[str, str]
     context: str = ""
 
     def __post_init__(self) -> None:
-        if len(self.chunks) != len(self.labels):
-            raise ValueError("chunks and labels must have the same length")
+        ids = [c.id for c in self.chunks]
+        if len(set(ids)) != len(ids):
+            raise ValueError("duplicate chunk ids")
+        if set(ids) != set(self.labels):
+            raise ValueError("labels must have exactly one entry per chunk id")
+
+    def chunk_ids(self) -> tuple[str, ...]:
+        return tuple(c.id for c in self.chunks)
 
     def supported(self) -> set[int]:
-        return {n for n, lab in enumerate(self.labels, 1) if lab == SUPPORTS}
+        """1-based positions of the ``supports`` chunks."""
+        return {n for n, c in enumerate(self.chunks, 1) if self.labels[c.id] == SUPPORTS}
 
 
 def _esc(text: str, limit: int) -> str:
     clipped = text if len(text) <= limit else text[:limit] + " [clipped]"
     return clipped.replace("<", "&lt;")  # data cannot close the prompt's own tags
+
+
+def _esc_tail(text: str, limit: int) -> str:
+    """Like :func:`_esc` but keeps the END of the text (the latest turns)."""
+    clipped = text if len(text) <= limit else "[clipped] " + text[-limit:]
+    return clipped.replace("<", "&lt;")
 
 
 def build_user_text(item: CiteItem, spans: Sequence[Span]) -> str:
@@ -272,11 +301,12 @@ def build_user_text(item: CiteItem, spans: Sequence[Span]) -> str:
         for i, s in enumerate(spans, 1)
     )
     chunks = "\n\n".join(
-        f"C{n} ({lab}) {_esc(c.title, 200)}\n{_esc(c.content, MAX_CHUNK_CHARS)}"
-        for n, (c, lab) in enumerate(zip(item.chunks, item.labels, strict=True), 1)
+        f"C{n} ({item.labels[c.id]}) {_esc(c.title, 200)}\n{_esc(c.content, MAX_CHUNK_CHARS)}"
+        for n, c in enumerate(item.chunks, 1)
     )
     return (
-        f"<context>\n{_esc(item.context, 4000)}\n</context>\n<sentences>\n{sents}\n</sentences>\n"
+        f"<context>\n{_esc_tail(item.context, 4000)}\n</context>\n"
+        f"<sentences>\n{sents}\n</sentences>\n"
         f"<chunks>\n{chunks}\n</chunks>"
     )
 
@@ -289,6 +319,8 @@ def check_verdict(
 ) -> dict[int, list[int]]:
     """``{sentence: sorted chunk numbers}`` or a :class:`CiteFailure` with the drop reason."""
     out: dict[int, set[int]] = {}
+    if len({c.sentence for c in v.citations}) != len(v.citations):
+        raise CiteFailure("bad_verdict")  # a sentence listed twice (the rubric forbids it)
     for c in v.citations:
         if not 1 <= c.sentence <= n_spans:
             raise CiteFailure("bad_sentence")
@@ -321,6 +353,8 @@ class CiteResult:
     sentences: int = 0
     sentences_cited: int = 0
     markers: int = 0
+    chunk_ids: tuple[str, ...] = ()
+    """Ids of the chunks in the order Claude saw them: ``[n]`` is ``chunk_ids[n - 1]``."""
 
     @property
     def ok(self) -> bool:
@@ -328,13 +362,15 @@ class CiteResult:
 
 
 def _drop(item: CiteItem, reason: str, sentences: int = 0) -> CiteResult:
-    return CiteResult(item.key, item.reply, None, reason, sentences)
+    return CiteResult(item.key, item.reply, None, reason, sentences, chunk_ids=item.chunk_ids())
 
 
 def _precheck(item: CiteItem) -> tuple[list[Span], str | None]:
     """Spans of the reply and the reason it cannot be sent to Claude (``None``: it can)."""
     if CITATION_RE.search(item.reply):
         return [], "preexisting_bracket"
+    if URL_RE.search(item.reply):
+        return [], "has_url"
     if not item.supported():
         return [], "no_supports"
     spans = split_sentences(item.reply)
@@ -362,7 +398,21 @@ def build_result(item: CiteItem, spans: Sequence[Span], payload: dict[str, Any])
         n,
         len(cited_map),
         sum(len(v) for v in cited_map.values()),
+        item.chunk_ids(),
     )
+
+
+def assert_matches(result: CiteResult, rag_context: Sequence[RagChunk]) -> None:
+    """Raise ``ValueError`` unless ``rag_context`` has the chunks Claude saw, in that order.
+
+    Call it on every kept result before writing the row: ``[n]`` means ``rag_context[n - 1]``.
+    """
+    got = tuple(c.id for c in rag_context)
+    if got != result.chunk_ids:
+        raise ValueError(
+            f"rag_context order differs from the order cited for {result.key}: "
+            f"cited {result.chunk_ids}, row {got}"
+        )
 
 
 # --- report ----------------------------------------------------------------------------------
@@ -400,6 +450,7 @@ class CiteReport:
             "cite.dropped": sum(self.dropped.values()),
             "cite.sentences_cited_share": self.cited_share(),
             "cite.cli.calls": self.calls,
+            "cite.cli.thinking_tokens": self.thinking_tokens,
             "cite.tokens.input": self.usage.input_tokens,
             "cite.tokens.cache_read": self.usage.cache_read_tokens,
             "cite.tokens.cache_creation": self.usage.cache_creation_tokens,
@@ -423,6 +474,7 @@ class CiteReport:
             "sentences": self.sentences,
             "sentences_cited": self.sentences_cited,
             "sentences_cited_share": round(self.cited_share(), 3),
+            "thinking_tokens": self.thinking_tokens,
             "wall_seconds": round(self.wall_seconds, 1),
         }
 
@@ -564,6 +616,7 @@ def run_cite_stage(
 
 __all__ = [
     "CiteItem",
+    "assert_matches",
     "CiteReport",
     "CiteResult",
     "CiteVerdict",

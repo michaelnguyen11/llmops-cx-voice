@@ -1,14 +1,15 @@
 # Grounded citation markers: 50-turn sample (G.5)
 
-Task G.5 (ADR-018, spec 2.2/2.7). Claude chooses which sentence cites which chunk; code inserts the markers. Input: the first 50 grounded-eligible turns (>=1 `supports` chunk and `all_claims_supported`) in the stratified order of the cached G.3 300-turn sample (no relabelling). `rag_context` = the `supports` and `irrelevant` candidates in candidate order (partial chunks left out, as G.4 will).
+Task G.5 (ADR-018, spec 2.2/2.7). Claude chooses which sentence cites which chunk; code inserts the markers. Input: the first 50 grounded-eligible turns (>=1 `supports` chunk and `all_claims_supported`) in the stratified order of the cached G.3 300-turn sample (no relabelling). `rag_context` = the `supports` and `irrelevant` candidates in candidate order (partial chunks left out, as G.4 will). The chunks are in candidate order here; the G.4 builder shuffles supports and distractors BEFORE cite, so real rows will see a different order (cite runs after the final shuffle; results carry `chunk_ids` for the check).
 
 ## Run facts
 
-- model `claude-opus-5-5`, backend `claude_cli` (subscription, thinking off), CLI 2.1.340, judge digest `1f729bc71cb9c1ee`
+- model `claude-opus-5-5`, backend `claude_cli` (subscription, thinking off), CLI 2.1.340, judge digest `1718b65845d24cb1`
 - items 50, sent 50, cited 50, dropped 0 (none)
-- wall time 37.8 s (50 CLI calls, concurrency 4)
+- wall time 35.2 s (50 CLI calls, concurrency 4)
 - markers per kept row (markers -> rows): {1: 43, 2: 6, 3: 1}
 - sentences in kept rows 65, cited 58 (89.2%)
+- thinking tokens 0.
 - hard checks (strip equals original byte for byte; every `n` in 1..len(rag_context); only `supports` chunks cited): all 50 passed; the pilot items were pre-filtered, so zero drops is expected here. Drop paths are covered by unit tests.
 
 ## 10 cited examples (original, then cited)
@@ -72,7 +73,6 @@ Task G.5 (ADR-018, spec 2.2/2.7). Claude chooses which sentence cites which chun
 - original: 'you should still use our online retirement benefit application to sign up for just Medicare three months before your 65th birthday'
 - cited:    'you should still use our online retirement benefit application to sign up for just Medicare three months before your 65th birthday [1]'
 - chunks: [1] You Can Apply For Retirement Benefits Or Medicare (supports)
-
 
 ## Observations
 

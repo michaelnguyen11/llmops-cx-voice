@@ -131,11 +131,14 @@ def item(
     reply: str = "You can apply online. Bring ID.",
     labels: Sequence[str] = ("supports", "irrelevant", "supports"),
     key: str = "k1",
+    context: str = "[customer] How?",
 ) -> cite.CiteItem:
     chunks = [
         RagChunk(id=f"c{i}", title=f"T{i}", content=f"body {i} <x>") for i in range(len(labels))
     ]
-    return cite.CiteItem(key, reply, chunks, labels, context="[customer] How?")
+    return cite.CiteItem(
+        key, reply, chunks, {c.id: lab for c, lab in zip(chunks, labels, strict=True)}, context
+    )
 
 
 def result_for(it: cite.CiteItem, payload: dict[str, Any]) -> cite.CiteResult:
@@ -157,7 +160,11 @@ def test_ok_result() -> None:
         (verdict((3, [1])), "bad_sentence"),
         (verdict((0, [1])), "bad_sentence"),
         (verdict(), "no_citation"),
-        (verdict((1, [])), "no_citation"),
+        (verdict((1, [])), "schema_invalid"),  # chunks minItems 1
+        (verdict((1, [1]), (1, [3])), "bad_verdict"),  # sentence listed twice
+        ({"citations": [{"sentence": "1", "chunks": [1]}]}, "schema_invalid"),  # no coercion
+        ({"citations": [{"sentence": 1, "chunks": ["1"]}]}, "schema_invalid"),
+        ({"citations": [{"sentence": True, "chunks": [1]}]}, "schema_invalid"),
         ({"citations": "x"}, "schema_invalid"),
         ({"citations": [{"sentence": 1}]}, "schema_invalid"),
         ({"citations": [], "extra": 1}, "schema_invalid"),
@@ -175,9 +182,57 @@ def test_final_checks() -> None:
     assert not cite.final_checks("a b.", "a b [1] [x].", 1)
 
 
-def test_item_length_mismatch() -> None:
-    with pytest.raises(ValueError, match="same length"):
-        cite.CiteItem("k", "x.", [RagChunk(id="c", title="t", content="b")], [])
+def test_item_labels_must_match_chunk_ids() -> None:
+    c = RagChunk(id="c", title="t", content="b")
+    with pytest.raises(ValueError, match="one entry per chunk"):
+        cite.CiteItem("k", "x.", [c], {})
+    with pytest.raises(ValueError, match="one entry per chunk"):
+        cite.CiteItem("k", "x.", [c], {"c": "supports", "d": "supports"})
+    with pytest.raises(ValueError, match="duplicate"):
+        cite.CiteItem("k", "x.", [c, c], {"c": "supports"})
+
+
+def test_result_carries_chunk_ids_and_assert_matches() -> None:
+    it = item()
+    r = result_for(it, verdict((1, [1])))
+    assert r.chunk_ids == ("c0", "c1", "c2")
+    cite.assert_matches(r, it.chunks)
+    with pytest.raises(ValueError, match="order differs"):
+        cite.assert_matches(r, [it.chunks[1], it.chunks[0], it.chunks[2]])
+    with pytest.raises(ValueError, match="order differs"):
+        cite.assert_matches(r, it.chunks[:2])
+    dropped = result_for(it, verdict())
+    assert dropped.chunk_ids == r.chunk_ids  # drops keep the order too
+
+
+def test_label_is_by_id_not_position() -> None:
+    chunks = [RagChunk(id=i, title=i, content="b") for i in ("x", "y")]
+    it = cite.CiteItem("k", "A b.", chunks, {"y": "supports", "x": "irrelevant"})
+    assert it.supported() == {2}
+    assert "C2 (supports) y" in cite.build_user_text(it, cite.split_sentences("A b."))
+
+
+def test_context_keeps_the_tail() -> None:
+    it = item(context="OLD " * 2000 + "[customer] latest question")
+    text = cite.build_user_text(it, cite.split_sentences(it.reply))
+    assert "latest question" in text and "[clipped]" in text
+    assert text.index("[clipped]") < text.index("latest question")
+
+
+def test_has_url_dropped_before_call() -> None:
+    judge = FakeJudge(first_sentence)
+    results, rep = cite.cite_targets([item(reply="Go to www.ssa.gov now.")], judge)
+    assert results[0].reason == "has_url" and judge.seen == [] and rep.dropped == {"has_url": 1}
+
+
+def test_metrics_include_thinking_tokens() -> None:
+    rep = cite.CiteReport(thinking_tokens=7)
+    assert rep.as_metrics()["cite.cli.thinking_tokens"] == 7
+    assert rep.as_dict()["thinking_tokens"] == 7
+
+
+def test_no_is_not_an_abbreviation() -> None:
+    assert spans_text("I said no. Then left.") == ["I said no.", "Then left."]
 
 
 # --- stage -----------------------------------------------------------------------------------
