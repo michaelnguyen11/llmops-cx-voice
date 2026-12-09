@@ -156,7 +156,13 @@ def _filters(cfg: DataConfig, conv: Conversation) -> dict[str, Any] | None:
 
 
 def _record(
-    r: Retriever, query: str, k: int, filters: dict[str, Any] | None, called_at: str
+    r: Retriever,
+    query: str,
+    k: int,
+    filters: dict[str, Any] | None,
+    called_at: str,
+    ids: list[str],
+    dropped: dict[str, int],
 ) -> dict[str, Any]:
     rec = RetrievalRecord(
         backend=r.backend,
@@ -168,6 +174,8 @@ def _record(
         filters=filters,
         access_mode=r.access_mode,
         filled_fields=list(r.filled_fields),
+        retrieved_ids=ids,
+        dropped=dropped or None,
     )
     return rec.model_dump(mode="json", exclude_none=True)
 
@@ -197,7 +205,9 @@ def retrieve_conversation(
         if query is None:
             report.skipped_no_query += 1
             continue
+        before = Counter(retriever.drops)
         found = retriever.search(query, top_k=k, filters=filters)
+        dropped = {r: n for r, n in (Counter(retriever.drops) - before).items()}
         gold = list((grounding.get(str(i)) or {}).get("gold_sections") or [])
         ids = [c.id for c in found]
         for c in found:
@@ -206,7 +216,7 @@ def retrieve_conversation(
             "query": query,
             "chunk_ids": ids,
             "gold_sections": gold,
-            "record": _record(retriever, query, k, filters, clock()),
+            "record": _record(retriever, query, k, filters, clock(), ids, dropped),
         }
         key = (domain, split)
         report.turns[key] += 1

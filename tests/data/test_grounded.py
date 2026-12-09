@@ -45,6 +45,7 @@ def make_cfg(top_k: int = 3) -> DataConfig:
     raw["grounded"] = {
         "docs_source": "multidoc2dial",
         "retriever": {"backend": "multidoc2dial", "top_k": top_k},
+        "filler_source": "abcd",
     }
     return DataConfig.model_validate(raw)
 
@@ -68,6 +69,7 @@ def test_stage_meta_chunks_and_recall(data_dir: Path, tmp_path: Path) -> None:
     rec = RetrievalRecord.model_validate(r1["record"])
     assert (rec.backend, rec.index_version, rec.top_k) == ("multidoc2dial", md.INDEX_VERSION, 3)
     assert rec.called_at == CLOCK()
+    assert rec.retrieved_ids == r1["chunk_ids"] and rec.dropped is None
     # every distinct chunk is stored once and rows can be rebuilt from the store
     stored = g.load_chunks(tmp_path / "out" / ".stages" / g.CHUNKS_FILE)
     assert stored == res.chunks
@@ -136,7 +138,12 @@ def test_lineage_never_holds_the_oscar_key(
     from cx_voice.data.retrieve import OscarRagRetriever
 
     def transport(url: str, headers: Any, body: bytes, t: float) -> bytes:
-        payload = {"results": [{"title": "T", "url": "", "content": "text"}]}
+        payload = {
+            "results": [
+                {"title": "T", "url": "", "content": "text"},
+                {"title": "H", "content": "hr", "tags": ["hr-private"]},
+            ]
+        }
         return json.dumps(payload).encode()
 
     r = OscarRagRetriever(cfg.grounded.retriever, transport=transport)  # type: ignore[union-attr]
@@ -146,9 +153,11 @@ def test_lineage_never_holds_the_oscar_key(
     blob = b"".join(p.read_bytes() for p in stages.iterdir())
     assert key.encode() not in blob
     rec = res.convs[0].meta["retrieval"]["1"]["record"]  # type: ignore[index]
+    assert rec["dropped"] == {"deny_tag": 1}
     assert rec["access_mode"] == "mop_public_only" and rec["filled_fields"] == [
         "title",
         "content",
+        "tags",
     ]
 
 
