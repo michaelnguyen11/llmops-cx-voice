@@ -100,6 +100,15 @@ def _source_rows(cfg: DataConfig, result: BuildResult) -> list[str]:
     return rows
 
 
+def _via(backend: str | None) -> str:
+    parts = [
+        {"claude_cli": "via Claude Code CLI", "anthropic": "via Anthropic API"}.get(b, f"via {b}")
+        for b in (backend or "").split("+")
+        if b
+    ]
+    return " and ".join(parts) or "via an unrecorded backend"
+
+
 def _scoring_lines(result: BuildResult) -> list[str]:
     if not result.scored:
         return [
@@ -108,7 +117,8 @@ def _scoring_lines(result: BuildResult) -> list[str]:
             "unless a person decides so (`cxv data approve --allow-unscored`).",
         ]
     return [
-        f"Agent turns are scored 0-1 by an LLM judge (`{result.score_model}`, rubric "
+        f"Agent turns are scored 0-1 by an LLM judge (`{result.score_model}` "
+        f"{_via(result.score_backend)}, rubric "
         f"`resources/scorer_rubric.md`). Targets below `{result.min_score}` and turns flagged "
         "`claims_human` or `unsafe` are not used as training targets. `scored=true`.",
     ]
@@ -214,6 +224,7 @@ def _run_tags(result: BuildResult, version: str, eval_state: EvalState) -> dict[
         VERSION_TAG: version,
         "scored": "true" if result.scored else "false",
         "score_model": result.score_model or "none",
+        "score_backend": result.score_backend or "none",
         "student_system_sha256": str(result.manifest["student_system_sha256"]),
         "eval_version": f"eval-v{result.dataset.eval_version}",
         "eval_state": eval_state,
@@ -237,6 +248,8 @@ def publish(
     2.4), so it may only create a new ``eval-vE`` tag with ``freeze_unscored_eval``.
     """
     repo = cfg.output_repo
+    if result.score_limit is not None:
+        raise PublishRefused("a --score-limit pilot is a sample and is never published")
     if not hub.repo_exists(repo, "dataset"):
         raise PublishRefused(
             f"dataset repo {repo} does not exist; create it first (not created here)"
@@ -321,6 +334,8 @@ def _log_run(
             "git_dirty": str(git[1]).lower(),
             "student_system_sha256": str(result.manifest["student_system_sha256"]),
             "scored": str(result.scored).lower(),
+            "score_backend": result.score_backend or "none",
+            "score_cli_version": result.score_cli_version or "none",
         },
     )
     tracker.log_metrics(run_id, result.metrics)

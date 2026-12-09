@@ -12,10 +12,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from cx_voice.common.config import DataConfig, load_data_config
+from cx_voice.common.config import DataConfig, JudgeBackend, JudgeConfig, load_data_config
 from cx_voice.common.env import Settings
 from cx_voice.common.hub import HubClient
-from cx_voice.common.judge import Judge, JudgeError, make_client
+from cx_voice.common.judge import CLI_BACKEND, JudgeError, Scorer, make_client
+from cx_voice.common.judge_cli import ClaudeCliJudge, JudgeAuthError, JudgeLimitReached
 from cx_voice.common.tracking import Tracker, TrackingError, TrackingServerError
 from cx_voice.data.build import BuildResult, build_dataset
 from cx_voice.data.format import FrozenEvalError, data_config_hash
@@ -44,6 +45,11 @@ class BuildOptions:
     limit: int | None = None
     out_dir: Path | None = None
     freeze_unscored_eval: bool = False
+    judge_backend: JudgeBackend | None = None
+    """Override ``score.judge.backend`` (``claude_cli`` or ``anthropic``)."""
+    score_limit: int | None = None
+    """Pilot: score only the first N eligible turns (needs ``--no-publish``)."""
+    judge_concurrency: int | None = None
 
 
 Result = tuple[int, dict[str, Any]]
@@ -67,15 +73,45 @@ def config_env(settings: Settings, *, no_score: bool = False) -> dict[str, str]:
     return env
 
 
-def make_scorer(cfg: DataConfig, settings: Settings, cfg_hash: str) -> Judge:
-    """Anthropic judge with a resumable store under ``$CXV_RUNS_DIR/score/<config hash>``."""
+def with_backend(cfg: DataConfig, backend: JudgeBackend | None) -> DataConfig:
+    """``cfg`` with ``score.judge.backend`` replaced (``--judge-backend``); no-op for ``None``."""
+    if backend is None or backend == cfg.score.judge.backend:
+        return cfg
+    judge = JudgeConfig(backend=backend, model=cfg.score.judge.model)
+    return cfg.model_copy(update={"score": cfg.score.model_copy(update={"judge": judge})})
+
+
+def score_run_name(cfg: DataConfig) -> str:
+    """Store name under ``$CXV_RUNS_DIR/score/``: the config hash with the backend neutralised.
+
+    A run started on one backend can then be resumed on the other (verdicts say who scored).
+    """
+    return data_config_hash(with_backend(cfg, "anthropic"))
+
+
+def make_scorer(cfg: DataConfig, settings: Settings, concurrency: int | None = None) -> Scorer:
+    """Judge for ``cfg.score.judge.backend``; ``anthropic`` needs ``ANTHROPIC_API_KEY``.
+
+    ``claude_cli`` needs no key: it is checked later by ``check_ready`` (claude on PATH, logged
+    in). The store is ``$CXV_RUNS_DIR/score/<run name>``.
+    """
+    run_dir = settings.cxv_runs_dir / "score" / score_run_name(cfg)
+    if cfg.score.judge.backend == CLI_BACKEND:
+        return make_judge(
+            cfg.score,
+            run_dir,
+            concurrency=concurrency or settings.cxv_judge_concurrency,
+            timeout_s=settings.cxv_claude_timeout_s,
+            claude=settings.cxv_claude_bin,
+        )
     if settings.anthropic_api_key is None:
         raise PublishRefused(
-            "ANTHROPIC_API_KEY is not set (process env or repo .env); set it, or pass "
-            "--no-score to build without quality scores"
+            "ANTHROPIC_API_KEY is not set (process env or repo .env); set it, pass "
+            "--judge-backend claude_cli (Claude subscription), or --no-score to build without "
+            "quality scores"
         )
     client = make_client(settings.anthropic_api_key.get_secret_value())
-    return make_judge(cfg.score, settings.cxv_runs_dir / "score" / cfg_hash, client=client)
+    return make_judge(cfg.score, run_dir, client=client)
 
 
 def local_dir(settings: Settings, opts: BuildOptions, cfg_hash: str) -> Path:
@@ -83,12 +119,21 @@ def local_dir(settings: Settings, opts: BuildOptions, cfg_hash: str) -> Path:
         return opts.out_dir
     kind = "unscored" if opts.no_score else "scored"
     sample = f"-limit{opts.limit}" if opts.limit is not None else ""
+    sample += f"-score{opts.score_limit}" if opts.score_limit is not None else ""
     return settings.cxv_cache_dir / "data" / f"{cfg_hash}-e{opts.eval_version}-{kind}{sample}"
 
 
 def _check_options(opts: BuildOptions) -> str | None:
     if opts.limit is not None and not opts.no_publish:
         return "--limit builds a sample: use it with --no-publish"
+    if opts.score_limit is not None and not opts.no_publish:
+        return "--score-limit builds a pilot sample: use it with --no-publish"
+    if opts.score_limit is not None and opts.no_score:
+        return "--score-limit needs scoring (drop --no-score)"
+    if opts.score_limit is not None and opts.score_limit < 1:
+        return "--score-limit must be >= 1"
+    if opts.judge_concurrency is not None and opts.judge_concurrency < 1:
+        return "--judge-concurrency must be >= 1"
     if opts.no_publish and opts.version:
         return "--version has no effect with --no-publish"
     return None
@@ -97,6 +142,8 @@ def _check_options(opts: BuildOptions) -> str | None:
 def _summary(result: BuildResult) -> dict[str, Any]:
     return {
         "scored": result.scored,
+        "score_backend": result.score_backend,
+        "score_limit": result.score_limit,
         "out_dir": str(result.out_dir),
         "stages": [s.as_dict() for s in result.stages],
         "drops": result.drops,
@@ -112,7 +159,7 @@ def run_build(
     *,
     hub: HubClient | None = None,
     tracker: Tracker | None = None,
-    scorer: Judge | None = None,
+    scorer: Scorer | None = None,
     analyzer: Analyzer | None = None,
 ) -> Result:
     """Build (and publish unless ``--no-publish``). Returns ``(exit code, JSON payload)``."""
@@ -120,7 +167,10 @@ def run_build(
     if bad:
         return _fail(EXIT_REFUSED, bad)
     try:
-        cfg = load_data_config(opts.config, env=config_env(settings, no_score=opts.no_score))
+        cfg = with_backend(
+            load_data_config(opts.config, env=config_env(settings, no_score=opts.no_score)),
+            opts.judge_backend,
+        )
         cfg_hash = data_config_hash(cfg)
         # The loaders (`datasets`, gated xLAM) read HF_TOKEN from the process env; a token that
         # only lives in the repo .env would otherwise reach the Hub as an anonymous request.
@@ -131,16 +181,21 @@ def run_build(
             _preflight(hub, tracker, cfg, opts)
         if opts.no_score:
             log(NO_SCORE_WARNING)
-        elif scorer is None:
-            scorer = make_scorer(cfg, settings, cfg_hash)
+        else:
+            scorer = scorer or make_scorer(cfg, settings, opts.judge_concurrency)
+            if isinstance(scorer, ClaudeCliJudge):  # fail before the long pipeline
+                info = scorer.check_ready()
+                log(f"judge: claude_cli {info.version}, subscription login (no API key used)")
         result = build_dataset(
             cfg,
             local_dir(settings, opts, cfg_hash),
             eval_version=opts.eval_version,
             limit=opts.limit,
             scorer=None if opts.no_score else scorer,
+            score_limit=opts.score_limit,
             analyzer=analyzer,
             on_stage=lambda s: log(f"stage: {s}"),
+            on_note=log,
         )
         payload = {"status": "built_local", **_summary(result)}
         if opts.no_publish:
@@ -154,6 +209,10 @@ def run_build(
             version=opts.version,
             freeze_unscored_eval=opts.freeze_unscored_eval,
         )
+    except JudgeLimitReached as exc:
+        return EXIT_ERROR, {"status": "paused_usage_limit", "reset": exc.reset, "error": str(exc)}
+    except JudgeAuthError as exc:
+        return _fail(EXIT_REFUSED, str(exc))
     except (PublishRefused, FrozenEvalError, TrackingServerError) as exc:
         return _fail(EXIT_REFUSED, str(exc))
     except (JudgeError, LoaderError, TrackingError, ValueError, OSError) as exc:

@@ -30,7 +30,7 @@ from cx_voice.common.schemas import TeacherId
 
 SourceRole = Literal["voice", "base", "negative"]
 StripTarget = Literal["handles", "signoffs", "urls"]
-JudgeBackend = Literal["anthropic", "openai_compatible"]
+JudgeBackend = Literal["anthropic", "openai_compatible", "claude_cli"]
 ServeStage = Literal["uat", "champion"]
 
 THINKING_KEYS = frozenset({"thinking", "enable_thinking"})
@@ -58,7 +58,8 @@ def _check_mix(mix: Mapping[Any, float], what: str) -> None:
 class JudgeConfig(ConfigModel):
     """An LLM judge endpoint. ``base_url`` is required iff ``backend`` is ``openai_compatible``.
 
-    API keys never live here; they come from the environment (``.env``).
+    ``claude_cli`` runs ``claude -p`` on the logged-in Claude subscription (no API key, no
+    ``base_url``). API keys never live here; they come from the environment (``.env``).
     """
 
     backend: JudgeBackend
@@ -76,7 +77,7 @@ class JudgeConfig(ConfigModel):
     def _base_url_iff_openai_compatible(self) -> JudgeConfig:
         if self.backend == "openai_compatible" and self.base_url is None:
             raise ValueError("judge.base_url is required for backend 'openai_compatible'")
-        if self.backend == "anthropic" and self.base_url is not None:
+        if self.backend in ("anthropic", "claude_cli") and self.base_url is not None:
             raise ValueError("judge.base_url is only for backend 'openai_compatible'")
         return self
 

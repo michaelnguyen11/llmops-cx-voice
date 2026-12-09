@@ -4,7 +4,8 @@
 ``format.write_dataset`` plus the ``build`` section of ``manifest.json``: per-stage counts, drop
 reasons, whether the data was scored). Publishing is :mod:`cx_voice.data.publish`.
 
-Scoring needs the Anthropic API. ``scorer=None`` builds *without scores* (``--no-score``): every
+Scoring needs a judge backend (Claude CLI on the subscription, or the Anthropic API).
+``scorer=None`` builds *without scores* (``--no-score``): every
 target is kept, the manifest says ``scored: false`` and ``approve`` refuses it by default.
 Host code only: no swift, vllm, trl or unsloth imports.
 """
@@ -20,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from cx_voice.common.config import DataConfig
-from cx_voice.common.judge import Judge
+from cx_voice.common.judge import Scorer
 from cx_voice.common.schemas import Conversation
 from cx_voice.data.clean import CleanReport, clean_all, roles_by_source
 from cx_voice.data.demacro import DemacroReport, demacro_all
@@ -71,6 +72,9 @@ class BuildResult:
     drops: dict[str, int]
     scored: bool
     score_model: str | None
+    score_backend: str | None
+    score_cli_version: str | None
+    score_limit: int | None
     min_score: float | None
     source_revisions: dict[str, list[str]]
     reports: dict[str, Any] = field(default_factory=dict)
@@ -136,10 +140,12 @@ def build_dataset(
     *,
     eval_version: int,
     limit: int | None = None,
-    scorer: Judge | None = None,
+    scorer: Scorer | None = None,
+    score_limit: int | None = None,
     analyzer: Analyzer | None = None,
     persona_path: Path = PERSONA_PATH,
     on_stage: Callable[[str], None] | None = None,
+    on_note: Callable[[str], None] | None = None,
 ) -> BuildResult:
     """Run the stages in order and write ``out_dir``. ``scorer=None`` means no scores."""
     note = on_stage or (lambda _s: None)
@@ -180,6 +186,8 @@ def build_dataset(
             scorer,
             roles=roles,
             report=score_rep,
+            score_limit=score_limit,
+            on_plan=on_note or (lambda m: log.info("%s", m)),
         )
     )
     stages.append(
@@ -214,6 +222,9 @@ def build_dataset(
     manifest["build"] = {
         "scored": scored,
         "score_model": cfg.score.judge.model if scored else None,
+        "score_backend": score_rep.backend if scored else None,
+        "score_cli_version": (score_rep.cli_version or None) if scored else None,
+        "score_limit": score_limit,
         "min_score": cfg.score.min_score if scored else None,
         "limit": limit,
         "stages": [s.as_dict() for s in stages],
@@ -232,6 +243,9 @@ def build_dataset(
         drops=drops,
         scored=scored,
         score_model=cfg.score.judge.model if scored else None,
+        score_backend=score_rep.backend if scored else None,
+        score_cli_version=(score_rep.cli_version or None) if scored else None,
+        score_limit=score_limit,
         min_score=cfg.score.min_score if scored else None,
         source_revisions=revisions,
         reports={"redact": redact_rep, "score": score_rep if scored else None},

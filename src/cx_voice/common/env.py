@@ -26,11 +26,13 @@ _SECRETS = {
 _TEXT = {
     "MLFLOW_EXPERIMENT_NAME": "mlflow_experiment_name",
     "CXV_JUDGE_MODEL": "cxv_judge_model",
+    "CXV_CLAUDE_BIN": "cxv_claude_bin",
 }
 _FLOATS = {
     "CXV_MEM_FLOOR_GB": "cxv_mem_floor_gb",
     "CXV_JOB_MEM_LIMIT_GB": "cxv_job_mem_limit_gb",
     "CXV_GPU_MEM_FRACTION": "cxv_gpu_mem_fraction",
+    "CXV_CLAUDE_TIMEOUT_S": "cxv_claude_timeout_s",
 }
 _PATHS = {"CXV_CACHE_DIR": "cxv_cache_dir", "CXV_RUNS_DIR": "cxv_runs_dir"}
 
@@ -55,6 +57,10 @@ class Settings(BaseModel, frozen=True):
     cxv_gpu_mem_fraction: float = 0.85
     cxv_watchdog_max_read_failures: int = 5
     cxv_judge_model: str | None = None
+    cxv_judge_concurrency: int = 4
+    """Parallel ``claude -p`` calls for the ``claude_cli`` judge backend."""
+    cxv_claude_timeout_s: float = 180.0
+    cxv_claude_bin: str = "claude"
 
 
 def find_env_file(start: Path | None = None) -> Path:
@@ -142,6 +148,9 @@ def load_settings(
         kw["cxv_watchdog_max_read_failures"] = int(
             _number("CXV_WATCHDOG_MAX_READ_FAILURES", raw, int)
         )
+    if merged.get("CXV_JUDGE_CONCURRENCY"):
+        raw = merged["CXV_JUDGE_CONCURRENCY"]
+        kw["cxv_judge_concurrency"] = int(_number("CXV_JUDGE_CONCURRENCY", raw, int))
     for var, field in _PATHS.items():
         if merged.get(var):
             kw[field] = Path(merged[var]).expanduser()
