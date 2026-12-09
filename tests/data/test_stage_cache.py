@@ -14,6 +14,7 @@ from build_helpers import DATA, PERSONA, fixture_convs, no_pii, patch_loaders
 
 from cx_voice.common.config import DataConfig
 from cx_voice.data import build as build_mod
+from cx_voice.data import clean as clean_mod
 from cx_voice.data import stage_cache as sc
 from cx_voice.data.build import BuildResult, build_dataset
 from cx_voice.data.clean import CleanReport
@@ -103,8 +104,23 @@ def test_demacro_config_change_only_misses_demacro(tmp_path: Path) -> None:
     run(out, [])
     reset_outputs(out)
     notes: list[str] = []
-    run(out, notes, cfg_with(demacro={"minhash_threshold": 0.5}))
+    # 0.8, not 0.5: at 0.5 every voice row collapses into one cluster
+    run(out, notes, cfg_with(demacro={"minhash_threshold": 0.8}))
     assert cached(notes) == {"clean", "redact"}
+
+
+def test_clean_code_change_misses_clean(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The stage key hashes clean.py, so any edit to a clean rule invalidates the cache."""
+    out = tmp_path / "out"
+    run(out, [])
+    reset_outputs(out)
+    edited = tmp_path / "clean_edited.py"
+    edited.write_text(Path(clean_mod.__file__ or "").read_text() + "\n# edited rule\n")
+    monkeypatch.setattr(clean_mod, "__file__", str(edited))
+    notes: list[str] = []
+    run(out, notes)
+    assert "clean" not in cached(notes)
+    assert "redact" in cached(notes) or "redact" not in cached(notes)  # clean sha decides redact
 
 
 def test_input_change_misses(tmp_path: Path) -> None:

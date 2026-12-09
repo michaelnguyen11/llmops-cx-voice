@@ -8,6 +8,7 @@ import pytest
 
 from cx_voice.common.config import CleanConfig, SourceConfig
 from cx_voice.common.schemas import Conversation, Turn
+from cx_voice.data import clean as clean_mod
 from cx_voice.data.clean import (
     CleanReport,
     clean_all,
@@ -19,6 +20,13 @@ from cx_voice.data.clean import (
 )
 
 CFG = CleanConfig()
+
+
+@pytest.fixture(autouse=True)
+def _english(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Placeholder text: the language and short-turn rules are tested in their own file."""
+    monkeypatch.setattr(clean_mod, "is_english", lambda *_a, **_k: True)
+    monkeypatch.setattr(clean_mod, "MIN_AGENT_WORDS", 0)
 
 
 def conv(*turns: tuple[str, str], source: str = "twitter") -> Conversation:

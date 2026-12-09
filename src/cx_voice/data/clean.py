@@ -10,7 +10,23 @@ Rules, in order (each strip rule is switched by ``clean.strip``, promo by ``clea
    trailing agent sign-offs, normalise whitespace.
 2. Drop turns left empty (an agent turn that carries an ``action`` is kept).
 3. Merge consecutive same-role customer/agent turns (agent turns with an ``action`` stay apart).
-4. Drop the conversation if it has no customer turn or too few agent turns.
+4. Drop the conversation if it has no customer turn, too few agent turns, an agent turn with fewer
+   than :data:`MIN_AGENT_WORDS` words (``short_agent_turn``), or (voice only) its text is not
+   English (``non_english``).
+
+Short agent turns: an agent turn of fewer than :data:`MIN_AGENT_WORDS` words (a word is a
+whitespace-separated token with a letter or digit; so "ok", "Thanks!" and "yes." count as one)
+drops the whole conversation, not the turn: the customer's next message answers it, so removing
+it would leave a reply to nothing, and keeping it as a context-only turn needs a format change.
+A turn that is empty after stripping (a bare URL, handle or sign-off, or a promo broadcast) has no
+content and is still removed, with its neighbours merged (rules 2 and 3). Turns with an
+``action`` are exempt (their text is not the target).
+
+Language: the cleaned customer and agent text (head and tail, :data:`LANG_MAX_CHARS`) is scored
+by lingua restricted to :data:`LANG_CANDIDATES`; the conversation is kept when the English
+confidence is at least :data:`MIN_ENGLISH_CONFIDENCE`. Under :data:`MIN_LANG_WORDS` words the
+detector is unreliable, so the conversation is kept (``changed.lang_unclassified``). Text with
+many English function words skips the detector (``changed.lang_fast_path``).
 
 Tool turns are never rewritten (their text is tool output: URLs and ids there are data).
 
@@ -41,6 +57,7 @@ import re
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 from cx_voice.common.config import CleanConfig, SourceConfig, SourceRole
@@ -50,6 +67,8 @@ DROP_NO_CUSTOMER = "no_customer_turn"
 DROP_TOO_FEW_AGENT = "too_few_agent_turns"
 DROP_NO_AGENT = "no_agent_turn"
 DEDUPE_KEY = "_dedupe_key"
+DROP_SHORT_AGENT_TURN = "short_agent_turn"
+DROP_NON_ENGLISH = "non_english"
 DROP_NO_TOOLS = "no_tools"
 DROP_NO_EXPECTED_CALL = "no_expected_tool_call"
 CHANGE_PROMO = "promo_turn_dropped"
@@ -59,6 +78,31 @@ CHANGE_HANDLES = "handles_stripped"
 CHANGE_URLS = "urls_stripped"
 CHANGE_SIGNOFFS = "signoffs_stripped"
 CHANGE_WHITESPACE = "whitespace_normalised"
+CHANGE_LANG_UNCLASSIFIED = "lang_unclassified"
+CHANGE_LANG_FAST = "lang_fast_path"
+
+MIN_AGENT_WORDS = 2
+"""An agent turn with fewer words than this drops the conversation (voice sources)."""
+MIN_ENGLISH_CONFIDENCE = 0.5
+"""Minimum lingua English confidence (among :data:`LANG_CANDIDATES`) to keep a conversation."""
+MIN_LANG_WORDS = 6
+"""Fewer words than this are not classified; the conversation is kept."""
+LANG_MAX_CHARS = 600
+"""Text longer than this is cut to its first and last half before classification (speed)."""
+LANG_ID_VERSION = "lingua-language-detector==2.2.0"
+"""Pinned here so that bumping the library changes this module, hence the stage-cache key."""
+LANG_CANDIDATES = (
+    "ENGLISH", "SPANISH", "FRENCH", "GERMAN", "PORTUGUESE", "ITALIAN", "DUTCH", "TURKISH",
+    "RUSSIAN", "ARABIC", "JAPANESE", "INDONESIAN", "POLISH", "CHINESE", "KOREAN", "SWEDISH",
+)  # fmt: skip
+_EN_FUNCTION_WORDS = frozenset(
+    (  # noqa: SIM905
+        "the a an is are was be to of and in it you i my me that this for on with not have do can "
+        "what how please your we our will would could just so if but or at as there they"
+    ).split()
+)
+_FAST_MIN_HITS = 4
+_FAST_MIN_RATIO = 0.3
 
 
 @dataclass
@@ -71,6 +115,8 @@ class CleanReport:
     changed: Counter[str] = field(default_factory=Counter)
     # per source role: "<role>.seen", "<role>.kept", "<role>.dropped.<reason>"
     by_role: Counter[str] = field(default_factory=Counter)
+    # per source: "<source>.seen", "<source>.kept", "<source>.dropped.<reason>"
+    by_source: Counter[str] = field(default_factory=Counter)
 
     def as_metrics(self) -> dict[str, float]:
         """Flat ``clean.*`` metrics for MLflow."""
@@ -78,6 +124,7 @@ class CleanReport:
         out.update({f"clean.dropped.{k}": v for k, v in sorted(self.dropped.items())})
         out.update({f"clean.changed.{k}": v for k, v in sorted(self.changed.items())})
         out.update({f"clean.role.{k}": v for k, v in sorted(self.by_role.items())})
+        out.update({f"clean.source.{k}": v for k, v in sorted(self.by_source.items())})
         return out
 
 
@@ -225,6 +272,71 @@ def _merge(turns: list[Turn], report: CleanReport) -> list[Turn]:
     return out
 
 
+# --- language and short turns ----------------------------------------------------------------
+
+
+def word_count(text: str) -> int:
+    """Whitespace-separated tokens that contain a letter or digit (punctuation alone is no word)."""
+    return sum(1 for w in text.split() if any(ch.isalnum() for ch in w))
+
+
+def has_short_agent_turn(turns: Iterable[Turn]) -> bool:
+    """True when an agent turn (without an ``action``) has fewer than ``MIN_AGENT_WORDS`` words."""
+    return any(
+        t.role == "agent" and t.action is None and word_count(t.text) < MIN_AGENT_WORDS
+        for t in turns
+    )
+
+
+@lru_cache(maxsize=1)
+def _detector() -> Any:
+    try:
+        from lingua import Language, LanguageDetectorBuilder
+    except ImportError as exc:  # pragma: no cover - needs the `data` extra
+        raise RuntimeError("language filter needs lingua (uv sync --extra data)") from exc
+    langs = [getattr(Language, name) for name in LANG_CANDIDATES]
+    return LanguageDetectorBuilder.from_languages(*langs).build()
+
+
+def _lang_text(turns: Iterable[Turn]) -> str:
+    text = "\n".join(t.text for t in turns if t.role in ("customer", "agent"))
+    if len(text) <= LANG_MAX_CHARS:
+        return text
+    half = LANG_MAX_CHARS // 2
+    return f"{text[:half]}\n{text[-half:]}"
+
+
+def _looks_english(text: str) -> bool:
+    """Cheap pre-check: a high share of English function words."""
+    words = [w.strip(".,;:!?\"'()[]").lower() for w in text.split()]
+    hits = sum(1 for w in words if w in _EN_FUNCTION_WORDS)
+    return hits >= _FAST_MIN_HITS and hits / max(1, len(words)) >= _FAST_MIN_RATIO
+
+
+def english_confidence(text: str) -> float:
+    """lingua's English confidence among ``LANG_CANDIDATES`` (0..1); deterministic."""
+    from lingua import Language
+
+    for cv in _detector().compute_language_confidence_values(text):
+        if cv.language == Language.ENGLISH:
+            return float(cv.value)
+    return 0.0
+
+
+def is_english(turns: Iterable[Turn], report: CleanReport | None = None) -> bool:
+    """Language check for one cleaned voice conversation (see the module docstring)."""
+    text = _lang_text(turns)
+    if word_count(text) < MIN_LANG_WORDS:
+        if report is not None:
+            report.changed[CHANGE_LANG_UNCLASSIFIED] += 1
+        return True
+    if _looks_english(text):
+        if report is not None:
+            report.changed[CHANGE_LANG_FAST] += 1
+        return True
+    return english_confidence(text) >= MIN_ENGLISH_CONFIDENCE
+
+
 # --- conversation level ----------------------------------------------------------------------
 
 
@@ -250,7 +362,7 @@ def base_dedupe_key(turns: Iterable[Turn], meta: Mapping[str, Any] | None) -> st
 
 
 def _drop_reason(
-    conv: Conversation, turns: list[Turn], cfg: CleanConfig, role: SourceRole
+    conv: Conversation, turns: list[Turn], cfg: CleanConfig, role: SourceRole, rep: CleanReport
 ) -> str | None:
     voice = role == "voice"
     if not any(t.role == "customer" for t in turns):
@@ -262,6 +374,10 @@ def _drop_reason(
         return DROP_TOO_FEW_AGENT
     if agents < 1:
         return DROP_NO_AGENT
+    if voice and has_short_agent_turn(turns):
+        return DROP_SHORT_AGENT_TURN
+    if voice and not is_english(turns, rep):
+        return DROP_NON_ENGLISH
     return None
 
 
@@ -280,18 +396,21 @@ def clean_conversation(
     rep = report if report is not None else CleanReport()
     rep.seen += 1
     rep.by_role[f"{role}.seen"] += 1
+    rep.by_source[f"{conv.source}.seen"] += 1
     voice = role == "voice"
     # Handles and URLs in the request must match the tool-call arguments: keep them for base
     # sources and for any conversation with an action turn.
     keep_refs = role == "base" or any(t.action is not None for t in conv.turns)
     turns = _merge(_clean_turns(conv.turns, cfg, voice, keep_refs, rep), rep)
-    reason = _drop_reason(conv, turns, cfg, role)
+    reason = _drop_reason(conv, turns, cfg, role, rep)
     if reason is not None:
         rep.dropped[reason] += 1
         rep.by_role[f"{role}.dropped.{reason}"] += 1
+        rep.by_source[f"{conv.source}.dropped.{reason}"] += 1
         return None
     rep.kept += 1
     rep.by_role[f"{role}.kept"] += 1
+    rep.by_source[f"{conv.source}.kept"] += 1
     update: dict[str, Any] = {"turns": turns}
     if role == "base":
         update["meta"] = {**(conv.meta or {}), DEDUPE_KEY: base_dedupe_key(turns, conv.meta)}

@@ -22,6 +22,12 @@ reset at the start of every build. Per-stage counts (in, out, by source) and eve
 `manifest.json` (`build` section) and to the MLflow run (metrics `stage.<name>.out`, `clean.*`,
 `redact.*`, `demacro.*`, `score.*`, `format.*`).
 
+Voice sources also lose conversations with an agent turn of fewer than 2 words
+(`clean.dropped.short_agent_turn`) and non-English conversations (`clean.dropped.non_english`,
+lingua, spec 3.4); per-source counts are `clean.source.<source>.dropped.<reason>`. If a
+build suddenly drops far more, check these two first. The language library comes with
+`uv sync --extra data`.
+
 ## Parallel redaction and stage checkpoints
 
 Presidio plus spaCy is the slow stage. `redact` splits the conversations over `N` spawned worker
