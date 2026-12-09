@@ -44,6 +44,7 @@ gate_app = typer.Typer(help="Promotion gate (M4)", no_args_is_help=True)
 serve_app = typer.Typer(help="Serving stages on cx-voice-serve (M5)", no_args_is_help=True)
 feedback_app = typer.Typer(help="UAT feedback (M6)", no_args_is_help=True)
 queue_app = typer.Typer(help="One-GPU job queue (ADR-011)", no_args_is_help=True)
+prompts_app = typer.Typer(help="Prompt Registry mirror in MLflow", no_args_is_help=True)
 
 for sub, name in (
     (data_app, "data"),
@@ -53,6 +54,7 @@ for sub, name in (
     (serve_app, "serve"),
     (feedback_app, "feedback"),
     (queue_app, "queue"),
+    (prompts_app, "prompts"),
 ):
     app.add_typer(sub, name=name)
 
@@ -221,6 +223,15 @@ def serve_set_stage(
 def feedback_export(since: Annotated[str, typer.Option(help="ISO date")]) -> None:
     """Export reviewed UAT feedback as a Hub dataset."""
     _todo("feedback export", "6.3")
+
+
+@prompts_app.command("sync")
+def prompts_sync() -> None:
+    """Register changed prompts (student system, judge rubrics, persona) in MLflow."""
+    from cx_voice.data import cli_ops
+
+    code, payload = cli_ops.run_prompts_sync(_settings())
+    _emit(payload, code)
 
 
 def _emit(payload: dict[str, Any], code: int = EXIT_OK) -> NoReturn:

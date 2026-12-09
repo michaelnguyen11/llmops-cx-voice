@@ -175,8 +175,11 @@ def test_child_env_scrubs_credentials_and_host_markers() -> None:
         "CLAUDE_CODE_SIMPLE": "1",
         "CLAUDE_CODE_USE_BEDROCK": "1",
         "CLAUDE_CONFIG_DIR": "/cfg",
+        "MLFLOW_TRACKING_PASSWORD": "mlflow-secret",
+        "MLFLOW_TRACKING_URI": "http://x",
     }
     env = child_env(environ)
+    assert not [k for k in env if k.startswith("MLFLOW_")]
     assert not [k for k in env if k.startswith("ANTHROPIC_")]
     assert "CLAUDECODE" not in env and "CLAUDE_CODE_SIMPLE" not in env
     assert "CLAUDE_CODE_USE_BEDROCK" not in env

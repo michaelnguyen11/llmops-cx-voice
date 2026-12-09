@@ -57,6 +57,7 @@ import signal
 import subprocess
 import tempfile
 import threading
+import time
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -67,6 +68,7 @@ from pydantic import BaseModel, ValidationError
 
 from cx_voice.common.judge import (
     CLI_BACKEND,
+    CallObserver,
     JudgeError,
     JudgeItem,
     JudgeSpec,
@@ -129,7 +131,7 @@ def child_env(
     env = {
         k: v
         for k, v in environ.items()
-        if k in KEEP_VARS or not (k.startswith("ANTHROPIC_") or k.startswith("CLAUDE"))
+        if k in KEEP_VARS or not k.startswith(("ANTHROPIC_", "CLAUDE", "MLFLOW_"))
     }
     env.update(extra)
     return env
@@ -344,6 +346,7 @@ class ClaudeCliJudge:
         self._stop_error: JudgeError | None = None
         self._failures = 0
         self.info: CliInfo | None = None
+        self.observer: CallObserver | None = None
 
     # -- child processes --------------------------------------------------------------------
 
@@ -491,9 +494,11 @@ class ClaudeCliJudge:
     def _one(self, item: JudgeItem) -> Verdict | None:
         """Verdict for one item, or ``None`` if the run was stopped before or during it."""
         out = CliOutcome("error", detail="not_run")
+        started, attempts = time.time_ns(), 0
         for _ in range(MAX_ATTEMPTS):
             if self._stop.is_set():
                 return None
+            attempts += 1
             try:
                 out = self._call(item)
             except JudgeError as exc:
@@ -509,7 +514,10 @@ class ClaudeCliJudge:
         if out.kind == "auth":
             self._stop_run(JudgeAuthError(f"claude is not logged in or missing: {LOGIN_HINT}"))
             return None
-        return self._finish(item, out)
+        verdict = self._finish(item, out)
+        if self.observer is not None:
+            self.observer.record(item, verdict, start_ns=started, attempts=attempts)
+        return verdict
 
     def _finish(self, item: JudgeItem, out: CliOutcome) -> Verdict:
         scored = out.kind == "ok"

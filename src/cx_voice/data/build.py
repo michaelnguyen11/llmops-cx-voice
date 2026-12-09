@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -51,7 +52,7 @@ from cx_voice.data.loaders.base import drop_counts, reset_drops
 from cx_voice.data.progress import Progress
 from cx_voice.data.redact import Analyzer, AnalyzerFactory, RedactReport, redact_all
 from cx_voice.data.sample import PassReport, SampleReport, sample_for_scoring, score_pass_rates
-from cx_voice.data.score import ScoreReport, score_conversations
+from cx_voice.data.score import ScoreReport, review_sample, score_conversations
 from cx_voice.data.stage_cache import StageCache
 
 log = logging.getLogger(__name__)
@@ -72,6 +73,10 @@ REDACT_EXTRA_LIBRARIES = (
     "numpy",
 )
 WorkerCount = int | Callable[[], int]
+StageMetrics = Callable[[Mapping[str, float], int], None]
+"""``(metrics, step)``: logged live as each stage ends (step = stage number)."""
+ProgressMetric = Callable[[str, int, int], None]
+"""``(stage, done, total)`` conversations."""
 
 
 @dataclass
@@ -112,6 +117,8 @@ class BuildResult:
     """Per cacheable stage: ``key`` (hash) and whether it was ``cached``."""
     redact_workers: int | None = None
     """Worker count used by redaction (``None``: redaction came from the stage cache)."""
+    review_sample: dict[str, list[Any]] = field(default_factory=dict)
+    """Up to 50 redacted, scored turns as table columns (empty for an unscored build)."""
 
     @property
     def eval_sha256(self) -> str:
@@ -331,6 +338,53 @@ def _clean_stage(
     return _Clean(cleaned, rep, len(cleaned), by_source, sha, key, False)
 
 
+class _Lap:
+    """Seconds since the previous call (stages run one after the other)."""
+
+    def __init__(self) -> None:
+        self._last = time.monotonic()
+
+    def __call__(self) -> float:
+        now = time.monotonic()
+        seconds, self._last = now - self._last, now
+        return seconds
+
+
+def _stage_metrics(
+    name: str, n_in: int | None, n_out: int, seconds: float, extra: Mapping[str, float]
+) -> dict[str, float]:
+    out = {f"stage.{name}.out": float(n_out), f"stage.{name}.seconds": round(seconds, 3)}
+    if n_in is not None:
+        out[f"stage.{name}.in"] = float(n_in)
+    out.update(extra)
+    return out
+
+
+def _fraction(cb: ProgressMetric | None, stage: str, total: int) -> Callable[[int], None] | None:
+    """``on_progress`` callback (increments) that reports ``(stage, done, total)``."""
+    if cb is None:
+        return None
+    done = 0
+
+    def advance(n: int = 1) -> None:
+        nonlocal done
+        done += n
+        cb(stage, done, total)
+
+    return advance
+
+
+def _both(a: Callable[[int], None], b: Callable[[int], None] | None) -> Callable[[int], None]:
+    if b is None:
+        return a
+
+    def call(n: int = 1) -> None:
+        a(n)
+        b(n)
+
+    return call
+
+
 def build_dataset(
     cfg: DataConfig,
     out_dir: Path,
@@ -347,6 +401,8 @@ def build_dataset(
     analyzer_factory: AnalyzerFactory | None = None,
     stage_cache: bool = True,
     analyzer_id: str | None = None,
+    on_metrics: StageMetrics | None = None,
+    on_progress: ProgressMetric | None = None,
 ) -> BuildResult:
     """Run the stages in order and write ``out_dir``. ``scorer=None`` means no scores.
 
@@ -356,8 +412,21 @@ def build_dataset(
     input, config and code are unchanged, unless ``stage_cache`` is False; ``clean`` saves only a
     meta file (its output is unredacted text). An injected ``analyzer`` or ``analyzer_factory`` is
     cached only when ``analyzer_id`` names it.
+
+    ``on_metrics`` gets rows in/out and seconds of each stage (plus the stage report's counters)
+    as the stage ends; ``on_progress`` gets redaction progress. Both are for MLflow (task 1.7).
     """
     note = on_stage or (lambda _s: None)
+    lap = _Lap()
+
+    def stage_done(
+        name: str, n_in: int | None, n_out: int, extra: Mapping[str, float] | None = None
+    ) -> None:
+        if on_metrics is not None:
+            on_metrics(
+                _stage_metrics(name, n_in, n_out, lap(), extra or {}), STAGES.index(name) + 1
+            )
+
     emit = on_note or (lambda m: log.info("%s", m))
     cache = StageCache(out_dir, reuse=stage_cache)
     reset_drops()  # the loaders count into a process-wide counter: start every build at zero
@@ -369,6 +438,7 @@ def build_dataset(
     pilot = limit is not None or score_limit is not None
     loaded = load_all(cfg, limit)
     stages.append(_count("load", None, loaded))
+    stage_done("load", None, len(loaded))
     loader_drops = drop_counts()
 
     ident = _redact_identity(analyzer, analyzer_id, analyzer_factory)
@@ -393,6 +463,7 @@ def build_dataset(
     clean = _clean_stage(cache, cfg, roles, loaded, redact_hit=redact_hit, emit=emit, note=note)
     cleaned, clean_rep = clean.convs, clean.report
     stages.append(StageCount("clean", len(loaded), clean.n_out, clean.by_source))
+    stage_done("clean", len(loaded), clean.n_out, clean.report.as_metrics())
 
     used_workers: int | None = None
     rkey = sc.stage_key(clean.sha, redact_config, redact_code)
@@ -417,12 +488,13 @@ def build_dataset(
             analyzer=analyzer,
             workers=used_workers,
             analyzer_factory=analyzer_factory,
-            on_progress=prog.advance,
+            on_progress=_both(prog.advance, _fraction(on_progress, "redact", len(cleaned))),
         )
         blob = sc.jsonl_bytes(redacted)
         redact_cache.save("redact", rkey, blob, len(redacted), sc.report_to_json(redact_rep))
         red_sha, red_cached = sc.sha256_hex(blob), False
     stages.append(_count("redact", clean.n_out, redacted))
+    stage_done("redact", clean.n_out, len(redacted), redact_rep.as_metrics())
 
     dem = _run_stage(
         cache,
@@ -436,6 +508,7 @@ def build_dataset(
     )
     demacroed, demacro_rep = dem.convs, dem.report
     stages.append(_count("demacro", len(redacted), demacroed))
+    stage_done("demacro", len(redacted), len(demacroed), demacro_rep.as_metrics())
     stage_info: dict[str, dict[str, Any]] = {
         "clean": {"key": clean.key, "cached": clean.cached},
         "redact": {"key": rkey, "cached": red_cached, "enabled": ident is not None},
@@ -454,6 +527,7 @@ def build_dataset(
         # Not cached (it is cheap), but keyed like a stage so that lineage, and any later cached
         # stage built on it, changes with the budget, the sources sampled or their weights.
         stage_info["sample"] = {"key": _sample_key(dem.sha, cfg), "cached": False}
+        stage_done("sample", len(demacroed), len(to_score), sample_rep.as_metrics())
         emit(
             f"sample: {sample_rep.turns_to_score}/{cfg.score.max_turns} turns to score, "
             f"{len(to_score)}/{len(demacroed)} conversations kept"
@@ -482,6 +556,9 @@ def build_dataset(
     stages.append(
         _count("score" if scorer is not None else "score_skipped", len(to_score), scored_convs)
     )
+    pass_rep: PassReport | None = score_pass_rates(scored_convs, cfg) if scorer else None
+    score_metrics = {**score_rep.as_metrics(), **(pass_rep.as_metrics() if pass_rep else {})}
+    stage_done("score", len(to_score), len(scored_convs), score_metrics if scorer else None)
 
     note("format")
     fmt_rep = FormatReport()
@@ -497,6 +574,7 @@ def build_dataset(
         emit("WARNING: " + mix_error_message(ds.mix["empty_sources"], ds.mix["available"]))
     by_source = _format_by_source(ds)
     stages.append(StageCount("format", len(scored_convs), sum(by_source.values()), by_source))
+    stage_done("format", len(scored_convs), sum(by_source.values()), fmt_rep.as_metrics())
 
     note("write")
     manifest = write_dataset(ds, out_dir)
@@ -510,7 +588,6 @@ def build_dataset(
         metrics.update(score_rep.as_metrics())
     if sample_rep is not None:
         metrics.update(sample_rep.as_metrics())
-    pass_rep: PassReport | None = score_pass_rates(scored_convs, cfg) if scored else None
     if pass_rep is not None:
         metrics.update(pass_rep.as_metrics())
     metrics.update({f"load.drop.{k}": float(v) for k, v in loader_drops.items()})
@@ -554,4 +631,5 @@ def build_dataset(
         reports={"redact": redact_rep, "score": score_rep if scored else None, "pass": pass_rep},
         stage_info=stage_info,
         redact_workers=used_workers,
+        review_sample=review_sample(scored_convs, roles, seed=cfg.split.seed) if scored else {},
     )

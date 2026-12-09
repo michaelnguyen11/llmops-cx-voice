@@ -30,6 +30,7 @@ from mlflow.entities import Dataset, DatasetInput, InputTag, RunStatus, RunTag
 from mlflow.entities.metric import Metric
 from mlflow.entities.param import Param
 from mlflow.exceptions import MlflowException
+from mlflow.prompt.constants import PROMPT_EXPERIMENT_IDS_TAG_KEY
 
 from cx_voice.common.env import Settings
 from cx_voice.common.lineage import LineageRecord
@@ -37,6 +38,9 @@ from cx_voice.common.lineage import LineageRecord
 PARENT_RUN_ENV = "CXV_PARENT_RUN_ID"
 PARENT_TAG = "mlflow.parentRunId"
 RUN_NAME_TAG = "mlflow.runName"
+NOTE_TAG = "mlflow.note.content"
+PROMPT_ALIAS = "production"
+RUN_END_STATUSES = frozenset({"FINISHED", "FAILED", "KILLED"})
 MANIFEST_DIR = "manifest"
 FORWARD_ENV = ("MLFLOW_TRACKING_URI", "MLFLOW_TRACKING_USERNAME", "MLFLOW_TRACKING_PASSWORD")
 # Which aliases each caller may set (ADR-009): gate only `candidate`, serve `uat`/`champion`.
@@ -57,6 +61,15 @@ class TrackingError(RuntimeError):
 
 class TrackingServerError(TrackingError):
     """Server unreachable or login rejected. CLI callers exit with code 3."""
+
+
+@dataclass(frozen=True)
+class PromptSync:
+    """Registry version holding a prompt's text; ``created`` is False when it already existed."""
+
+    name: str
+    version: int
+    created: bool
 
 
 @dataclass(frozen=True)
@@ -154,6 +167,17 @@ class Tracker:
             yield
 
     @contextmanager
+    def credentials_in_env(self) -> Iterator[None]:
+        """Credentials in ``os.environ`` for a whole scope (a data build).
+
+        Needed only by MLflow's background threads (system metrics, async trace export), which
+        read them at request time. ``judge_cli.child_env`` strips ``MLFLOW_*`` so ``claude``
+        never sees them. Other callers keep using the per-call ``_auth``.
+        """
+        with _temp_env(self.credential_env()):
+            yield
+
+    @contextmanager
     def _guard(self, what: str) -> Iterator[None]:
         with self._auth(), _guard_errors(what):
             yield
@@ -195,10 +219,12 @@ class Tracker:
             self._experiment_id = exp.experiment_id if exp else None
         return self._experiment_id
 
-    def create_child_run(self, name: str, parent_run_id: str | None = None) -> str:
+    def create_child_run(
+        self, name: str, parent_run_id: str | None = None, tags: Mapping[str, str] | None = None
+    ) -> str:
         """Create a run, child of ``parent_run_id`` or ``$CXV_PARENT_RUN_ID`` if set."""
         parent = parent_run_id or os.environ.get(PARENT_RUN_ENV) or None
-        tags = {RUN_NAME_TAG: name}
+        tags = {**(tags or {}), RUN_NAME_TAG: name}
         with self._guard("create_run"):
             if parent:
                 self.client.get_run(parent)  # unknown parent raises
@@ -250,9 +276,9 @@ class Tracker:
             for i in range(0, len(items), _BATCH):
                 self.client.log_batch(run_id, params=items[i : i + _BATCH])
 
-    def log_metrics(self, run_id: str, metrics: Mapping[str, float]) -> None:
+    def log_metrics(self, run_id: str, metrics: Mapping[str, float], step: int = 0) -> None:
         now = int(time.time() * 1000)
-        items = [Metric(k, float(v), now, 0) for k, v in metrics.items()]
+        items = [Metric(k, float(v), now, step) for k, v in metrics.items()]
         with self._guard("log_metrics"):
             for i in range(0, len(items), _BATCH):
                 self.client.log_batch(run_id, metrics=items[i : i + _BATCH])
@@ -304,6 +330,109 @@ class Tracker:
         with self._guard("log_dict"):
             self.client.log_dict(run_id, dict(data), artifact_file)
 
+    def log_table(self, run_id: str, rows: Mapping[str, list[Any]], artifact_file: str) -> None:
+        """A table artifact (columns to lists); shown in the run's Artifacts tab."""
+        with self._guard("log_table"):
+            self.client.log_table(run_id, dict(rows), artifact_file)
+
+    def rename_run(self, run_id: str, name: str) -> None:
+        self.set_tags(run_id, {RUN_NAME_TAG: name})
+
+    def ensure_experiment_metadata(self, description: str, tags: Mapping[str, str]) -> None:
+        """Set the experiment description and ``tags`` that are missing. Never creates it.
+
+        The description is the ``mlflow.note.content`` tag (the UI's experiment description).
+        """
+        exp_id = self.lookup_experiment_id()
+        if exp_id is None:
+            return
+        wanted = {NOTE_TAG: description, **tags}
+        with self._guard("experiment metadata"):
+            have = self.client.get_experiment(exp_id).tags
+            for key, value in wanted.items():
+                if key not in have:
+                    self.client.set_experiment_tag(exp_id, key, value)
+
+    # -- prompt registry (visibility and lineage only; code is the source of truth) -----------
+
+    def sync_prompt(
+        self, name: str, text: str, sha256: str, git_sha: str, *, alias: str = PROMPT_ALIAS
+    ) -> PromptSync:
+        """Register ``text`` as a new version of prompt ``name`` unless the latest has this sha.
+
+        Version tags: ``sha256``, ``git_sha``; commit message ``sha256 <12 hex>``. The alias
+        (``production``) is moved to the version in use. Never creates an experiment; the prompt is
+        linked to the ``cx-voice`` experiment's Prompts tab when it exists.
+        """
+        exp_id = self.lookup_experiment_id()
+        with self._guard(f"prompt sync ({name})"), self._experiment_scope(exp_id):
+            latest = self._latest_prompt_version(name)
+            created = latest is None or latest.tags.get("sha256") != sha256
+            if created:
+                latest = self.client.register_prompt(
+                    name,
+                    text,
+                    commit_message=f"sha256 {sha256[:12]}",
+                    tags={"sha256": sha256, "git_sha": git_sha},
+                )
+            assert latest is not None
+            if self._alias_version(name, alias) != latest.version:
+                self.client.set_prompt_alias(name, alias, latest.version)
+            if exp_id:
+                self._link_prompt_experiment(name, exp_id)
+        return PromptSync(name, int(latest.version), created)
+
+    @contextmanager
+    def _experiment_scope(self, exp_id: str | None) -> Iterator[None]:
+        """Make ``register_prompt`` see ``cx-voice`` as the active experiment.
+
+        Without it MLflow's own (asynchronous) experiment link would tag the prompt with the
+        ``Default`` experiment. Sets the global tracking URI and ``MLFLOW_EXPERIMENT_ID`` for the
+        duration of the call only.
+        """
+        if exp_id is None:
+            yield
+            return
+        import mlflow
+
+        previous = mlflow.get_tracking_uri()
+        mlflow.set_tracking_uri(self.settings.mlflow_tracking_uri)
+        try:
+            with _temp_env({"MLFLOW_EXPERIMENT_ID": exp_id}):
+                yield
+        finally:
+            mlflow.set_tracking_uri(previous)
+
+    def _link_prompt_experiment(self, name: str, exp_id: str) -> None:
+        """Show the prompt in the experiment's Prompts tab (what MLflow does asynchronously
+        when an experiment is active; done here so it needs no global state or later thread)."""
+        info = self.client.get_prompt(name)
+        have = [
+            e
+            for e in (info.tags.get(PROMPT_EXPERIMENT_IDS_TAG_KEY, "") if info else "").split(",")
+            if e
+        ]
+        if exp_id not in have:
+            value = "," + ",".join([*have, exp_id]) + ","
+            self.client.set_prompt_tag(name, PROMPT_EXPERIMENT_IDS_TAG_KEY, value)
+
+    def _latest_prompt_version(self, name: str) -> Any:
+        if self.client.get_prompt(name) is None:
+            return None
+        versions = self.client.search_prompt_versions(name, max_results=1000)
+        return max(versions, key=lambda v: int(v.version), default=None)
+
+    def _alias_version(self, name: str, alias: str) -> int | None:
+        try:
+            return int(self.client.get_prompt_version_by_alias(name, alias).version)
+        except MlflowException:
+            return None
+
+    def link_prompt_to_run(self, run_id: str, name: str, version: int) -> None:
+        """Show the prompt version on the run page (call from one thread)."""
+        with self._guard("link prompt to run"):
+            self.client.link_prompt_version_to_run(run_id, f"prompts:/{name}/{version}")
+
     def log_dataset_input(
         self, run_id: str, name: str, digest: str, source_uri: str, *, context: str = "training"
     ) -> None:
@@ -334,9 +463,14 @@ class Tracker:
             return dict(self.client.get_run(run_id).data.tags)
 
     def finish_run(self, run_id: str, ok: bool = True) -> None:
-        status = RunStatus.FINISHED if ok else RunStatus.FAILED
+        self.end_run(run_id, "FINISHED" if ok else "FAILED")
+
+    def end_run(self, run_id: str, status: str) -> None:
+        """Terminate with ``FINISHED``, ``FAILED`` or ``KILLED``."""
+        if status not in RUN_END_STATUSES:
+            raise ValueError(f"run status must be one of {sorted(RUN_END_STATUSES)}")
         with self._guard("finish_run"):
-            self.client.set_terminated(run_id, RunStatus.to_string(status))
+            self.client.set_terminated(run_id, status)
 
     def container_env(self, run_id: str) -> dict[str, str]:
         """Env for a containerised ``swift`` run (``report_to mlflow``) to log into ``run_id``.

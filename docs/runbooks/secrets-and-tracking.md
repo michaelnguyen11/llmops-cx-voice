@@ -6,7 +6,7 @@ Code: `src/cx_voice/common/{env,tracking,hub,lineage}.py`.
 
 - `load_settings()` reads the process env plus the optional repo-root `.env` (found by walking up from the cwd to `pyproject.toml`; override with `CXV_ENV_FILE=/path` or `load_settings(env_file=...)`). The process env wins; the file fills gaps. A missing default file is fine, a missing explicit file is an error.
 - The file must be `chmod 600`, otherwise it is refused with `chmod 600 <path>` (NFR-6). Template: `.env.example`.
-- Required: `HF_TOKEN`, `HF_ORG`, `MLFLOW_TRACKING_URI`. Optional: `MLFLOW_TRACKING_USERNAME/PASSWORD`, `MLFLOW_EXPERIMENT_NAME` (`cx-voice`), `CXV_MEM_FLOOR_GB` (18), `CXV_JOB_MEM_LIMIT_GB` (100), `CXV_CACHE_DIR`, `CXV_RUNS_DIR`, `CXV_PSEUDONYM_SALT`, `CXV_GPU_MEM_FRACTION` (0.85), `CXV_WATCHDOG_MAX_READ_FAILURES` (5), `CXV_JUDGE_MODEL`.
+- Required: `HF_TOKEN`, `HF_ORG`, `MLFLOW_TRACKING_URI`. Optional: `MLFLOW_TRACKING_USERNAME/PASSWORD`, `MLFLOW_EXPERIMENT_NAME` (`cx-voice`), `CXV_MEM_FLOOR_GB` (18), `CXV_JOB_MEM_LIMIT_GB` (100), `CXV_CACHE_DIR`, `CXV_RUNS_DIR`, `CXV_PSEUDONYM_SALT`, `CXV_GPU_MEM_FRACTION` (0.85), `CXV_WATCHDOG_MAX_READ_FAILURES` (5), `CXV_JUDGE_MODEL`, `CXV_TRACE_SAMPLE` (fraction 0-1 of judge calls traced in MLflow; default 1.0 with `--score-limit`, else 0.02).
 - Secrets (`hf_token`, MLflow login, salt) are `SecretStr`. Errors name the variable, never a value. Do not call `get_secret_value()` into a log line.
 
 ## Tracker (`tracking.py`)

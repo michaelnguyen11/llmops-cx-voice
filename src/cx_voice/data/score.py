@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import random
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -456,6 +457,52 @@ def score_conversations(
             rep.no_target_conversations += 1
         out.append(scored)
     return out
+
+
+REVIEW_SAMPLE_SIZE = 50
+REVIEW_TEXT_CHARS = 600
+
+
+def review_sample(
+    convs: Sequence[Conversation],
+    roles: Mapping[str, SourceRole],
+    *,
+    seed: int,
+    n: int = REVIEW_SAMPLE_SIZE,
+) -> dict[str, list[Any]]:
+    """``n`` random scored turns as table columns, for the MLflow review table.
+
+    Call it on the output of :func:`score_conversations`, i.e. after redaction: the text is the
+    redacted text. Deterministic for a given ``seed``. Empty when nothing was scored.
+    """
+    picks = [
+        (ci, int(ti))
+        for ci, c in enumerate(convs)
+        if roles[c.source] == "voice"
+        for ti in sorted((c.meta or {}).get("turn_scores", {}), key=int)
+    ]
+    chosen = sorted(random.Random(seed).sample(picks, min(n, len(picks))))
+    cols: dict[str, list[Any]] = {
+        k: [] for k in ("conversation_id", "source", "turn", "score", "customer_text", "agent_text")
+    }
+    for ci, ti in chosen:
+        conv = convs[ci]
+        last_customer = next(
+            (t.text for t in reversed(conv.turns[:ti]) if t.role == "customer"), ""
+        )
+        cols["conversation_id"].append(conv.conversation_id)
+        cols["source"].append(conv.source)
+        cols["turn"].append(ti)
+        cols["score"].append(conv.meta["turn_scores"][str(ti)] if conv.meta else None)
+        cols["customer_text"].append(_clip(last_customer, REVIEW_TEXT_CHARS))
+        cols["agent_text"].append(_clip(conv.turns[ti].text, REVIEW_TEXT_CHARS))
+    return cols
+
+
+def rubric_sha(rubric: str | None = None) -> str:
+    """Short sha256 of the rubric text the judge is given."""
+    text = rubric if rubric is not None else load_rubric()
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
 def _plan_text(backend: str, n_calls: int, judge: Scorer) -> str:
