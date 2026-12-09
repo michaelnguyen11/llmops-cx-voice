@@ -12,6 +12,7 @@ import pytest
 from cx_voice.common.config import DataConfig, SplitConfig
 from cx_voice.common.prompts import student_system, student_system_sha256
 from cx_voice.common.schemas import Conversation, EvalItem, OPSDRow, SFTRow, Turn
+from cx_voice.data import clean as clean_mod
 from cx_voice.data.format import (
     FormatReport,
     FormattedDataset,
@@ -33,6 +34,14 @@ from cx_voice.data.format import (
 
 FIXTURES = Path(__file__).parent / "fixtures"
 GOLDEN = FIXTURES / "format_golden"
+
+
+@pytest.fixture(autouse=True)
+def _no_short_target_rule(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These fixtures use one-letter agent turns; the short-target rule has its own tests."""
+    monkeypatch.setattr(clean_mod, "MIN_AGENT_WORDS", 0)
+
+
 PERSONA = "Plain, short, specific. Never claim to be human."
 GOLD_FILES = [
     "sft/train.jsonl",
@@ -609,3 +618,14 @@ def test_load_persona_strips_comment(tmp_path: Path) -> None:
     p.write_text("<!-- hidden -->\nBe brief.\n")
     assert load_persona(p) == "Be brief."
     assert "<!--" not in load_persona(Path(__file__).parents[2] / "resources" / "persona.md")
+
+
+def test_slop_negative_items_keep_short_replies(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(clean_mod, "MIN_AGENT_WORDS", 2)
+    c = mk("n", ("customer", "where is my refund"), ("agent", "Soon."))
+    c = c.model_copy(update={"source": "bitext", "conversation_id": "bitext:n"})
+    rep = FormatReport()
+    assert [i.kind for i in slop_eval_items(c, rep)] == ["slop_negative"]
+    assert not rep.skipped
+    assert sft_rows(c.model_copy(update={"source": "abcd"}), rep) == []
+    assert rep.skipped["short_target"] == 1

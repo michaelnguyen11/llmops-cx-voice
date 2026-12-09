@@ -32,6 +32,7 @@ from cx_voice.data import clean as clean_mod
 from cx_voice.data import demacro as demacro_mod
 from cx_voice.data import redact as redact_mod
 from cx_voice.data import sample as sample_mod
+from cx_voice.data import score as score_mod
 from cx_voice.data import stage_cache as sc
 from cx_voice.data.clean import CleanReport, clean_all, roles_by_source
 from cx_voice.data.demacro import DemacroReport, demacro_all
@@ -58,6 +59,7 @@ log = logging.getLogger(__name__)
 PERSONA_PATH = Path(__file__).resolve().parents[3] / "resources" / "persona.md"
 STAGES = ("load", "clean", "redact", "demacro", "score", "format")
 """Stages of every build. ``sample`` (between demacro and score) runs only with a budget."""
+LANG_ROOTS = ("lingua-language-detector",)
 REDACT_ROOTS = ("presidio-analyzer", "spacy")
 REDACT_EXTRA_LIBRARIES = (
     "en-core-web-lg",
@@ -212,9 +214,12 @@ class _Stage:
     cached: bool
 
 
-def _code(module: Any, libraries: Sequence[str] = ()) -> dict[str, Any]:
-    """Code version of a stage: its module, the contracts and the cache format itself."""
-    return sc.code_version([module, schemas_mod, sc], libraries)
+def _code(
+    module: Any, libraries: Sequence[str] = (), *, also: Sequence[Any] = ()
+) -> dict[str, Any]:
+    """Code version of a stage: its module (and ``also`` modules it depends on), the contracts and
+    the cache format itself."""
+    return sc.code_version([module, *also, schemas_mod, sc], libraries)
 
 
 def _run_stage[R](
@@ -267,7 +272,7 @@ def _sample_key(input_sha: str, cfg: DataConfig) -> str:
             for name, s in sorted(cfg.sources.items())
         },
     }
-    return sc.stage_key(input_sha, config, _code(sample_mod))
+    return sc.stage_key(input_sha, config, _code(sample_mod, also=(clean_mod, score_mod)))
 
 
 def _resolve_workers(workers: WorkerCount) -> int:
@@ -302,7 +307,11 @@ def _clean_stage(
     Only the meta is saved (never the unredacted text). On a redact miss clean is recomputed.
     """
     config = {"clean": cfg.clean.model_dump(mode="json"), "roles": roles}
-    key = sc.stage_key(sc.sha256_hex(sc.jsonl_bytes(loaded)), config, _code(clean_mod))
+    key = sc.stage_key(
+        sc.sha256_hex(sc.jsonl_bytes(loaded)),
+        config,
+        _code(clean_mod, sc.runtime_libraries(LANG_ROOTS, ())),
+    )
     meta = cache.load_meta("clean", key)
     if meta is not None and redact_hit(str(meta["sha256"])) is not None:
         note("clean (cached)")
