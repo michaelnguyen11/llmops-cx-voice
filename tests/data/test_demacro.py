@@ -175,6 +175,16 @@ def test_base_role_exact_duplicates_only() -> None:
     assert all(x.meta is None for x in out)
 
 
+def test_base_same_query_different_tools_is_not_a_duplicate() -> None:
+    a = conv("1", ("customer", "call tool"), source="xlam")
+    b = conv("2", ("customer", "call tool"), source="xlam")
+    c = conv("3", ("customer", "call tool"), source="xlam")
+    a.meta = {"tools": [{"name": "t1"}], "answers": [{"name": "t1", "arguments": {}}]}
+    b.meta = {"tools": [{"name": "t2"}], "answers": [{"name": "t2", "arguments": {}}]}
+    c.meta = dict(a.meta)
+    assert sorted(ids(run([a, b, c]))) == ["xlam:1", "xlam:2"]
+
+
 def test_deterministic_and_input_order_preserved() -> None:
     rng = random.Random(1)
     words = [

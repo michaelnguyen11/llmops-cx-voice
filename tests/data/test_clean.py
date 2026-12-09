@@ -221,7 +221,7 @@ def test_tool_turns_untouched_and_not_merged() -> None:
             Turn(role="agent", text="It is warm."),
         ],
     )
-    out = clean_conversation(c, CFG, role="base")
+    out = clean_conversation(c, CFG, role="voice")  # action turn: refs kept
     assert out is not None
     assert [t.role for t in out.turns] == ["customer", "agent", "tool", "tool", "agent"]
     assert out.turns[0].text == "Get tweets of @elonmusk and fetch https://example.com/page"
@@ -310,16 +310,13 @@ def test_customer_turn_emptied_by_stripping_drops_conversation() -> None:
     assert rep.dropped["no_customer_turn"] == 1
 
 
-@pytest.mark.parametrize("role", ["base", "negative"])
-def test_non_voice_roles_skip_min_agent_turns(role: Any) -> None:
+def test_negative_role_skips_min_agent_turns() -> None:
     c = conv(("customer", "How do I cancel?"), ("agent", "Go to settings."), source="bitext")
-    assert clean_conversation(c, CFG, role=role) is not None
+    assert clean_conversation(c, CFG, role="negative") is not None
 
 
-@pytest.mark.parametrize(
-    ("role", "customer"), [("base", "Any deals? @me"), ("negative", "Any deals?")]
-)
-def test_non_voice_roles_skip_promo_and_signoffs(role: Any, customer: str) -> None:
+def test_negative_role_skips_promo_and_signoffs() -> None:
+    role, customer = "negative", "Any deals?"
     c = conv(
         ("customer", "Any deals? @me"),
         ("agent", "Use code SAVE for 20% off. Thanks, Mike"),
@@ -394,3 +391,91 @@ def test_clean_all_and_metrics() -> None:
     assert m["clean.dropped.too_few_agent_turns"] == 1
     assert m["clean.changed.handles_stripped"] == 1
     assert m["clean.changed.signoffs_stripped"] == 1
+
+
+# --- base (xLAM) rows ------------------------------------------------------------------------
+
+TOOLS = [{"name": "weather", "description": "Weather.", "parameters": {"city": {"type": "str"}}}]
+ANSWERS = [{"name": "weather", "arguments": {"city": "Paris"}}]
+
+
+def xlam(query: str = "Weather in Paris?", **meta: Any) -> Conversation:
+    """A row as the xLAM loader emits it: one customer turn, tools and answers in meta."""
+    c = conv(("customer", query), source="xlam")
+    c.meta = {"tools": TOOLS, "answers": ANSWERS, **meta}
+    return c
+
+
+def test_base_row_without_agent_turn_survives() -> None:
+    rep = CleanReport()
+    out = clean_conversation(
+        xlam("Tweets of @elonmusk at https://x.io/a?"), CFG, role="base", report=rep
+    )
+    assert out is not None
+    assert texts(out) == [("customer", "Tweets of @elonmusk at https://x.io/a?")]  # refs kept
+    assert out.meta is not None and out.meta["tools"] == TOOLS and out.meta["answers"] == ANSWERS
+    assert rep.by_role["base.kept"] == 1 and not rep.dropped
+
+
+def test_same_row_as_voice_is_dropped_for_shape() -> None:
+    rep = CleanReport()
+    assert clean_conversation(xlam(), CFG, role="voice", report=rep) is None
+    assert rep.dropped["too_few_agent_turns"] == 1
+
+
+@pytest.mark.parametrize(
+    ("meta", "reason"),
+    [
+        ({"tools": []}, "no_tools"),
+        ({"tools": None}, "no_tools"),
+        ({"answers": []}, "no_expected_tool_call"),
+        ({"answers": "x"}, "no_expected_tool_call"),
+        ({"answers": [{"arguments": {}}]}, "no_expected_tool_call"),
+    ],
+)
+def test_base_validity_rules(meta: dict[str, Any], reason: str) -> None:
+    rep = CleanReport()
+    assert clean_conversation(xlam(**meta), CFG, role="base", report=rep) is None
+    assert rep.dropped == {reason: 1}
+    assert rep.by_role[f"base.dropped.{reason}"] == 1
+
+
+def test_base_needs_a_customer_turn() -> None:
+    rep = CleanReport()
+    assert clean_conversation(xlam("   "), CFG, role="base", report=rep) is None
+    assert rep.dropped == {"no_customer_turn": 1}
+
+
+def test_per_role_counters_in_metrics() -> None:
+    rep = CleanReport()
+    roles: dict[str, Any] = {"xlam": "base", "twitter": "voice"}
+    voice = conv(("customer", "hi"), ("agent", "a"))
+    clean_all([xlam(), xlam(tools=[]), voice], CFG, roles=roles, report=rep)
+    m = rep.as_metrics()
+    assert m["clean.role.base.seen"] == 2
+    assert m["clean.role.base.kept"] == 1
+    assert m["clean.role.base.dropped.no_tools"] == 1
+    assert m["clean.role.voice.dropped.too_few_agent_turns"] == 1
+
+
+def test_base_row_keeps_promo_signoff_and_ref_text() -> None:
+    """Voice-only rules do not touch a base query; whitespace is the only change."""
+    query = "Use code SAVE10 and ask @bob at https://x.io/a  \n\n\n\nThanks, Mike"
+    out = clean_conversation(xlam(query), CFG, role="base")
+    assert out is not None
+    assert out.turns[0].text == "Use code SAVE10 and ask @bob at https://x.io/a\n\nThanks, Mike"
+
+
+def test_base_row_gets_a_stable_dedupe_key_that_ignores_ids() -> None:
+    a = clean_conversation(xlam(), CFG, role="base")
+    b = clean_conversation(
+        xlam().model_copy(update={"conversation_id": "xlam:2"}), CFG, role="base"
+    )
+    c = clean_conversation(xlam(tools=[{"name": "other"}]), CFG, role="base")
+    assert a and b and c and a.meta and b.meta and c.meta
+    assert a.meta["_dedupe_key"] == b.meta["_dedupe_key"] != c.meta["_dedupe_key"]
+    assert len(a.meta["_dedupe_key"]) == 64
+    voice = clean_conversation(
+        conv(("customer", "hi"), ("agent", "a"), ("customer", "k"), ("agent", "b")), CFG
+    )
+    assert voice is not None and not (voice.meta or {}).get("_dedupe_key")
