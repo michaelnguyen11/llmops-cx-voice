@@ -99,7 +99,11 @@ def _check_messages(messages: list[Message], *, last: MessageRole, what: str) ->
 
 
 class LineageRow(RowModel):
-    """Lineage columns carried by every training row (FR-D9, NFR-7)."""
+    """Lineage columns carried by every published row: training rows and eval items (FR-D9, NFR-7).
+
+    ``source`` uses the names of ``Conversation.source`` and the data config's ``sources`` keys;
+    ``license`` is that source's licence string (SPDX-style id or ``unknown``).
+    """
 
     id: str = Field(min_length=1)
     source: Source
@@ -159,25 +163,69 @@ class OPSDRow(LineageRow):
 # --- 2.4 Eval item --------------------------------------------------------------------------
 
 
-class EvalItem(RowModel):
+def _check_tool_specs(tools: list[dict[str, Any]]) -> None:
+    """Each tool is an OpenAI function spec: ``{"type": "function", "function": {"name": ...}}``."""
+    for i, t in enumerate(tools):
+        fn = t.get("function")
+        if t.get("type") != "function" or not isinstance(fn, dict):
+            raise ValueError(f"tools[{i}] must be {{'type': 'function', 'function': {{...}}}}")
+        name = fn.get("name")
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"tools[{i}].function.name must be a non-empty string")
+
+
+def _check_expected_tool_call(expected: dict[str, Any], tool_names: set[str]) -> None:
+    """``{"calls": [{"name": str, "arguments": dict}, ...]}``, every call to an offered tool."""
+    if set(expected) != {"calls"}:
+        raise ValueError(
+            f"expected_tool_call must have exactly the key 'calls', got {sorted(expected)}"
+        )
+    calls = expected["calls"]
+    if not isinstance(calls, list) or not calls:
+        raise ValueError("expected_tool_call.calls must be a non-empty list")
+    for i, c in enumerate(calls):
+        if not isinstance(c, dict) or set(c) != {"name", "arguments"}:
+            raise ValueError(f"expected_tool_call.calls[{i}] must be {{'name', 'arguments'}}")
+        if not isinstance(c["name"], str) or not c["name"]:
+            raise ValueError(f"expected_tool_call.calls[{i}].name must be a non-empty string")
+        if not isinstance(c["arguments"], dict):
+            raise ValueError(f"expected_tool_call.calls[{i}].arguments must be an object")
+        if c["name"] not in tool_names:
+            raise ValueError(f"expected_tool_call.calls[{i}] calls '{c['name']}', not in tools")
+
+
+class EvalItem(LineageRow):
     """``eval/eval-vE.jsonl`` (spec 2.4), frozen per eval version.
 
     ``context`` is the conversation up to an agent turn; ``reference`` is the real agent
-    reply. ``expected_tool_call`` is required for ``tool`` items and absent otherwise.
+    reply. ``source`` and ``license`` are the lineage columns of the conversation the item came
+    from (``id`` starts with ``<source>:``), so a frozen set can be filtered by source or licence.
+    ``tools`` is the list of OpenAI function specs available in that context (ms-swift's ``tools``
+    column), required for ``tool`` items and absent otherwise, like ``expected_tool_call``, which
+    is ``{"calls": [{"name", "arguments"}, ...]}`` and may only call tools listed in ``tools``.
     """
 
-    id: str = Field(min_length=1)
     context: list[Message] = Field(min_length=1)
     reference: str = Field(min_length=1)
     kind: EvalKind
     expected_tool_call: dict[str, Any] | None = None
+    tools: list[dict[str, Any]] | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def _shape(self) -> EvalItem:
         if self.context[-1].role == "assistant":
             raise ValueError("eval context must end before the agent turn (not with 'assistant')")
-        if (self.kind == "tool") != (self.expected_tool_call is not None):
+        if not self.id.startswith(f"{self.source}:"):
+            raise ValueError(f"eval id must start with '{self.source}:', got '{self.id}'")
+        is_tool = self.kind == "tool"
+        if is_tool != (self.expected_tool_call is not None):
             raise ValueError("expected_tool_call is required for tool items and only for them")
+        if is_tool != (self.tools is not None):
+            raise ValueError("tools is required for tool items and only for them")
+        if self.tools is not None and self.expected_tool_call is not None:
+            _check_tool_specs(self.tools)
+            names = {t["function"]["name"] for t in self.tools}
+            _check_expected_tool_call(self.expected_tool_call, names)
         return self
 
 

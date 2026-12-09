@@ -56,7 +56,7 @@
         "xlam": 5
       },
       "rows": 15,
-      "sha256": "27d3d18dc1a3af4a0b7eaced4bc09386a3e58bfde6d4dc8ebece86b07759157b"
+      "sha256": "2dae67b7b8d848e62657be3cb58817eee00e743a6dd52fba5f1272ee7256feca"
     },
     "opsd/base.jsonl": {
       "by_source": {
@@ -132,5 +132,6 @@
     "xlam": "base"
   },
   "seed": 42,
-  "split_by": "conversation"
+  "split_by": "conversation",
+  "student_system_sha256": "e8e8ea4132f25e02d64446874f79ecdf7f395b5682d2c4dc33276f421f17b1d9"
 }

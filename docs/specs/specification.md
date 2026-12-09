@@ -4,7 +4,7 @@
 |---|---|
 | Owner | AI Platform team, OPSWAT |
 | Status | Draft for review (rewritten for ms-swift, ADR-012/013) |
-| Last updated | 2026-12-08 |
+| Last updated | 2026-12-09 |
 | Related | [PRD](../product/prd.md) · [Architecture](../architecture/architecture.md) · [Implementation plan](../plans/implementation-plan.md) |
 
 Requirement IDs (FR-*, NFR-*) refer to the [PRD](../product/prd.md). ms-swift references are to the pinned commit `93e0f54` (`docker/swift.Dockerfile`).
@@ -75,9 +75,19 @@ Base rows in **dynamic self-teacher** mode (no `teacher_model`, no `teacher_mode
 
 | Field | Type | Notes |
 |---|---|---|
-| `id`*, `context`*, `reference`* | | Conversation up to an agent turn (must not end with `assistant`); the real agent reply (non-empty) |
+| `id`*, `context`*, `reference`* | | Conversation up to an agent turn (must not end with `assistant`), starting with the §2.6 student system message for every kind; the real agent reply (non-empty). `id` is `<conversation_id>#<turn index>` (xLAM: the `conversation_id`), so it starts with `<source>:` |
+| `source`*, `license`* | string | Lineage of the conversation the item came from, as in §2.2: `source` is a §2.1 source name (the `sources` keys of the data config), `license` that conversation's licence string. Lets a frozen set be traced and filtered by source or licence |
 | `kind`* | enum | `voice`, `tool`, `policy`, `slop_negative` |
-| `expected_tool_call` | object | Required for `tool` items and absent for all other kinds |
+| `expected_tool_call` | object | Required for `tool` items and absent for all other kinds. Exactly `{"calls": [{"name": str, "arguments": object}, ...]}` (non-empty; no other keys at either level), every call naming a tool in `tools`. `reference` is the same calls as JSON |
+| `tools` | list | OpenAI function specs available in that context (`{"type": "function", "function": {"name", ...}}`, the ms-swift `tools` column, as on §2.3 base rows). Required (non-empty) for `tool` items and absent for all other kinds |
+
+Item rules (`EvalItem`, which shares the lineage columns with §2.2/§2.3 rows): the context must not end with `assistant`; `id` must start with `<source>:`; `expected_tool_call` and `tools` are present iff `kind: tool`; each tool has `type: function` and a non-empty `function.name`; `expected_tool_call` has the shape above. Unknown columns are rejected. The formatter skips an xLAM row whose gold answers fail these rules (counted `bad_answers`) instead of failing the build.
+
+**Reading the file with ms-swift.** ms-swift does not read the `context` column. `AutoPreprocessor` renames columns per `--columns` first (`swift/dataset/preprocessor/core.py:762`). It then picks the messages preprocessor only when a `messages`, `conversation` or `conversations` column exists, and otherwise falls back to the query/response preprocessor (`core.py:745-751`). So eval (4.x) runs `swift infer` on this file with `--columns '{"context": "messages"}'`. `tools` is a standard ms-swift column and is read as is.
+
+**How items are chosen.** Voice and `slop_negative` items use the SFT target rules of §2.1 without the `score.min_score` threshold: macro turns, empty turns, `hard_flag_turns` and, in a conversation that has score meta, turns absent from `turn_scores` (judge refusal, `max_tokens`, API failure) are not items. Tool items come from eval-split xLAM rows that have tools and gold answers. So eval membership depends on the scorer's outcome, and a re-score can add or drop items.
+
+**Frozen once published.** `eval-vE` is frozen once it is pushed under the Hub tag `eval-vE` (§4). Rebuilding the eval set for any reason (re-score, loader, cleaning, redaction or prompt change) that changes the file needs a new `E`; the published file is never overwritten. Checks: `write_dataset` refuses to overwrite a local `eval/eval-vE.jsonl` with different bytes (`FrozenEvalError`); `cxv data build` (1.7) must also refuse to publish `eval-vE` when the tag already exists on the Hub with a different `sha256` (the manifest records it per file).
 
 ### 2.5 Feedback record
 
@@ -88,6 +98,21 @@ Base rows in **dynamic self-teacher** mode (no `teacher_model`, no `teacher_mode
 | `decision`* | enum | Must fit `mode`: `blind_review` → `prefer_model`, `prefer_human`, `tie`; `draft_edit` → `send`, `edit`, `reject` |
 | `draft`, `final_text`, `reason`, `flags` | | Flags such as `wrong_fact`, `policy`, `slop`, `claims_human` |
 | `reviewer`* | string | Pseudonymous ID; any value containing `@` is rejected (no email addresses) |
+
+### 2.6 Student system prompt → `resources/student_system.md`
+
+The system message of the student view: the first message of every SFT row, OPSD `voice` row and eval context of every kind (`voice`, `tool`, `slop_negative`), and the system message of every eval generation and serving request. A short neutral prompt, never `resources/persona.md` (the teacher-only hidden prompt, ADR-012). Text: `You are a customer support agent chatting with a customer.`
+
+Tool eval items carry it too, because generation and serving always send it, and an item scored without it would not match what is served. `opsd/base` rows stay **without** a system message. In ms-swift the system message is optional, and in dynamic self-teacher mode those rows give no distillation signal anyway (§2.3). Revisit this if M3 trains base rows with a real teacher or `sft_alpha`.
+
+| | |
+|---|---|
+| Loader | `cx_voice.common.prompts.student_system()`: the file with a leading UTF-8 BOM and all `<!-- ... -->` comments removed (single- or multi-line; a comment filling whole lines goes with its line break), then stripped. An unbalanced `<!--`/`-->` is an error. Standard library only (no `swift`, `vllm`, `trl`, `anthropic`), so data, eval, serve and UAT code can all use it |
+| Hash | `student_system_sha256()`: hex SHA-256 of the UTF-8 prompt text (comments and BOM excluded, so editing the comment does not change it). Current value `e8e8ea4132f25e02d64446874f79ecdf7f395b5682d2c4dc33276f421f17b1d9` |
+| Recorded | `manifest.json` key `student_system_sha256` (format, 1.6). Eval (4.x) and serve (5.x) log the hash they use with their MLflow run |
+| Mismatch | `check_student_system(expected_sha256)` raises `PromptMismatchError`. Eval and serve call it with the hash from the model's training dataset manifest before generating; a mismatch is a refusal (exit 3), not a warning |
+
+Changing the text is a `contract:` change: it changes every row, so it needs a new dataset `vN`, a retrain and a new eval version `E`.
 
 ## 3. Configuration
 
@@ -141,7 +166,7 @@ URL/handle stripping is also skipped for any conversation that has an `action` t
 
 De-macro (`cx_voice.data.demacro`, FR-D4, runs after redaction): `voice` gets template/seed-phrase macro marking (`meta.macro_turns`), `dialogue_key` collapse and MinHash near-duplicate removal at `demacro.minhash_threshold`; `base` gets exact-duplicate removal only; `negative` is untouched (the rows are the slop examples used in eval).
 
-Format (`cx_voice.data.format`, FR-D6, FR-D7, FR-D9): split by conversation (groups sharing `meta.dialogue_key` stay together), then SFT, OPSD and eval files. `sources.<name>.weight` is not applied yet: the voice/base mix follows `mix.opd_prompts` only.
+Format (`cx_voice.data.format`, FR-D6, FR-D7, FR-D9): split by conversation (groups sharing `meta.dialogue_key` stay together), then SFT, OPSD and eval files. `sources.<name>.weight` is not applied yet: the voice/base mix follows `mix.opd_prompts` only. The student system message comes from `resources/student_system.md` (§2.6) and `manifest.json` records its `student_system_sha256`. Eval item selection and the frozen-eval rule: §2.4.
 
 
 ```yaml
@@ -247,7 +272,7 @@ Validation rules carried over from ADR-010: unknown keys fail; `thinking: true` 
 | Thing | Pattern | Example |
 |---|---|---|
 | Dataset repo / version | `<hf-org>/cx-voice-data` / tag `vN`; approved = `vN-approved` + MLflow tag | `v3` |
-| Eval set | tag `eval-vE` in the dataset repo | `eval-v1` |
+| Eval set | tag `eval-vE` in the dataset repo; frozen once published, a changed eval file needs a new `E` (§2.4) | `eval-v1` |
 | Model repo | `<hf-org>/cx-voice-<base>` | `cx-voice-qwen35-4b` |
 | Model version | tag `vK` with `adapter/`, `merged/`, `README.md` | `v2` |
 | Run outputs | `runs/<run_id>/` in the model repo (adapters, checkpoints before gating) | |

@@ -1,0 +1,2 @@
+<!-- Student system prompt (spec 2.6): the system message of every SFT, OPSD-voice and eval row, and of every serving request. Neutral on purpose; the voice belongs in the weights. Never the hidden persona (resources/persona.md). Comment lines are not part of the prompt. Changing the text changes student_system_sha256, so it needs a retrain and a new eval version E. -->
+You are a customer support agent chatting with a customer.

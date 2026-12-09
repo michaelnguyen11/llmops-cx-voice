@@ -6,7 +6,8 @@ Pipeline position: load -> clean -> redact -> de-macro -> score -> **format + sp
     sft/train.jsonl  sft/dev.jsonl        voice SFT rows (SFTRow)
     opsd/voice.jsonl opsd/base.jsonl      OPSD prompt rows (OPSDRow), train split only
     eval/eval-v<N>.jsonl                  frozen eval items (EvalItem)
-    manifest.json                         counts, seed, config hash, file hashes
+    manifest.json                         counts, seed, config hash, file hashes,
+                                          student_system_sha256
 
 Split (first, by conversation)
 ------------------------------
@@ -41,9 +42,11 @@ text are not context. History always starts with a customer message (ms-swift pa
 ``messages[2i]`` with ``messages[2i + 1]``, ``swift/loss_scale/base.py:100``), so leading agent
 turns are dropped from it. No reasoning fields (thinking off).
 
-The student system message is a short neutral prompt (:data:`STUDENT_SYSTEM`), not
-``resources/persona.md``: that file is the teacher-only hidden prompt (ADR-012); putting it in the
-student view would stop OPSD from moving the voice into the weights.
+The student system message is a short neutral prompt, ``resources/student_system.md``, loaded by
+:func:`cx_voice.common.prompts.student_system` (shared with eval and serving; its hash goes to the
+manifest as ``student_system_sha256``). It is not ``resources/persona.md``: that file is the
+teacher-only hidden prompt (ADR-012); putting it in the student view would stop OPSD from moving
+the voice into the weights.
 
 OPSD rows
 ---------
@@ -59,8 +62,14 @@ Eval items
 ----------
 ``voice`` items from eval-split voice conversations (context up to an agent turn, real reply as
 reference); ``tool`` items from eval-split xLAM rows (reference = the gold calls as JSON,
-``expected_tool_call = {"calls": ..., "tools": ...}``); ``slop_negative`` items from eval-split
-Bitext rows (templated reply as reference). Bitext never reaches ``sft/`` or ``opsd/``.
+``expected_tool_call = {"calls": ...}``, the OpenAI function specs in ``tools``, the column
+ms-swift reads; context = student system message + query, like every eval context, while
+``opsd/base`` rows keep no system message); ``slop_negative`` items from eval-split Bitext rows
+(templated reply as reference). Bitext never reaches ``sft/`` or ``opsd/``. Every item carries
+the conversation's ``source`` and ``license``. Voice and slop items use the same target rules as
+SFT without the score threshold: macro, empty, hard-flagged and (in scored conversations)
+unscored turns are not items, so a re-score can change eval membership. That is why ``eval-vE``
+is frozen once published (spec 2.4): a rebuild that changes it needs a new ``E``.
 
 Extra columns (``teacher_prompt``, ``teacher_id``, lineage): ``teacher_prompt`` is an ms-swift
 standard key and survives; the rest survive only with ``remove_unused_columns: false``
@@ -78,7 +87,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from pydantic import ValidationError
+
 from cx_voice.common.config import DataConfig, SourceRole, SplitConfig
+from cx_voice.common.prompts import load_prompt, student_system, student_system_sha256
 from cx_voice.common.schemas import (
     Conversation,
     EvalItem,
@@ -94,9 +106,6 @@ from cx_voice.train.privileged import build_teacher_prompt
 Split = Literal["train", "dev", "eval"]
 SPLITS: tuple[Split, ...] = ("train", "dev", "eval")
 Row = SFTRow | OPSDRow | EvalItem
-
-STUDENT_SYSTEM = "You are a customer support agent chatting with a customer."
-"""System message of the student view (SFT, OPSD voice, eval). Never the hidden persona."""
 
 _ROLE: dict[str, MessageRole] = {"customer": "user", "agent": "assistant"}
 _JSON_TYPES = {
@@ -124,10 +133,12 @@ def eval_path(eval_version: int) -> str:
 
 
 class FrozenEvalError(RuntimeError):
-    """An eval file for this version already exists with different content (spec 4: frozen).
+    """An eval file for this version already exists with different content (spec 2.4, 4: frozen).
 
     Local check only: task 1.7 must also check that the `eval-vE` tag does not exist on the Hub
-    (or holds identical content) before it writes or publishes an eval file.
+    (or holds a file with the same ``sha256``) before it writes or publishes an eval file. A
+    re-score can change eval membership (hard-flagged and unscored turns are not items), so a
+    rebuild that changes the file needs a new eval version.
     """
 
 
@@ -159,14 +170,17 @@ def _macro_turns(conv: Conversation) -> frozenset[int]:
     return frozenset(int(i) for i in raw)
 
 
-def history_messages(turns: Sequence[Turn], system: str | None = STUDENT_SYSTEM) -> list[Message]:
+def history_messages(turns: Sequence[Turn], system: str | None = None) -> list[Message]:
     """Chat messages for ``turns``: empty turns dropped, same-role turns merged.
 
     The history starts with a customer message (leading agent turns are dropped). A ``tool``
     turn (an ABCD action) becomes a ``tool`` message only right after an assistant or tool
     message, the order ms-swift's agent template pairs (``swift/template/base.py:1439``);
-    elsewhere it is dropped.
+    elsewhere it is dropped. ``system`` defaults to the shared student prompt
+    (:func:`~cx_voice.common.prompts.student_system`); ``""`` means no system message.
     """
+    if system is None:
+        system = student_system()
     merged: list[tuple[MessageRole, str]] = []
     for t in turns:
         role = _ROLE.get(t.role, "tool" if t.role == "tool" else None)
@@ -268,6 +282,8 @@ class FormattedDataset:
     """``<split>`` -> ``<source>`` -> conversations."""
     licenses: dict[str, list[str]] = field(default_factory=dict)
     roles: dict[str, str] = field(default_factory=dict)
+    student_system_sha256: str = field(default_factory=student_system_sha256)
+    """Hash of the student system prompt the rows were built with (spec 2.6)."""
 
 
 # --- SFT / eval voice ------------------------------------------------------------------------
@@ -320,9 +336,12 @@ def sft_rows(
 
 
 def voice_eval_items(conv: Conversation, report: FormatReport) -> list[EvalItem]:
+    """One ``voice`` item per agent turn that would be an SFT target at no score threshold."""
     return [
         EvalItem(
             id=f"{conv.conversation_id}#{i}",
+            source=conv.source,
+            license=conv.license,
             context=ctx,
             reference=conv.turns[i].text.strip(),
             kind="voice",
@@ -339,7 +358,9 @@ def opsd_voice_rows(
 ) -> list[OPSDRow]:
     """Prompts ending on a customer turn that a usable agent reply follows; no gold reply.
 
-    No prompt when the next agent turn has no text, is a macro or scores below ``min_score``.
+    No prompt when the next agent turn has no text, is a macro, is hard-flagged
+    (``meta.hard_flag_turns``), is unscored in a scored conversation (absent from
+    ``meta.turn_scores``) or scores below ``min_score``: the rules of :func:`_skip_reason`.
     """
     out: list[OPSDRow] = []
     for i, t in enumerate(conv.turns):
@@ -427,18 +448,35 @@ def opsd_base_row(conv: Conversation, report: FormatReport) -> OPSDRow | None:
 
 
 def tool_eval_item(conv: Conversation, report: FormatReport) -> EvalItem | None:
+    """A ``tool`` item: student system message + the xLAM query, gold calls as the expectation.
+
+    The context starts with the student system message like every eval context, because eval
+    generation and serving always send it (spec 2.6). ``opsd/base`` rows stay without one.
+    Malformed gold answers (not ``[{name, arguments}]``, or a call to a tool that is not offered)
+    are skipped as ``bad_answers`` rather than failing the build.
+    """
     parts = _xlam_parts(conv)
     if parts is None or not parts[2]:
         report.skipped["bad_tools"] += 1
         return None
     query, tools, answers = parts
-    return EvalItem(
-        id=conv.conversation_id,
-        context=[Message(role="user", content=query)],
-        reference=json.dumps(answers, sort_keys=True, ensure_ascii=False),
-        kind="tool",
-        expected_tool_call={"calls": answers, "tools": tools},
-    )
+    try:
+        return EvalItem(
+            id=conv.conversation_id,
+            source=conv.source,
+            license=conv.license,
+            context=[
+                Message(role="system", content=student_system()),
+                Message(role="user", content=query),
+            ],
+            reference=json.dumps(answers, sort_keys=True, ensure_ascii=False),
+            kind="tool",
+            expected_tool_call={"calls": answers},
+            tools=tools,
+        )
+    except ValidationError:
+        report.skipped["bad_answers"] += 1
+        return None
 
 
 # --- bitext (negative) -----------------------------------------------------------------------
@@ -451,6 +489,8 @@ def slop_eval_items(conv: Conversation, report: FormatReport) -> list[EvalItem]:
         out.append(
             EvalItem(
                 id=f"{conv.conversation_id}#{i}",
+                source=conv.source,
+                license=conv.license,
                 context=ctx,
                 reference=conv.turns[i].text.strip(),
                 kind="slop_negative",
@@ -490,8 +530,7 @@ def data_config_hash(cfg: DataConfig) -> str:
 
 def load_persona(path: Path) -> str:
     """The teacher persona text, without the leading HTML comment line."""
-    lines = path.read_text(encoding="utf-8").splitlines()
-    return "\n".join(ln for ln in lines if not ln.lstrip().startswith("<!--")).strip()
+    return load_prompt(path)
 
 
 def _roles(cfg: DataConfig, convs: Sequence[Conversation]) -> dict[str, SourceRole]:
@@ -596,19 +635,13 @@ def _jsonl(rows: Sequence[Row]) -> bytes:
     return "".join(f"{ln}\n" for ln in lines).encode("utf-8")
 
 
-def _source_of(row: Row) -> str:
-    if isinstance(row, EvalItem):
-        return row.id.split(":", 1)[0]
-    return row.source
-
-
 def build_manifest(ds: FormattedDataset, blobs: Mapping[str, bytes]) -> dict[str, Any]:
     """Manifest content: no timestamps, so identical input gives identical bytes."""
     files: dict[str, Any] = {}
     for name, rows in _files(ds).items():
         entry: dict[str, Any] = {
             "rows": len(rows),
-            "by_source": dict(sorted(Counter(_source_of(r) for r in rows).items())),
+            "by_source": dict(sorted(Counter(r.source for r in rows).items())),
             "sha256": hashlib.sha256(blobs[name]).hexdigest(),
         }
         if name.startswith("eval/"):
@@ -635,6 +668,7 @@ def build_manifest(ds: FormattedDataset, blobs: Mapping[str, bytes]) -> dict[str
         "mix": ds.mix,
         "roles": ds.roles,
         "licenses": ds.licenses,
+        "student_system_sha256": ds.student_system_sha256,
     }
 
 
