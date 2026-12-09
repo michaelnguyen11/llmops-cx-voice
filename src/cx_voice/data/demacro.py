@@ -43,7 +43,6 @@ Memory: conversations are held in a list; signatures are compact ``array('Q')`` 
 
 from __future__ import annotations
 
-import json
 import re
 import zlib
 from array import array
@@ -53,7 +52,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from cx_voice.common.config import DemacroConfig, SourceRole
-from cx_voice.common.schemas import Conversation, Turn
+from cx_voice.common.schemas import Conversation
+from cx_voice.data.clean import DEDUPE_KEY, base_dedupe_key
 
 DEFAULT_MACRO_MIN_COUNT = 20
 """K: a normalised agent reply seen more than this many times is a macro (not in the config)."""
@@ -355,6 +355,12 @@ def _dialogue_drops(items: list[_Item], report: DemacroReport) -> set[int]:
     return dropped
 
 
+def _without_key(c: Conversation) -> Conversation:
+    if not c.meta or DEDUPE_KEY not in c.meta:
+        return c
+    return c.model_copy(update={"meta": {k: v for k, v in c.meta.items() if k != DEDUPE_KEY}})
+
+
 def _item(index: int, conv: Conversation) -> _Item:
     words = _text_of(conv).split()
     return _Item(index, conv, len(words), minhash_signature(words), " ".join(words))
@@ -363,13 +369,12 @@ def _item(index: int, conv: Conversation) -> _Item:
 # --- base: exact duplicates ------------------------------------------------------------------
 
 
-def _turns_key(turns: Sequence[Turn], meta: Mapping[str, Any] | None = None) -> str:
-    """Identity of a base row: its turns plus the xLAM ``tools``/``answers`` (same query with
-    different tools or gold calls is a different row, not a duplicate)."""
-    extra = {k: (meta or {}).get(k) for k in ("tools", "answers")}
-    return json.dumps(
-        [[t.model_dump(mode="json") for t in turns], extra], sort_keys=True, ensure_ascii=False
-    )
+def _turns_key(c: Conversation) -> str:
+    """Identity of a base row: the key clean computed before redaction (surrogates differ per
+    conversation id, so a key from redacted text would miss duplicates that contain PII), or the
+    same hash of the current content when clean did not run."""
+    key = (c.meta or {}).get(DEDUPE_KEY)
+    return key if isinstance(key, str) else base_dedupe_key(c.turns, c.meta)
 
 
 def _exact_drops(items: list[tuple[int, Conversation]], report: DemacroReport) -> set[int]:
@@ -377,7 +382,7 @@ def _exact_drops(items: list[tuple[int, Conversation]], report: DemacroReport) -
     dropped: set[int] = set()
     dup_keys: set[str] = set()
     for idx, c in sorted(items, key=lambda p: p[1].conversation_id):
-        key = _turns_key(c.turns, c.meta)
+        key = _turns_key(c)
         if key in first:
             dropped.add(idx)
             dup_keys.add(key)
@@ -422,7 +427,7 @@ def demacro_all(
             out[i] = c
         elif role == "base":
             base.append((i, c))
-            out[i] = c
+            out[i] = _without_key(c)
         else:
             marked = _mark_macros(c, counts, macro_min_count, seed_phrases, rep)
             if marked is None:

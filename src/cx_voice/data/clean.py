@@ -23,15 +23,25 @@ an action turn (they must match the tool-call arguments). ``negative`` text stil
 single customer query plus ``meta.tools`` and ``meta.answers`` (the xLAM loader emits no agent
 turn: the gold calls live in ``meta``), so they need a customer turn, a non-empty ``tools`` list
 and a non-empty ``answers`` list of ``{name, ...}`` calls instead of an agent turn. The drop
-counters are also kept per role (``CleanReport.by_role``).
+counters are also kept per role (``CleanReport.by_role``). Reason names: this stage checks the
+shape only (``no_tools``, ``no_expected_tool_call``); format re-checks with ``bad_tools`` and
+``bad_answers``, which are stricter (a call to a tool that is not offered, non-object arguments).
+
+Base rows also get ``meta._dedupe_key`` (:data:`DEDUPE_KEY`): sha256 of the cleaned turns, tools
+and answers, computed here, before redaction, because surrogates depend on the conversation id
+and would hide duplicates that contain PII. Demacro uses it for the exact-duplicate drop and
+removes it from its output.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from typing import Any
 
 from cx_voice.common.config import CleanConfig, SourceConfig, SourceRole
 from cx_voice.common.schemas import Conversation, Turn
@@ -39,6 +49,7 @@ from cx_voice.common.schemas import Conversation, Turn
 DROP_NO_CUSTOMER = "no_customer_turn"
 DROP_TOO_FEW_AGENT = "too_few_agent_turns"
 DROP_NO_AGENT = "no_agent_turn"
+DEDUPE_KEY = "_dedupe_key"
 DROP_NO_TOOLS = "no_tools"
 DROP_NO_EXPECTED_CALL = "no_expected_tool_call"
 CHANGE_PROMO = "promo_turn_dropped"
@@ -229,6 +240,15 @@ def _base_drop_reason(conv: Conversation) -> str | None:
     return None
 
 
+def base_dedupe_key(turns: Iterable[Turn], meta: Mapping[str, Any] | None) -> str:
+    """sha256 identity of a base row: its turns plus the xLAM ``tools`` and ``answers``."""
+    extra = {k: (meta or {}).get(k) for k in ("tools", "answers")}
+    blob = json.dumps(
+        [[t.model_dump(mode="json") for t in turns], extra], sort_keys=True, ensure_ascii=False
+    )
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
 def _drop_reason(
     conv: Conversation, turns: list[Turn], cfg: CleanConfig, role: SourceRole
 ) -> str | None:
@@ -272,7 +292,10 @@ def clean_conversation(
         return None
     rep.kept += 1
     rep.by_role[f"{role}.kept"] += 1
-    return conv.model_copy(update={"turns": turns})
+    update: dict[str, Any] = {"turns": turns}
+    if role == "base":
+        update["meta"] = {**(conv.meta or {}), DEDUPE_KEY: base_dedupe_key(turns, conv.meta)}
+    return conv.model_copy(update=update)
 
 
 def roles_by_source(sources: Mapping[str, SourceConfig]) -> dict[str, SourceRole]:

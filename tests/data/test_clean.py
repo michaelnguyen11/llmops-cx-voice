@@ -413,7 +413,7 @@ def test_base_row_without_agent_turn_survives() -> None:
     )
     assert out is not None
     assert texts(out) == [("customer", "Tweets of @elonmusk at https://x.io/a?")]  # refs kept
-    assert out.meta == {"tools": TOOLS, "answers": ANSWERS}
+    assert out.meta is not None and out.meta["tools"] == TOOLS and out.meta["answers"] == ANSWERS
     assert rep.by_role["base.kept"] == 1 and not rep.dropped
 
 
@@ -456,3 +456,26 @@ def test_per_role_counters_in_metrics() -> None:
     assert m["clean.role.base.kept"] == 1
     assert m["clean.role.base.dropped.no_tools"] == 1
     assert m["clean.role.voice.dropped.too_few_agent_turns"] == 1
+
+
+def test_base_row_keeps_promo_signoff_and_ref_text() -> None:
+    """Voice-only rules do not touch a base query; whitespace is the only change."""
+    query = "Use code SAVE10 and ask @bob at https://x.io/a  \n\n\n\nThanks, Mike"
+    out = clean_conversation(xlam(query), CFG, role="base")
+    assert out is not None
+    assert out.turns[0].text == "Use code SAVE10 and ask @bob at https://x.io/a\n\nThanks, Mike"
+
+
+def test_base_row_gets_a_stable_dedupe_key_that_ignores_ids() -> None:
+    a = clean_conversation(xlam(), CFG, role="base")
+    b = clean_conversation(
+        xlam().model_copy(update={"conversation_id": "xlam:2"}), CFG, role="base"
+    )
+    c = clean_conversation(xlam(tools=[{"name": "other"}]), CFG, role="base")
+    assert a and b and c and a.meta and b.meta and c.meta
+    assert a.meta["_dedupe_key"] == b.meta["_dedupe_key"] != c.meta["_dedupe_key"]
+    assert len(a.meta["_dedupe_key"]) == 64
+    voice = clean_conversation(
+        conv(("customer", "hi"), ("agent", "a"), ("customer", "k"), ("agent", "b")), CFG
+    )
+    assert voice is not None and not (voice.meta or {}).get("_dedupe_key")
