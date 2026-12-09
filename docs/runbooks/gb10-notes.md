@@ -140,3 +140,47 @@ serving set `enable_thinking` to false.
 `nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits` prints `0, [N/A], [N/A]`: utilisation works, GPU memory fields are `[N/A]` because the GPU shares host memory. The queue therefore logs `gpu.util_pct` only. Memory is the HOST-wide `host.mem_*` family from `/proc/meminfo`: it covers GPU allocations (unified memory) but also any other work running on the machine at the same time, so compare `host.mem_peak_delta_gb` (peak minus the level at job start) and note concurrent jobs. A per-container figure (cgroup `memory.peak`) is not logged: GPU allocations on the GB10 may not be charged to the container cgroup (see above).
 
 `nvidia-smi` can hang in the driver (D state). The probe runs in its own daemon thread with a 2 s timeout and no wait on the killed child, so the watchdog never waits for it. It stops asking only on `[N/A]` or a missing binary, not on a timeout.
+
+## Grounded OPSD memory plan (G.6, 2026-12-09; derived, not yet measured)
+
+For `configs/swift/opsd-qwen35-4b-grounded.yaml` (colocate vLLM, `sleep_level: 1`, batch 4 × GA 4,
+`max_length` 3072, `max_completion_length` 128). Arithmetic only; replace with the queue's
+`host.mem_peak_delta_gb` after the first run.
+
+Model facts (`config.json` at `851bf6e`): 32 layers, of which 8 full attention (every 4th; 4 KV
+heads × head_dim 256) and 24 Gated DeltaNet (32 value heads × 128 × 128 state, no KV cache);
+hidden 2560, MLP 9216, vocab 248,320, `mamba_ssm_dtype: float32`; weights 9.32 GB (8.7 GiB) bf16.
+
+| Item | Size | How |
+|---|---|---|
+| Trainer weights (bf16) | 8.7 GiB | `model.safetensors.index.json` total_size |
+| LoRA r64 all-linear (LM only, ~0.13B params): fp32 weights + grads + Adam m, v | ~1.9 GiB | 0.13B × 16 B |
+| Activations, gradient checkpointing, worst case 4 × 3072 | ~4 GiB | 32 layer inputs × 4 × 3072 × 2560 × 2 B = 2 GiB, plus one layer recomputed (MLP 4 × 3072 × 9216 tensors, LoRA dropout copies, DeltaNet chunk states) ~2 GiB |
+| Logits + KL, student and teacher | ~2.5 GiB | left padding keeps only the completion: 4 × 129 × 248,320, bf16 plus fp32 log-softmax per side |
+| Teacher forward (no grad, teacher view) | ~1 GiB | transient, one layer at a time |
+| CUDA context, allocator slack | ~3 GiB | assumed |
+| **Trainer peak** | **~21 GiB** | |
+| vLLM awake (`vllm_gpu_memory_utilization: 0.25`) | 30.4 GiB | 0.25 × ~121.6 GiB (host MemTotal; CUDA total on the GB10 to verify) |
+| of which KV and DeltaNet state | ~17.7 GiB | 30.4 − weights 8.7 − profile/CUDA graphs ~4 |
+| KV need of one rollout | ~2 GiB | 16 sequences (`max_num_seqs` = batch × `steps_per_generation`, `swift/rlhf_trainers/rollout_mixin.py:466-468`) × ≤ ~2.1k tokens × 32 KiB/token (8 layers × 2 × 4 × 256 × 2 B) ≈ 1 GiB, plus DeltaNet state ~52 MB per sequence ≈ 0.8 GiB |
+| vLLM asleep (level 1) | ~9.7 GiB | level 1 offloads the weights to CPU and frees the KV cache (vLLM `LLM.sleep` docstring in the image). **On unified memory the "CPU" copy is the same pool**, so the 8.7 GiB of weights stay counted |
+
+Phase peaks: **rollout ~44 GiB** (trainer weights, LoRA, context 13.6 + vLLM 30.4) and **training
+~31 GiB** (trainer 21 + sleeping vLLM 9.7). The plain config's 0.5 would be ~74 GiB in the rollout
+phase. With ~100 GiB `MemAvailable` before the job, 0.25 leaves ~56 GiB, far above the 18 GB
+watchdog floor and under the 100 GB job cap.
+
+Why 0.25 and not lower or higher: vLLM refuses to start unless util × total is **free**
+(`vllm/v1/worker/utils.py:516-533` in the image: free memory, page cache not counted), the failure
+seen in R.8. 0.5 needs 60.8 GiB free after the trainer has loaded; 0.25 needs 30.4 GiB. Below ~0.2
+the KV left after weights and profiling gets close to the need. `vllm_max_model_len: 3072` keeps
+vLLM from sizing for a 262,144-token request.
+
+Grounded SFT for comparison (no vLLM): worst case 4 × 3072 is ~48 GiB, because SFT keeps logits
+from the first target token of the batch (right padding, `swift/trainers/seq2seq_trainer.py:110-112`, `swift/trainers/mixin.py:1338-1343`):
+4 × 3072 × 248,320 in bf16 plus fp32 loss and its gradient is ~30 GiB. Realistic batches (padded
+~500–1,500 tokens) are ~15–25 GiB.
+
+Open: measure the CUDA-reported total on the GB10 (vLLM's `total_memory`), the real rollout and
+training peaks, and whether `sleep_level: 2` (weights discarded, re-synced from the trainer each
+step) is worth ~8.7 GiB here.

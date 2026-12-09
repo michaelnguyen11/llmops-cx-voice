@@ -33,7 +33,12 @@ def _is_placeholder(path: Path) -> bool:
 
 
 def test_expected_files_exist() -> None:
-    assert {p.name for p in RUNNABLE} == {"sft-qwen35-4b.yaml", "opsd-qwen35-4b.yaml"}
+    assert {p.name for p in RUNNABLE} == {
+        "sft-qwen35-4b.yaml",
+        "opsd-qwen35-4b.yaml",
+        "sft-qwen35-4b-grounded.yaml",
+        "opsd-qwen35-4b-grounded.yaml",
+    }
     assert {p.name for p in PLACEHOLDERS} == {"sft-qwen4-35b.yaml", "opsd-qwen4-35b.yaml"}
 
 
@@ -97,3 +102,60 @@ def test_gb10_plugin_convention(path: Path) -> None:
     for entry in plugins:
         assert entry.startswith("plugins/"), entry
         assert (CONFIG_DIR.parents[1] / entry).is_file(), entry
+
+
+RUNNABLE_SFT = [p for p in RUNNABLE if p.name.startswith("sft-")]
+RUNNABLE_OPSD = [p for p in RUNNABLE if p.name.startswith("opsd-")]
+
+
+@pytest.mark.parametrize("path", RUNNABLE_SFT, ids=lambda p: p.name)
+def test_sft_loss_on_last_round(path: Path) -> None:
+    """Loss on the last assistant turn only (spec 2.2)."""
+    assert _load(path)["loss_scale"] == "last_round"
+
+
+@pytest.mark.parametrize("path", RUNNABLE_OPSD, ids=lambda p: p.name)
+def test_opsd_dynamic_self_teacher(path: Path) -> None:
+    """OPSD (ADR-012): GKD, fully on-policy reverse KL, student weights as the teacher."""
+    cfg = _load(path)
+    assert cfg["rlhf_type"] == "gkd"
+    assert cfg["lmbda"] == 1.0
+    assert cfg["beta"] == 1.0
+    assert cfg["sft_alpha"] == 0
+    assert "teacher_model" not in cfg  # dynamic self-teacher reading teacher_prompt
+    assert "teacher_model_server" not in cfg
+    assert cfg["remove_unused_columns"] is False  # keeps teacher_id and the grounded columns
+    assert cfg["use_vllm"] is True
+    assert cfg["vllm_mode"] == "colocate"
+
+
+# Task G.6: the grounded configs are copies of the plain ones; only these keys may differ.
+GROUNDED_CHANGES = {
+    "sft-qwen35-4b": {"max_length"},
+    "opsd-qwen35-4b": {
+        "max_length",
+        "max_completion_length",
+        "vllm_gpu_memory_utilization",
+        "vllm_max_model_len",
+    },
+}
+
+
+@pytest.mark.parametrize("stem", sorted(GROUNDED_CHANGES))
+def test_grounded_config_differs_only_where_measured(stem: str) -> None:
+    plain = _load(CONFIG_DIR / f"{stem}.yaml")
+    grounded = _load(CONFIG_DIR / f"{stem}-grounded.yaml")
+    changed = {
+        k for k in plain.keys() | grounded.keys() if plain.get(k, None) != grounded.get(k, None)
+    }
+    assert changed == GROUNDED_CHANGES[stem]
+
+
+def test_grounded_opsd_lengths_are_consistent() -> None:
+    cfg = _load(CONFIG_DIR / "opsd-qwen35-4b-grounded.yaml")
+    # vLLM never yields a sequence the trainer cannot encode (max_tokens <= max_model_len - prompt)
+    assert cfg["vllm_max_model_len"] == cfg["max_length"]
+    assert cfg["max_completion_length"] < cfg["max_length"]
+    assert 0 < cfg["vllm_gpu_memory_utilization"] < 0.5  # GB10 unified memory (gb10-notes.md)
+    sft = _load(CONFIG_DIR / "sft-qwen35-4b-grounded.yaml")
+    assert sft["max_length"] == cfg["max_length"]
