@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import importlib.util
 import logging
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
@@ -31,7 +32,12 @@ from cx_voice.common.config import DataConfig
 from cx_voice.common.env import Settings, trace_sample
 from cx_voice.common.judge import Scorer
 from cx_voice.common.judge_trace import JudgeObserver, MlflowTraceSink
-from cx_voice.common.prompt_registry import PromptDef, prompt_tags, sync_prompts
+from cx_voice.common.prompt_registry import (
+    PromptDef,
+    alias_allowed,
+    prompt_tags,
+    sync_prompts,
+)
 from cx_voice.common.tracking import Tracker, TrackingError
 from cx_voice.data.build import BuildResult
 from cx_voice.data.format import MANIFEST
@@ -51,6 +57,9 @@ EXPERIMENT_DESCRIPTION = (
 EXPERIMENT_TAGS = {"cxv.phase": "-1 (public-data dry run)", "cxv.owner_repo": "llmops-cx-voice"}
 PROGRESS_STEP = 0.02
 PROGRESS_SECONDS = 10.0
+FLUSH_SECONDS = 15.0
+SYSTEM_METRICS = True
+"""Default for ``BuildRecorder(system_metrics=...)``; tests switch it off (sqlite locking)."""
 Warn = Callable[[str], None]
 
 
@@ -67,9 +76,9 @@ def _text(value: object) -> str:
 class BuildRecorder:
     """Run lifecycle and soft logging for one build. ``run_id`` is ``None`` when not tracking."""
 
-    def __init__(self, warn: Warn, *, system_metrics: bool = True) -> None:
+    def __init__(self, warn: Warn, *, system_metrics: bool | None = None) -> None:
         self._warn = warn
-        self._system_metrics = system_metrics
+        self._system_metrics = SYSTEM_METRICS if system_metrics is None else system_metrics
         self.tracker: Tracker | None = None
         self.run_id: str | None = None
         self.observer: JudgeObserver | None = None
@@ -140,11 +149,17 @@ class BuildRecorder:
         self.run_id = tracker.create_child_run(run_name(), tags=tags)
         tracker.log_config(self.run_id, cfg.model_dump(mode="json"), cfg_hash)
         tracker.log_params(self.run_id, {k: _text(v) for k, v in params.items()})
-        self._start_system_metrics(settings)
 
-    def _start_system_metrics(self, settings: Settings) -> None:
-        """CPU, memory, disk and network (``system/*``): needs ``psutil``, already a dependency."""
-        if not self._system_metrics or importlib.util.find_spec("psutil") is None:
+    def start_system_metrics(self, settings: Settings) -> None:
+        """CPU, memory, disk and network (``system/*``): needs ``psutil``, already a dependency.
+
+        Called after the prompt sync: the monitor thread writes to the server all the time.
+        """
+        if (
+            not self._system_metrics
+            or self.run_id is None
+            or importlib.util.find_spec("psutil") is None
+        ):
             return
         try:
             from mlflow.system_metrics.system_metrics_monitor import SystemMetricsMonitor
@@ -157,18 +172,27 @@ class BuildRecorder:
         except Exception as exc:  # optional extra: never block the build
             log.warning("system metrics not started (%s)", type(exc).__name__)
 
-    def sync_prompts(self, git_sha: str, defs: Sequence[PromptDef] | None = None) -> None:
+    def sync_prompts(self, git: tuple[str, bool], defs: Sequence[PromptDef] | None = None) -> None:
         """Register changed prompts, tag the run ``cxv.prompt.<name>=<version>`` and link them.
 
+        A dirty ``--no-publish`` build creates no versions (a version should name a commit that
+        exists); the alias ``in-use`` moves only for a published build from a clean tree.
         Publishing: a registry failure raises ``TrackingError``. Otherwise it warns once.
         """
         if self.tracker is None or self.run_id is None:
             return
         try:
-            synced = sync_prompts(self.tracker, git_sha, defs)
+            synced = sync_prompts(
+                self.tracker,
+                git,
+                defs,
+                create=self._publish or not git[1],
+                move_alias=alias_allowed(git, publish=self._publish),
+            )
             self.tracker.set_tags(self.run_id, prompt_tags(synced))
             for p in synced.values():
-                self.tracker.link_prompt_to_run(self.run_id, p.name, p.version)
+                if p.version is not None:
+                    self.tracker.link_prompt_to_run(self.run_id, p.name, p.version)
         except TrackingError as exc:
             if self._publish:
                 raise
@@ -211,6 +235,8 @@ class BuildRecorder:
             fn(self.tracker, self.run_id)
         except Exception as exc:
             self._degraded = True
+            if self.observer is not None:
+                self.observer.disable(type(exc).__name__)  # no more traces for a dead server
             self._warn(
                 f"WARNING: MLflow {what} failed ({type(exc).__name__}); further tracking of "
                 "this build is skipped"
@@ -264,14 +290,15 @@ class BuildRecorder:
     # -- end ---------------------------------------------------------------------------------
 
     def finish(self, code: int, payload: Mapping[str, Any]) -> None:
-        """End the run from the result payload (``status`` and ``error``)."""
+        """End the run from the result payload. Only the status and the exception class are
+        tagged: the payload's ``error`` text can hold row content and stays on stdout."""
         status = str(payload.get("status", "error"))
         if status in ("published", "built_local"):
             self._end("FINISHED", status, None)
         elif status == "paused_usage_limit":
-            self._end("KILLED", "paused_usage_limit", payload.get("reset"))
+            self._end("KILLED", "paused_usage_limit", None)
         else:
-            self._end("FAILED", status, payload.get("error"))
+            self._end("FAILED", status, payload.get("error_type"))
 
     def interrupted(self) -> None:
         self._end("KILLED", "interrupted", None)
@@ -279,49 +306,70 @@ class BuildRecorder:
     def crashed(self, exc: BaseException) -> None:
         self._end("FAILED", "error", type(exc).__name__)
 
-    def _end(self, run_status: str, status: str, detail: object) -> None:
+    def close(self) -> None:
+        """Always called last (``finally``): end a still-RUNNING run and restore env and URI."""
+        if not self._ended:
+            self._end("KILLED", "interrupted", None)
+
+    def _end(self, run_status: str, status: str, error_type: object) -> None:
         if self._ended:
             return
         self._ended = True
+        try:
+            self._log_final(status, error_type)
+        finally:  # a second Ctrl-C above must not leave the run RUNNING or the login in the env
+            self._terminate(run_status)
+            self._teardown()
+
+    def _log_final(self, status: str, error_type: object) -> None:
         pauses = 1.0 if status == "paused_usage_limit" else 0.0
-        metrics = {
-            **(self.observer.metrics() if self.observer else {}),
-            "judge.usage_pauses": pauses,
-        }
-        self._soft("judge metrics", lambda t, r: t.log_metrics(r, metrics))
+        obs = self.observer.metrics() if self.observer else {}
+        self._soft(
+            "judge metrics", lambda t, r: t.log_metrics(r, {**obs, "judge.usage_pauses": pauses})
+        )
         tags = {STATUS_TAG: status}
-        if detail:
-            tags["cxv.detail"] = str(detail)[:250]
+        if error_type:
+            tags["cxv.error_type"] = str(error_type)[:100]
         self._soft("status tags", lambda t, r: t.set_tags(r, tags))
         self._stop_monitor()
         self._flush_traces()
-        if self.tracker is not None and self.run_id is not None:
-            try:
-                self.tracker.end_run(self.run_id, run_status)
-            except Exception as exc:
-                self._warn(f"WARNING: could not end MLflow run ({type(exc).__name__})")
-        self._teardown()
+
+    def _terminate(self, run_status: str) -> None:
+        if self.tracker is None or self.run_id is None:
+            return
+        try:
+            self.tracker.end_run(self.run_id, run_status)
+        except Exception as exc:
+            self._warn(f"WARNING: could not end MLflow run ({type(exc).__name__})")
 
     def _stop_monitor(self) -> None:
         if self._monitor is not None:
-            try:
-                self._monitor.finish()
-            except Exception as exc:
-                log.warning("system metrics stop failed (%s)", type(exc).__name__)
-            self._monitor = None
+            monitor, self._monitor = self._monitor, None
+            self._bounded("system metrics stop", monitor.finish)
 
     def _flush_traces(self) -> None:
-        if self.observer is None or self.observer.traces == 0:
+        """Flush queued traces in a daemon thread, waiting at most ``FLUSH_SECONDS``. Skipped
+        when tracking is degraded (the server is gone: the flush would only wait for retries)."""
+        if self._degraded or self.observer is None or self.observer.traces == 0:
             return
-        try:
-            import mlflow
+        import mlflow
 
-            mlflow.flush_trace_async_logging()
-        except Exception as exc:
-            log.warning("trace flush failed (%s)", type(exc).__name__)
+        self._bounded("trace flush", mlflow.flush_trace_async_logging)
+
+    def _bounded(self, what: str, fn: Callable[[], object]) -> None:
+        def run() -> None:
+            try:
+                fn()
+            except Exception as exc:
+                log.warning("%s failed (%s)", what, type(exc).__name__)
+
+        t = threading.Thread(target=run, name=f"cxv-{what}", daemon=True)
+        t.start()
+        t.join(FLUSH_SECONDS)
+        if t.is_alive():
+            log.warning("%s did not finish in %.0f s; continuing", what, FLUSH_SECONDS)
 
     def _teardown(self) -> None:
-        self._stop_monitor()
         if self._prev_uri is not None:
             import mlflow
 

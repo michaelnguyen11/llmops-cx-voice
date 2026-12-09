@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -39,7 +40,13 @@ PARENT_RUN_ENV = "CXV_PARENT_RUN_ID"
 PARENT_TAG = "mlflow.parentRunId"
 RUN_NAME_TAG = "mlflow.runName"
 NOTE_TAG = "mlflow.note.content"
-PROMPT_ALIAS = "production"
+PROMPT_ALIAS = "in-use"
+"""Prompt alias: the version a published, clean-tree build used (not a model lifecycle stage)."""
+FAST_FAIL_ENV = {
+    "MLFLOW_HTTP_REQUEST_MAX_RETRIES": "1",
+    "MLFLOW_HTTP_REQUEST_BACKOFF_FACTOR": "1",
+    "MLFLOW_HTTP_REQUEST_TIMEOUT": "10",
+}
 RUN_END_STATUSES = frozenset({"FINISHED", "FAILED", "KILLED"})
 MANIFEST_DIR = "manifest"
 FORWARD_ENV = ("MLFLOW_TRACKING_URI", "MLFLOW_TRACKING_USERNAME", "MLFLOW_TRACKING_PASSWORD")
@@ -65,11 +72,17 @@ class TrackingServerError(TrackingError):
 
 @dataclass(frozen=True)
 class PromptSync:
-    """Registry version holding a prompt's text; ``created`` is False when it already existed."""
+    """Registry version holding a prompt's text.
+
+    ``created`` is False when the latest version already had this text. ``version`` is ``None``
+    when nothing was registered for it (a dirty-tree build that skips creation); ``alias_moved``
+    says whether the alias now points at it.
+    """
 
     name: str
-    version: int
+    version: int | None
     created: bool
+    alias_moved: bool = False
 
 
 @dataclass(frozen=True)
@@ -107,6 +120,14 @@ def flatten_params(config: Mapping[str, Any], prefix: str = "") -> dict[str, str
             text = value if isinstance(value, str) else json.dumps(value, default=str)
             out[name] = text[:_MAX_PARAM]
     return out
+
+
+def _join_link_threads(timeout_s: float = 10.0) -> None:
+    """Wait for MLflow's own prompt-to-experiment link threads (they log a 401 if the login has
+    left the env by the time they run). Our explicit link makes their result redundant."""
+    for t in threading.enumerate():
+        if t.name.startswith("link_prompt_to_experiment_thread"):
+            t.join(timeout_s)
 
 
 def _is_absent(exc: MlflowException) -> bool:
@@ -168,13 +189,15 @@ class Tracker:
 
     @contextmanager
     def credentials_in_env(self) -> Iterator[None]:
-        """Credentials in ``os.environ`` for a whole scope (a data build).
+        """Credentials in ``os.environ`` for a whole scope (a data build), with fast-fail HTTP.
 
         Needed only by MLflow's background threads (system metrics, async trace export), which
-        read them at request time. ``judge_cli.child_env`` strips ``MLFLOW_*`` so ``claude``
-        never sees them. Other callers keep using the per-call ``_auth``.
+        read them at request time. ``judge_cli.child_env`` is an allowlist, so ``claude`` never
+        sees them, and redaction workers drop them. HTTP retries and timeout are cut so a server
+        that goes away mid-build costs seconds, not MLflow's default minutes of backoff. Other
+        callers keep using the per-call ``_auth``.
         """
-        with _temp_env(self.credential_env()):
+        with _temp_env({**self.credential_env(), **FAST_FAIL_ENV}):
             yield
 
     @contextmanager
@@ -317,11 +340,6 @@ class Tracker:
                 run_id, params=[Param(k, v[:_MAX_PARAM]) for k, v in params.items()]
             )
 
-    def end_run(self, run_id: str, status: str) -> None:
-        """End the run as ``FINISHED``, ``FAILED`` or ``KILLED``."""
-        with self._guard("end_run"):
-            self.client.set_terminated(run_id, status)
-
     def log_text(self, run_id: str, text: str, artifact_file: str) -> None:
         with self._guard("log_text"):
             self.client.log_text(run_id, text, artifact_file)
@@ -356,31 +374,50 @@ class Tracker:
     # -- prompt registry (visibility and lineage only; code is the source of truth) -----------
 
     def sync_prompt(
-        self, name: str, text: str, sha256: str, git_sha: str, *, alias: str = PROMPT_ALIAS
+        self,
+        name: str,
+        text: str,
+        sha256: str,
+        git_sha: str,
+        git_dirty: bool,
+        *,
+        create: bool = True,
+        move_alias: bool = True,
+        alias: str = PROMPT_ALIAS,
     ) -> PromptSync:
         """Register ``text`` as a new version of prompt ``name`` unless the latest has this sha.
 
-        Version tags: ``sha256``, ``git_sha``; commit message ``sha256 <12 hex>``. The alias
-        (``production``) is moved to the version in use. Never creates an experiment; the prompt is
-        linked to the ``cx-voice`` experiment's Prompts tab when it exists.
+        Version tags: ``sha256``, ``git_sha``, ``git_dirty``; commit message ``sha256 <12 hex>``.
+        ``create=False`` never registers (a dirty ``--no-publish`` build): it reuses the latest
+        version if that has this text, else returns ``version=None``. ``move_alias`` points
+        ``alias`` (``in-use``) at the version. Never creates an experiment; the prompt is linked
+        to the ``cx-voice`` experiment's Prompts tab when it exists.
         """
         exp_id = self.lookup_experiment_id()
         with self._guard(f"prompt sync ({name})"), self._experiment_scope(exp_id):
             latest = self._latest_prompt_version(name)
-            created = latest is None or latest.tags.get("sha256") != sha256
-            if created:
+            same = latest is not None and latest.tags.get("sha256") == sha256
+            if not same:
+                if not create:
+                    return PromptSync(name, None, False)
                 latest = self.client.register_prompt(
                     name,
                     text,
                     commit_message=f"sha256 {sha256[:12]}",
-                    tags={"sha256": sha256, "git_sha": git_sha},
+                    tags={
+                        "sha256": sha256,
+                        "git_sha": git_sha,
+                        "git_dirty": str(git_dirty).lower(),
+                    },
                 )
             assert latest is not None
-            if self._alias_version(name, alias) != latest.version:
+            moved = False
+            if move_alias and self._alias_version(name, alias) != latest.version:
                 self.client.set_prompt_alias(name, alias, latest.version)
+                moved = True
             if exp_id:
                 self._link_prompt_experiment(name, exp_id)
-        return PromptSync(name, int(latest.version), created)
+        return PromptSync(name, int(latest.version), not same, moved)
 
     @contextmanager
     def _experiment_scope(self, exp_id: str | None) -> Iterator[None]:
@@ -400,6 +437,7 @@ class Tracker:
         try:
             with _temp_env({"MLFLOW_EXPERIMENT_ID": exp_id}):
                 yield
+                _join_link_threads()  # MLflow's async link needs the creds still in the env
         finally:
             mlflow.set_tracking_uri(previous)
 
@@ -431,7 +469,10 @@ class Tracker:
     def link_prompt_to_run(self, run_id: str, name: str, version: int) -> None:
         """Show the prompt version on the run page (call from one thread)."""
         with self._guard("link prompt to run"):
-            self.client.link_prompt_version_to_run(run_id, f"prompts:/{name}/{version}")
+            # a PromptVersion object: a URI makes MLflow call load_prompt, which links the
+            # prompt to the Default experiment
+            pv = self.client.get_prompt_version(name, version)
+            self.client.link_prompt_version_to_run(run_id, pv)
 
     def log_dataset_input(
         self, run_id: str, name: str, digest: str, source_uri: str, *, context: str = "training"

@@ -173,10 +173,18 @@ def test_publish_reuses_the_build_run(settings: Settings, tracker: Tracker, tmp_
     assert done[0] == 0 and tracker.get_run_tags(run.info.run_id)["approved"] == "true"
 
 
-def test_publish_without_run_id_still_creates_its_own(tracker: Tracker) -> None:
-    import inspect
+def test_publish_without_run_id_creates_and_ends_its_own_run(
+    settings: Settings, tracker: Tracker, tmp_path: Path
+) -> None:
+    from build_helpers import build_result, make_cfg
 
-    assert inspect.signature(pub.publish).parameters["run_id"].default is None
+    res = build_result(tmp_path / "o", None)
+    done = pub.publish(  # type: ignore[arg-type]
+        FakeHub(), tracker, make_cfg(), res, git=GIT, freeze_unscored_eval=True, run_id=None
+    )
+    (run,) = runs(tracker)
+    assert run.info.run_id == done.run_id and run.info.status == "FINISHED"
+    assert run.info.run_name == "data-build-v1"
 
 
 def test_failure_ends_the_run_failed(settings: Settings, tracker: Tracker, tmp_path: Path) -> None:
@@ -184,7 +192,8 @@ def test_failure_ends_the_run_failed(settings: Settings, tracker: Tracker, tmp_p
     assert code == 1
     (run,) = runs(tracker)
     assert run.info.status == "FAILED" and run.data.tags["cxv.status"] == "error"
-    assert "boom" in run.data.tags["cxv.detail"]
+    assert run.data.tags["cxv.error_type"] == "JudgeError"
+    assert "boom" in out["error"] and "boom" not in json.dumps(run.data.tags)  # stdout only
 
 
 def test_usage_limit_pause_ends_the_run_killed(
@@ -302,10 +311,33 @@ def test_build_run_is_tagged_and_linked_with_prompt_versions(
     assert tags == {
         "cxv.prompt.cx-voice-student-system": "1",
         "cxv.prompt.cx-voice-judge-turn-score": "1",
-        "cxv.prompt.cx-voice-judge-pairwise": "1",
         "cxv.prompt.cx-voice-teacher-persona": "1",
     }
     linked = {p["name"]: p["version"] for p in json.loads(run.data.tags["mlflow.linkedPrompts"])}
     assert linked == {n.removeprefix("cxv.prompt."): "1" for n in tags}
+    for name in linked:  # linked to cx-voice only, never to the Default experiment (0)
+        info = tracker.client.get_prompt(name)
+        assert info is not None
+        assert info.tags["_mlflow_experiment_ids"] == f",{tracker.experiment_id()},"
+        v = tracker.client.get_prompt_version(name, 1)
+        assert v is not None and v.tags["git_dirty"] == "false"
     build(settings, tracker, opts(tmp_path, no_score=True), None)  # unchanged text: no new version
     assert all(v == "1" for k, v in runs(tracker)[0].data.tags.items() if "prompt." in k)
+
+
+def test_system_metrics_are_logged_when_enabled(
+    settings: Settings, tracker: Tracker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cx_voice.data import build_tracking
+
+    monkeypatch.setattr(build_tracking, "SYSTEM_METRICS", True)
+    monkeypatch.setenv("MLFLOW_SYSTEM_METRICS_SAMPLING_INTERVAL", "0.2")
+
+    class Slow(TracedStub):
+        def run(self, items: Sequence[JudgeItem], *, mode: Mode = "batch") -> dict[str, Verdict]:
+            time.sleep(1.5)  # long enough for a few samples
+            return super().run(items, mode=mode)
+
+    build(settings, tracker, opts(tmp_path), Slow())
+    (run,) = runs(tracker)
+    assert any(k.startswith("system/") for k in run.data.metrics)

@@ -21,7 +21,12 @@ from cx_voice.common.config import DataConfig, JudgeBackend, JudgeConfig, load_d
 from cx_voice.common.env import Settings, default_redact_workers
 from cx_voice.common.hub import HubClient
 from cx_voice.common.judge import CLI_BACKEND, JudgeError, Scorer, make_client
-from cx_voice.common.judge_cli import ClaudeCliJudge, JudgeAuthError, JudgeLimitReached
+from cx_voice.common.judge_cli import (
+    ClaudeCliJudge,
+    JudgeAuthError,
+    JudgeLimitReached,
+    _signals_as_interrupt,
+)
 from cx_voice.common.prompt_registry import sync_prompts
 from cx_voice.common.tracking import Tracker, TrackingError, TrackingServerError
 from cx_voice.data.build import BuildResult, build_dataset
@@ -66,8 +71,12 @@ class BuildOptions:
 Result = tuple[int, dict[str, Any]]
 
 
-def _fail(code: int, error: str) -> Result:
-    return code, {"status": "refused" if code == EXIT_REFUSED else "error", "error": error}
+def _fail(code: int, error: str, exc: BaseException | None = None) -> Result:
+    """``error_type`` (the class) goes to MLflow; ``error`` may hold row text and is stdout only."""
+    payload = {"status": "refused" if code == EXIT_REFUSED else "error", "error": error}
+    if exc is not None:
+        payload["error_type"] = type(exc).__name__
+    return code, payload
 
 
 def config_env(settings: Settings, *, no_score: bool = False) -> dict[str, str]:
@@ -297,14 +306,17 @@ def run_build(
         return _fail(EXIT_REFUSED, bad)
     rec = BuildRecorder(log)
     try:
-        code, payload = _execute(settings, opts, log, rec, hub, tracker, scorer, analyzer)
-    except KeyboardInterrupt:
+        with _signals_as_interrupt():  # SIGTERM/SIGHUP stop the run like Ctrl-C, at any stage
+            code, payload = _execute(settings, opts, log, rec, hub, tracker, scorer, analyzer)
+            rec.finish(code, payload)
+    except (KeyboardInterrupt, SystemExit):  # SystemExit: redaction turns SIGTERM into it
         rec.interrupted()
         raise
     except BaseException as exc:
         rec.crashed(exc)
         raise
-    rec.finish(code, payload)
+    finally:
+        rec.close()
     return code, payload
 
 
@@ -343,7 +355,8 @@ def _execute(
             settings, tracker, cfg, cfg_hash, run_params(cfg, opts, None), git,
             publish=not opts.no_publish,
         )  # fmt: skip
-        rec.sync_prompts(git[0])
+        rec.sync_prompts(git)
+        rec.start_system_metrics(settings)
         rec.attach_judge(
             settings, cfg, None if opts.no_score else scorer, score_limit=opts.score_limit
         )
@@ -379,11 +392,11 @@ def _execute(
     except JudgeLimitReached as exc:
         return EXIT_ERROR, {"status": "paused_usage_limit", "reset": exc.reset, "error": str(exc)}
     except JudgeAuthError as exc:
-        return _fail(EXIT_REFUSED, str(exc))
+        return _fail(EXIT_REFUSED, str(exc), exc)
     except (PublishRefused, FrozenEvalError, TrackingServerError) as exc:
-        return _fail(EXIT_REFUSED, str(exc))
+        return _fail(EXIT_REFUSED, str(exc), exc)
     except (JudgeError, LoaderError, TrackingError, ValueError, OSError) as exc:
-        return _fail(EXIT_ERROR, f"{type(exc).__name__}: {exc}")
+        return _fail(EXIT_ERROR, f"{type(exc).__name__}: {exc}", exc)
     payload.update(
         status="published",
         version=pub.version,
@@ -398,17 +411,23 @@ def _execute(
 def run_prompts_sync(
     settings: Settings, *, tracker: Tracker | None = None, git: tuple[str, bool] | None = None
 ) -> Result:
-    """``cxv prompts sync``: register changed prompts, print ``name -> version``."""
+    """``cxv prompts sync``: register changed prompts, print ``name -> version``.
+
+    A dirty tree registers nothing (versions name commits); the alias ``in-use`` is moved only by
+    a published build from a clean tree, never here.
+    """
     try:
         tracker = tracker or Tracker(settings)
         tracker.check_server()
-        synced = sync_prompts(tracker, (git or git_state(REPO_ROOT))[0])
+        git = git or git_state(REPO_ROOT)
+        synced = sync_prompts(tracker, git, create=not git[1], move_alias=False)
     except TrackingServerError as exc:
-        return _fail(EXIT_REFUSED, str(exc))
+        return _fail(EXIT_REFUSED, str(exc), exc)
     except (TrackingError, ValueError, OSError) as exc:
-        return _fail(EXIT_ERROR, f"{type(exc).__name__}: {exc}")
+        return _fail(EXIT_ERROR, f"{type(exc).__name__}: {exc}", exc)
     return 0, {
         "status": "synced",
+        "git_dirty": git[1],
         "prompts": {n: {"version": s.version, "created": s.created} for n, s in synced.items()},
     }
 

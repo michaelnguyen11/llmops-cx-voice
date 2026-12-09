@@ -21,10 +21,11 @@ with list argv (never a shell). The rubric is written to the temp dir and passed
   SIGHUP are turned into ``KeyboardInterrupt`` while a run is in progress (main thread only).
 * **No ``--bare``.** Its help says auth is then strictly ``ANTHROPIC_API_KEY`` / ``apiKeyHelper``
   and OAuth (the subscription login) is never read.
-* **Child env** drops ``ANTHROPIC_*`` (key, auth token, profile, base url), every ``CLAUDE*``
-  variable (host session markers such as ``CLAUDECODE`` and ``CLAUDE_CODE_SIMPLE``, which turns
-  on bare mode, and ``CLAUDE_CODE_USE_BEDROCK``/``_VERTEX``) except ``CLAUDE_CONFIG_DIR``. The
-  CLI therefore uses the subscription login and cannot silently bill an API key.
+* **Child env** is an allowlist (``KEEP_VARS``: PATH, HOME, locale, TERM, TMPDIR, ``XDG_*``,
+  proxies and CA bundles, ``CLAUDE_CONFIG_DIR``): no ``ANTHROPIC_*``, no ``CLAUDE*`` host
+  session marker (``CLAUDECODE``, ``CLAUDE_CODE_SIMPLE`` turns on bare mode), no ``HF_TOKEN`` or
+  ``MLFLOW_*``. The CLI therefore uses the subscription login and cannot silently bill an API
+  key.
 * **Thinking off** (CLAUDE.md): there is no CLI flag. We set ``--effort low`` plus the env vars
   ``CLAUDE_CODE_DISABLE_THINKING=1`` and ``MAX_THINKING_TOKENS=0`` (both strings are in the
   2.1.337 binary). Whether a model that always thinks honours them cannot be forced from here,
@@ -91,7 +92,34 @@ SYSTEM_FILE = "system-prompt.md"
 SUBSCRIPTION_AUTH = "claude.ai"
 """The only ``authMethod`` accepted: a Claude subscription login (see :meth:`check_ready`)."""
 FIRST_PARTY = "firstParty"
-KEEP_VARS = frozenset({"CLAUDE_CONFIG_DIR"})
+KEEP_VARS = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "LANG",
+        "TERM",
+        "TMPDIR",
+        "CLAUDE_CONFIG_DIR",
+        # network: proxies and extra CA bundles, so a corporate setup keeps working
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "NODE_EXTRA_CA_CERTS",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    }
+)
+KEEP_PREFIXES = ("LC_", "XDG_")
+"""``claude`` gets an allowlist (``KEEP_VARS`` plus these prefixes), never the whole env: the host
+env holds ``HF_TOKEN``, ``MLFLOW_*`` and API keys that the CLI has no use for."""
 THINKING_OFF_ENV: Mapping[str, str] = {
     "CLAUDE_CODE_DISABLE_THINKING": "1",
     "MAX_THINKING_TOKENS": "0",
@@ -127,12 +155,9 @@ class JudgeLimitReached(JudgeError):
 def child_env(
     environ: Mapping[str, str], extra: Mapping[str, str] = THINKING_OFF_ENV
 ) -> dict[str, str]:
-    """Env for ``claude``: no API credentials or host-session markers (see module docstring)."""
-    env = {
-        k: v
-        for k, v in environ.items()
-        if k in KEEP_VARS or not k.startswith(("ANTHROPIC_", "CLAUDE", "MLFLOW_"))
-    }
+    """Env for ``claude``: the allowlist only (see ``KEEP_VARS``), so no API key, token or
+    host-session marker (``CLAUDECODE``) reaches it; plus ``extra`` (thinking off)."""
+    env = {k: v for k, v in environ.items() if k in KEEP_VARS or k.startswith(KEEP_PREFIXES)}
     env.update(extra)
     return env
 

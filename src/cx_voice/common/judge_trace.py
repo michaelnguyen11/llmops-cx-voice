@@ -200,6 +200,10 @@ class JudgeObserver:
         with self._lock:
             self.traces += 1
 
+    def disable(self, error: str = "disabled") -> None:
+        """Stop tracing (stats continue); one warning in total."""
+        self._disable(error)
+
     def _disable(self, error: str) -> None:
         with self._lock:
             first = not self._warned

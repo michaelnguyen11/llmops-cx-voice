@@ -215,7 +215,9 @@ Every build gets a run from its first second, published or not (`--no-publish`, 
 
 Trace sampling: `CXV_TRACE_SAMPLE` (0 to 1). Default `1.0` with `--score-limit` (pilots), `0.02` otherwise; the sample is deterministic per `custom_id`. Aggregate `judge.*` metrics cover every call whatever the sample. Traces never hold raw (pre-redaction) text, environment values or credentials; a tracing error logs one warning and scoring continues.
 
-If MLflow is unreachable: a publishing build fails fast (exit 3); with `--no-publish` the build warns once and runs without a tracking run.
+If MLflow is unreachable: a publishing build fails fast (exit 3); with `--no-publish` the build warns once and runs without a tracking run. If it goes away mid-build, logging stops after one warning, tracing is switched off, the trace flush is skipped (otherwise bounded to 15 s) and HTTP retries are short, so the build still ends. `--no-publish` does **create the `cx-voice` experiment if it is missing** (it never touches other experiments); a build run needs it.
+
+Signals: SIGTERM and SIGHUP stop a build like Ctrl-C at any stage and the run ends KILLED (`cxv.status=interrupted`).
 
 ### Search filters and comparing runs
 
@@ -241,13 +243,23 @@ Select two or more runs and press Compare: parameters and metrics side by side (
 |---|---|
 | `cx-voice-student-system` | `resources/student_system.md` as `common/prompts.py` loads it (comments stripped) |
 | `cx-voice-judge-turn-score` | `resources/scorer_rubric.md` as `data/score.py` loads it (data scoring rubric) |
-| `cx-voice-judge-pairwise` | `resources/judge_rubric.md` (L2 judge; not loaded by code until task 4.2) |
 | `cx-voice-teacher-persona` | `resources/persona.md` as `data/format.py` loads it |
 
-A new version is created only when the text's sha256 differs from the latest version. Version tags `sha256` and `git_sha`, commit message `sha256 <12 hex>`; the alias `production` points at the version the current code uses. `cxv data build` runs the same sync after opening its run, tags the run `cxv.prompt.<name>=<version>` and links the versions to it (they show on the run page). When publishing, a registry failure fails the build; otherwise it warns.
+A new version is created only when the text's sha256 differs from the latest version. Version tags `sha256`, `git_sha`, `git_dirty`; commit message `sha256 <12 hex>`. The L2 pairwise rubric (`resources/judge_rubric.md`) is not registered until task 4.2 loads it.
+
+Rules (the registry mirrors what the code did, it never drives it):
+
+- `cxv data build` runs the same sync right after opening its run, tags the run `cxv.prompt.<name>=<version>` and links the versions to it (they show on the run page).
+- A **dirty-tree `--no-publish` build creates no versions** (a version should name a commit that exists); its run is tagged `cxv.prompt.<name>=unregistered` unless the latest version already has the same text.
+- The alias **`in-use`** (not `production`: alias names belong to the model lifecycle) moves only on a **published build from a clean tree**. `cxv prompts sync` registers versions on a clean tree and never moves the alias.
+- When publishing, a registry failure fails the build; otherwise it warns once.
+
+MLflow also tries to link a new prompt to the "active" experiment from a background thread; the sync waits for that thread and sets the `cx-voice` link itself, so there is no "Failed to tag prompt" warning and no link to the Default experiment.
 
 **The code is the source of truth.** Nothing loads prompt text from MLflow at runtime; the registry is for visibility and lineage (which prompt text produced which dataset, in a diff view across versions). To change a prompt, edit the file in `resources/`, review it in a PR, and the next build or `cxv prompts sync` registers it. Never edit a prompt in the UI: the next sync would not see it and the code would not use it.
 
-### Credentials during a build
+### Credentials and error text
 
-MLflow's background threads (system metrics, async trace export) read the login from the process env at request time, so during `cxv data build` `MLFLOW_TRACKING_*` are in the process env until the build ends. The `claude -p` child never gets them (`judge_cli.child_env` strips `MLFLOW_*`, `ANTHROPIC_*` and `CLAUDE*`).
+MLflow's background threads (system metrics, async trace export) read the login from the process env at request time, so during `cxv data build` `MLFLOW_TRACKING_*` are in the process env until the build ends (with short HTTP timeouts and retries). The `claude -p` child gets an allowlist only (`judge_cli.KEEP_VARS`: PATH, HOME, locale, TERM, TMPDIR, `XDG_*`, proxies, CA bundles, `CLAUDE_CONFIG_DIR`), so no `HF_TOKEN`, `MLFLOW_*` or API key; redaction workers drop `MLFLOW_*` and `HF_TOKEN` too.
+
+A failed run is tagged with the status and the exception class only (`cxv.status`, `cxv.error_type`). The full error message can contain row text, so it is printed on stdout and never sent to MLflow.
