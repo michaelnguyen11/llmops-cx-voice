@@ -44,3 +44,13 @@ def _no_system_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
     from cx_voice.data import build_tracking
 
     monkeypatch.setattr(build_tracking, "SYSTEM_METRICS", False)
+
+
+@pytest.fixture(autouse=True)
+def _restore_fast_fail_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A build leaves the fast-fail MLflow HTTP env set for the process: undo it after each test."""
+    from cx_voice.common.tracking import FAST_FAIL_ENV
+
+    for key in FAST_FAIL_ENV:
+        monkeypatch.setenv(key, "placeholder")  # records the prior value for the undo
+        monkeypatch.delenv(key)
