@@ -1144,10 +1144,17 @@ def _die_with_parent(parent_pid: int) -> None:
     _watch_parent(parent_pid)
 
 
+def _drop_secrets() -> None:
+    """Workers only run the analyzer: they get no Hub token and no MLflow login (inherited env)."""
+    for var in [v for v in os.environ if v.startswith("MLFLOW_") or v == "HF_TOKEN"]:
+        os.environ.pop(var, None)
+
+
 def _init_worker(factory: AnalyzerFactory, cfg: RedactConfig, seed: int, parent_pid: int) -> None:
     """Runs once per worker: build the (large) analyzer. Ctrl-C is handled by the parent."""
     global _WORKER
     _die_with_parent(parent_pid)
+    _drop_secrets()
     for var in THREAD_ENV:
         os.environ[var] = "1"
     signal.signal(signal.SIGINT, signal.SIG_IGN)

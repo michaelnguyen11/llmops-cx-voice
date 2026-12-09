@@ -22,6 +22,7 @@ Licence: card-only Apache-2.0 (ADR-018): the zip carries no licence file.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -144,10 +145,20 @@ def parse_docs(raw: dict[str, Any]) -> tuple[list[RagChunk], dict[str, dict[str,
     return chunks, span_chunk
 
 
+@functools.lru_cache(maxsize=2)
+def _parsed_docs(path: str, mtime_ns: int, size: int) -> tuple[list[RagChunk], dict[str, Any]]:
+    return parse_docs(_read_json(Path(path)))
+
+
 def load_docs(data_dir: Path | None = None) -> tuple[list[RagChunk], dict[str, dict[str, str]]]:
-    """Retrieval chunks and the span map of every document (downloads on first use)."""
-    d = data_dir or ensure_data()
-    return parse_docs(_read_json(d / Path(DOC_MEMBER).name))
+    """Retrieval chunks and the span map of every document (downloads on first use).
+
+    The doc file is parsed once per process and file version; treat the result as read-only.
+    """
+    path = (data_dir or ensure_data()) / Path(DOC_MEMBER).name
+    st = path.stat()
+    chunks, spans = _parsed_docs(str(path), st.st_mtime_ns, st.st_size)
+    return list(chunks), spans
 
 
 def _grounding(turn: dict[str, Any], span_chunk: dict[str, dict[str, str]]) -> dict[str, Any]:

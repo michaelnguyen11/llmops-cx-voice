@@ -33,6 +33,7 @@ _FLOATS = {
     "CXV_JOB_MEM_LIMIT_GB": "cxv_job_mem_limit_gb",
     "CXV_GPU_MEM_FRACTION": "cxv_gpu_mem_fraction",
     "CXV_CLAUDE_TIMEOUT_S": "cxv_claude_timeout_s",
+    "CXV_TRACE_SAMPLE": "cxv_trace_sample",
 }
 _PATHS = {"CXV_CACHE_DIR": "cxv_cache_dir", "CXV_RUNS_DIR": "cxv_runs_dir"}
 
@@ -63,6 +64,9 @@ class Settings(BaseModel, frozen=True):
     """Redaction processes (``CXV_REDACT_WORKERS``); ``None``: ``default_redact_workers()``."""
     cxv_claude_timeout_s: float = 180.0
     cxv_claude_bin: str = "claude"
+    cxv_trace_sample: float | None = None
+    """Fraction (0-1) of judge calls recorded as MLflow traces (``CXV_TRACE_SAMPLE``); ``None``:
+    see :func:`default_trace_sample`."""
 
 
 def find_env_file(start: Path | None = None) -> Path:
@@ -107,6 +111,17 @@ def default_redact_workers(cpus: int | None = None) -> int:
     """``min(8, cpu_count - 2)``, at least 1: each worker holds a ~1-2 GB spaCy model."""
     n = cpus if cpus is not None else (os.cpu_count() or 1)
     return max(1, min(8, n - 2))
+
+
+def default_trace_sample(score_limit: int | None) -> float:
+    """Pilots (``--score-limit``) trace every call; full builds trace 2% (cost and UI noise)."""
+    return 1.0 if score_limit is not None else 0.02
+
+
+def trace_sample(settings: Settings, score_limit: int | None) -> float:
+    if settings.cxv_trace_sample is not None:
+        return settings.cxv_trace_sample
+    return default_trace_sample(score_limit)
 
 
 def _number(name: str, raw: str, kind: type[float] | type[int]) -> float:
@@ -165,6 +180,9 @@ def load_settings(
         if workers < 1:
             raise SettingsError("CXV_REDACT_WORKERS must be >= 1")
         kw["cxv_redact_workers"] = workers
+    sample = kw.get("cxv_trace_sample")
+    if isinstance(sample, float) and not 0.0 <= sample <= 1.0:
+        raise SettingsError("CXV_TRACE_SAMPLE must be between 0 and 1")
     for var, field in _PATHS.items():
         if merged.get(var):
             kw[field] = Path(merged[var]).expanduser()

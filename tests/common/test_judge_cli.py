@@ -175,8 +175,19 @@ def test_child_env_scrubs_credentials_and_host_markers() -> None:
         "CLAUDE_CODE_SIMPLE": "1",
         "CLAUDE_CODE_USE_BEDROCK": "1",
         "CLAUDE_CONFIG_DIR": "/cfg",
+        "MLFLOW_TRACKING_PASSWORD": "mlflow-secret",
+        "MLFLOW_TRACKING_URI": "http://x",
+        "HF_TOKEN": "hf_secret",
+        "LC_ALL": "C",
+        "XDG_CONFIG_HOME": "/xdg",
+        "HTTPS_PROXY": "http://proxy",
+        "NODE_EXTRA_CA_CERTS": "/ca.pem",
     }
     env = child_env(environ)
+    assert not [k for k in env if k.startswith("MLFLOW_")] and "HF_TOKEN" not in env
+    assert env["LC_ALL"] == "C" and env["XDG_CONFIG_HOME"] == "/xdg"
+    assert env["HTTPS_PROXY"] == "http://proxy" and env["NODE_EXTRA_CA_CERTS"] == "/ca.pem"
+    assert "hf_secret" not in json.dumps(env)
     assert not [k for k in env if k.startswith("ANTHROPIC_")]
     assert "CLAUDECODE" not in env and "CLAUDE_CODE_SIMPLE" not in env
     assert "CLAUDE_CODE_USE_BEDROCK" not in env
@@ -595,7 +606,7 @@ def test_sigterm_stops_the_run_like_ctrl_c_and_restores_handlers() -> None:
 def test_ignored_sighup_stays_ignored_under_nohup() -> None:
     old = signal.signal(signal.SIGHUP, signal.SIG_IGN)
     try:
-        with judge_cli._signals_as_interrupt():
+        with judge_cli.signals_as_interrupt():
             assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
             assert signal.getsignal(signal.SIGTERM) is judge_cli._raise_interrupt
         assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN

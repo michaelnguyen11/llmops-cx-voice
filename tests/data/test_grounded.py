@@ -74,8 +74,9 @@ def test_stage_meta_chunks_and_recall(data_dir: Path, tmp_path: Path) -> None:
     stored = g.load_chunks(tmp_path / "out" / ".stages" / g.CHUNKS_FILE)
     assert stored == res.chunks
     assert all(isinstance(x, RagChunk) for x in stored.values())
-    assert res.report.turns_for() == 4 and res.report.recall() == 1.0
-    assert res.report.as_metrics()["retrieve.recall_at_k"] == 1.0
+    assert res.report.turns_for() == 4 and res.report.hit() == 1.0
+    assert res.report.as_metrics()["retrieve.hit_at_k"] == 1.0
+    assert res.report.recall() is not None and res.report.gold_missing == 0
     assert sum(res.report.conversations.values()) == 3
 
 
@@ -106,12 +107,34 @@ def test_recall_by_domain_and_split() -> None:
     rep.turns.update({("ssa", "train"): 4, ("dmv", "eval"): 2})
     rep.turns_with_gold.update({("ssa", "train"): 4, ("dmv", "eval"): 2})
     rep.hits.update({("ssa", "train"): 3, ("dmv", "eval"): 0})
-    assert rep.recall() == 0.5
-    assert rep.recall(domain="ssa") == 0.75 and rep.recall(split="eval") == 0.0
-    assert RetrieveReport().recall() is None
+    rep.gold_total.update({("ssa", "train"): 8, ("dmv", "eval"): 2})
+    rep.gold_found.update({("ssa", "train"): 4, ("dmv", "eval"): 0})
+    assert rep.hit() == 0.5
+    assert rep.hit(domain="ssa") == 0.75 and rep.hit(split="eval") == 0.0
+    assert RetrieveReport().hit() is None and RetrieveReport().recall() is None
+    assert rep.recall() == 0.4 and rep.recall(domain="ssa") == 0.5  # per gold section
     d = rep.as_dict()
-    assert d["recall_by_domain"] == {"dmv": 0.0, "ssa": 0.75}
+    assert d["hit_by_domain"] == {"dmv": 0.0, "ssa": 0.75}
+    assert d["recall_by_domain"] == {"dmv": 0.0, "ssa": 0.5}
     assert d["turns_by_split"] == {"eval": 2, "train": 4}
+
+
+def test_gold_sections_without_an_indexed_chunk_are_dropped(data_dir: Path, tmp_path: Path) -> None:
+    convs = list(md.load(src_cfg()))
+    convs[0].meta["grounding"]["1"]["gold_sections"].append("No Such Doc#9")  # type: ignore[index]
+    res = run_retrieve(make_cfg(), tmp_path / "out", convs=convs, clock=CLOCK)
+    assert res.report.gold_missing == 1
+    c = next(x for x in res.convs if x.conversation_id == "multidoc2dial:d1")
+    assert c.meta["retrieval"]["1"]["gold_sections"] == ["Retirement Benefits#1_0#1"]  # type: ignore[index]
+    assert res.report.as_metrics()["retrieve.gold_missing"] == 1.0
+
+
+def test_stage_key_covers_the_split_code(
+    data_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cx_voice.data import format as format_mod
+
+    assert format_mod.__name__ in g._code()["files"]
 
 
 def test_report_roundtrips_through_the_stage_cache_json() -> None:
@@ -178,7 +201,7 @@ def test_build_runs_retrieve_after_format(
     assert seen.index("retrieve") == seen.index("format") + 1
     assert res.grounded is not None and len(res.grounded.convs) == 3
     gm = res.manifest["build"]["grounded"]
-    assert gm["turns"] == 4 and gm["recall_at_k"] == 1.0 and gm["top_k"] == 3
+    assert gm["turns"] == 4 and gm["hit_at_k"] == 1.0 and gm["top_k"] == 3
     assert res.metrics["retrieve.turns"] == 4.0
     assert res.stage_info["retrieve"]["cached"] is False
     assert not any(c.source == "multidoc2dial" for c in res.dataset.sft_train)

@@ -5,7 +5,7 @@
 # `claude` logged in, and the existing private repo; see "Scoring with the Claude CLI")
 uv run cxv data build --config configs/data/phase-minus-1.yaml
 
-# local only: files under $CXV_CACHE_DIR/data/..., no Hub, no MLflow
+# local only: files under $CXV_CACHE_DIR/data/..., no Hub push; the build still gets an MLflow run
 uv run cxv data build --config configs/data/phase-minus-1.yaml --no-publish --limit 50
 
 uv run cxv data approve v1
@@ -71,7 +71,7 @@ just before redaction (not on a cache hit) and logs the available GB. Workers ru
 | `--no-stage-cache` | Recompute every stage instead of reusing `<build dir>/.stages` (the fresh output is saved) |
 | `--version vN` | Dataset tag (default: next free `vN` in the Hub repo) |
 | `--no-score` | Build **without** quality scores (spec 1). Logged as a warning; `scored=false` in the manifest, card and MLflow tag. All targets are kept. Needs no `ANTHROPIC_API_KEY` or `CXV_JUDGE_MODEL` |
-| `--no-publish` | Write the files only (no Hub, no MLflow) |
+| `--no-publish` | Write the files only (no Hub push). The build still has an MLflow run (params, live metrics, traces, review table); if MLflow is unreachable it warns once and continues without it. See `docs/runbooks/mlflow.md` (Observing CX Voice in MLflow) |
 | `--limit N` | Rows per source; only with `--no-publish` (a sample is never published) |
 | `--freeze-unscored-eval` | Let an unscored build create a new `eval-vE` tag. Without it, an unscored publish is refused (exit 3, before the pipeline runs) unless `eval-vE` already exists |
 | `--judge-backend {claude_cli,anthropic}` | Override `score.judge.backend` (default `claude_cli`). `anthropic` needs `ANTHROPIC_API_KEY` |
