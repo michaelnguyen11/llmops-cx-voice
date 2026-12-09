@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -30,6 +31,7 @@ from mlflow.entities import Dataset, DatasetInput, InputTag, RunStatus, RunTag
 from mlflow.entities.metric import Metric
 from mlflow.entities.param import Param
 from mlflow.exceptions import MlflowException
+from mlflow.prompt.constants import PROMPT_EXPERIMENT_IDS_TAG_KEY
 
 from cx_voice.common.env import Settings
 from cx_voice.common.lineage import LineageRecord
@@ -37,6 +39,15 @@ from cx_voice.common.lineage import LineageRecord
 PARENT_RUN_ENV = "CXV_PARENT_RUN_ID"
 PARENT_TAG = "mlflow.parentRunId"
 RUN_NAME_TAG = "mlflow.runName"
+NOTE_TAG = "mlflow.note.content"
+PROMPT_ALIAS = "in-use"
+"""Prompt alias: the version a published, clean-tree build used (not a model lifecycle stage)."""
+FAST_FAIL_ENV = {
+    "MLFLOW_HTTP_REQUEST_MAX_RETRIES": "0",
+    "MLFLOW_HTTP_REQUEST_BACKOFF_FACTOR": "1",
+    "MLFLOW_HTTP_REQUEST_TIMEOUT": "5",
+}
+RUN_END_STATUSES = frozenset({"FINISHED", "FAILED", "KILLED"})
 MANIFEST_DIR = "manifest"
 FORWARD_ENV = ("MLFLOW_TRACKING_URI", "MLFLOW_TRACKING_USERNAME", "MLFLOW_TRACKING_PASSWORD")
 # Which aliases each caller may set (ADR-009): gate only `candidate`, serve `uat`/`champion`.
@@ -57,6 +68,21 @@ class TrackingError(RuntimeError):
 
 class TrackingServerError(TrackingError):
     """Server unreachable or login rejected. CLI callers exit with code 3."""
+
+
+@dataclass(frozen=True)
+class PromptSync:
+    """Registry version holding a prompt's text.
+
+    ``created`` is False when the latest version already had this text. ``version`` is ``None``
+    when nothing was registered for it (a dirty-tree build that skips creation); ``alias_moved``
+    says whether the alias now points at it.
+    """
+
+    name: str
+    version: int | None
+    created: bool
+    alias_moved: bool = False
 
 
 @dataclass(frozen=True)
@@ -96,6 +122,14 @@ def flatten_params(config: Mapping[str, Any], prefix: str = "") -> dict[str, str
     return out
 
 
+def _join_link_threads(timeout_s: float = 10.0) -> None:
+    """Wait for MLflow's own prompt-to-experiment link threads (they log a 401 if the login has
+    left the env by the time they run). Our explicit link makes their result redundant."""
+    for t in threading.enumerate():
+        if t.name.startswith("link_prompt_to_experiment_thread"):
+            t.join(timeout_s)
+
+
 def _is_absent(exc: MlflowException) -> bool:
     """Model or alias not found (MLflow reports a missing alias as INVALID_PARAMETER_VALUE)."""
     if "RESOURCE_DOES_NOT_EXIST" in str(exc.error_code):
@@ -111,6 +145,21 @@ def _guard_errors(what: str) -> Iterator[None]:
         raise
     except Exception as exc:
         raise TrackingError(f"MLflow {what} failed: {type(exc).__name__}") from None
+
+
+@contextmanager
+def default_http_retries() -> Iterator[None]:
+    """Run MLflow calls with MLflow's default HTTP retries and timeout (``FAST_FAIL_ENV`` unset).
+
+    For writes that must survive a network blip, such as the lineage after a Hub push.
+    """
+    saved = {k: os.environ.pop(k, None) for k in FAST_FAIL_ENV}
+    try:
+        yield
+    finally:
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
 
 
 @contextmanager
@@ -151,6 +200,22 @@ class Tracker:
         """Credentials live in os.environ only while an MLflow call runs."""
         creds = {k: v for k, v in self.credential_env().items() if k != "MLFLOW_TRACKING_URI"}
         with _temp_env(creds):
+            yield
+
+    @contextmanager
+    def credentials_in_env(self) -> Iterator[None]:
+        """Credentials in ``os.environ`` for a whole scope (a data build), with fast-fail HTTP.
+
+        Needed only by MLflow's background threads (system metrics, async trace export), which
+        read them at request time. ``claude`` gets an allowlisted
+        env and redaction workers drop them. The login is restored on exit, but ``FAST_FAIL_ENV``
+        (no secrets) is **left set** for the rest of the process: MLflow drains its trace queue in
+        an ``atexit`` hook, and with default retries a dead server would hold the exit for minutes.
+        Names the caller already set are kept. Other callers use the per-call ``_auth``.
+        """
+        for key, value in FAST_FAIL_ENV.items():
+            os.environ.setdefault(key, value)
+        with _temp_env(self.credential_env()):
             yield
 
     @contextmanager
@@ -195,10 +260,12 @@ class Tracker:
             self._experiment_id = exp.experiment_id if exp else None
         return self._experiment_id
 
-    def create_child_run(self, name: str, parent_run_id: str | None = None) -> str:
+    def create_child_run(
+        self, name: str, parent_run_id: str | None = None, tags: Mapping[str, str] | None = None
+    ) -> str:
         """Create a run, child of ``parent_run_id`` or ``$CXV_PARENT_RUN_ID`` if set."""
         parent = parent_run_id or os.environ.get(PARENT_RUN_ENV) or None
-        tags = {RUN_NAME_TAG: name}
+        tags = {**(tags or {}), RUN_NAME_TAG: name}
         with self._guard("create_run"):
             if parent:
                 self.client.get_run(parent)  # unknown parent raises
@@ -250,9 +317,9 @@ class Tracker:
             for i in range(0, len(items), _BATCH):
                 self.client.log_batch(run_id, params=items[i : i + _BATCH])
 
-    def log_metrics(self, run_id: str, metrics: Mapping[str, float]) -> None:
+    def log_metrics(self, run_id: str, metrics: Mapping[str, float], step: int = 0) -> None:
         now = int(time.time() * 1000)
-        items = [Metric(k, float(v), now, 0) for k, v in metrics.items()]
+        items = [Metric(k, float(v), now, step) for k, v in metrics.items()]
         with self._guard("log_metrics"):
             for i in range(0, len(items), _BATCH):
                 self.client.log_batch(run_id, metrics=items[i : i + _BATCH])
@@ -291,11 +358,6 @@ class Tracker:
                 run_id, params=[Param(k, v[:_MAX_PARAM]) for k, v in params.items()]
             )
 
-    def end_run(self, run_id: str, status: str) -> None:
-        """End the run as ``FINISHED``, ``FAILED`` or ``KILLED``."""
-        with self._guard("end_run"):
-            self.client.set_terminated(run_id, status)
-
     def log_text(self, run_id: str, text: str, artifact_file: str) -> None:
         with self._guard("log_text"):
             self.client.log_text(run_id, text, artifact_file)
@@ -303,6 +365,138 @@ class Tracker:
     def log_dict(self, run_id: str, data: Mapping[str, Any], artifact_file: str) -> None:
         with self._guard("log_dict"):
             self.client.log_dict(run_id, dict(data), artifact_file)
+
+    def log_table(self, run_id: str, rows: Mapping[str, list[Any]], artifact_file: str) -> None:
+        """A table artifact (columns to lists); shown in the run's Artifacts tab."""
+        with self._guard("log_table"):
+            self.client.log_table(run_id, dict(rows), artifact_file)
+
+    def rename_run(self, run_id: str, name: str) -> None:
+        self.set_tags(run_id, {RUN_NAME_TAG: name})
+
+    def ensure_experiment_metadata(self, description: str, tags: Mapping[str, str]) -> None:
+        """Set the experiment description and ``tags`` that are missing. Never creates it.
+
+        The description is the ``mlflow.note.content`` tag (the UI's experiment description).
+        """
+        exp_id = self.lookup_experiment_id()
+        if exp_id is None:
+            return
+        wanted = {NOTE_TAG: description, **tags}
+        with self._guard("experiment metadata"):
+            have = self.client.get_experiment(exp_id).tags
+            for key, value in wanted.items():
+                if key not in have:
+                    self.client.set_experiment_tag(exp_id, key, value)
+
+    # -- prompt registry (visibility and lineage only; code is the source of truth) -----------
+
+    def sync_prompt(
+        self,
+        name: str,
+        text: str,
+        sha256: str,
+        git_sha: str,
+        git_dirty: bool,
+        *,
+        create: bool = True,
+        move_alias: bool = True,
+        alias: str = PROMPT_ALIAS,
+    ) -> PromptSync:
+        """Register ``text`` as a new version of prompt ``name`` unless the latest has this sha.
+
+        Version tags: ``sha256``, ``git_sha``, ``git_dirty``; commit message ``sha256 <12 hex>``.
+        ``create=False`` never registers (a dirty ``--no-publish`` build): it reuses the latest
+        version if that has this text, else returns ``version=None``. ``move_alias`` points
+        ``alias`` (``in-use``) at the version. Never creates an experiment; the prompt is linked
+        to the ``cx-voice`` experiment's Prompts tab when it exists.
+        """
+        exp_id = self.lookup_experiment_id()
+        with self._guard(f"prompt sync ({name})"), self._experiment_scope(exp_id):
+            latest = self._latest_prompt_version(name)
+            same = latest is not None and latest.tags.get("sha256") == sha256
+            if not same:
+                if not create:
+                    return PromptSync(name, None, False)
+                latest = self.client.register_prompt(
+                    name,
+                    text,
+                    commit_message=f"sha256 {sha256[:12]}",
+                    tags={
+                        "sha256": sha256,
+                        "git_sha": git_sha,
+                        "git_dirty": str(git_dirty).lower(),
+                    },
+                )
+            assert latest is not None
+            _join_link_threads()  # MLflow's own link must finish before ours (same tag)
+            moved = False
+            if move_alias and self._alias_version(name, alias) != latest.version:
+                self.client.set_prompt_alias(name, alias, latest.version)
+                moved = True
+            if exp_id:
+                self._link_prompt_experiment(name, exp_id)
+        return PromptSync(name, int(latest.version), not same, moved)
+
+    @contextmanager
+    def _experiment_scope(self, exp_id: str | None) -> Iterator[None]:
+        """Make ``register_prompt`` see ``cx-voice`` as the active experiment.
+
+        Without it MLflow's own (asynchronous) experiment link would tag the prompt with the
+        ``Default`` experiment. Sets the global tracking URI and ``MLFLOW_EXPERIMENT_ID`` for the
+        duration of the call only.
+        """
+        if exp_id is None:
+            yield
+            return
+        import mlflow
+
+        previous = mlflow.get_tracking_uri()
+        mlflow.set_tracking_uri(self.settings.mlflow_tracking_uri)
+        try:
+            with _temp_env({"MLFLOW_EXPERIMENT_ID": exp_id}):
+                yield
+                _join_link_threads()  # MLflow's async link needs the creds still in the env
+        finally:
+            mlflow.set_tracking_uri(previous)
+
+    def _link_prompt_experiment(self, name: str, exp_id: str) -> None:
+        """Show the prompt in the experiment's Prompts tab (what MLflow does asynchronously
+        when an experiment is active; done here so it needs no global state or later thread)."""
+        if exp_id in self._prompt_experiments(name):
+            return
+        have = self._prompt_experiments(name)
+        value = "," + ",".join([*have, exp_id]) + ","
+        try:
+            self.client.set_prompt_tag(name, PROMPT_EXPERIMENT_IDS_TAG_KEY, value)
+        except MlflowException:
+            if exp_id not in self._prompt_experiments(name):  # lost a race with MLflow's own link
+                raise
+
+    def _prompt_experiments(self, name: str) -> list[str]:
+        info = self.client.get_prompt(name)
+        raw = info.tags.get(PROMPT_EXPERIMENT_IDS_TAG_KEY, "") if info else ""
+        return [e for e in raw.split(",") if e]
+
+    def _latest_prompt_version(self, name: str) -> Any:
+        if self.client.get_prompt(name) is None:
+            return None
+        versions = self.client.search_prompt_versions(name, max_results=1000)
+        return max(versions, key=lambda v: int(v.version), default=None)
+
+    def _alias_version(self, name: str, alias: str) -> int | None:
+        try:
+            return int(self.client.get_prompt_version_by_alias(name, alias).version)
+        except MlflowException:
+            return None
+
+    def link_prompt_to_run(self, run_id: str, name: str, version: int) -> None:
+        """Show the prompt version on the run page (call from one thread)."""
+        with self._guard("link prompt to run"):
+            # a PromptVersion object: a URI makes MLflow call load_prompt, which links the
+            # prompt to the Default experiment
+            pv = self.client.get_prompt_version(name, version)
+            self.client.link_prompt_version_to_run(run_id, pv)
 
     def log_dataset_input(
         self, run_id: str, name: str, digest: str, source_uri: str, *, context: str = "training"
@@ -334,9 +528,14 @@ class Tracker:
             return dict(self.client.get_run(run_id).data.tags)
 
     def finish_run(self, run_id: str, ok: bool = True) -> None:
-        status = RunStatus.FINISHED if ok else RunStatus.FAILED
+        self.end_run(run_id, "FINISHED" if ok else "FAILED")
+
+    def end_run(self, run_id: str, status: str) -> None:
+        """Terminate with ``FINISHED``, ``FAILED`` or ``KILLED``."""
+        if status not in RUN_END_STATUSES:
+            raise ValueError(f"run status must be one of {sorted(RUN_END_STATUSES)}")
         with self._guard("finish_run"):
-            self.client.set_terminated(run_id, RunStatus.to_string(status))
+            self.client.set_terminated(run_id, status)
 
     def container_env(self, run_id: str) -> dict[str, str]:
         """Env for a containerised ``swift`` run (``report_to mlflow``) to log into ``run_id``.

@@ -23,7 +23,7 @@ import hashlib
 import os
 import sys
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -32,6 +32,7 @@ from typing import Any
 from cx_voice.common import schemas as schemas_mod
 from cx_voice.common.config import DataConfig
 from cx_voice.common.schemas import Conversation, RagChunk, RetrievalRecord
+from cx_voice.data import format as format_mod
 from cx_voice.data import retrieve as retrieve_mod
 from cx_voice.data import stage_cache as sc
 from cx_voice.data.format import split_of
@@ -61,7 +62,13 @@ class RetrieveReport:
     """Agent turns retrieved, by ``(domain, split)``."""
     turns_with_gold: Counter[tuple[str, str]] = field(default_factory=Counter)
     hits: Counter[tuple[str, str]] = field(default_factory=Counter)
-    """Turns whose top-k holds a gold section."""
+    """Turns whose top-k holds at least one gold section (hit@k)."""
+    gold_total: Counter[tuple[str, str]] = field(default_factory=Counter)
+    """Gold sections (indexed ones), by ``(domain, split)``."""
+    gold_found: Counter[tuple[str, str]] = field(default_factory=Counter)
+    """Gold sections that are in the top-k."""
+    gold_missing: int = 0
+    """Gold section ids dropped because the index holds no such chunk."""
     skipped_no_query: int = 0
     empty_results: int = 0
     drops: Counter[str] = field(default_factory=Counter)
@@ -70,18 +77,23 @@ class RetrieveReport:
     n_chunks: int = 0
     chunks_sha256: str = ""
 
+    @staticmethod
+    def _sum(c: Counter[tuple[str, str]], domain: str | None, split: str | None) -> int:
+        return sum(
+            n
+            for (d, s), n in c.items()
+            if (domain is None or d == domain) and (split is None or s == split)
+        )
+
+    def hit(self, domain: str | None = None, split: str | None = None) -> float | None:
+        """Hit@top_k: share of turns with gold whose top-k holds at least one gold section."""
+        denom = self._sum(self.turns_with_gold, domain, split)
+        return self._sum(self.hits, domain, split) / denom if denom else None
+
     def recall(self, domain: str | None = None, split: str | None = None) -> float | None:
-        """Recall@top_k of the gold sections over the selected turns (``None``: no gold turns)."""
-
-        def total(c: Counter[tuple[str, str]]) -> int:
-            return sum(
-                n
-                for (d, s), n in c.items()
-                if (domain is None or d == domain) and (split is None or s == split)
-            )
-
-        denom = total(self.turns_with_gold)
-        return total(self.hits) / denom if denom else None
+        """Recall@top_k per gold section: gold sections in the top-k over all gold sections."""
+        denom = self._sum(self.gold_total, domain, split)
+        return self._sum(self.gold_found, domain, split) / denom if denom else None
 
     def as_dict(self) -> dict[str, Any]:
         domains = sorted({d for d, _ in self.turns})
@@ -92,9 +104,13 @@ class RetrieveReport:
             "turns": sum(self.turns.values()),
             "turns_by_split": {s: self.turns_for(split=s) for s in splits},
             "turns_by_domain": {d: self.turns_for(domain=d) for d in domains},
+            "hit_at_k": self.hit(),
+            "hit_by_domain": {d: self.hit(domain=d) for d in domains},
+            "hit_by_split": {s: self.hit(split=s) for s in splits},
             "recall_at_k": self.recall(),
             "recall_by_domain": {d: self.recall(domain=d) for d in domains},
             "recall_by_split": {s: self.recall(split=s) for s in splits},
+            "gold_missing": self.gold_missing,
             "skipped_no_query": self.skipped_no_query,
             "empty_results": self.empty_results,
             "drops": dict(sorted(self.drops.items())),
@@ -115,18 +131,21 @@ class RetrieveReport:
             "retrieve.top_k": float(self.top_k),
             "retrieve.empty_results": float(self.empty_results),
         }
-        rec = self.recall()
-        if rec is not None:
-            out["retrieve.recall_at_k"] = rec
-        for d in sorted({d for d, _ in self.turns}):
-            r = self.recall(domain=d)
-            if r is not None:
-                out[f"retrieve.recall_at_k.domain.{d}"] = r
-        for s in sorted({s for _, s in self.turns}):
-            r = self.recall(split=s)
-            if r is not None:
-                out[f"retrieve.recall_at_k.split.{s}"] = r
-            out[f"retrieve.turns.split.{s}"] = float(self.turns_for(split=s))
+        for name, fn in (("hit_at_k", self.hit), ("recall_at_k", self.recall)):
+            overall = fn()
+            if overall is not None:
+                out[f"retrieve.{name}"] = overall
+            for d in sorted({d for d, _ in self.turns}):
+                v = fn(domain=d)
+                if v is not None:
+                    out[f"retrieve.{name}.domain.{d}"] = v
+            for sp in sorted({sp for _, sp in self.turns}):
+                v = fn(split=sp)
+                if v is not None:
+                    out[f"retrieve.{name}.split.{sp}"] = v
+        for sp in sorted({sp for _, sp in self.turns}):
+            out[f"retrieve.turns.split.{sp}"] = float(self.turns_for(split=sp))
+        out["retrieve.gold_missing"] = float(self.gold_missing)
         out.update({f"retrieve.drop.{k}": float(v) for k, v in sorted(self.drops.items())})
         return out
 
@@ -201,6 +220,7 @@ def retrieve_conversation(
     grounding = meta.get("grounding") or {}
     retrieval: dict[str, Any] = {}
     filters = _filters(cfg, conv)
+    known: Collection[str] | None = getattr(retriever, "chunk_ids", None)
     for i, turn in enumerate(conv.turns):
         if turn.role != "agent":
             continue
@@ -212,6 +232,9 @@ def retrieve_conversation(
         found = retriever.search(query, top_k=k, filters=filters)
         dropped = {r: n for r, n in (Counter(retriever.drops) - before).items()}
         gold = list((grounding.get(str(i)) or {}).get("gold_sections") or [])
+        if known is not None:  # a gold section without an indexed chunk cannot be retrieved
+            report.gold_missing += sum(g not in known for g in gold)
+            gold = [g for g in gold if g in known]
         ids = [c.id for c in found]
         for c in found:
             chunks.setdefault(c.id, c)
@@ -227,6 +250,8 @@ def retrieve_conversation(
         if gold:
             report.turns_with_gold[key] += 1
             report.hits[key] += bool(set(gold) & set(ids))
+            report.gold_total[key] += len(gold)
+            report.gold_found[key] += len(set(gold) & set(ids))
     report.conversations[split] += 1
     meta["assigned_split"] = split
     meta["retrieval"] = retrieval
@@ -273,7 +298,7 @@ def _stage_config(cfg: DataConfig, index_version: str | None) -> dict[str, Any]:
 
 
 def _code() -> dict[str, Any]:
-    return sc.code_version([retrieve_mod, md2d, schemas_mod, sc, sys.modules[__name__]])
+    return sc.code_version([retrieve_mod, md2d, format_mod, schemas_mod, sc, sys.modules[__name__]])
 
 
 def load_grounded(cfg: DataConfig, limit: int | None) -> list[Conversation]:
@@ -289,7 +314,7 @@ def _default_retriever(cfg: DataConfig) -> Retriever:
     if rcfg.backend == "multidoc2dial":
         docs, _ = md2d.load_docs()
         return make_retriever(rcfg, docs, index_version=md2d.INDEX_VERSION)
-    return make_retriever(rcfg, None, index_version=_now()[:10])
+    return make_retriever(rcfg, None, index_version="unknown")
 
 
 def _write_atomic(path: Path, blob: bytes) -> None:

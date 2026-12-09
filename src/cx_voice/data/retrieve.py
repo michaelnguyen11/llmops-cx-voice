@@ -16,6 +16,7 @@ unsloth imports.
 
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import re
@@ -23,9 +24,11 @@ import urllib.error
 import urllib.request
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any, Protocol
+
+from pydantic import ValidationError
 
 from cx_voice.common.config import RetrieverConfig
 from cx_voice.common.env import get_secret
@@ -82,6 +85,7 @@ _STOPWORDS = frozenset(
         "of",
         "on",
         "or",
+        "product",
         "our",
         "she",
         "so",
@@ -126,7 +130,7 @@ class Retriever(Protocol):
     index_name: str | None
     access_mode: str | None
     filled_fields: list[str]
-    """Fields present in the response of the most recent ``search``."""
+    """Fields the backend returned in the most recent ``search``, including items later dropped."""
     drops: Counter[str]
     """Chunks dropped by the backend's own filter, by reason (all calls so far)."""
 
@@ -183,6 +187,8 @@ class Multidoc2DialRetriever:
         self.filled_fields: list[str] = []
         self.drops: Counter[str] = Counter()
         self._docs = list(docs)
+        self.chunk_ids = frozenset(d.id for d in self._docs)
+        """Ids of every indexed chunk."""
         self._len: list[int] = []
         self._postings: dict[str, list[tuple[int, int]]] = {}
         for i, d in enumerate(self._docs):
@@ -241,15 +247,25 @@ _OSCAR_FIELDS: dict[str, str] = {
 }
 
 
+class _RefuseRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: it would carry ``X-API-Key`` to the new location."""
+
+    def redirect_request(
+        self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> Any:
+        raise RetrieverError(f"oscar_rag request failed: HTTP {code}")
+
+
 def urllib_transport(url: str, headers: Mapping[str, str], body: bytes, timeout_s: float) -> bytes:
     req = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")  # noqa: S310
+    opener = urllib.request.build_opener(_RefuseRedirect)
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:  # noqa: S310
+        with opener.open(req, timeout=timeout_s) as resp:
             data: bytes = resp.read()
             return data
     except urllib.error.HTTPError as e:
         raise RetrieverError(f"oscar_rag request failed: HTTP {e.code}") from None
-    except (urllib.error.URLError, OSError, ValueError) as e:
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
         raise RetrieverError(f"oscar_rag request failed: {type(e).__name__}") from None
 
 
@@ -259,22 +275,35 @@ def _filled(chunks: Sequence[RagChunk]) -> list[str]:
     return [f for f in _FIELD_ORDER if f in present]
 
 
+_MIN = datetime.min.replace(tzinfo=UTC)
+
+
 def _ts(v: str | None) -> datetime:
+    """UTC instant of an ISO timestamp (naive means UTC); unparseable or missing sorts oldest."""
     try:
-        d = datetime.fromisoformat(v) if v else datetime.min
+        d = datetime.fromisoformat(v.replace(" ", "T", 1)) if v else _MIN
     except ValueError:
-        return datetime.min
-    return d.replace(tzinfo=None)
+        return _MIN
+    return d.astimezone(UTC) if d.tzinfo else d.replace(tzinfo=UTC)
 
 
-def _iso_or_raw(value: str | None) -> str | None:
-    """OSCAR ``updatedAt`` may be an RFC 1123 date; convert it to ISO 8601, else keep it raw."""
-    if not value:
+def _iso_date(value: Any) -> str | None:
+    """An ISO 8601 string from an ISO or RFC 1123 date (``YYYY-MM-DD HH:MM:SS`` gets a ``T``).
+
+    ``None`` when it is empty or cannot be parsed (the caller counts the latter as ``bad_date``).
+    """
+    if not isinstance(value, str) or not value.strip():
         return None
+    text = value.strip()
     try:
-        return parsedate_to_datetime(value).isoformat()
-    except (TypeError, ValueError):
-        return value
+        datetime.fromisoformat(text.replace(" ", "T", 1))
+        return text.replace(" ", "T", 1)
+    except ValueError:
+        pass
+    try:
+        return parsedate_to_datetime(text).isoformat()
+    except (TypeError, ValueError, IndexError):
+        return None
 
 
 def _present_keys(item: Mapping[str, Any]) -> set[str]:
@@ -329,7 +358,15 @@ class OscarRagRetriever:
         except ValueError:
             raise RetrieverError("oscar_rag returned a non-JSON response") from None
 
+    def _date(self, item: Mapping[str, Any], key: str) -> str | None:
+        raw = item.get(key)
+        out = _iso_date(raw)
+        if out is None and raw not in (None, ""):
+            self.drops["bad_date"] += 1
+        return out
+
     def _chunk(self, item: Mapping[str, Any]) -> RagChunk | None:
+        """The chunk of one response item; ``None`` (counted) when it is empty or malformed."""
         content = item.get("content")
         if not isinstance(content, str) or not content.strip():
             self.drops["empty_content"] += 1
@@ -337,25 +374,31 @@ class OscarRagRetriever:
         title = str(item.get("title") or "")
         url = item.get("url") or None
         tags = item.get("tags")
-        chunk_id = item.get("documentId") or chunk_id_fallback(url, title, content)
-        return RagChunk(
-            id=str(chunk_id),
-            doc_id=item.get("docId") or None,
-            chunk_index=item.get("chunkId") or 0,
-            title=title,
-            url=url,
-            content=content,
-            source_system=item.get("sourceSystem") or None,
-            knowledge_domain=item.get("knowledgeDomain") or None,
-            tags=[str(t) for t in tags] if isinstance(tags, list) and tags else None,
-            last_updated=_iso_or_raw(item.get("updatedAt") or None),
-            ingested_at=item.get("ingestedAt") or None,
-        )
+        doc_id = item.get("docId")
+        try:
+            chunk_id = item.get("documentId") or chunk_id_fallback(url, title, content)
+            return RagChunk(
+                id=str(chunk_id),
+                doc_id=str(doc_id) if doc_id not in (None, "") else None,
+                chunk_index=item.get("chunkId") or 0,
+                title=title,
+                url=url,
+                content=content,
+                source_system=item.get("sourceSystem") or None,
+                knowledge_domain=item.get("knowledgeDomain") or None,
+                tags=[str(t) for t in tags] if isinstance(tags, list) and tags else None,
+                last_updated=self._date(item, "updatedAt"),
+                ingested_at=self._date(item, "ingestedAt"),
+            )
+        except (ValidationError, TypeError, ValueError):
+            self.drops["malformed_item"] += 1
+            return None
 
     def _deny_reason(self, c: RagChunk) -> str | None:
         """Why the chunk is not allowed, or ``None``. Tags match case-insensitively (casefold)."""
         cfg = self._cfg
-        if c.source_system in cfg.deny_source_systems:
+        deny_sources = {x.casefold() for x in cfg.deny_source_systems}
+        if c.source_system is not None and c.source_system.casefold() in deny_sources:
             return "deny_source_system"
         if not c.tags:
             return "missing_tags" if cfg.require_tags else None
@@ -379,7 +422,7 @@ class OscarRagRetriever:
         newest: dict[str, datetime] = {}
         for c in chunks:
             if c.doc_id is not None and c.ingested_at:
-                newest[c.doc_id] = max(newest.get(c.doc_id, datetime.min), _ts(c.ingested_at))
+                newest[c.doc_id] = max(newest.get(c.doc_id, _MIN), _ts(c.ingested_at))
         out: list[RagChunk] = []
         seen: set[str] = set()
         for c in chunks:

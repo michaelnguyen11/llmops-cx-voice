@@ -5,8 +5,10 @@ model as ``score.judge``; thinking off) to label every candidate chunk ``support
 ``irrelevant`` against the REAL agent reply, and to say whether all factual claims of the reply
 are backed. Claude only labels; it never writes a target (spec 5).
 
-Candidates of a turn: the retrieved chunks in retrieved order, then the remaining gold sections,
-deduped, capped at :data:`MAX_CANDIDATES`. Result per turn in ``meta``:
+Candidates of a turn: the gold sections first, then the retrieved chunks, deduped, capped at
+:data:`MAX_CANDIDATES` (so gold is never cut). The judge sees them in a seeded shuffled order
+(``random.Random("<seed>|<conversation_id>|<turn>")``), so position carries no hint of gold or of
+retrieval rank; the ``n -> chunk id`` mapping is kept here. Result per turn in ``meta``:
 
 ``meta["grounding_labels"]["<turn index>"] = {"chunks": {"<chunk id>": label},
 "has_factual_claims", "all_claims_supported", "unsupported_claims"}``
@@ -16,6 +18,11 @@ itself is a counted failure and gets no entry (fail closed: not usable). Turns o
 split are never labelled. The sample (:func:`ordered_pool`) is stratified by domain and dialogue
 act with ``split.seed``; any prefix of it is proportional, so ``--label-limit N`` labels a
 stratified sample. The full run needs ``--label-all`` (owner decision).
+
+The labels live in memory (``GroundedResult.convs``) and in the judge store; nothing is written to
+a stage file. G.4 runs in the same build and reads ``meta["grounding_labels"]``. Chunk text can
+contain its own ``[1]`` link markers; the rubric tells the judge to ignore them, and G.4 must not
+confuse them with the prompt's numbering.
 """
 
 from __future__ import annotations
@@ -68,7 +75,8 @@ MAX_CANDIDATES: Final = 6
 CONTEXT_TURNS: Final = 6
 MAX_CHUNK_CHARS: Final = 2000
 LABEL_MAX_TOKENS: Final = 1024
-MAX_CLAIM_CHARS: Final = 300
+MAX_CLAIM_CHARS: Final = 150
+"""Also stated in ``resources/grounding_rubric.md`` (a test keeps them equal)."""
 TRAIN_SPLIT: Final = "train"
 Label = Literal["supports", "partial", "irrelevant"]
 LABELS: Final[tuple[str, ...]] = ("supports", "partial", "irrelevant")
@@ -99,7 +107,7 @@ LABEL_SCHEMA: dict[str, Any] = {
 
 
 class ChunkLabel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     n: int
     label: Label
@@ -108,7 +116,7 @@ class ChunkLabel(BaseModel):
 class LabelVerdict(BaseModel):
     """Validated judge answer for one turn (the candidate check needs the turn: see below)."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     chunks: list[ChunkLabel]
     has_factual_claims: bool
@@ -132,10 +140,15 @@ def check_verdict(v: LabelVerdict, n_candidates: int) -> dict[int, Label]:
     if set(ns) != set(range(1, n_candidates + 1)):
         raise LabelFailure("missing_or_unknown_n")
     out = {c.n: c.label for c in v.chunks}
-    if not v.has_factual_claims and not v.all_claims_supported:
-        raise LabelFailure("inconsistent")  # no claims: everything is supported by definition
-    if v.has_factual_claims and v.all_claims_supported and "supports" not in out.values():
-        raise LabelFailure("inconsistent")  # claims all backed, yet no supporting chunk
+    has_support = "supports" in out.values()
+    bad = (
+        (v.all_claims_supported and bool(v.unsupported_claims))
+        or (not v.all_claims_supported and not v.unsupported_claims)
+        or (not v.has_factual_claims and (has_support or bool(v.unsupported_claims)))
+        or (v.has_factual_claims and v.all_claims_supported and not has_support)
+    )
+    if bad:
+        raise LabelFailure("inconsistent")
     return out
 
 
@@ -143,13 +156,20 @@ def check_verdict(v: LabelVerdict, n_candidates: int) -> dict[int, Label]:
 
 
 def candidates(conv: Conversation, turn: int) -> list[str]:
-    """Retrieved ids (their order), then the remaining gold sections; deduped; capped."""
+    """Members: gold sections first, then retrieved ids; deduped; capped (gold is never cut)."""
     r = ((conv.meta or {}).get("retrieval") or {}).get(str(turn)) or {}
     out: list[str] = []
-    for cid in [*(r.get("chunk_ids") or []), *(r.get("gold_sections") or [])]:
+    for cid in [*(r.get("gold_sections") or []), *(r.get("chunk_ids") or [])]:
         if cid not in out:
             out.append(cid)
     return out[:MAX_CANDIDATES]
+
+
+def display_order(ids: Sequence[str], seed: int, conversation_id: str, turn: int) -> list[str]:
+    """Deterministic shuffle of the members; position ``n`` of the result is chunk number ``n``."""
+    out = list(ids)
+    random.Random(f"{seed}|{conversation_id}|{turn}").shuffle(out)
+    return out
 
 
 def _esc(text: str, limit: int) -> str:
@@ -213,6 +233,8 @@ def with_gold_chunks(
     missing = need - chunks.keys()
     if not missing:
         return chunks
+    # ADR-018: no restricted chunk goes into training data. MultiDoc2Dial is public; OSCAR has no
+    # gold sections, so this branch never reads a restricted source.
     docs, _ = md2d.load_docs()
     by_id = {c.id: c for c in docs}
     unknown = missing - by_id.keys()
@@ -292,6 +314,7 @@ class LabelReport:
             "label.has_factual_claims": self.has_claims,
             "label.all_claims_supported": self.all_supported,
             "label.cli.calls": self.calls,
+            "label.cli.thinking_tokens": self.thinking_tokens,
             "label.tokens.input": self.usage.input_tokens,
             "label.tokens.cache_read": self.usage.cache_read_tokens,
             "label.tokens.cache_creation": self.usage.cache_creation_tokens,
@@ -300,6 +323,10 @@ class LabelReport:
         }
         out.update({f"label.failure.{k}": v for k, v in sorted(self.failures.items())})
         out.update({f"label.chunk.{k}": v for k, v in sorted(self.chunk_labels.items())})
+        out.update({f"label.gold.{k}": v for k, v in sorted(self.gold_labels.items())})
+        out.update(
+            {f"label.retrieved_only.{k}": v for k, v in sorted(self.retrieved_only_labels.items())}
+        )
         return out
 
     def as_dict(self) -> dict[str, Any]:
@@ -314,6 +341,9 @@ class LabelReport:
             "labelled": self.labelled,
             "failures": dict(sorted(self.failures.items())),
             "chunk_labels": dict(sorted(self.chunk_labels.items())),
+            "gold_labels": dict(sorted(self.gold_labels.items())),
+            "retrieved_only_labels": dict(sorted(self.retrieved_only_labels.items())),
+            "thinking_tokens": self.thinking_tokens,
             "has_factual_claims": self.has_claims,
             "all_claims_supported": self.all_supported,
             "wall_seconds": round(self.wall_seconds, 1),
@@ -422,7 +452,7 @@ def label_conversations(
     items: list[_Item] = []
     for t in sent:
         conv = all_convs[t.conv]
-        cands = candidates(conv, t.turn)
+        cands = display_order(candidates(conv, t.turn), seed, conv.conversation_id, t.turn)
         text = build_user_text(conv, t.turn, [chunks[c] for c in cands])
         item = JudgeItem(custom_id_for(conv.conversation_id, t.turn), text)
         items.append(_Item(t, cands, item))

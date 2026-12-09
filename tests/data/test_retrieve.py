@@ -263,3 +263,104 @@ def test_updated_at_rfc1123_converted_else_raw() -> None:
     r, _ = oscar({"results": items})
     a, b = r.search("q", top_k=3)
     assert a.last_updated == "2026-11-03T10:00:00+00:00" and b.last_updated == "2026-11-03"
+
+
+def test_source_system_deny_is_casefolded() -> None:
+    items = [
+        item(documentId=str(i), sourceSystem=s)
+        for i, s in enumerate(["crm_catalog", "CRM_Catalog", "Crm_CATALOG"])
+    ]
+    r, _ = oscar({"results": items})
+    assert r.search("q", top_k=3) == []
+    assert r.drops["deny_source_system"] == 3
+
+
+def test_ingested_at_compares_instants_across_offsets() -> None:
+    items = [
+        item(documentId="old", docId="d", ingestedAt="2026-01-01T10:00:00+02:00", content="old"),
+        item(documentId="new", docId="d", ingestedAt="2026-01-01T09:00:00+00:00", content="new"),
+        item(documentId="naive", docId="n", ingestedAt="2026-01-01T09:00:00", content="naive"),
+        item(documentId="naive2", docId="n", ingestedAt="2026-01-01T10:00:00+01:00", content="n2"),
+    ]
+    r, _ = oscar({"results": items})
+    # 10:00+02:00 is 08:00Z (older than 09:00Z); naive counts as UTC, equal to 10:00+01:00
+    assert [c.id for c in r.search("q", top_k=4)] == ["new", "naive", "naive2"]
+    assert r.drops["stale_version"] == 1
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"url": "ftp://x"},
+        {"chunkId": -1},
+        {"tags": ["a"], "title": None, "url": 5},
+    ],
+)
+def test_malformed_item_is_dropped_not_fatal(bad: dict[str, Any]) -> None:
+    r, _ = oscar({"results": [item(documentId="bad", **bad), item(documentId="ok", content="ok")]})
+    assert [c.id for c in r.search("q", top_k=3)] == ["ok"]
+    assert r.drops["malformed_item"] == 1
+
+
+def test_doc_id_coerced_and_dates_normalised() -> None:
+    items = [
+        item(
+            documentId="a",
+            docId=123,
+            ingestedAt="2026-01-01 10:00:00",
+            updatedAt="Tue, 03 Nov 2026 10:00:00 GMT",
+        ),
+        item(documentId="b", updatedAt="yesterday", content="b"),
+    ]
+    r, _ = oscar({"results": items})
+    a, b = r.search("q", top_k=3)
+    assert (a.doc_id, a.ingested_at) == ("123", "2026-01-01T10:00:00")
+    assert a.last_updated == "2026-11-03T10:00:00+00:00"
+    assert b.last_updated is None and r.drops["bad_date"] == 1
+
+
+def test_transport_refuses_redirects_and_keeps_the_key_home() -> None:
+    import http.server
+    import threading
+
+    got: dict[str, Any] = {}
+
+    class Target(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            got["key"] = self.headers.get("X-API-Key")
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *a: Any) -> None:
+            pass
+
+    target = http.server.HTTPServer(("127.0.0.1", 0), Target)
+
+    class Redirect(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{target.server_port}/x")
+            self.end_headers()
+
+        def log_message(self, *a: Any) -> None:
+            pass
+
+    first = http.server.HTTPServer(("127.0.0.1", 0), Redirect)
+    for srv in (first, target):
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        with pytest.raises(RetrieverError, match="HTTP 302") as ei:
+            rt.urllib_transport(
+                f"http://127.0.0.1:{first.server_port}/api/v1/rag/search/mop",
+                {"X-API-Key": KEY},
+                b"{}",
+                5.0,
+            )
+    finally:
+        first.shutdown()
+        target.shutdown()
+    assert got == {} and KEY not in str(ei.value)
+
+
+def test_product_word_is_not_a_bm25_term() -> None:
+    assert rt.tokenize("fee (product: DMV)") == ["fee", "dmv"]

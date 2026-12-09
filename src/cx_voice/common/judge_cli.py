@@ -21,10 +21,11 @@ with list argv (never a shell). The rubric is written to the temp dir and passed
   SIGHUP are turned into ``KeyboardInterrupt`` while a run is in progress (main thread only).
 * **No ``--bare``.** Its help says auth is then strictly ``ANTHROPIC_API_KEY`` / ``apiKeyHelper``
   and OAuth (the subscription login) is never read.
-* **Child env** drops ``ANTHROPIC_*`` (key, auth token, profile, base url), every ``CLAUDE*``
-  variable (host session markers such as ``CLAUDECODE`` and ``CLAUDE_CODE_SIMPLE``, which turns
-  on bare mode, and ``CLAUDE_CODE_USE_BEDROCK``/``_VERTEX``) except ``CLAUDE_CONFIG_DIR``. The
-  CLI therefore uses the subscription login and cannot silently bill an API key.
+* **Child env** is an allowlist (``KEEP_VARS``: PATH, HOME, locale, TERM, TMPDIR, ``XDG_*``,
+  proxies and CA bundles, ``CLAUDE_CONFIG_DIR``): no ``ANTHROPIC_*``, no ``CLAUDE*`` host
+  session marker (``CLAUDECODE``, ``CLAUDE_CODE_SIMPLE`` turns on bare mode), no ``HF_TOKEN`` or
+  ``MLFLOW_*``. The CLI therefore uses the subscription login and cannot silently bill an API
+  key.
 * **Thinking off** (CLAUDE.md): there is no CLI flag. We set ``--effort low`` plus the env vars
   ``CLAUDE_CODE_DISABLE_THINKING=1`` and ``MAX_THINKING_TOKENS=0`` (both strings are in the
   2.1.337 binary). Whether a model that always thinks honours them cannot be forced from here,
@@ -57,6 +58,7 @@ import signal
 import subprocess
 import tempfile
 import threading
+import time
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -67,6 +69,7 @@ from pydantic import BaseModel, ValidationError
 
 from cx_voice.common.judge import (
     CLI_BACKEND,
+    CallObserver,
     JudgeError,
     JudgeItem,
     JudgeSpec,
@@ -89,7 +92,34 @@ SYSTEM_FILE = "system-prompt.md"
 SUBSCRIPTION_AUTH = "claude.ai"
 """The only ``authMethod`` accepted: a Claude subscription login (see :meth:`check_ready`)."""
 FIRST_PARTY = "firstParty"
-KEEP_VARS = frozenset({"CLAUDE_CONFIG_DIR"})
+KEEP_VARS = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "LANG",
+        "TERM",
+        "TMPDIR",
+        "CLAUDE_CONFIG_DIR",
+        # network: proxies and extra CA bundles, so a corporate setup keeps working
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "NODE_EXTRA_CA_CERTS",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    }
+)
+KEEP_PREFIXES = ("LC_", "XDG_")
+"""``claude`` gets an allowlist (``KEEP_VARS`` plus these prefixes), never the whole env: the host
+env holds ``HF_TOKEN``, ``MLFLOW_*`` and API keys that the CLI has no use for."""
 THINKING_OFF_ENV: Mapping[str, str] = {
     "CLAUDE_CODE_DISABLE_THINKING": "1",
     "MAX_THINKING_TOKENS": "0",
@@ -125,12 +155,9 @@ class JudgeLimitReached(JudgeError):
 def child_env(
     environ: Mapping[str, str], extra: Mapping[str, str] = THINKING_OFF_ENV
 ) -> dict[str, str]:
-    """Env for ``claude``: no API credentials or host-session markers (see module docstring)."""
-    env = {
-        k: v
-        for k, v in environ.items()
-        if k in KEEP_VARS or not (k.startswith("ANTHROPIC_") or k.startswith("CLAUDE"))
-    }
+    """Env for ``claude``: the allowlist only (see ``KEEP_VARS``), so no API key, token or
+    host-session marker (``CLAUDECODE``) reaches it; plus ``extra`` (thinking off)."""
+    env = {k: v for k, v in environ.items() if k in KEEP_VARS or k.startswith(KEEP_PREFIXES)}
     env.update(extra)
     return env
 
@@ -344,6 +371,7 @@ class ClaudeCliJudge:
         self._stop_error: JudgeError | None = None
         self._failures = 0
         self.info: CliInfo | None = None
+        self.observer: CallObserver | None = None
 
     # -- child processes --------------------------------------------------------------------
 
@@ -491,9 +519,11 @@ class ClaudeCliJudge:
     def _one(self, item: JudgeItem) -> Verdict | None:
         """Verdict for one item, or ``None`` if the run was stopped before or during it."""
         out = CliOutcome("error", detail="not_run")
+        started, attempts = time.time_ns(), 0
         for _ in range(MAX_ATTEMPTS):
             if self._stop.is_set():
                 return None
+            attempts += 1
             try:
                 out = self._call(item)
             except JudgeError as exc:
@@ -509,7 +539,10 @@ class ClaudeCliJudge:
         if out.kind == "auth":
             self._stop_run(JudgeAuthError(f"claude is not logged in or missing: {LOGIN_HINT}"))
             return None
-        return self._finish(item, out)
+        verdict = self._finish(item, out)
+        if self.observer is not None:
+            self.observer.record(item, verdict, start_ns=started, attempts=attempts)
+        return verdict
 
     def _finish(self, item: JudgeItem, out: CliOutcome) -> Verdict:
         scored = out.kind == "ok"
@@ -564,7 +597,7 @@ class ClaudeCliJudge:
         )
         if not pending:
             return results
-        with _signals_as_interrupt():
+        with signals_as_interrupt():
             self.check_ready()
             self._stop.clear()
             self._stop_error = None
@@ -620,7 +653,7 @@ def _raise_interrupt(signum: int, frame: Any) -> None:
 
 
 @contextlib.contextmanager
-def _signals_as_interrupt() -> Iterator[None]:
+def signals_as_interrupt() -> Iterator[None]:
     """Turn SIGTERM and SIGHUP into ``KeyboardInterrupt`` for the duration of a run.
 
     So ``kill <pid>`` or a closed terminal stops the run the same way Ctrl-C does: no new calls,
