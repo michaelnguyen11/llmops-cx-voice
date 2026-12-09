@@ -52,7 +52,8 @@ def test_repo_configs_load() -> None:
     assert data.score.judge.model == "claude-judge"
     assert set(data.sources) == {"abcd", "twitter", "ubuntu", "xlam", "bitext"}
     gates = load_gates(ROOT / "configs/gates/thresholds.yaml", env=ENV)
-    assert gates.l2.judge.backend == "anthropic"
+    assert gates.l2.judge.backend == "anthropic"  # L2 (M4) stays on the API
+    assert data.score.judge.backend == "claude_cli"  # the data scorer defaults to the CLI
     serve = load_serve_config(ROOT / "configs/serve/serve.yaml", env=ENV)
     assert serve.model_name("uat") == "cx-voice-uat"
     assert serve.host == "127.0.0.1"
@@ -68,6 +69,19 @@ def test_judge_base_url_iff_openai_compatible() -> None:
         JudgeConfig(backend="openai_compatible", model="m")
     with pytest.raises(ValidationError, match="only for"):
         JudgeConfig(backend="anthropic", model="m", base_url="http://h/v1")
+
+
+def test_gates_reject_claude_cli_judge() -> None:
+    g = _gates()
+    g["l2"]["judge"] = {"backend": "claude_cli", "model": "m"}
+    with pytest.raises(ValidationError, match="data scorer only"):
+        GateThresholds.model_validate(g)
+
+
+def test_judge_claude_cli_backend_forbids_base_url() -> None:
+    assert JudgeConfig(backend="claude_cli", model="m").backend == "claude_cli"
+    with pytest.raises(ValidationError, match="only for"):
+        JudgeConfig(backend="claude_cli", model="m", base_url="http://h/v1")
     with pytest.raises(ValidationError):
         JudgeConfig.model_validate({"backend": "local", "model": "m"})
 

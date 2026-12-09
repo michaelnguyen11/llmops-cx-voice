@@ -1,7 +1,8 @@
 # Dataset build, publish and approve (task 1.7, FR-D1-D9, FR-T3)
 
 ```bash
-# real build (needs ANTHROPIC_API_KEY and CXV_JUDGE_MODEL in .env, and the existing private repo)
+# real build (default scorer: claude_cli on your Claude subscription; needs CXV_JUDGE_MODEL in .env,
+# `claude` logged in, and the existing private repo; see "Scoring with the Claude CLI")
 uv run cxv data build --config configs/data/phase-minus-1.yaml
 
 # local only: files under $CXV_CACHE_DIR/data/..., no Hub, no MLflow
@@ -31,12 +32,50 @@ reset at the start of every build. Per-stage counts (in, out, by source) and eve
 | `--no-publish` | Write the files only (no Hub, no MLflow) |
 | `--limit N` | Rows per source; only with `--no-publish` (a sample is never published) |
 | `--freeze-unscored-eval` | Let an unscored build create a new `eval-vE` tag. Without it, an unscored publish is refused (exit 3, before the pipeline runs) unless `eval-vE` already exists |
+| `--judge-backend {claude_cli,anthropic}` | Override `score.judge.backend` (default `claude_cli`). `anthropic` needs `ANTHROPIC_API_KEY` |
+| `--score-limit N` | Pilot: score only the first N eligible turns. Needs `--no-publish`; a pilot is never published (`publish` also refuses it) |
+| `--judge-concurrency N` | Parallel `claude -p` calls (default `CXV_JUDGE_CONCURRENCY` or 4) |
 | `--out-dir` | Local directory (default `$CXV_CACHE_DIR/data/<config hash>-e<E>-<scored\|unscored>[-limit<N>]`; a sample never shares a directory with a full build) |
 
-Without `--no-score` and without `ANTHROPIC_API_KEY` the build is refused (exit 3) and names
-`--no-score`. Scoring is the Batches API with a resumable store in `$CXV_RUNS_DIR/score/<config
+With `backend: anthropic`, no `--no-score` and no `ANTHROPIC_API_KEY`, the build is refused (exit 3) and names
+`--judge-backend claude_cli` and `--no-score`. The `anthropic` backend uses the Batches API with a resumable store in `$CXV_RUNS_DIR/score/<config
 hash>`; a rerun reuses verdicts. The cost lands in the `score.cost_usd` metric (the offline
 estimate is `score.estimate_scoring_cost`).
+
+## Scoring with the Claude CLI
+
+`claude_cli` scores each turn with `claude -p` on your Claude subscription: no API key, no API
+charge, but the subscription usage limits apply.
+
+1. Log in once, as the user that runs `cxv`: run `claude`, then `/login`. Log in with your Claude
+   **subscription** (claude.ai account), not a Console/API login. Check with
+   `claude auth status`: `authMethod` must be `claude.ai`; `api_key`, `api_key_helper`, `oauth_token`
+   and cloud providers are refused (they bill an API account). The build refuses to start (exit 3) when `claude` is not on PATH or not
+   logged in.
+2. **Do not export `ANTHROPIC_API_KEY` in the shell** for this backend. `cxv` removes it (and
+   `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_PROFILE`, every `CLAUDE*` variable except `CLAUDE_CONFIG_DIR`)
+   from the child env, but an exported key is a trap for every other tool in that shell. Never
+   use `claude --bare` here: auth is then API-key-only.
+3. Pilot first, to check scores and the usage rate (the pilot's verdicts are kept and reused by
+   the full run):
+   ```bash
+   uv run cxv data build --config configs/data/phase-minus-1.yaml --no-publish --score-limit 200
+   ```
+   The summary shows `score.cli.calls`, tokens and `score.cli.thinking_tokens` in the build
+   metrics; thinking tokens should be near 0 (thinking is meant to be off).
+4. Full run: `uv run cxv data build --config configs/data/phase-minus-1.yaml`. About 50k turns
+   is ~50k calls: the plan line prints the expected wall time (assumes ~10 s per call, 4-way).
+   It may span **several usage-limit windows**.
+5. **Resume.** When a limit is hit the build stops with exit 1, `status: paused_usage_limit` and
+   the reset time if the CLI printed one. Everything finished is in
+   `$CXV_RUNS_DIR/score/<config hash>/verdicts.jsonl`; re-run the same command after the reset and
+   only the remaining turns are scored. The store is the same for both backends, so you can also
+   finish a run with `--judge-backend anthropic` (each verdict records which backend scored it).
+6. Failure handling per turn: malformed output is retried once, then the turn stays unscored
+   (never a target); timeouts (`CXV_CLAUDE_TIMEOUT_S`, default 180) retry once and are tried again
+   on the next run; ten failed calls in a row stop the run.
+
+The manifest, dataset card and MLflow run record the backend and `claude --version`.
 
 ## Publish
 

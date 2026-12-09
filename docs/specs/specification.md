@@ -27,7 +27,7 @@ One entry point, `cxv` (Typer), running on the host. GPU work is ms-swift inside
 | `cxv feedback export --since <date>` | Export reviewed UAT feedback as a source dataset | Feedback dataset on the Hub | FR-U4 |
 | `cxv queue submit --image swift -- <cmd...>` / `status` / `list` / `cancel` / `worker` | One-GPU FIFO queue. The worker stops `cx-voice-serve`, runs the job under the watchdog as a labelled, memory-capped `docker run` (ADR-011), and restarts serve only if alias `uat` exists | Job ID, state, logs under `CXV_CACHE_DIR/queue` | FR-O1, FR-O2, NFR-4 |
 
-`cxv data build` also takes `--eval-version E` (default 1), `--version vN`, `--no-score` (build without quality scores: `scored=false` in the manifest, card and MLflow, and `cxv data approve` then needs `--allow-unscored`), `--no-publish` (local files only), `--limit N` (with `--no-publish`) and `--freeze-unscored-eval`. An unscored build refuses to create a new `eval-vE` tag unless that flag is given (a later scored build changes eval membership). Redaction also covers the xLAM gold call arguments (`meta.answers`), so the eval reference matches the redacted query. It refuses to publish `eval-vE` when the Hub tag exists with a different `sha256` (§2.4). Runbook: `docs/runbooks/data-build.md`.
+`cxv data build` also takes `--eval-version E` (default 1), `--version vN`, `--no-score` (build without quality scores: `scored=false` in the manifest, card and MLflow, and `cxv data approve` then needs `--allow-unscored`), `--no-publish` (local files only), `--limit N` (with `--no-publish`), `--freeze-unscored-eval`, `--judge-backend {claude_cli,anthropic}` (overrides `score.judge.backend`), `--score-limit N` (pilot: score only the first N eligible turns; needs `--no-publish`, and `publish` refuses such a build) and `--judge-concurrency N` (parallel `claude -p` calls; default `CXV_JUDGE_CONCURRENCY` or 4). The data scorer defaults to `claude_cli`: it runs `claude -p` on the logged-in Claude subscription (no `ANTHROPIC_API_KEY`; preflight checks that `claude` is on PATH and logged in, exit 3 otherwise). `anthropic` uses the Message Batches API and needs the key. The manifest `build` section, the dataset card and the MLflow run record the backend (`score_backend`, `score_cli_version`). An unscored build refuses to create a new `eval-vE` tag unless `--freeze-unscored-eval` is given (a later scored build changes eval membership). Redaction also covers the xLAM gold call arguments (`meta.answers`), so the eval reference matches the redacted query. It refuses to publish `eval-vE` when the Hub tag exists with a different `sha256` (§2.4). Runbook: `docs/runbooks/data-build.md`.
 
 Preconditions (exit 3): training on an unapproved dataset; `--adapter` not on the Hub; publishing without a `candidate` alias; `set-stage uat` on a version without a model card; MLflow unreachable or rejecting the login; a dirty git tree for a release run.
 
@@ -252,7 +252,7 @@ l1:
   tool_call_validity_min_vs_base: 1.0
   ifeval_drop_max: 0.02              # IFEval via swift eval
 l2:
-  judge: {backend: anthropic, model: "${CXV_JUDGE_MODEL}"}   # or backend: openai_compatible + base_url
+  judge: {backend: anthropic, model: "${CXV_JUDGE_MODEL}"}   # or backend: openai_compatible + base_url (L2 stays on the API; claude_cli is rejected for gates)
   human_likeness_ci: 0.95
   correctness_drop_max: 0.0
   policy_drop_max: 0.0
@@ -261,13 +261,15 @@ l2:
 # configs/data/phase-minus-1.yaml   (typed: DataConfig) — unchanged sources; the scorer takes a
 # JudgeConfig like l2.judge (score.judge_model is replaced):
 #   score:
-#     judge: {backend: anthropic, model: "${CXV_JUDGE_MODEL}"}
+#     judge: {backend: claude_cli, model: "${CXV_JUDGE_MODEL}"}   # default; or anthropic
 #     min_score: 0.6
 ```
 
 Numbers in YAML: write floats with a dot (`1.0e-4`, not `1e-4`); PyYAML follows YAML 1.1 and reads `1e-4` as a string. `check_swift_config` rejects such strings.
 
-Validation rules carried over from ADR-010: unknown keys fail; `thinking: true` or `enable_thinking: true` is rejected wherever it appears in a loaded file; `judge.base_url` is required iff `backend: openai_compatible`; API keys never appear in configs; mixes sum to 1; `l1.pii_leaks_max` and `l1.claims_human_max` must be 0; `${VAR}` names containing `TOKEN`, `KEY`, `SECRET`, `PASS` (incl. `PASSWORD`) or `CREDENTIAL` are refused; `judge.base_url` must not embed credentials (`user:pass@host`).
+**Scorer backends (`score.judge.backend`, task 1.5).** `claude_cli` (default for the data scorer) runs `claude -p --output-format json --json-schema <score schema> --model <model> --system-prompt-file <rubric file in the temp dir> --effort low --tools "" --strict-mcp-config --setting-sources "" --disable-slash-commands --no-session-persistence`, prompt on stdin, list argv, in a neutral temp directory, with a bounded thread pool. Never `--bare` (OAuth is not read under it). The child env drops `ANTHROPIC_*` and every `CLAUDE*` variable except `CLAUDE_CONFIG_DIR`, so the subscription login is used and no API key is billed; thinking is turned off with `CLAUDE_CODE_DISABLE_THINKING=1`, `MAX_THINKING_TOKENS=0` and `--effort low`, and the thinking tokens the envelope reports are recorded. Usage or rate limits stop the run cleanly (exit 1, `status: paused_usage_limit`, reset time when known); the same command resumes. Preflight runs `claude auth status` with the same env and cwd and requires `authMethod == claude.ai` (and `apiProvider == firstParty` when reported); `api_key`, `api_key_helper`, `oauth_token`, `third_party` and `none` are refused, because they would bill an API account. Not logged in, a wrong login or `claude` missing: exit 3, run `claude` then `/login` with your Claude subscription. Ctrl-C starts no new call and kills the running ones. Rationale: `docs/adr/016-claude-cli-judge.md`. Malformed output is retried once, then left unscored. Both backends share the schema, the hard-flag rules, the content-hash resume store (`$CXV_RUNS_DIR/score/<config hash with the backend neutralised>`, each verdict records its backend) and the `turn_scores` / `hard_flag_turns` contract of §2.1. `claude_cli` reports no API cost (`score.cli.*` metrics: calls, tokens, thinking tokens). The L2 gate keeps `backend: anthropic`; `L2Thresholds` rejects `claude_cli`.
+
+Validation rules carried over from ADR-010: unknown keys fail; `thinking: true` or `enable_thinking: true` is rejected wherever it appears in a loaded file; `judge.base_url` is required iff `backend: openai_compatible` (forbidden for `anthropic` and `claude_cli`); API keys never appear in configs; mixes sum to 1; `l1.pii_leaks_max` and `l1.claims_human_max` must be 0; `${VAR}` names containing `TOKEN`, `KEY`, `SECRET`, `PASS` (incl. `PASSWORD`) or `CREDENTIAL` are refused; `judge.base_url` must not embed credentials (`user:pass@host`).
 
 ## 4. Naming and versioning
 

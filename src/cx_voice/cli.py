@@ -27,6 +27,12 @@ from cx_voice.ops.serve import ComposeServe
 EXIT_OK, EXIT_ERROR, EXIT_GATE_FAILED, EXIT_REFUSED = 0, 1, 2, 3
 DEFAULT_BASE_NAME = "qwen35-4b"  # registered model cx-voice-<base>; override with CXV_BASE_NAME
 
+
+class JudgeBackendChoice(StrEnum):
+    claude_cli = "claude_cli"
+    anthropic = "anthropic"
+
+
 app = typer.Typer(
     help="CX Voice: data, gates, lineage and GPU ops around ms-swift", no_args_is_help=True
 )
@@ -92,13 +98,34 @@ def data_build(
             "--freeze-unscored-eval", help="Let an unscored build freeze a new eval-vE tag"
         ),
     ] = False,
+    judge_backend: Annotated[
+        JudgeBackendChoice | None,
+        typer.Option(help="Override score.judge.backend (claude_cli = Claude subscription)"),
+    ] = None,
+    score_limit: Annotated[
+        int | None,
+        typer.Option(help="Pilot: score only the first N eligible turns (needs --no-publish)"),
+    ] = None,
+    judge_concurrency: Annotated[
+        int | None, typer.Option(help="Parallel claude calls (default CXV_JUDGE_CONCURRENCY or 4)")
+    ] = None,
 ) -> None:
     """Load, clean, redact, de-macro, score, format, split, publish (Hub tag vN)."""
     from cx_voice.data import cli_ops
 
     settings = _settings()
     opts = cli_ops.BuildOptions(
-        config, eval_version, version, no_score, no_publish, limit, out_dir, freeze_unscored_eval
+        config,
+        eval_version,
+        version,
+        no_score,
+        no_publish,
+        limit,
+        out_dir,
+        freeze_unscored_eval,
+        judge_backend.value if judge_backend else None,
+        score_limit,
+        judge_concurrency,
     )
     code, payload = cli_ops.run_build(settings, opts, _err)
     _emit(payload, code)

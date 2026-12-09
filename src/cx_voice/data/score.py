@@ -43,7 +43,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -53,6 +53,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from cx_voice.common.config import ScoreConfig, SourceRole
 from cx_voice.common.judge import (
+    CLI_BACKEND,
     DEFAULT_EFFORT,
     CostEstimate,
     Effort,
@@ -62,12 +63,20 @@ from cx_voice.common.judge import (
     JudgeSpec,
     JudgeStore,
     Mode,
+    Scorer,
     Usage,
     Verdict,
+    cli_usage,
     cost_usd,
     estimate_cost,
     make_client,
     total_usage,
+)
+from cx_voice.common.judge_cli import (
+    DEFAULT_CONCURRENCY,
+    DEFAULT_TIMEOUT_S,
+    ClaudeCliJudge,
+    estimate_cli_run,
 )
 from cx_voice.common.schemas import Conversation, Turn
 
@@ -196,7 +205,12 @@ class ScoreReport:
     """Counters for one scoring run, logged to MLflow by the dataset build (1.7)."""
 
     model: str = ""
+    backend: str = "anthropic"
+    """``anthropic`` or ``claude_cli``: which judge backend scored this run."""
+    cli_version: str = ""
     min_score: float = 0.0
+    score_limit: int | None = None
+    """Pilot: only the first N eligible turns were sent to the judge."""
     conversations: int = 0
     unscored_sources: int = 0
     """Conversations of ``base``/``negative`` sources (not scored by design)."""
@@ -216,9 +230,14 @@ class ScoreReport:
     """Voice conversations left without any surviving SFT target (kept as context/OPSD only)."""
     sync_usage: Usage = field(default_factory=Usage)
     batch_usage: Usage = field(default_factory=Usage)
+    cli_usage: Usage = field(default_factory=Usage)
+    """Token counts of ``claude_cli`` calls (subscription: no API price)."""
+    cli_calls: int = 0
+    cli_thinking_tokens: int = 0
 
     @property
     def cost_usd(self) -> float | None:
+        """API cost of the ``anthropic`` verdicts; ``claude_cli`` has no API charge (0 USD)."""
         a = cost_usd(self.sync_usage, self.model, batch=False)
         b = cost_usd(self.batch_usage, self.model, batch=True)
         return None if a is None or b is None else a + b
@@ -247,6 +266,14 @@ class ScoreReport:
             out[f"score.tokens.{label}.cache_read"] = u.cache_read_tokens
             out[f"score.tokens.{label}.cache_creation"] = u.cache_creation_tokens
             out[f"score.tokens.{label}.output"] = u.output_tokens
+        out["score.tokens.cli.input"] = self.cli_usage.input_tokens
+        out["score.tokens.cli.cache_read"] = self.cli_usage.cache_read_tokens
+        out["score.tokens.cli.cache_creation"] = self.cli_usage.cache_creation_tokens
+        out["score.tokens.cli.output"] = self.cli_usage.output_tokens
+        out["score.cli.calls"] = self.cli_calls
+        out["score.cli.thinking_tokens"] = self.cli_thinking_tokens
+        if self.score_limit is not None:
+            out["score.score_limit"] = self.score_limit
         usd = self.cost_usd
         if usd is not None:
             out["score.cost_usd"] = usd
@@ -266,9 +293,11 @@ def build_spec(
     *,
     effort: Effort = DEFAULT_EFFORT,
 ) -> JudgeSpec:
-    """Judge settings for the scorer. Only the ``anthropic`` backend is implemented."""
-    if cfg.judge.backend != "anthropic":
-        raise JudgeError("score.judge.backend must be 'anthropic' (openai_compatible: not built)")
+    """Judge settings for the scorer: ``anthropic`` and ``claude_cli`` are implemented."""
+    if cfg.judge.backend not in ("anthropic", CLI_BACKEND):
+        raise JudgeError(
+            "score.judge.backend must be 'claude_cli' or 'anthropic' (openai_compatible: not built)"
+        )
     return JudgeSpec(
         model=cfg.judge.model,
         system=rubric if rubric is not None else load_rubric(),
@@ -286,10 +315,23 @@ def make_judge(
     client: anthropic.Anthropic | None = None,
     effort: Effort = DEFAULT_EFFORT,
     rubric: str | None = None,
-) -> Judge:
-    """Judge with a resumable store at ``run_dir`` (``$CXV_RUNS_DIR/score/<run>/``)."""
+    concurrency: int = DEFAULT_CONCURRENCY,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+    claude: str = "claude",
+) -> Scorer:
+    """Judge for ``cfg.judge.backend`` with a resumable store at ``run_dir``.
+
+    ``run_dir`` is ``$CXV_RUNS_DIR/score/<run>/``. The store does not depend on the backend, so
+    a run can continue on the other one. ``client`` is only for ``anthropic``; the ``claude_cli``
+    judge needs no key (see ``common/judge_cli.py``).
+    """
     spec = build_spec(cfg, rubric, effort=effort)
-    return Judge(client or make_client(), spec, store=JudgeStore(run_dir, spec))
+    store = JudgeStore(run_dir, spec)
+    if cfg.judge.backend == CLI_BACKEND:
+        return ClaudeCliJudge(
+            spec, store=store, concurrency=concurrency, timeout_s=timeout_s, claude=claude
+        )
+    return Judge(client or make_client(), spec, store=store)
 
 
 @dataclass(frozen=True)
@@ -349,31 +391,49 @@ def _record(v: Verdict, min_score: float, rep: ScoreReport) -> tuple[float | Non
 def score_conversations(
     convs: Iterable[Conversation],
     cfg: ScoreConfig,
-    judge: Judge,
+    judge: Scorer,
     *,
     roles: Mapping[str, SourceRole],
     report: ScoreReport | None = None,
     mode: Mode = "batch",
     max_context_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
     max_turn_chars: int = DEFAULT_MAX_TURN_CHARS,
+    score_limit: int | None = None,
+    on_plan: Callable[[str], None] | None = None,
 ) -> list[Conversation]:
     """Score eligible agent turns and annotate ``meta`` (see the module docstring).
 
     Input order is kept and no conversation is dropped. A failing judge call leaves that turn
     unscored (and so excluded); it never raises for a single bad item.
+
+    ``score_limit`` (pilot) sends only the first N eligible turns to the judge; the rest are
+    counted as ``unscored.score_limit`` and stay unscored, so a pilot is a sample, never a
+    dataset. ``on_plan`` receives the call count and, for ``claude_cli``, the time estimate.
     """
     rep = report if report is not None else ScoreReport()
     rep.model, rep.min_score = cfg.judge.model, cfg.min_score
+    rep.backend = str(getattr(judge, "backend", "anthropic"))
+    rep.score_limit = score_limit
     all_convs = list(convs)
     rep.conversations += len(all_convs)
     targets = _collect_targets(
         all_convs, roles, rep, max_context_chars=max_context_chars, max_turn_chars=max_turn_chars
     )
-    verdicts = judge.run([t.item for t in targets], mode=mode)
+    sent = targets if score_limit is None else targets[:score_limit]
+    if len(sent) < len(targets):
+        rep.unscored["score_limit"] += len(targets) - len(sent)
+    if on_plan is not None:
+        on_plan(_plan_text(rep.backend, len(sent), judge))
+    verdicts = judge.run([t.item for t in sent], mode=mode)
     rep.sync_usage, rep.batch_usage = total_usage(verdicts.values())
+    rep.cli_usage, rep.cli_calls, rep.cli_thinking_tokens = cli_usage(verdicts.values())
+    rep.cli_version = str(getattr(judge, "cli_version", lambda: "")())
+    seen = sorted({v.backend for v in verdicts.values()})
+    if seen:  # a resumed run can mix backends: say so
+        rep.backend = "+".join(seen)
     scores: dict[int, dict[str, float]] = {}
     hard_turns: dict[int, list[int]] = {}
-    for t in targets:
+    for t in sent:
         score, hard = _record(verdicts[t.item.custom_id], cfg.min_score, rep)
         if score is not None:
             scores.setdefault(t.conv, {})[str(t.turn)] = score
@@ -392,6 +452,13 @@ def score_conversations(
             rep.no_target_conversations += 1
         out.append(scored)
     return out
+
+
+def _plan_text(backend: str, n_calls: int, judge: Scorer) -> str:
+    if backend == CLI_BACKEND:
+        conc = int(getattr(judge, "concurrency", DEFAULT_CONCURRENCY))
+        return estimate_cli_run(n_calls, conc).describe()
+    return f"{backend}: {n_calls} turns to score (cost lands in score.cost_usd)"
 
 
 def sft_target_indices(conv: Conversation, min_score: float) -> list[int]:

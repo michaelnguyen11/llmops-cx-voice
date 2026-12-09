@@ -20,7 +20,9 @@ data:
   demacro:
     minhash_threshold: 0.85
   score:
-    judge: {backend: anthropic, model: "${CXV_JUDGE_MODEL}"}   # same judge settings as l2.judge
+    # claude_cli = `claude -p` on the Claude subscription (no API key); anthropic = Batches API.
+    # The model is the same as l2.judge; the L2 gate keeps backend: anthropic.
+    judge: {backend: claude_cli, model: "${CXV_JUDGE_MODEL}"}
     min_score: 0.6
   mix:
     opd_prompts: {voice: 0.7, base: 0.3}

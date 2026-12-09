@@ -35,7 +35,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 import anthropic
 from pydantic import BaseModel, ValidationError
@@ -45,6 +45,7 @@ from cx_voice.common.env import Settings, load_settings
 log = logging.getLogger(__name__)
 
 API_KEY_VAR = "ANTHROPIC_API_KEY"
+CLI_BACKEND = "claude_cli"
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
 DEFAULT_EFFORT: Effort = "low"
 DEFAULT_MAX_TOKENS = 4096
@@ -267,6 +268,10 @@ class Verdict:
     batch: bool = False
     retryable: bool = False
     """Transient (rate limit, expiry, connection): never persisted, retried on the next run."""
+    backend: str = "anthropic"
+    """Which backend produced this verdict (``anthropic`` or ``claude_cli``); stored with it."""
+    thinking_tokens: int = 0
+    """Thinking tokens reported by the backend (``claude_cli`` only); part of output tokens."""
 
     @property
     def scored(self) -> bool:
@@ -375,7 +380,9 @@ def _api_failure(custom_id: str, exc: Exception) -> Verdict:
 class JudgeStore:
     """Run directory (``$CXV_RUNS_DIR/score/<run>/``): batch registry plus verdict log.
 
-    ``meta.json`` pins the spec digest; ``batches.json`` maps batch id to its items;
+    ``meta.json`` pins the spec digest (model, rubric, schema, effort; not the backend, so a run
+    can be finished on the other backend; each verdict records which backend scored it);
+    ``batches.json`` maps batch id to its items;
     ``verdicts.jsonl`` is append-only (the last line per ``custom_id`` wins). Prompts are never
     stored, only ids, content hashes, validated payloads, reasons and usage.
     """
@@ -431,6 +438,8 @@ class JudgeStore:
                     row["reason"],
                     Usage.from_json(row["usage"]),
                     bool(row["batch"]),
+                    backend=str(row.get("backend", "anthropic")),  # rows before 1.5-cli
+                    thinking_tokens=int(row.get("thinking_tokens", 0)),
                 )
                 yield row["id"], (row["sha"], v)
             except (json.JSONDecodeError, KeyError, TypeError):
@@ -453,6 +462,8 @@ class JudgeStore:
             "reason": verdict.reason,
             "usage": verdict.usage.to_json(),
             "batch": verdict.batch,
+            "backend": verdict.backend,
+            "thinking_tokens": verdict.thinking_tokens,
         }
         with self._verdicts.open("a", encoding="utf-8") as f:
             f.write(json.dumps(row, sort_keys=True) + "\n")
@@ -499,6 +510,12 @@ def make_client(api_key: str | None = None, *, max_retries: int = 4) -> anthropi
 
 
 Mode = Literal["sync", "batch"]
+
+
+class Scorer(Protocol):
+    """What the data scorer needs from a judge backend: :class:`Judge` or ``ClaudeCliJudge``."""
+
+    def run(self, items: Sequence[JudgeItem], *, mode: Mode = "batch") -> dict[str, Verdict]: ...
 
 
 class Judge:
@@ -675,11 +692,26 @@ class Judge:
 
 
 def total_usage(verdicts: Iterable[Verdict]) -> tuple[Usage, Usage]:
-    """``(sync usage, batch usage)`` summed over verdicts (they are priced differently)."""
+    """``(sync usage, batch usage)`` summed over API verdicts (they are priced differently).
+
+    ``claude_cli`` verdicts are skipped: subscription usage has no API price (see
+    :func:`cli_usage`).
+    """
     sync, batch = Usage(), Usage()
     for v in verdicts:
+        if v.backend == CLI_BACKEND:
+            continue
         if v.batch:
             batch = batch + v.usage
         else:
             sync = sync + v.usage
     return sync, batch
+
+
+def cli_usage(verdicts: Iterable[Verdict]) -> tuple[Usage, int, int]:
+    """``(usage, calls, thinking tokens)`` over ``claude_cli`` verdicts (no API price)."""
+    usage, calls, thinking = Usage(), 0, 0
+    for v in verdicts:
+        if v.backend == CLI_BACKEND:
+            usage, calls, thinking = usage + v.usage, calls + 1, thinking + v.thinking_tokens
+    return usage, calls, thinking
