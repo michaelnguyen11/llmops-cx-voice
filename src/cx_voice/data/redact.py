@@ -42,6 +42,7 @@ import re
 import signal
 import sys
 import threading
+import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import Future, ProcessPoolExecutor
@@ -1097,22 +1098,50 @@ THREAD_ENV = (
 _PR_SET_PDEATHSIG = 1
 
 
+PARENT_POLL_SECONDS = 1.0
+
+
+def _set_pdeathsig() -> bool:
+    """``prctl(PR_SET_PDEATHSIG, SIGKILL)``; False (and a warning) when it is unavailable."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        rc = int(libc.prctl(_PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0))
+        err = ctypes.get_errno()
+    except (OSError, AttributeError) as exc:  # pragma: no cover - no libc prctl
+        log.warning("redact worker: prctl unavailable (%s); relying on the parent poll", exc)
+        return False
+    if rc != 0:
+        log.warning("redact worker: prctl(PDEATHSIG) failed (errno %d); relying on the poll", err)
+    return rc == 0
+
+
+def _watch_parent(parent_pid: int, interval: float = PARENT_POLL_SECONDS) -> None:
+    """Backstop: exit the worker when it is re-parented (the parent is gone)."""
+
+    def loop() -> None:
+        while True:
+            if os.getppid() != parent_pid:
+                os._exit(1)
+            time.sleep(interval)
+
+    threading.Thread(target=loop, name="parent-watch", daemon=True).start()
+
+
 def _die_with_parent(parent_pid: int) -> None:
     """Exit when the parent dies (SIGKILL, OOM killer), so no worker is orphaned.
 
-    ``prctl(PR_SET_PDEATHSIG, SIGKILL)`` on Linux; the ``getppid`` check closes the race where the
-    parent died before the call (the signal is only sent for a later death).
+    Two layers: ``PR_SET_PDEATHSIG`` (immediate) and a daemon thread polling ``getppid`` about
+    once a second (covers a failed or lost prctl). The ``getppid`` check here closes the race where
+    the parent died before either was armed.
     """
-    if sys.platform.startswith("linux"):
-        try:
-            import ctypes
-
-            libc = ctypes.CDLL(None, use_errno=True)
-            libc.prctl(_PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0)
-        except (OSError, AttributeError):  # pragma: no cover - no libc prctl
-            pass
+    _set_pdeathsig()
     if os.getppid() != parent_pid:
         os._exit(1)
+    _watch_parent(parent_pid)
 
 
 def _init_worker(factory: AnalyzerFactory, cfg: RedactConfig, seed: int, parent_pid: int) -> None:

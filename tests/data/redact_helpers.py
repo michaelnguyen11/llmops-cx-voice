@@ -53,3 +53,11 @@ def env_factory() -> R.Analyzer:
     for var in R.THREAD_ENV:
         assert os.environ.get(var) == "1", var
     return fake_analyzer
+
+
+def no_pdeathsig_slow_factory() -> R.Analyzer:
+    """Clears PR_SET_PDEATHSIG (as if prctl had failed), then behaves like ``slow_factory``."""
+    import ctypes
+
+    ctypes.CDLL(None, use_errno=True).prctl(1, 0, 0, 0, 0)
+    return slow_factory()

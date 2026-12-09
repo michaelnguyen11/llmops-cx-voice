@@ -44,13 +44,13 @@ stage after redaction.
 The key covers the stage input, the stage's config (and the seed), the source of the stage module,
 `common/schemas.py` and `stage_cache.py`, the Python minor version and, for redact, the versions of
 presidio-analyzer, spaCy and their direct requirements plus en_core_web_lg, Faker, phonenumbers,
-regex, tldextract, thinc and numpy. tldextract's public-suffix list is **not versioned**: if it
+regex, tldextract, thinc, blis and numpy. tldextract's public-suffix list is **not versioned**: if it
 refreshes on your machine, run once with `--no-stage-cache`. `--no-stage-cache` forces a recompute.
 Redaction with an injected analyzer or factory (tests) is cached only when it is named.
 
 The manifest `build` section records `stage_cache` (key and cached flag per stage) and
 `redact_workers` (`null` when redaction came from the cache); the MLflow run has the params
-`stage.<name>.key`, `stage.<name>.cached` and `redact_workers`. The worker memory cap is computed
+`stage.<name>.key`, `stage.<name>.cached` and `redact_workers` (`"cached"` in that case). The worker memory cap is computed
 just before redaction (not on a cache hit) and logs the available GB. Workers run one thread each
 (`OMP_NUM_THREADS=1` and the related variables) and exit if the parent dies, including on SIGKILL.
 

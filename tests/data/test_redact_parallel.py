@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import multiprocessing
 import os
 import signal
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import textwrap
 import time
+import uuid
 from pathlib import Path
 
 import psutil
@@ -149,11 +151,46 @@ def _workers_of(parent: psutil.Process) -> list[psutil.Process]:
     return [k for k in kids if "resource_tracker" not in " ".join(k.cmdline())]
 
 
+MARKER_VAR = "CXV_TEST_RUN"
+
+
+def _marked_pids(marker: str) -> list[int]:
+    """Every process (any parent, so also re-parented orphans and the resource tracker) whose
+    environment carries this run's marker."""
+    needle = f"{MARKER_VAR}={marker}".encode()
+    found = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        try:
+            if needle in (entry / "environ").read_bytes().split(b"\0"):
+                found.append(int(entry.name))
+        except OSError:  # gone, or not ours
+            continue
+    return found
+
+
+def _wait_no_marked(marker: str, seconds: float) -> list[int]:
+    deadline = time.monotonic() + seconds
+    left = _marked_pids(marker)
+    while left and time.monotonic() < deadline:
+        time.sleep(0.25)
+        left = _marked_pids(marker)
+    return left
+
+
+def _kill_marked(marker: str) -> None:
+    for pid in _marked_pids(marker):
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+
+
 @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM, signal.SIGKILL])
 def test_signal_stops_workers(sig: signal.Signals, tmp_path: Path) -> None:
     script = tmp_path / "run.py"
     script.write_text(SCRIPT)
-    env = {**os.environ, "PYTHONPATH": str(HERE)}
+    marker = uuid.uuid4().hex
+    env = {**os.environ, "PYTHONPATH": str(HERE), MARKER_VAR: marker}
     proc = subprocess.Popen([sys.executable, str(script)], env=env, stdout=subprocess.PIPE)
     try:
         assert proc.stdout is not None and proc.stdout.readline().strip() == b"started"
@@ -164,13 +201,41 @@ def test_signal_stops_workers(sig: signal.Signals, tmp_path: Path) -> None:
             kids = _workers_of(parent)
             time.sleep(0.2)
         assert len(kids) >= 3
+        assert len(_marked_pids(marker)) >= 4  # parent + workers (+ resource tracker): scan works
         proc.send_signal(sig)
         proc.wait(timeout=30)
-        _gone, alive = psutil.wait_procs(kids, timeout=15)
-        assert alive == []
+        left = _wait_no_marked(marker, 10)
+        assert left == [], f"processes of this run survived: {left}"
     finally:
         if proc.poll() is None:
             proc.kill()
+        _kill_marked(marker)  # a failure must not leak workers
+
+
+def test_worker_exits_when_reparented_even_without_prctl(tmp_path: Path) -> None:
+    """The poll thread alone ends a worker whose parent died (prctl neutralised)."""
+    script = tmp_path / "run_noprctl.py"
+    script.write_text(
+        SCRIPT.replace("import slow_factory", "import no_pdeathsig_slow_factory").replace(
+            "analyzer_factory=slow_factory", "analyzer_factory=no_pdeathsig_slow_factory"
+        )
+    )
+    marker = uuid.uuid4().hex
+    env = {**os.environ, "PYTHONPATH": str(HERE), MARKER_VAR: marker}
+    proc = subprocess.Popen([sys.executable, str(script)], env=env, stdout=subprocess.PIPE)
+    try:
+        assert proc.stdout is not None and proc.stdout.readline().strip() == b"started"
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and len(_marked_pids(marker)) < 4:
+            time.sleep(0.2)
+        proc.kill()
+        proc.wait(timeout=30)
+        left = _wait_no_marked(marker, 15)
+        assert left == [], f"processes of this run survived: {left}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        _kill_marked(marker)
 
 
 def test_default_workers_is_conservative() -> None:

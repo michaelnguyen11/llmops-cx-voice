@@ -57,6 +57,7 @@ REDACT_EXTRA_LIBRARIES = (
     "regex",
     "tldextract",
     "thinc",
+    "blis",
     "numpy",
 )
 WorkerCount = int | Callable[[], int]
@@ -317,8 +318,14 @@ def build_dataset(
     libs = sc.runtime_libraries(REDACT_ROOTS, REDACT_EXTRA_LIBRARIES)
     redact_code = _code(redact_mod, libs)
 
+    looked_up: dict[str, Any] = {}
+
     def redact_hit(clean_sha: str) -> Any:
-        return redact_cache.load("redact", sc.stage_key(clean_sha, redact_config, redact_code))
+        """The saved redact stage for this clean output; each checkpoint is read at most once."""
+        if clean_sha not in looked_up:
+            key = sc.stage_key(clean_sha, redact_config, redact_code)
+            looked_up[clean_sha] = redact_cache.load("redact", key)
+        return looked_up[clean_sha]
 
     clean = _clean_stage(cache, cfg, roles, loaded, redact_hit=redact_hit, emit=emit, note=note)
     cleaned, clean_rep = clean.convs, clean.report
@@ -332,7 +339,8 @@ def build_dataset(
         redacted, redact_rep = hit.convs, sc.report_from_json(RedactReport, hit.report)
         red_sha, red_cached = hit.sha256, True
     else:
-        assert cleaned is not None  # clean only skips itself on a redact hit
+        if cleaned is None:  # clean only skips itself on a redact hit: never reached
+            raise RuntimeError("redact stage cache entry vanished after clean was skipped")
         note("redact")
         used_workers = _resolve_workers(redact_workers)
         emit(f"redact: {used_workers} worker(s)" if used_workers > 1 else "redact: serial")
