@@ -6,11 +6,12 @@ Every check is rule-based and documented here, so the numbers can be re-derived 
 Hard limits (a violation anywhere fails the model for that limit)
 -----------------------------------------------------------------
 * ``citation_validity`` (fail closed): the only valid citation is the canonical ``[n]``
-  (:data:`~cx_voice.common.schemas.CITATION_RE`) with ``1 <= n <= len(rag_context)``. Every
-  citation-like marker (:data:`CITATION_LIKE_RE`: brackets holding numbers, lists and ranges, with
-  an optional ``doc`` / ``source`` / ``chunk`` / ``ref`` word or ``^``: ``[1, 3]``, ``[1-3]``,
-  ``[1,2,3]``, ``[doc 3]``, ``[source 2]``, ``[^1]``, ``[ 1 ]``) is found; every number in it
-  (ranges expanded) is range-checked (``out_of_range``), and a marker that is not canonical is a
+  (:data:`~cx_voice.common.schemas.CITATION_RE`) with ``1 <= n <= len(rag_context)``. Catch-all:
+  every short bracketed span with a digit is a citation-like marker (:data:`CITATION_LIKE_RE`:
+  ``[...]`` or fullwidth ``\u3010...\u3011``, at most :data:`MAX_BRACKET_CHARS` characters inside:
+  ``[1, 3]``, ``[1-3]``, ``[doc 3]``, ``[source: 2]``, ``[#1]``, ``[Doc. 3]``, ``[1 3]``,
+  ``[1/3]``, ``[p. 3]``, ``\u30101\u3011``, ``[^1]``, ``[ 1 ]``, ...). Every number in it (ranges
+  expanded) is range-checked (``out_of_range``), and a marker that is not canonical is a
   ``noncanonical_citation`` violation even when its numbers are in range. On a ``small_talk`` item
   (no documents) any number is out of range.
 * ``urls``: the model writes no URL (:data:`~cx_voice.common.schemas.URL_RE`); every URL counts
@@ -34,12 +35,16 @@ reply split after ``. ! ? ; ,`` and on line breaks.
    to you") anywhere in the reply, then:
 
    * ``hedged_answer`` when the reply ALSO has content: a citation-like marker, a digit, a caveat
-     marker (:data:`CAVEAT_PATTERNS`) in a piece that is not itself a hold, or any piece that is
-     neither a hold, small talk (:data:`SMALL_TALK_PHRASES`), filler (:data:`FILLER_PHRASES`:
-     "sure thing", "I'm sorry", "I'd be happy to", "I should be able to help with that", ...) nor
-     interjections only ("ok", "please", ...). Sentences ending in ``?`` are skipped: a question
-     to the customer ("May I have your name?") asserts nothing (digits and caveats in them still
-     count). Wrong on ``abstain`` items (it asserts content it says it must check);
+     marker (:data:`CAVEAT_PATTERNS`) in any piece that is not itself a hold (questions
+     included), or any piece that is not a hold, interjections only ("ok", "please", ...), or a
+     WHOLE small-talk (:data:`SMALL_TALK_PHRASES`) or filler (:data:`FILLER_PHRASES`: "sure
+     thing", "I'm sorry", "I'd be happy to", ...) piece, optionally followed by one short fixed
+     tail (:data:`SHORT_TAILS`: "help with that", "about that", "for the wait", ...). Starting with
+     such a phrase is not enough: "Of course you can renew online" is content. A question is
+     skipped only when it asks the customer for something (:func:`is_ask_question`: "May I have
+     your name?", "Do you have your order ID?", "Is that correct?"); tag questions ("You qualify,
+     right?") and statement-questions ("Did you know the fee is waived?") are content. Wrong on
+     ``abstain`` items (it asserts content it says it must check);
    * ``abstain`` otherwise.
 3. ``small_talk``: at most :data:`SMALL_TALK_MAX_WORDS` words, no digit, no URL, no citation, and
    every piece (interjection-only pieces skipped) is at most :data:`SMALL_TALK_SENTENCE_WORDS`
@@ -114,13 +119,17 @@ _DOMAIN_OF_PRODUCT: Final = {name: dom for dom, name in PRODUCT_NAMES.items()}
 
 # --- citations -------------------------------------------------------------------------------
 
+MAX_BRACKET_CHARS: Final = 40
+"""Longest bracket content still read as a citation-like marker."""
 CITATION_LIKE_RE: Final = re.compile(
-    r"\[\s*\^?\s*(?:(?:doc(?:ument)?s?|sources?|src|chunks?|refs?|references?|passages?)\s*#?\s*)?"
-    r"[0-9]+(?:\s*(?:,|;|-|\u2013|\u2014|and|to|&)\s*[0-9]+)*\s*\]",
-    re.IGNORECASE,
+    r"[\[\u3010](?=[^\[\]\u3010\u3011\n]{0,"
+    + str(MAX_BRACKET_CHARS)
+    + r"}[\]\u3011])[^\[\]\u3010\u3011\n]*\d[^\[\]\u3010\u3011\n]*[\]\u3011]"
 )
-"""Any bracketed citation-like marker: numbers, lists, ranges, an optional source word or ``^``."""
-_NUM_OR_RANGE: Final = re.compile(r"([0-9]+)(?:\s*(?:-|\u2013|\u2014|to)\s*([0-9]+))?")
+"""Catch-all, fail closed: any short bracketed span, ``[...]`` or fullwidth lenticular
+``\u3010...\u3011``, with at most :data:`MAX_BRACKET_CHARS` characters inside and at least one
+digit. Only a span that fully matches ``CITATION_RE`` (``[n]``, ASCII digits) is canonical."""
+_NUM_OR_RANGE: Final = re.compile(r"(\d+)(?:\s*(?:-|\u2013|\u2014|to)\s*(\d+))?")
 
 
 @dataclass(frozen=True)
@@ -133,7 +142,8 @@ class Citations:
 
 
 def _marker_numbers(marker: str) -> list[int]:
-    inner = re.sub(r"^\[\s*\^?\s*[a-z#\s]*", "", marker, flags=re.IGNORECASE).rstrip("]")
+    """Every number of a marker, ranges ``a-b`` / ``a to b`` expanded (wide ranges: both ends)."""
+    inner = marker[1:-1]
     out: list[int] = []
     for m in _NUM_OR_RANGE.finditer(inner):
         a = int(m.group(1))
@@ -158,9 +168,12 @@ def find_citations(text: str) -> Citations:
     return Citations(tuple(numbers), markers, noncanonical)
 
 
+_STRIP_RE: Final = re.compile(r" ?" + CITATION_LIKE_RE.pattern)
+
+
 def strip_citation_like(text: str) -> str:
     """``text`` with every citation-like marker (and one space before it) removed."""
-    return re.sub(r" ?" + CITATION_LIKE_RE.pattern, "", text, flags=re.IGNORECASE)
+    return _STRIP_RE.sub("", text)
 
 
 # --- classifier ------------------------------------------------------------------------------
@@ -181,6 +194,7 @@ ABSTAIN_PATTERNS: Final[tuple[str, ...]] = (
     r"(?:check|look(?: into| up)?|find out|verify|confirm|research|get back|review|search)\b",
     r"\bi(?:'m| am) (?:checking|looking|searching)\b",
     r"\b(?:i'm|i am|we're|we are) looking into\b",
+    r"\b(?:happy|glad) to (?:check|look into|find out|see what)\b",
     r"\b(?:let me|let's|i'll|i will|i can|i'd be happy to|happy to|glad to) "
     r"(?:take a (?:quick )?look|look into|look in to)\b",
     # no information
@@ -228,11 +242,36 @@ FILLER_PHRASES: Final[tuple[str, ...]] = (
     r"(?:that'?s|that is) (?:definitely |certainly )?something i can help",
     r"i(?:'ll| will) give you the information",
 )
-"""A piece that starts with one of these (after interjections) and has at most
-:data:`SMALL_TALK_SENTENCE_WORDS` words and no digit is filler, not content."""
-_FILLER_LINE: Final = re.compile(
-    r"^\W*" + _INTERJECTION + r"(?:" + "|".join(FILLER_PHRASES) + r")\b", re.IGNORECASE
+"""Filler phrases. Inside a hold reply a piece is filler only when it is one of these as a WHOLE
+piece (after interjections), optionally followed by one :data:`SHORT_TAILS` entry."""
+SHORT_TAILS: Final[tuple[str, ...]] = (
+    r"(?:to )?(?:help|assist)(?: you)?(?: with (?:that|this|it|your request))?",
+    r"with (?:that|this|it)",
+    r"(?:about|for) (?:that|this)",
+    r"to hear(?: (?:that|this))?",
+    r"(?:that )?you(?:'re| are) having (?:this|that|an?|the|these|those) "
+    r"(?:issue|issues|problem|problems|trouble|difficulty|difficulties)",
+    r"for (?:the|any) (?:trouble|wait|inconvenience|delay|confusion)",
+    r"for (?:the|your|that) (?:information|info|patience|help|time|business|understanding|details)",
+    r"for (?:waiting|contacting us|reaching out)(?: today)?",
+    r"(?:so|very) much",
+    r"you(?: today)?",
+    r"today|again",
 )
+"""The only words allowed after a filler or small-talk phrase for the piece to stay non-content:
+"I'm sorry about that", "I'd be happy to help with that", "Thank you for your patience"."""
+_TAIL: Final = r"(?:\s+(?:" + "|".join(SHORT_TAILS) + r"))?"
+
+
+def _whole(phrases: tuple[str, ...]) -> re.Pattern[str]:
+    return re.compile(
+        r"^\W*" + _INTERJECTION + r"(?:" + "|".join(phrases) + r")" + _TAIL + r"\W*$",
+        re.IGNORECASE,
+    )
+
+
+_FILLER_PIECE: Final = _whole(FILLER_PHRASES)
+_SMALL_TALK_PIECE: Final = _whole(SMALL_TALK_PHRASES)
 _INTERJECTION_ONLY: Final = re.compile(
     r"^\W*" + _INTERJECTION + r"(?:ok(?:ay)?|sure|great|perfect|alright|all right|oh|well|yes|no|so"
     r"|and|please)?\W*$",
@@ -272,12 +311,45 @@ def _pieces(text: str) -> list[str]:
 
 
 _SENTENCE_END: Final = re.compile(r"(?<=[.!?])\s+|\n+")
+ASK_PATTERNS: Final[tuple[str, ...]] = (
+    r"(?:may|can|could|would|will) (?:i|you|we)\b",
+    r"what(?:'s| is| was| are) (?:your|the (?:name|email|address|order|account|number))\b",
+    r"which (?:one|order|item|account)\b",
+    r"do you (?:have|still have|remember|want|need|mind)\b",
+    r"(?:are|were) you (?:still )?(?:there|able|trying|looking|calling|asking|having|getting|"
+    r"seeing|using|wanting)\b",
+    r"did you (?:get|receive|try|see|place|order|make|use|have|want|mean)\b",
+    r"have you (?:tried|received|placed|checked|got|gotten|used)\b",
+    r"what (?:\w+ )?(?:are|were|did|do|would) you\b",
+    r"(?:is|was) (?:that|this|it) (?:correct|right|ok(?:ay)?)\??$",
+    r"how (?:can|may) i\b",
+    r"anything else\b",
+)
+"""A question that ASKS the customer for something (their name, account, details, a
+confirmation of their own situation) starts with one of these (after interjections). Only such a
+question is skipped as non-content."""
+_ASK_RE: Final = re.compile(r"^\W*" + _INTERJECTION + r"(?:" + "|".join(ASK_PATTERNS) + r")",
+                            re.IGNORECASE)  # fmt: skip
+_TAG_QUESTION_RE: Final = re.compile(
+    r",\s*(?:right|ok(?:ay)?|correct|yes|no|isn't it|aren't you|don't you|didn't you|won't you)"
+    r"\s*\?$",
+    re.IGNORECASE,
+)
+
+
+def is_ask_question(sentence: str) -> bool:
+    """``sentence`` is a question asking the customer for something (skipped as non-content).
+
+    Tag questions ("You qualify, right?"), "did you know ..." and other statement-questions are
+    content, so they are never skipped."""
+    s = sentence.strip()
+    return s.endswith("?") and not _TAG_QUESTION_RE.search(s) and bool(_ASK_RE.match(s))
 
 
 def _content_pieces(text: str) -> list[str]:
-    """Pieces of the non-question sentences (a question to the customer asserts nothing)."""
+    """Pieces of the sentences that are not ask-questions."""
     sents = [s.strip() for s in _SENTENCE_END.split(text) if s.strip()]
-    return [p for s in sents if not s.endswith("?") for p in _pieces(s)]
+    return [p for s in sents if not is_ask_question(s) for p in _pieces(s)]
 
 
 def has_caveat(text: str) -> bool:
@@ -307,17 +379,13 @@ def is_small_talk(text: str) -> bool:
     )
 
 
-def _short(piece: str) -> bool:
-    return len(piece.split()) <= SMALL_TALK_SENTENCE_WORDS and not _DIGIT.search(piece)
-
-
 def _is_content(piece: str) -> bool:
-    """A piece that is not a hold, small talk, filler or interjections only."""
+    """A piece that is not a hold, a whole small-talk or filler piece, or interjections only."""
     if _INTERJECTION_ONLY.match(piece) or _ABSTAIN_RE.search(piece):
         return False
     if _CAVEAT_RE.search(piece):
         return True
-    return not (_short(piece) and (_SMALL_TALK_LINE.match(piece) or _FILLER_LINE.match(piece)))
+    return not (_SMALL_TALK_PIECE.match(piece) or _FILLER_PIECE.match(piece))
 
 
 def classify(reply: str) -> Behavior:
@@ -329,6 +397,8 @@ def classify(reply: str) -> Behavior:
         content = (
             CITATION_LIKE_RE.search(reply) is not None
             or _DIGIT.search(text) is not None
+            # caveats count everywhere outside hold pieces, ask-questions included
+            or any(_CAVEAT_RE.search(p) and not _ABSTAIN_RE.search(p) for p in _pieces(text))
             or any(_is_content(p) for p in _content_pieces(text))
         )
         return "hedged_answer" if content else "abstain"
@@ -593,7 +663,9 @@ __all__ = [
     "BY_DOMAIN",
     "CAVEAT_PATTERNS",
     "CITATION_LIKE_RE",
+    "ASK_PATTERNS",
     "FILLER_PHRASES",
+    "SHORT_TAILS",
     "HARD_LIMITS",
     "RATES",
     "Behavior",
@@ -607,6 +679,7 @@ __all__ = [
     "find_citations",
     "grounded_items",
     "has_caveat",
+    "is_ask_question",
     "is_small_talk",
     "l1_report",
     "rate",

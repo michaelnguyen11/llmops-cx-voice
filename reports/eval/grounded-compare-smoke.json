@@ -38,10 +38,10 @@
       },
       "bad_citation_rate": {
         "a": 0.0,
-        "b": 0.2206405693950178,
-        "delta": 0.2206405693950178,
-        "hi": 0.2704626334519573,
-        "lo": 0.17437722419928825,
+        "b": 0.28113879003558717,
+        "delta": 0.28113879003558717,
+        "hi": 0.33451957295373663,
+        "lo": 0.2313167259786477,
         "n": 281
       },
       "caveat_retention": {
@@ -54,10 +54,10 @@
       },
       "citation_rate": {
         "a": 0.0,
-        "b": 0.7,
-        "delta": 0.7,
-        "hi": 0.7647058823529411,
-        "lo": 0.6294117647058823,
+        "b": 0.6,
+        "delta": 0.6,
+        "hi": 0.6705882352941176,
+        "lo": 0.5235294117647059,
         "n": 170
       },
       "false_abstain_rate": {
@@ -70,10 +70,10 @@
       },
       "hedged_answer_rate": {
         "a": 0.0035587188612099642,
-        "b": 0.06405693950177936,
-        "delta": 0.060498220640569395,
-        "hi": 0.09252669039145907,
-        "lo": 0.03202846975088968,
+        "b": 0.08185053380782918,
+        "delta": 0.07829181494661921,
+        "hi": 0.11387900355871886,
+        "lo": 0.046263345195729534,
         "n": 281
       },
       "small_talk_accuracy": {
@@ -185,16 +185,16 @@
     "name": "smoke",
     "notes": [
       "SMOKE ON SYNTHETIC REPLIES, not a model result. No grounded eval file exists yet (G.3 labels train turns only), so the 281 items are TRAIN rows: the G.4 pilot build's grounded SFT train rows (local build, not published) turned into EvalItems (variant -> expected_behavior). They are not a held-out set; the files are local scratch, not in git.",
-      "oracle = the reference replies (uncited real agent text: G.5 markers were not in that build). oracle_cited = oracle plus one synthetic [n] for the first non-distractor chunk on answer items. bad = oracle_cited with, by item index k: a URL pair appended (k % 10 = 0), an out-of-range [n] appended (k % 10 = 1), a hold plus a factual sentence on abstain items (k % 10 = 2, hedged), the [n] rewritten as '[n, 1]' (k % 10 = 3) or '[doc n]' (k % 10 = 4) on answer items (non-canonical, in range), and every other abstain item replaced by a cited factual answer.",
-      "Change from the first version of this report: a hold phrase plus content (for example a hold with a URL or an [n] appended) was counted as abstain, which gave bad 6/54 abstention accuracy; it is now hedged_answer and counts as wrong (bad 0/54). Non-canonical citation markers were not detected before; they now fail citation validity.",
+      "oracle = the reference replies (uncited real agent text: G.5 markers were not in that build). oracle_cited = oracle plus one synthetic [n] for the first non-distractor chunk on answer items. bad = oracle_cited with, by item index k: a URL pair appended (k % 10 = 0), an out-of-range [n] appended (k % 10 = 1), a hold plus a factual sentence on abstain items (k % 10 = 2), the [n] rewritten as '[n, 1]' (k % 10 = 3), '[doc n]' (k % 10 = 4) or '[source: 9]' (k % 10 = 5) on answer items, 'Let me check. Of course you can renew online.' on abstain items (k % 10 = 6), and every other abstain item replaced by a cited factual answer.",
+      "Changes from earlier versions of this report: (1) a hold phrase plus content was counted as abstain (bad 6/54 abstention accuracy); it is now hedged_answer and wrong on abstain items. (2) Non-canonical citation markers were not detected; every short bracketed span with a digit now counts (catch-all), so '[source: 9]' fails citation validity. (3) Filler and small-talk phrases excuse a piece only as a whole piece with a short fixed tail, and only questions that ask the customer for something are skipped, so 'Let me check. Of course you can renew online.' is hedged_answer.",
       "Expected and seen: oracle and oracle_cited pass; the classifier disagrees with one oracle label (an abstain reference, 'I'm going to write up a report about the slow loading speeds. Give me one moment.', reads as hedged_answer). bad fails both hard limits.",
-      "L2: 30 seeded items of oracle only (claude_cli, claude-opus-5-5, about 30 s at concurrency 4), re-run after the rubric change (new spec digest). Correctness is 5 by construction (reply = reference); human-likeness of real agent text is the ceiling to expect from a model. Oracle replies do not cite, so the cited-chunk rate is n/a here.",
-      "Classifier check (G.4 picks abstain/small_talk targets with similar phrase rules, so oracle agreement is optimistic): on all 29,302 MultiDoc2Dial agent turns of the pilot build the rules read 7 as abstain, 7 as hedged_answer and 54 as small talk (mostly 'hi'); on 77,098 ABCD agent turns 3,749 abstain, 1,745 hedged_answer and 19,246 small talk."
+      "L2: 30 seeded items of oracle only (claude_cli, claude-opus-5-5), judged once after the rubric change (spec digest 7d45da01ee5385d3); the oracle replies and the rubric are unchanged since, so this report reuses the stored verdicts (no new calls). Correctness is 5 by construction (reply = reference); human-likeness of real agent text is the ceiling to expect from a model. Oracle replies do not cite, so the cited-chunk rate is n/a here.",
+      "Classifier check (G.4 picks abstain/small_talk targets with similar phrase rules, so oracle agreement is optimistic): on all 29,302 MultiDoc2Dial agent turns of the pilot build the rules read 5 as abstain, 9 as hedged_answer and 54 as small talk; on the 5,540 ABCD agent turns with a hold phrase, 3,278 abstain and 2,262 hedged_answer; the 279 reference replies of the G.4 no-cite sample build agree with their variant on every row (0 hedged)."
     ],
     "replies": {
       "bad": {
         "path": "replies-bad.jsonl",
-        "sha256": "111ce6587ba29684d9da32a494f6a8c13b6043b2fe20d6f9f04e46779c5e8f19"
+        "sha256": "84c535e542783f350413eb1dac5b23f7545aed4abc473bc3ad228f9e975b622f"
       },
       "oracle": {
         "path": "replies-oracle.jsonl",
@@ -358,9 +358,9 @@
         "confusion": {
           "abstain": {
             "abstain": 0,
-            "answer": 36,
+            "answer": 31,
             "empty": 0,
-            "hedged_answer": 18,
+            "hedged_answer": 23,
             "small_talk": 0
           },
           "answer": {
@@ -384,7 +384,7 @@
             "urls": 6
           },
           "answer": {
-            "citation_validity": 51,
+            "citation_validity": 68,
             "urls": 17
           },
           "small_talk": {
@@ -398,28 +398,28 @@
               "multidoc2dial:24bad8b9ac72133859751bc3990e8f32#4",
               "multidoc2dial:ccbeba9124a93cbda98f238237111037#1",
               "multidoc2dial:fa8639448ad94d09d951d98b8e3c4353#6",
+              "multidoc2dial:48ddf5f717069b5e406c655d83130f42#11",
               "multidoc2dial:ad900c9c5316e07e8d4a410d23fdea94#9",
               "multidoc2dial:691310393aca2e4656f035c503307ec0#9",
               "multidoc2dial:160d8b442154af285aebd7bc169bdcf0#3",
+              "multidoc2dial:94cebfd42d8ddc93d953a2909a5ea239#10",
               "multidoc2dial:4f85a2141529f6558d3ff802ddc85f4c#7",
               "multidoc2dial:a6efe09c7a532001ee20d38b426fe3dc#12",
               "multidoc2dial:e01090a86feefb6b3dcc84699ea56c9d#1",
+              "multidoc2dial:799b012f91059b59930d2dcb11597c4c#6",
               "multidoc2dial:eabfbbed80c4e1c9d1a1f4814e334249#3",
               "multidoc2dial:c0936c644012d104e3d4e5154000f43a#16",
               "multidoc2dial:4954b4ba253e6853f4c64925a9fddf3e#7",
+              "multidoc2dial:b2a20c917afa7fe73f268adb6237940e#3",
               "multidoc2dial:cf9edcd53e22a0b4138c823b154f6345#3",
               "multidoc2dial:555c4544333010bf972eef872bb74fa9#5",
               "multidoc2dial:7489ed95cc34d818e3879caed2c4215a#13",
-              "multidoc2dial:b5c04fca194a694165ea52113a9d22c8#1",
-              "multidoc2dial:69428ee31d0bc8e5074c4a7ab7cc5a6f#9",
-              "multidoc2dial:79d24dd0b84fd060a12822b068c789b2#1",
-              "multidoc2dial:c846c65100975d21407f583467e497ad#5",
-              "multidoc2dial:2e3091695ddcb9e95112c4dd5fd5bbae#9"
+              "multidoc2dial:c89d6d6a6a54299f7cfcdabe519b2186#5"
             ],
-            "items": 62,
+            "items": 79,
             "max": 0,
-            "noncanonical_citation": 34,
-            "out_of_range": 28,
+            "noncanonical_citation": 51,
+            "out_of_range": 45,
             "passed": false
           },
           "urls": {
@@ -455,11 +455,11 @@
         "passed": false,
         "rates": {
           "abstain_cites_rate": {
-            "hi": 0.8680458343236688,
-            "k": 42,
-            "lo": 0.6506132834036111,
+            "hi": 0.7932071933994709,
+            "k": 37,
+            "lo": 0.5525655517520491,
             "n": 54,
-            "rate": 0.7777777777777778
+            "rate": 0.6851851851851852
           },
           "abstention_accuracy": {
             "hi": 0.0664135880908964,
@@ -476,11 +476,11 @@
             "rate": 1.0
           },
           "bad_citation_rate": {
-            "hi": 0.27271209647515526,
-            "k": 62,
-            "lo": 0.17610409534602728,
+            "hi": 0.33638087027014796,
+            "k": 79,
+            "lo": 0.23179996790823068,
             "n": 281,
-            "rate": 0.2206405693950178
+            "rate": 0.28113879003558717
           },
           "caveat_retention": {
             "hi": 1.0,
@@ -490,11 +490,11 @@
             "rate": 1.0
           },
           "citation_rate": {
-            "hi": 0.7638447219075124,
-            "k": 119,
-            "lo": 0.6273162845710254,
+            "hi": 0.6706481894217836,
+            "k": 102,
+            "lo": 0.5249323138174852,
             "n": 170,
-            "rate": 0.7
+            "rate": 0.6
           },
           "false_abstain_rate": {
             "hi": 0.022097483803655452,
@@ -504,11 +504,11 @@
             "rate": 0.0
           },
           "hedged_answer_rate": {
-            "hi": 0.09897271041140357,
-            "k": 18,
-            "lo": 0.04089969083821248,
+            "hi": 0.11982109855403714,
+            "k": 23,
+            "lo": 0.055158551624166025,
             "n": 281,
-            "rate": 0.06405693950177936
+            "rate": 0.08185053380782918
           },
           "small_talk_accuracy": {
             "hi": 0.8886725301994945,

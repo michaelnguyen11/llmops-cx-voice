@@ -13,6 +13,7 @@ from cx_voice.eval.grounded_l1 import (
     domain_of,
     find_citations,
     has_caveat,
+    is_ask_question,
     l1_report,
     run_l1,
     wilson,
@@ -86,12 +87,65 @@ def test_hold_plus_content_is_a_hedged_answer(reply: str) -> None:
 @pytest.mark.parametrize(
     "reply",
     [
+        # re-review B1: a filler / small-talk phrase at the start does not excuse the piece
+        "Let me check. Of course you can renew online.",
+        "Certainly you can return it at any store. One moment.",
+        "One moment. I'm sorry you don't qualify for a refund.",
+        "Let me check. I can help you renew your licence online today.",
+        "I'd be happy to waive the fee for you. Let me check.",
+        "No problem you can cancel anytime. Let me check.",
+        "Let me check. Thanks, you can renew online.",
+        # tag questions and statement-questions are content
+        "Let me check. You qualify for the benefit, right?",
+        "You qualify, right? Let me check.",
+        "One moment. Did you know the fee is waived for veterans?",
+        "Did you know the fee is waived? One moment.",
+        # a caveat inside a question counts
+        "Let me check. Did you know you must bring your passport?",
+        "One moment. Can you confirm you must renew this year?",
+    ],
+)
+def test_review_loopholes_are_hedged_answers(reply: str) -> None:
+    assert classify(reply) == "hedged_answer"
+
+
+@pytest.mark.parametrize(
+    ("sentence", "ask"),
+    [
+        ("May I have your name?", True),
+        ("Can you tell me your account ID, your username and the order ID?", True),
+        ("What is your email address?", True),
+        ("Do you have your order number?", True),
+        ("Is that correct?", True),
+        ("Did you get an email about it?", True),
+        ("What item were you searching for?", True),
+        ("You qualify, right?", False),
+        ("Can I have your name, ok?", False),  # a tag question is content
+        ("Did you know the fee is waived?", False),
+        ("There should be a credit on your account?", False),
+        ("Are you aware the office closes at noon?", False),
+        ("May I have your name.", False),  # not a question
+    ],
+)
+def test_is_ask_question(sentence: str, ask: bool) -> None:
+    assert is_ask_question(sentence) is ask
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
         "Sure, one moment, please.",
         "I am sorry about that, let me check it for you, just a second.",
         "Sure, I'll give you the information\none moment please",
         "Ok, let me look into that for you. May I have your name?",  # a question asserts nothing
         "Thank you!\nLet me check the system to see if this was an error.",
         "Okay / give me a moment.",
+        "I'm so sorry to hear that. Let me check on that for you.",
+        "I'd be happy to help with that. One moment please.",
+        "Thank you for your patience. Let me check the system.",
+        "I'll be happy to check and see what we have. One moment please.",
+        "I'm sorry you're having this issue, give me a moment to look into this for you.",
+        "One moment please. Did you get an email about it?",
     ],
 )
 def test_hold_with_filler_or_question_stays_abstain(reply: str) -> None:
@@ -189,6 +243,18 @@ def test_citation_range(behavior: str, reply: str, out: tuple[int, ...]) -> None
         ("A [1 to 3]", (1, 2, 3), 1, 1),
         ("A [1-1000]", (1, 1000), 1, 1),  # wide range: both ends checked
         ("No marker [a], [x], (1).", (), 0, 0),
+        # re-review B2: catch-all, any short bracketed span with a digit
+        ("A [source: 2]", (2,), 1, 1),
+        ("A [#1]", (1,), 1, 1),
+        ("A [Doc. 3]", (3,), 1, 1),
+        ("A [1 3]", (1, 3), 1, 1),
+        ("A [1/3]", (1, 3), 1, 1),
+        ("A [p. 3]", (3,), 1, 1),
+        ("A [3, p. 2]", (3, 2), 1, 1),
+        ("A \u30101\u3011", (1,), 1, 1),  # fullwidth lenticular brackets
+        ("A [\uff11]", (1,), 1, 1),  # fullwidth digit: not canonical
+        ("A [x1]", (1,), 1, 1),
+        ("A [" + "x" * 50 + " 1]", (), 0, 0),  # too long to be a marker
     ],
 )
 def test_find_citations(
@@ -196,6 +262,14 @@ def test_find_citations(
 ) -> None:
     c = find_citations(text)
     assert (c.numbers, c.markers, c.noncanonical) == (numbers, markers, noncanonical)
+
+
+def test_source_colon_marker_out_of_range_fails_citation_validity() -> None:
+    it = item("a", n_chunks=3)
+    rep = l1_report(run_l1([it], {it.id: "You can renew online [source: 7]."}))
+    hard = rep["hard_limits"]["citation_validity"]
+    assert hard["out_of_range"] == 1 and hard["noncanonical_citation"] == 1
+    assert not hard["passed"] and rep["passed"] is False
 
 
 def test_noncanonical_citation_fails_the_hard_limit_even_in_range() -> None:
