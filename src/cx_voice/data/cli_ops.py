@@ -35,6 +35,7 @@ from cx_voice.data.format import FrozenEvalError, data_config_hash
 from cx_voice.data.loaders import LoaderError
 from cx_voice.data.publish import PublishRefused, approve, publish
 from cx_voice.data.redact import Analyzer
+from cx_voice.data.retrieve import RetrieverError
 from cx_voice.data.score import build_spec, make_judge, rubric_sha
 from cx_voice.ops.launcher import git_state
 
@@ -395,7 +396,7 @@ def _execute(
         return _fail(EXIT_REFUSED, str(exc), exc)
     except (PublishRefused, FrozenEvalError, TrackingServerError) as exc:
         return _fail(EXIT_REFUSED, str(exc), exc)
-    except (JudgeError, LoaderError, TrackingError, ValueError, OSError) as exc:
+    except (JudgeError, LoaderError, RetrieverError, TrackingError, ValueError, OSError) as exc:
         return _fail(EXIT_ERROR, f"{type(exc).__name__}: {exc}", exc)
     payload.update(
         status="published",

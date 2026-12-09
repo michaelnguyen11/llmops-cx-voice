@@ -1,0 +1,272 @@
+{
+ "doc": {
+  "doc_data": {
+   "ssa": {
+    "Retirement Benefits#1_0": {
+     "title": "Retirement Benefits#1",
+     "doc_id": "Retirement Benefits#1_0",
+     "domain": "ssa",
+     "doc_text": "Retirement Benefits \nYou can apply for retirement benefits online.It takes about 15 minutes.Your benefit depends on your lifetime earnings.",
+     "spans": {
+      "1": {
+       "id_sp": "1",
+       "tag": "u",
+       "start_sp": 0,
+       "end_sp": 21,
+       "text_sp": "Retirement Benefits \n",
+       "title": "Retirement Benefits",
+       "parent_titles": [],
+       "id_sec": "t_0",
+       "start_sec": 0,
+       "text_sec": "Retirement Benefits \n",
+       "end_sec": 21
+      },
+      "2": {
+       "id_sp": "2",
+       "tag": "u",
+       "start_sp": 21,
+       "end_sp": 66,
+       "text_sp": "You can apply for retirement benefits online.",
+       "title": "How to apply",
+       "parent_titles": [],
+       "id_sec": "1",
+       "start_sec": 0,
+       "text_sec": "You can apply for retirement benefits online. It takes about 15 minutes.",
+       "end_sec": 72
+      },
+      "3": {
+       "id_sp": "3",
+       "tag": "u",
+       "start_sp": 66,
+       "end_sp": 92,
+       "text_sp": "It takes about 15 minutes.",
+       "title": "How to apply",
+       "parent_titles": [],
+       "id_sec": "1",
+       "start_sec": 0,
+       "text_sec": "You can apply for retirement benefits online. It takes about 15 minutes.",
+       "end_sec": 72
+      },
+      "4": {
+       "id_sp": "4",
+       "tag": "u",
+       "start_sp": 92,
+       "end_sp": 139,
+       "text_sp": "Your benefit depends on your lifetime earnings.",
+       "title": "Benefit amount",
+       "parent_titles": [],
+       "id_sec": "2",
+       "start_sec": 0,
+       "text_sec": "Your benefit depends on your lifetime earnings.",
+       "end_sec": 47
+      }
+     },
+     "doc_html_ts": "",
+     "doc_html_raw": ""
+    }
+   },
+   "dmv": {
+    "Renew Your Driver License#1_0": {
+     "title": "Renew Your Driver License#1",
+     "doc_id": "Renew Your Driver License#1_0",
+     "domain": "dmv",
+     "doc_text": "Renew Your Driver License\nYou can renew your driver license online or by mail.The renewal fee is 25 dollars.A vision test is required every ten years.",
+     "spans": {
+      "1": {
+       "id_sp": "1",
+       "tag": "u",
+       "start_sp": 0,
+       "end_sp": 26,
+       "text_sp": "Renew Your Driver License\n",
+       "title": "Renew Your Driver License",
+       "parent_titles": [],
+       "id_sec": "t_0",
+       "start_sec": 0,
+       "text_sec": "Renew Your Driver License\n",
+       "end_sec": 26
+      },
+      "2": {
+       "id_sp": "2",
+       "tag": "u",
+       "start_sp": 26,
+       "end_sp": 78,
+       "text_sp": "You can renew your driver license online or by mail.",
+       "title": "",
+       "parent_titles": [],
+       "id_sec": "1",
+       "start_sec": 0,
+       "text_sec": "You can renew your driver license online or by mail. The renewal fee is 25 dollars.",
+       "end_sec": 83
+      },
+      "3": {
+       "id_sp": "3",
+       "tag": "u",
+       "start_sp": 78,
+       "end_sp": 108,
+       "text_sp": "The renewal fee is 25 dollars.",
+       "title": "",
+       "parent_titles": [],
+       "id_sec": "1",
+       "start_sec": 0,
+       "text_sec": "You can renew your driver license online or by mail. The renewal fee is 25 dollars.",
+       "end_sec": 83
+      },
+      "4": {
+       "id_sp": "4",
+       "tag": "u",
+       "start_sp": 108,
+       "end_sp": 150,
+       "text_sp": "A vision test is required every ten years.",
+       "title": "Vision test",
+       "parent_titles": [],
+       "id_sec": "2",
+       "start_sec": 0,
+       "text_sec": "A vision test is required every ten years.",
+       "end_sec": 42
+      }
+     },
+     "doc_html_ts": "",
+     "doc_html_raw": ""
+    }
+   }
+  }
+ },
+ "train": {
+  "dial_data": {
+   "ssa": [
+    {
+     "dial_id": "d1",
+     "turns": [
+      {
+       "da": "query_condition",
+       "references": [
+        {
+         "label": "precondition",
+         "id_sp": "2",
+         "doc_id": "Retirement Benefits#1_0"
+        }
+       ],
+       "role": "user",
+       "turn_id": 1,
+       "utterance": "  How do I apply  for retirement benefits? "
+      },
+      {
+       "da": "respond_solution",
+       "references": [
+        {
+         "label": "solution",
+         "id_sp": "2",
+         "doc_id": "Retirement Benefits#1_0"
+        },
+        {
+         "label": "solution",
+         "id_sp": "3",
+         "doc_id": "Retirement Benefits#1_0"
+        }
+       ],
+       "role": "agent",
+       "turn_id": 2,
+       "utterance": "You can apply online and it takes about 15 minutes."
+      },
+      {
+       "da": "query_condition",
+       "references": [
+        {
+         "label": "precondition",
+         "id_sp": "4",
+         "doc_id": "Retirement Benefits#1_0"
+        }
+       ],
+       "role": "user",
+       "turn_id": 3,
+       "utterance": "What decides the amount?"
+      },
+      {
+       "da": "respond_solution",
+       "references": [
+        {
+         "label": "solution",
+         "id_sp": "4",
+         "doc_id": "Retirement Benefits#1_0"
+        }
+       ],
+       "role": "agent",
+       "turn_id": 4,
+       "utterance": "It depends on your lifetime earnings."
+      }
+     ]
+    }
+   ],
+   "dmv": [
+    {
+     "dial_id": "d2",
+     "turns": [
+      {
+       "da": "query_condition",
+       "references": [
+        {
+         "label": "precondition",
+         "id_sp": "3",
+         "doc_id": "Renew Your Driver License#1_0"
+        }
+       ],
+       "role": "user",
+       "turn_id": 1,
+       "utterance": "How much is the license renewal fee?"
+      },
+      {
+       "da": "respond_solution",
+       "references": [
+        {
+         "label": "solution",
+         "id_sp": "3",
+         "doc_id": "Renew Your Driver License#1_0"
+        }
+       ],
+       "role": "agent",
+       "turn_id": 2,
+       "utterance": "The fee is 25 dollars, can I help with anything else?"
+      }
+     ]
+    }
+   ]
+  }
+ },
+ "validation": {
+  "dial_data": {
+   "dmv": [
+    {
+     "dial_id": "d3",
+     "turns": [
+      {
+       "da": "query_condition",
+       "references": [
+        {
+         "label": "precondition",
+         "id_sp": "4",
+         "doc_id": "Renew Your Driver License#1_0"
+        }
+       ],
+       "role": "user",
+       "turn_id": 1,
+       "utterance": "Do I need a vision test?"
+      },
+      {
+       "da": "respond_solution",
+       "references": [
+        {
+         "label": "solution",
+         "id_sp": "4",
+         "doc_id": "Renew Your Driver License#1_0"
+        }
+       ],
+       "role": "agent",
+       "turn_id": 2,
+       "utterance": "Yes, a vision test is needed every ten years."
+      }
+     ]
+    }
+   ]
+  }
+ }
+}

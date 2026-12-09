@@ -187,3 +187,16 @@ def load_settings(
         if merged.get(var):
             kw[field] = Path(merged[var]).expanduser()
     return Settings.model_validate(kw)
+
+
+def get_secret(
+    name: str, env_file: Path | None = None, environ: Mapping[str, str] | None = None
+) -> SecretStr | None:
+    """One optional secret by variable name (process env over the repo ``.env``), read at call time.
+
+    For secrets that are not part of :class:`Settings` (e.g. the ``OSCAR_RAG_API_KEY`` named by
+    ``retriever.api_key_env``). ``None`` when unset or empty. Errors never contain a value.
+    """
+    environ = os.environ if environ is None else environ
+    value = environ.get(name) or _read_file(env_file, environ).get(name)
+    return SecretStr(value) if value else None

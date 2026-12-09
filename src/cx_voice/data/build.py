@@ -47,6 +47,7 @@ from cx_voice.data.format import (
     mix_error_message,
     write_dataset,
 )
+from cx_voice.data.grounded import GroundedResult, run_retrieve
 from cx_voice.data.loaders import load_source
 from cx_voice.data.loaders.base import drop_counts, reset_drops
 from cx_voice.data.progress import Progress
@@ -119,6 +120,8 @@ class BuildResult:
     """Per cacheable stage: ``key`` (hash) and whether it was ``cached``."""
     redact_workers: int | None = None
     """Worker count used by redaction (``None``: redaction came from the stage cache)."""
+    grounded: GroundedResult | None = None
+    """Retrieve stage output (``data.grounded`` set), ADR-018."""
     review_sample: dict[str, list[Any]] = field(default_factory=dict)
     """Up to 50 redacted, scored turns as table columns (empty for an unscored build)."""
 
@@ -587,6 +590,12 @@ def build_dataset(
     stages.append(StageCount("format", len(scored_convs), sum(by_source.values()), by_source))
     stage_done("format", len(scored_convs), sum(by_source.values()), fmt_rep.as_metrics())
 
+    grounded: GroundedResult | None = None
+    if cfg.grounded is not None:  # after the split: eval rows get their own retrieval (ADR-018)
+        grounded = run_retrieve(cfg, out_dir, limit=limit, stage_cache=stage_cache, note=note)
+        stages.append(_count("retrieve", None, grounded.convs))
+        stage_info["retrieve"] = {"key": grounded.key, "cached": grounded.cached}
+
     note("write")
     manifest = write_dataset(ds, out_dir)
     scored = scorer is not None
@@ -602,6 +611,8 @@ def build_dataset(
     if pass_rep is not None:
         metrics.update(pass_rep.as_metrics())
     metrics.update({f"load.drop.{k}": float(v) for k, v in loader_drops.items()})
+    if grounded is not None:
+        metrics.update(grounded.report.as_metrics())
     for st in stages:
         metrics[f"stage.{st.stage}.out"] = float(st.n_out)
     manifest["build"] = {
@@ -622,6 +633,8 @@ def build_dataset(
         manifest["build"]["sample"] = sample_rep.as_dict()
     if pass_rep is not None:
         manifest["build"]["score_pass"] = pass_rep.as_dict()
+    if grounded is not None:
+        manifest["build"]["grounded"] = grounded.report.as_dict()
     (out_dir / MANIFEST).write_text(
         json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8"
     )
@@ -642,5 +655,6 @@ def build_dataset(
         reports={"redact": redact_rep, "score": score_rep if scored else None, "pass": pass_rep},
         stage_info=stage_info,
         redact_workers=used_workers,
+        grounded=grounded,
         review_sample=review_sample(scored_convs, roles, seed=cfg.split.seed) if scored else {},
     )

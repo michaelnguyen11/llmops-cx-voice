@@ -10,4 +10,5 @@
 | [serve.md](serve.md) | `cx-voice-serve` (`swift deploy`): start, stop, switch stage, roll back |
 | [data-redaction.md](data-redaction.md) | Presidio redaction with Faker surrogates: setup, entities, known misses (task 1.3) |
 | [data-loaders.md](data-loaders.md) | Source loaders (ABCD, Twitter, Ubuntu, xLAM, Bitext): usage, fetch layer, network tests |
+| [grounded-retrieve.md](grounded-retrieve.md) | Retrieve stage of the grounded build: MultiDoc2Dial loader, BM25 and `oscar_rag` retrievers, caching, recall@k (task G.2) |
 | [data-build.md](data-build.md) | `cxv data build` and `cxv data approve`: stages, publishing, the eval-vE rule, unscored builds (task 1.7) |

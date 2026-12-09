@@ -233,7 +233,7 @@ def test_bitext(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_registry_names_match_sources() -> None:
-    assert set(LOADERS) == {"abcd", "twitter", "ubuntu", "xlam", "bitext"}
+    assert set(LOADERS) == {"abcd", "twitter", "ubuntu", "xlam", "bitext", "multidoc2dial"}
 
 
 def test_unknown_source() -> None:
