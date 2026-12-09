@@ -343,11 +343,39 @@ def test_system_metrics_are_logged_when_enabled(
     assert any(k.startswith("system/") for k in run.data.metrics)
 
 
-def test_stage_step_survives_a_stage_not_in_stages() -> None:
-    from cx_voice.data.build import STAGES, stage_step
+def test_stage_step_has_a_place_for_sample_and_survives_unknown_stages() -> None:
+    from cx_voice.data.build import stage_step
 
-    assert stage_step("load") == 1 and stage_step(STAGES[-1]) == len(STAGES)
-    assert stage_step("sample") == len(STAGES) + 1
+    assert stage_step("load") == 1 and stage_step("demacro") == 4
+    assert stage_step("sample") == 5 and stage_step("score") == 6 and stage_step("format") == 7
+    assert stage_step("something-new") == 8
+
+
+def test_sample_and_pass_rate_metrics_reach_the_run(
+    settings: Settings, tracker: Tracker, tmp_path: Path
+) -> None:
+    import yaml
+
+    cfg_path = write_config(tmp_path)
+    raw = yaml.safe_load(cfg_path.read_text())
+    raw["data"]["score"]["max_turns"] = 50
+    for name in ("twitter", "ubuntu"):
+        raw["data"]["sources"][name]["sample"] = True
+        raw["data"]["sources"][name]["weight"] = 0.3
+    cfg_path.write_text(yaml.safe_dump(raw))
+    o = cli_ops.BuildOptions(cfg_path, out_dir=tmp_path / "out", no_publish=True)
+    code, out, _ = build(settings, tracker, o, TracedStub())
+    assert code == 0, out
+    (run,) = runs(tracker)
+    m = run.data.metrics
+    assert m["sample.max_turns"] == 50 and "sample.turns_to_score" in m
+    assert "score.pass_rate" in m and "score.budget_turns" in m
+    # live, per stage, not only the end-of-build copy
+    hist = tracker.client.get_metric_history(run.info.run_id, "sample.turns_to_score")
+    assert [h.step for h in hist] and hist[0].step == 5
+    score_in = tracker.client.get_metric_history(run.info.run_id, "stage.score.in")
+    sample_out = tracker.client.get_metric_history(run.info.run_id, "stage.sample.out")
+    assert score_in[0].value == sample_out[0].value  # the score stage's input is the sample
 
 
 def test_mix_error_ends_failed_with_only_the_class(

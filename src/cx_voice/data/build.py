@@ -59,6 +59,8 @@ log = logging.getLogger(__name__)
 
 PERSONA_PATH = Path(__file__).resolve().parents[3] / "resources" / "persona.md"
 STAGES = ("load", "clean", "redact", "demacro", "score", "format")
+STEP_ORDER = ("load", "clean", "redact", "demacro", "sample", "score", "format")
+"""MLflow step of each stage's metrics; ``sample`` (budget builds only) sits before ``score``."""
 """Stages of every build. ``sample`` (between demacro and score) runs only with a budget."""
 LANG_ROOTS = ("lingua-language-detector",)
 REDACT_ROOTS = ("presidio-analyzer", "spacy")
@@ -339,9 +341,9 @@ def _clean_stage(
 
 
 def stage_step(name: str) -> int:
-    """MLflow step of a stage: its place in ``STAGES``; a stage not listed there (for example a
-    ``sample`` stage added later) gets the step after the last one, never an error."""
-    return STAGES.index(name) + 1 if name in STAGES else len(STAGES) + 1
+    """MLflow step of a stage: its place in ``STEP_ORDER``; a stage not listed there gets the step
+    after the last one, never an error."""
+    return STEP_ORDER.index(name) + 1 if name in STEP_ORDER else len(STEP_ORDER) + 1
 
 
 class _Lap:
