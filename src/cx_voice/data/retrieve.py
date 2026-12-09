@@ -370,25 +370,25 @@ class OscarRagRetriever:
         return None
 
     def _dedupe(self, chunks: list[RagChunk]) -> list[RagChunk]:
-        """By ``id`` (first wins), then by ``(doc_id, chunk_index)`` keeping the newest ingest."""
-        by_id: dict[str, RagChunk] = {}
+        """Drop stale versions, then repeated ids.
+
+        Within each ``doc_id`` only chunks whose ``ingested_at`` equals the newest one of that doc
+        are kept (an article must not mix old and new chunks); a chunk without ``ingested_at`` is
+        kept. Then the first chunk of each ``id`` wins.
+        """
+        newest: dict[str, datetime] = {}
         for c in chunks:
-            if c.id in by_id:
+            if c.doc_id is not None and c.ingested_at:
+                newest[c.doc_id] = max(newest.get(c.doc_id, datetime.min), _ts(c.ingested_at))
+        out: list[RagChunk] = []
+        seen: set[str] = set()
+        for c in chunks:
+            if c.doc_id in newest and c.ingested_at and _ts(c.ingested_at) != newest[c.doc_id]:
+                self.drops["stale_version"] += 1
+            elif c.id in seen:
                 self.drops["duplicate_id"] += 1
             else:
-                by_id[c.id] = c
-        best: dict[tuple[str, int], RagChunk] = {}
-        for c in by_id.values():
-            if c.doc_id is None:
-                continue
-            key = (c.doc_id, c.chunk_index or 0)
-            if key not in best or _ts(c.ingested_at) > _ts(best[key].ingested_at):
-                best[key] = c
-        out: list[RagChunk] = []
-        for c in by_id.values():
-            if c.doc_id is not None and best[(c.doc_id, c.chunk_index or 0)] is not c:
-                self.drops["duplicate_doc"] += 1
-            else:
+                seen.add(c.id)
                 out.append(c)
         return out
 

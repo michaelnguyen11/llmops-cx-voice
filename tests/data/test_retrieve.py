@@ -185,16 +185,20 @@ def test_require_tags_fails_closed() -> None:
     assert r.drops["missing_tags"] == 1
 
 
-def test_dedupe_by_id_and_newest_ingest() -> None:
+def test_stale_versions_dropped_then_ids_deduped() -> None:
     items = [
-        item(documentId="old", docId="D", chunkId=1, ingestedAt="2026-01-01", content="v1"),
-        item(documentId="new", docId="D", chunkId=1, ingestedAt="2026-06-01", content="v2"),
-        item(documentId="other", docId="D", chunkId=2, ingestedAt="2026-01-01", content="v3"),
-        item(documentId="new", docId="D", chunkId=1, ingestedAt="2026-06-01", content="v2"),
+        item(documentId="old1", docId="D", chunkId=1, ingestedAt="2026-01-01", content="v1"),
+        item(documentId="new1", docId="D", chunkId=1, ingestedAt="2026-06-01", content="v2"),
+        item(documentId="old2", docId="D", chunkId=2, ingestedAt="2026-01-01", content="v3"),
+        item(documentId="new3", docId="D", chunkId=3, ingestedAt="2026-06-01", content="v4"),
+        item(documentId="new1", docId="D", chunkId=1, ingestedAt="2026-06-01", content="v2"),
+        item(documentId="nodate", docId="D", chunkId=4, content="v5"),
+        item(documentId="e1", docId="E", ingestedAt="2026-01-01", content="e"),
     ]
     r, _ = oscar({"results": items})
-    assert [c.id for c in r.search("q", top_k=4)] == ["new", "other"]
-    assert r.drops["duplicate_id"] == 1 and r.drops["duplicate_doc"] == 1
+    ids = [c.id for c in r.search("q", top_k=7)]
+    assert ids == ["new1", "new3", "nodate", "e1"]
+    assert dict(r.drops) == {"stale_version": 2, "duplicate_id": 1}
 
 
 def test_key_never_leaks() -> None:

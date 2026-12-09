@@ -12,7 +12,7 @@
 ## Backends (config only)
 
 - `multidoc2dial`: BM25 (k1 1.5, b 0.75) over section chunks, no network, no key. `index_version` = the data zip sha256 prefix.
-- `oscar_rag`: POST to `retriever.url` (`/search/mop` only) with header `X-API-Key`. The key is read from the env var `retriever.api_key_env` (default `OSCAR_RAG_API_KEY`; process env or repo `.env`) at call time; it is never stored, logged or put in lineage or an error. Chunks failing the access-safety filter (`deny_tags`, `deny_tag_prefixes` minus `allow_tags`, `deny_source_systems`, `require_tags`) are dropped and counted by reason (`retrieve.drop.<reason>`). Duplicates are dropped by `id`, then by `(doc_id, chunk_index)` keeping the newest `ingested_at`. A product-to-`knowledgeDomain` map exists (`retrieve.OSCAR_KNOWLEDGE_DOMAINS`) and is empty, so no filter is sent.
+- `oscar_rag`: POST to `retriever.url` (`/search/mop` only) with header `X-API-Key`. The key is read from the env var `retriever.api_key_env` (default `OSCAR_RAG_API_KEY`; process env or repo `.env`) at call time; it is never stored, logged or put in lineage or an error. Chunks failing the access-safety filter (`deny_tags`, `deny_tag_prefixes` minus `allow_tags`, `deny_source_systems`, `require_tags`) are dropped and counted by reason (`retrieve.drop.<reason>`). Within each `doc_id` only chunks with that doc's newest `ingested_at` are kept (older versions are counted as `stale_version`; a chunk without `ingested_at` is kept), then repeated `id`s are dropped. A product-to-`knowledgeDomain` map exists (`retrieve.OSCAR_KNOWLEDGE_DOMAINS`) and is empty, so no filter is sent (Phase 0 open item: fill it once the product list is known).
 
 ## Reading the numbers
 
