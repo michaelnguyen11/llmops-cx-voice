@@ -32,6 +32,7 @@ from cx_voice.common.tracking import Tracker, TrackingError, TrackingServerError
 from cx_voice.data.build import BuildResult, build_dataset
 from cx_voice.data.build_tracking import BuildRecorder
 from cx_voice.data.format import FrozenEvalError, data_config_hash
+from cx_voice.data.label import label_run_name, make_label_judge
 from cx_voice.data.loaders import LoaderError
 from cx_voice.data.publish import PublishRefused, approve, publish
 from cx_voice.data.redact import Analyzer
@@ -62,6 +63,12 @@ class BuildOptions:
     """Override ``score.judge.backend`` (``claude_cli`` or ``anthropic``)."""
     score_limit: int | None = None
     """Pilot: score only the first N eligible turns (needs ``--no-publish``)."""
+    label_limit: int | None = None
+    """Grounded pilot: label the first N turns of the stratified sample (needs ``--no-publish``)."""
+    label_all: bool = False
+    """Grounded: run the full label stage (an owner decision; refused without it)."""
+    no_label: bool = False
+    """Grounded: retrieve only, skip the label stage."""
     judge_concurrency: int | None = None
     redact_workers: int | None = None
     """Redaction processes (default ``CXV_REDACT_WORKERS`` or ``min(8, cpus - 2)``; 1 = serial)."""
@@ -211,6 +218,57 @@ def make_scorer(
     return make_judge(cfg.score, run_dir, client=client)
 
 
+def label_guard(cfg: DataConfig, opts: BuildOptions) -> str | None:
+    """Refusal text when a grounded build did not choose how to label (the full run is opt-in)."""
+    wants = opts.label_limit is not None or opts.label_all or opts.no_label
+    if cfg.grounded is None:
+        return (
+            "--label-limit, --label-all and --no-label need a config with a grounded block"
+            if wants
+            else None
+        )
+    if opts.no_label:
+        return None
+    if cfg.score.judge.model == "none":
+        return "labelling needs a real judge model: set CXV_JUDGE_MODEL"
+    if opts.label_limit is None and not opts.label_all:
+        return (
+            "a grounded build labels every train turn with the judge: pass --label-limit N (pilot, "
+            "needs --no-publish), --label-all (full run, owner approval) or --no-label"
+        )
+    return None
+
+
+def make_labeller(
+    cfg: DataConfig,
+    settings: Settings,
+    concurrency: int | None,
+    log: Callable[[str], None],
+    judge: Scorer | None = None,
+) -> Scorer | None:
+    """Judge for the label stage (``None``: not labelling). Same backend and model as scoring."""
+    if cfg.grounded is None:
+        return None
+    run_dir = settings.cxv_runs_dir / "label" / label_run_name(cfg.score)
+    if judge is None:
+        if cfg.score.judge.backend == CLI_BACKEND:
+            judge = make_label_judge(
+                cfg.score,
+                run_dir,
+                concurrency=concurrency or settings.cxv_judge_concurrency,
+                timeout_s=settings.cxv_claude_timeout_s,
+                claude=settings.cxv_claude_bin,
+            )
+        elif settings.anthropic_api_key is None:
+            raise PublishRefused("ANTHROPIC_API_KEY is not set; use --judge-backend claude_cli")
+        else:
+            client = make_client(settings.anthropic_api_key.get_secret_value())
+            judge = make_label_judge(cfg.score, run_dir, client=client)
+    if isinstance(judge, ClaudeCliJudge):
+        log(f"label judge: claude_cli {judge.check_ready().version}, store {run_dir.name}")
+    return judge
+
+
 GB_PER_REDACT_WORKER = 2.0
 """Resident memory budget per redaction worker (spaCy en_core_web_lg plus Presidio)."""
 
@@ -236,6 +294,7 @@ def local_dir(settings: Settings, opts: BuildOptions, cfg_hash: str) -> Path:
     kind = "unscored" if opts.no_score else "scored"
     sample = f"-limit{opts.limit}" if opts.limit is not None else ""
     sample += f"-score{opts.score_limit}" if opts.score_limit is not None else ""
+    sample += f"-label{opts.label_limit}" if opts.label_limit is not None else ""
     return settings.cxv_cache_dir / "data" / f"{cfg_hash}-e{opts.eval_version}-{kind}{sample}"
 
 
@@ -248,6 +307,12 @@ def _check_options(opts: BuildOptions) -> str | None:
         return "--score-limit needs scoring (drop --no-score)"
     if opts.score_limit is not None and opts.score_limit < 1:
         return "--score-limit must be >= 1"
+    if opts.label_limit is not None and not opts.no_publish:
+        return "--label-limit builds a pilot sample: use it with --no-publish"
+    if opts.label_limit is not None and opts.label_limit < 1:
+        return "--label-limit must be >= 1"
+    if sum([opts.label_limit is not None, opts.label_all, opts.no_label]) > 1:
+        return "use only one of --label-limit, --label-all, --no-label"
     if opts.judge_concurrency is not None and opts.judge_concurrency < 1:
         return "--judge-concurrency must be >= 1"
     if opts.redact_workers is not None and opts.redact_workers < 1:
@@ -276,6 +341,9 @@ def run_params(cfg: DataConfig, opts: BuildOptions, workers: int | None) -> dict
         "build.eval_version": opts.eval_version,
         "build.limit": opts.limit,
         "build.score_limit": opts.score_limit,
+        "build.label_limit": opts.label_limit,
+        "build.label_all": opts.label_all,
+        "build.no_label": opts.no_label,
         "build.no_score": opts.no_score,
         "build.no_publish": opts.no_publish,
         "build.judge_backend": None if opts.no_score else cfg.score.judge.backend,
@@ -296,6 +364,7 @@ def run_build(
     tracker: Tracker | None = None,
     scorer: Scorer | None = None,
     analyzer: Analyzer | None = None,
+    label_judge: Scorer | None = None,
 ) -> Result:
     """Build (and publish unless ``--no-publish``). Returns ``(exit code, JSON payload)``.
 
@@ -308,7 +377,9 @@ def run_build(
     rec = BuildRecorder(log)
     try:
         with signals_as_interrupt():  # SIGTERM/SIGHUP stop the run like Ctrl-C, at any stage
-            code, payload = _execute(settings, opts, log, rec, hub, tracker, scorer, analyzer)
+            code, payload = _execute(
+                settings, opts, log, rec, hub, tracker, scorer, analyzer, label_judge
+            )
             rec.finish(code, payload)
     except (KeyboardInterrupt, SystemExit):  # SystemExit: redaction turns SIGTERM into it
         rec.interrupted()
@@ -330,12 +401,16 @@ def _execute(
     tracker: Tracker | None,
     scorer: Scorer | None,
     analyzer: Analyzer | None,
+    label_judge: Scorer | None,
 ) -> Result:
     try:
         cfg = with_backend(
             load_data_config(opts.config, env=config_env(settings, no_score=opts.no_score)),
             opts.judge_backend,
         )
+        refusal = label_guard(cfg, opts)
+        if refusal:
+            return _fail(EXIT_REFUSED, refusal)
         cfg_hash = data_config_hash(cfg)
         # The loaders (`datasets`, gated xLAM) read HF_TOKEN from the process env; a token that
         # only lives in the repo .env would otherwise reach the Hub as an anonymous request.
@@ -361,6 +436,11 @@ def _execute(
         rec.attach_judge(
             settings, cfg, None if opts.no_score else scorer, score_limit=opts.score_limit
         )
+        labeller = (
+            None
+            if opts.no_label
+            else make_labeller(cfg, settings, opts.judge_concurrency, log, label_judge)
+        )
         result = build_dataset(
             cfg,
             local_dir(settings, opts, cfg_hash),
@@ -368,6 +448,9 @@ def _execute(
             limit=opts.limit,
             scorer=None if opts.no_score else scorer,
             score_limit=opts.score_limit,
+            label_judge=labeller,
+            label_limit=opts.label_limit,
+            label_all=opts.label_all,
             analyzer=analyzer,
             on_stage=lambda s: log(f"stage: {s}"),
             on_note=log,

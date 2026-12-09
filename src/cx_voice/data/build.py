@@ -21,7 +21,7 @@ import logging
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +48,7 @@ from cx_voice.data.format import (
     write_dataset,
 )
 from cx_voice.data.grounded import GroundedResult, run_retrieve
+from cx_voice.data.label import label_conversations
 from cx_voice.data.loaders import load_source
 from cx_voice.data.loaders.base import drop_counts, reset_drops
 from cx_voice.data.progress import Progress
@@ -409,6 +410,9 @@ def build_dataset(
     limit: int | None = None,
     scorer: Scorer | None = None,
     score_limit: int | None = None,
+    label_judge: Scorer | None = None,
+    label_limit: int | None = None,
+    label_all: bool = False,
     analyzer: Analyzer | None = None,
     persona_path: Path = PERSONA_PATH,
     on_stage: Callable[[str], None] | None = None,
@@ -449,7 +453,7 @@ def build_dataset(
 
     note("load")
     # a pilot build (--limit or --score-limit) is never published: publish() refuses it
-    pilot = limit is not None or score_limit is not None
+    pilot = limit is not None or score_limit is not None or label_limit is not None
     loaded = load_all(cfg, limit)
     stages.append(_count("load", None, loaded))
     stage_done("load", None, len(loaded))
@@ -595,6 +599,19 @@ def build_dataset(
         grounded = run_retrieve(cfg, out_dir, limit=limit, stage_cache=stage_cache, note=note)
         stages.append(_count("retrieve", None, grounded.convs))
         stage_info["retrieve"] = {"key": grounded.key, "cached": grounded.cached}
+        if label_judge is not None:  # G.3: verdicts are cached by the judge store, not the stage
+            note("label")
+            labelled, lrep = label_conversations(
+                grounded.convs,
+                grounded.chunks,
+                cfg.score,
+                label_judge,
+                seed=cfg.split.seed,
+                limit=label_limit,
+                label_all=label_all,
+                on_plan=emit,
+            )
+            grounded = replace(grounded, convs=labelled, label=lrep)
 
     note("write")
     manifest = write_dataset(ds, out_dir)
@@ -613,6 +630,8 @@ def build_dataset(
     metrics.update({f"load.drop.{k}": float(v) for k, v in loader_drops.items()})
     if grounded is not None:
         metrics.update(grounded.report.as_metrics())
+        if grounded.label is not None:
+            metrics.update(grounded.label.as_metrics())
     for st in stages:
         metrics[f"stage.{st.stage}.out"] = float(st.n_out)
     manifest["build"] = {
@@ -635,6 +654,8 @@ def build_dataset(
         manifest["build"]["score_pass"] = pass_rep.as_dict()
     if grounded is not None:
         manifest["build"]["grounded"] = grounded.report.as_dict()
+        if grounded.label is not None:
+            manifest["build"]["grounded"]["label"] = grounded.label.as_dict()
     (out_dir / MANIFEST).write_text(
         json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8"
     )

@@ -28,6 +28,18 @@ from cx_voice.common.config import load_data_config
 from cx_voice.data.grounded import run_retrieve
 
 cfg = load_data_config(Path("configs/data/grounded-pilot.yaml"))
-res = run_retrieve(cfg, Path("/tmp/build"), limit=100)   # limit: dialogues
+res = run_retrieve(cfg, Path("/tmp/build"), limit=100)  # limit: dialogues
 print(res.report.as_dict())
 ```
+
+## Label stage (task G.3, ADR-018)
+
+After `retrieve`, `cxv data build` on a grounded config asks the judge (same backend and model as `score.judge`, `claude_cli` on the subscription, thinking off) to label each candidate chunk of each train-split agent turn against the REAL agent reply. Claude only labels; it never writes a target.
+
+- Flags (grounded config only; exactly one is required, otherwise the build is refused with exit 3): `--label-limit N` (pilot: first N turns of a seeded stratified sample, needs `--no-publish`), `--label-all` (full run: owner approval first), `--no-label` (retrieve only). Labelling works with `--no-score` (the label stage has its own judge) but needs a real judge model: `CXV_JUDGE_MODEL` must be set, not `none`. The flags are refused (exit 3) on a config without a `grounded` block.
+- Candidates per turn: gold sections first, then retrieved ids, deduped, at most 6 (gold is never cut). The judge sees them in a seeded shuffled order (`random.Random("<seed>|<conversation_id>|<turn>")`) so position gives no hint; the `n -> chunk id` map is kept. Gold sections outside the top-k are read from the MultiDoc2Dial docs (the retrieve chunk store holds only retrieved chunks). Chunk text may contain its own `[1]` link markers; the judge ignores them (G.4: do not confuse them with the prompt numbering).
+- Sample: train split only, stratified by domain x dialogue act (`respond_solution*`, `query_condition`, other) with `split.seed`; every prefix is proportional, so `--label-limit` N is a stratified sample.
+- Output: `meta["grounding_labels"]["<turn idx>"] = {chunks: {id: supports|partial|irrelevant}, has_factual_claims, all_claims_supported, unsupported_claims}`. A verdict that misses, repeats or invents a chunk number, is malformed or contradicts itself is counted under `label.failure.<reason>` and the turn gets no entry (fail closed).
+- Judge store: `$CXV_RUNS_DIR/label/judge-<digest>`; the digest covers model, `resources/grounding_rubric.md`, schema, effort and max tokens, so a rubric edit starts a new store. Re-runs and resumes reuse finished verdicts; a usage limit stops the run and it resumes later.
+- Plan line before the run: number of calls and the wall-time estimate (10 s/call assumed, `--judge-concurrency` way). Metrics `label.*` (labelled, failures by reason, chunk label counts, tokens, wall seconds) go to the manifest (`build.grounded.label`) and MLflow.
+- Pilot numbers: `reports/data/grounded-label-sample.md`.

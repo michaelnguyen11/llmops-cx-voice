@@ -36,6 +36,7 @@ from cx_voice.data import format as format_mod
 from cx_voice.data import retrieve as retrieve_mod
 from cx_voice.data import stage_cache as sc
 from cx_voice.data.format import split_of
+from cx_voice.data.label import LabelReport
 from cx_voice.data.loaders import load_source
 from cx_voice.data.loaders import multidoc2dial as md2d
 from cx_voice.data.retrieve import (
@@ -158,6 +159,8 @@ class GroundedResult:
     report: RetrieveReport
     key: str
     cached: bool
+    label: LabelReport | None = None
+    """Label stage report (G.3); ``convs`` then carry ``meta.grounding_labels``."""
 
 
 def _now() -> str:

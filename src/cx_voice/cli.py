@@ -109,6 +109,14 @@ def data_build(
         int | None,
         typer.Option(help="Pilot: score only the first N eligible turns (needs --no-publish)"),
     ] = None,
+    label_limit: Annotated[
+        int | None,
+        typer.Option(help="Grounded pilot: label the first N turns of a stratified sample"),
+    ] = None,
+    label_all: Annotated[
+        bool, typer.Option(help="Grounded: label every train turn (full run; owner approval)")
+    ] = False,
+    no_label: Annotated[bool, typer.Option(help="Grounded: retrieve only, skip labelling")] = False,
     judge_concurrency: Annotated[
         int | None, typer.Option(help="Parallel claude calls (default CXV_JUDGE_CONCURRENCY or 4)")
     ] = None,
@@ -137,6 +145,9 @@ def data_build(
         freeze_unscored_eval,
         judge_backend.value if judge_backend else None,
         score_limit,
+        label_limit,
+        label_all,
+        no_label,
         judge_concurrency,
         redact_workers,
         no_stage_cache,
