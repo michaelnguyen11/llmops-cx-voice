@@ -10,9 +10,9 @@ from typing import Any
 import pytest
 
 from cx_voice.common.config import DataConfig, SplitConfig
+from cx_voice.common.prompts import student_system, student_system_sha256
 from cx_voice.common.schemas import Conversation, EvalItem, OPSDRow, SFTRow, Turn
 from cx_voice.data.format import (
-    STUDENT_SYSTEM,
     FormatReport,
     FormattedDataset,
     FrozenEvalError,
@@ -22,8 +22,10 @@ from cx_voice.data.format import (
     mix_counts,
     opsd_voice_rows,
     sft_rows,
+    slop_eval_items,
     split_of,
     to_swift_tool,
+    voice_eval_items,
     write_dataset,
 )
 
@@ -153,7 +155,7 @@ def test_sft_rows_shape() -> None:
     rows = ds.sft_train + ds.sft_dev
     assert rows
     for r in rows:
-        assert r.messages[0].role == "system" and r.messages[0].content == STUDENT_SYSTEM
+        assert r.messages[0].role == "system" and r.messages[0].content == student_system()
         assert r.messages[1].role == "user"
         assert r.messages[-1].role == "assistant" and r.messages[-1].content.strip()
         assert all(m.role != "system" for m in r.messages[1:])
@@ -201,7 +203,7 @@ def test_history_starts_with_customer_and_merges() -> None:
     ]
     msgs = history_messages(turns)
     assert [(m.role, m.content) for m in msgs] == [
-        ("system", STUDENT_SYSTEM),
+        ("system", student_system()),
         ("user", "one\ntwo"),
         ("assistant", "reply"),
     ]
@@ -406,6 +408,52 @@ def test_eval_items_cover_voice_tool_and_slop() -> None:
             assert i.id.split(":")[0] in {"abcd", "twitter", "ubuntu"}
 
 
+def test_eval_items_carry_source_license_and_tools() -> None:
+    ds, _ = run()
+    convs = {c.conversation_id: c for c in load_convs()}
+    for i in ds.eval_items:
+        conv = convs[conv_of(i.id)]
+        assert (i.source, i.license) == (conv.source, conv.license)
+        if i.kind == "tool":
+            assert i.tools and all(t["type"] == "function" for t in i.tools)
+            assert i.tools[0]["function"]["name"] == "weather"
+            assert i.expected_tool_call is not None and set(i.expected_tool_call) == {"calls"}
+        else:
+            assert i.tools is None
+    by_kind = {i.kind: i.license for i in ds.eval_items}
+    assert by_kind["tool"] == "CC-BY-4.0" and by_kind["slop_negative"] == "CDLA-Sharing-1.0"
+
+
+def test_eval_items_skip_hard_flagged_and_unscored_turns() -> None:
+    # no score threshold for eval, but hard-flagged and unscored turns are never items
+    c = _scored({"turn_scores": {"3": 0.1}, "hard_flag_turns": [1]})
+    rep = FormatReport()
+    assert [i.id for i in voice_eval_items(c, rep)] == ["abcd:h#3"]
+    assert rep.skipped["hard_flag_target"] == 1 and rep.skipped["unscored_target"] == 1
+    neg = _scored({"turn_scores": {"1": 0.9}})
+    neg = neg.model_copy(update={"conversation_id": "bitext:h", "source": "bitext"})
+    assert [i.id for i in slop_eval_items(neg, FormatReport())] == ["bitext:h#1"]
+
+
+def test_rescore_changes_eval_membership_and_is_refused(tmp_path: Path) -> None:
+    """A judge refusal (turn missing from turn_scores) drops eval items: a new E is needed."""
+    convs = load_convs()
+    ds, _ = run(convs)
+    write_dataset(ds, tmp_path)
+    voice_eval = next(i for i in ds.eval_items if i.kind == "voice")
+    target = conv_of(voice_eval.id)
+    rescored = [
+        c.model_copy(update={"meta": {**(c.meta or {}), "turn_scores": {}}})
+        if c.conversation_id == target
+        else c
+        for c in convs
+    ]
+    other, _ = run(rescored)
+    assert voice_eval.id not in {i.id for i in other.eval_items}
+    with pytest.raises(FrozenEvalError):
+        write_dataset(other, tmp_path)
+
+
 def test_bitext_never_in_sft_or_opsd(tmp_path: Path) -> None:
     ds, _ = run()
     for r in [*ds.sft_train, *ds.sft_dev, *ds.opsd_voice, *ds.opsd_base]:
@@ -455,6 +503,8 @@ def test_manifest_content(tmp_path: Path) -> None:
     assert man["licenses"]["twitter"] == ["CC-BY-NC-SA-4.0"]
     assert man["mix"]["actual"] == {"voice": len(ds.opsd_voice), "base": len(ds.opsd_base)}
     assert man["config_hash"] != run(cfg=make_cfg(seed=7))[0].config_hash
+    assert man["student_system_sha256"] == student_system_sha256()
+    assert man["files"]["eval/eval-v1.jsonl"]["by_source"]["xlam"] > 0
 
 
 def test_every_written_row_validates(tmp_path: Path) -> None:

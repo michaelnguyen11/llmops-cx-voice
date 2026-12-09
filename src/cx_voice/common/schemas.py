@@ -99,7 +99,11 @@ def _check_messages(messages: list[Message], *, last: MessageRole, what: str) ->
 
 
 class LineageRow(RowModel):
-    """Lineage columns carried by every training row (FR-D9, NFR-7)."""
+    """Lineage columns carried by every published row: training rows and eval items (FR-D9, NFR-7).
+
+    ``source`` uses the names of ``Conversation.source`` and the data config's ``sources`` keys;
+    ``license`` is that source's licence string (SPDX-style id or ``unknown``).
+    """
 
     id: str = Field(min_length=1)
     source: Source
@@ -159,25 +163,46 @@ class OPSDRow(LineageRow):
 # --- 2.4 Eval item --------------------------------------------------------------------------
 
 
-class EvalItem(RowModel):
+def _check_tool_specs(tools: list[dict[str, Any]]) -> None:
+    """Each tool is an OpenAI function spec: ``{"type": "function", "function": {"name": ...}}``."""
+    for i, t in enumerate(tools):
+        fn = t.get("function")
+        if t.get("type") != "function" or not isinstance(fn, dict):
+            raise ValueError(f"tools[{i}] must be {{'type': 'function', 'function': {{...}}}}")
+        name = fn.get("name")
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"tools[{i}].function.name must be a non-empty string")
+
+
+class EvalItem(LineageRow):
     """``eval/eval-vE.jsonl`` (spec 2.4), frozen per eval version.
 
     ``context`` is the conversation up to an agent turn; ``reference`` is the real agent
-    reply. ``expected_tool_call`` is required for ``tool`` items and absent otherwise.
+    reply. ``source`` and ``license`` are the lineage columns of the conversation the item came
+    from (``id`` starts with ``<source>:``), so a frozen set can be filtered by source or licence.
+    ``tools`` is the list of OpenAI function specs available in that context (ms-swift's ``tools``
+    column), required for ``tool`` items and absent otherwise, like ``expected_tool_call``.
     """
 
-    id: str = Field(min_length=1)
     context: list[Message] = Field(min_length=1)
     reference: str = Field(min_length=1)
     kind: EvalKind
     expected_tool_call: dict[str, Any] | None = None
+    tools: list[dict[str, Any]] | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def _shape(self) -> EvalItem:
         if self.context[-1].role == "assistant":
             raise ValueError("eval context must end before the agent turn (not with 'assistant')")
-        if (self.kind == "tool") != (self.expected_tool_call is not None):
+        if not self.id.startswith(f"{self.source}:"):
+            raise ValueError(f"eval id must start with '{self.source}:', got '{self.id}'")
+        is_tool = self.kind == "tool"
+        if is_tool != (self.expected_tool_call is not None):
             raise ValueError("expected_tool_call is required for tool items and only for them")
+        if is_tool != (self.tools is not None):
+            raise ValueError("tools is required for tool items and only for them")
+        if self.tools is not None:
+            _check_tool_specs(self.tools)
         return self
 
 

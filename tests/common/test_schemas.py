@@ -147,34 +147,72 @@ def test_opsd_rejects(patch: dict[str, Any], msg: str) -> None:
 # --- Eval -----------------------------------------------------------------------------------
 
 
+EVAL = {**LINEAGE, "context": [USER], "reference": "ok", "kind": "voice"}
+TOOL = {"type": "function", "function": {"name": "track", "parameters": {"type": "object"}}}
+TOOL_ITEM = {
+    "id": "xlam:q1",
+    "source": "xlam",
+    "license": "CC-BY-4.0",
+    "context": [USER],
+    "reference": "[]",
+    "kind": "tool",
+    "expected_tool_call": {"calls": [{"name": "track", "arguments": {}}]},
+    "tools": [TOOL],
+}
+
+
 def test_eval_items() -> None:
-    EvalItem.model_validate({"id": "e1", "context": [USER], "reference": "ok", "kind": "voice"})
-    EvalItem.model_validate(
-        {
-            "id": "e2",
-            "context": [USER],
-            "reference": "ok",
-            "kind": "tool",
-            "expected_tool_call": {"name": "track", "arguments": {}},
-        }
-    )
+    item = EvalItem.model_validate(EVAL)
+    assert (item.source, item.license, item.tools) == ("abcd", "MIT", None)
+    tool = EvalItem.model_validate(TOOL_ITEM)
+    assert tool.tools == [TOOL]
+    dumped = tool.model_dump(mode="json", exclude_none=True)
+    assert list(dumped)[:3] == ["id", "source", "license"] and "tools" in dumped
+    assert "tools" not in EvalItem.model_validate(EVAL).model_dump(exclude_none=True)
 
 
 @pytest.mark.parametrize(
-    "patch",
+    ("patch", "msg"),
     [
-        {"kind": "tool"},  # tool item without expected_tool_call
-        {"expected_tool_call": {"name": "x"}},  # voice item with one
-        {"context": [USER, AGENT]},  # already answered
-        {"context": []},
-        {"kind": "style"},
-        {"reference": ""},
+        ({"kind": "tool"}, "expected_tool_call is required"),
+        ({"expected_tool_call": {"name": "x"}}, "expected_tool_call is required"),
+        ({"context": [USER, AGENT]}, "before the agent turn"),
+        ({"context": []}, "at least 1 item"),
+        ({"kind": "style"}, "kind"),
+        ({"reference": ""}, "at least 1 character"),
+        ({"source": None}, "source"),
+        ({"source": "reddit"}, "source"),
+        ({"license": ""}, "at least 1 character"),
+        ({"source": "twitter"}, "must start with 'twitter:'"),
+        ({"tools": [TOOL]}, "tools is required for tool items"),  # voice item with tools
+        ({"turn_scores": {}}, "Extra inputs"),
     ],
 )
-def test_eval_rejects(patch: dict[str, Any]) -> None:
-    base = {"id": "e1", "context": [USER], "reference": "ok", "kind": "voice"}
-    with pytest.raises(ValidationError):
-        EvalItem.model_validate({**base, **patch})
+def test_eval_rejects(patch: dict[str, Any], msg: str) -> None:
+    with pytest.raises(ValidationError, match=msg):
+        EvalItem.model_validate({**EVAL, **patch})
+
+
+@pytest.mark.parametrize("key", ["source", "license", "id"])
+def test_eval_lineage_is_required(key: str) -> None:
+    row = {k: v for k, v in EVAL.items() if k != key}
+    with pytest.raises(ValidationError, match="Field required"):
+        EvalItem.model_validate(row)
+
+
+@pytest.mark.parametrize(
+    ("patch", "msg"),
+    [
+        ({"tools": None}, "tools is required for tool items"),
+        ({"tools": []}, "at least 1 item"),
+        ({"tools": [{"name": "track"}]}, r"tools\[0\] must be"),
+        ({"tools": [{"type": "function", "function": {}}]}, "name must be a non-empty"),
+        ({"tools": [TOOL, {"type": "function", "function": {"name": ""}}]}, r"tools\[1\]"),
+    ],
+)
+def test_tool_eval_rejects(patch: dict[str, Any], msg: str) -> None:
+    with pytest.raises(ValidationError, match=msg):
+        EvalItem.model_validate({**TOOL_ITEM, **patch})
 
 
 # --- Feedback -------------------------------------------------------------------------------
