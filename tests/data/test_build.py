@@ -160,3 +160,21 @@ def test_missing_base_source_in_a_sample_build_only_warns(
     notes: list[str] = []
     run(tmp_path, limit=5, on_note=notes.append)
     assert any("WARNING: base source(s) ['xlam']" in n for n in notes)
+
+
+def test_base_source_with_weight_zero_is_skipped_by_the_early_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _drop_sources(monkeypatch, "xlam")
+    cfg = make_cfg()
+    cfg.sources["xlam"].weight = 0.0
+    with pytest.raises(MixError, match="opsd mix") as exc:  # format still refuses, not the check
+        build_dataset(
+            cfg,
+            tmp_path / "o",
+            eval_version=1,
+            scorer=StubJudge(),
+            analyzer=no_pii,
+            persona_path=PERSONA,
+        )
+    assert "base source(s)" not in str(exc.value)

@@ -559,7 +559,7 @@ def format_dataset(
 ) -> FormattedDataset:
     """Split by conversation, then build every file's rows. Deterministic, input-order free.
 
-    ``strict_mix=False`` (sample builds that never publish) records an empty weighted OPD source
+    ``strict_mix=False`` (pilot builds that never publish) records an empty weighted OPD source
     in ``mix.empty_sources`` instead of raising :class:`MixError`.
     """
     rep = report if report is not None else FormatReport()
@@ -618,7 +618,7 @@ def mix_error_message(empty: Sequence[str], available: Mapping[str, int]) -> str
     return (
         f"opsd mix: source(s) {list(empty)} have weight > 0 but no rows (available {have}); "
         "fix the source (a clean/load drop?), set its weight to 0, or raise --limit / "
-        "--score-limit if this is a sample build"
+        "--score-limit if this is a pilot build"
     )
 
 
@@ -643,7 +643,7 @@ def _apply_mix(
         "available": available,
         "actual": {"voice": len(ds.opsd_voice), "base": len(ds.opsd_base)},
     }
-    if empty:  # sample builds only (strict builds raised above)
+    if empty:  # pilot builds only (strict builds raised above)
         ds.mix["empty_sources"] = empty
 
 

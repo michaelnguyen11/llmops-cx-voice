@@ -131,25 +131,27 @@ def _check_base_sources(
     roles: Mapping[str, SourceRole],
     convs: Sequence[Conversation],
     *,
-    sample: bool,
+    pilot: bool,
     note: Callable[[str], None],
 ) -> None:
     """Fail early (before any judge call) when a base source has no rows after demacro.
 
-    Only when the OPD mix gives base a weight > 0. Sample builds warn instead of failing.
+    Only when the OPD mix gives base a weight > 0. Pilot builds warn instead of failing.
     """
     if float(cfg.mix.opd_prompts.get("base", 0)) <= 0:
         return
     have = {c.source for c in convs}
-    empty = sorted(n for n, r in roles.items() if r == "base" and n not in have)
+    empty = sorted(
+        n for n, r in roles.items() if r == "base" and cfg.sources[n].weight > 0 and n not in have
+    )
     if not empty:
         return
     msg = (
         f"base source(s) {empty} have no rows after clean/redact/demacro but the opsd mix gives "
         "base weight > 0; check the source (load or clean drops) or raise --limit / --score-limit "
-        "if this is a sample build"
+        "if this is a pilot build"
     )
-    if not sample:
+    if not pilot:
         raise MixError(msg)
     note(f"WARNING: {msg}")
 
@@ -334,7 +336,8 @@ def build_dataset(
     stages: list[StageCount] = []
 
     note("load")
-    sample = limit is not None or score_limit is not None  # never published (publish.py)
+    # a pilot build (--limit or --score-limit) is never published: publish() refuses it
+    pilot = limit is not None or score_limit is not None
     loaded = load_all(cfg, limit)
     stages.append(_count("load", None, loaded))
     loader_drops = drop_counts()
@@ -410,7 +413,7 @@ def build_dataset(
         "demacro": {"key": dem.key, "cached": dem.cached},
     }
 
-    _check_base_sources(cfg, roles, demacroed, sample=sample, note=emit)
+    _check_base_sources(cfg, roles, demacroed, pilot=pilot, note=emit)
 
     note("score" if scorer is not None else "score (skipped: no scores)")
     score_rep = ScoreReport()
@@ -439,7 +442,7 @@ def build_dataset(
         eval_version=eval_version,
         persona=load_persona(persona_path),
         report=fmt_rep,
-        strict_mix=not sample,
+        strict_mix=not pilot,
     )
     if ds.mix.get("empty_sources"):
         emit("WARNING: " + mix_error_message(ds.mix["empty_sources"], ds.mix["available"]))

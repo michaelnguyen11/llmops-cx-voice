@@ -226,6 +226,17 @@ def test_publish_refuses_a_pilot(tmp_path: Path) -> None:
         pub.publish(None, None, make_cfg(), res, git=GIT)  # type: ignore[arg-type]
 
 
+def test_publish_refuses_a_limit_pilot_and_an_empty_opd_source(tmp_path: Path) -> None:
+    res = build_result(tmp_path / "a", None)
+    res.manifest["build"]["limit"] = 5
+    with pytest.raises(PublishRefused, match="--limit pilot"):
+        pub.publish(None, None, make_cfg(), res, git=GIT)  # type: ignore[arg-type]
+    res.manifest["build"]["limit"] = None
+    res.manifest["mix"]["empty_sources"] = ["voice"]
+    with pytest.raises(PublishRefused, match="empty OPD source"):
+        pub.publish(None, None, make_cfg(), res, git=GIT)  # type: ignore[arg-type]
+
+
 def test_card_and_tags_name_the_backend(tmp_path: Path) -> None:
     cli = build_result(tmp_path / "a", CliStub())
     card = pub.render_card(make_cfg(), cli, "v1", git_commit=GIT[0], git_dirty=False)
