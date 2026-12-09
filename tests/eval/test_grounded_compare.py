@@ -17,11 +17,15 @@ from cx_voice.common.schemas import EvalItem
 from cx_voice.eval import cli_ops
 from cx_voice.eval.grounded_compare import (
     PreconditionError,
+    _l2_pairs,
     bootstrap_delta,
     compare,
+    load_eval,
     load_replies,
     parse_replies_spec,
+    template_for,
 )
+from cx_voice.eval.grounded_l2 import NOT_SAMPLED, L2Score
 
 runner = CliRunner()
 
@@ -122,7 +126,7 @@ def test_compare_flags_hard_limits_and_deltas() -> None:
     assert rep["failed_models"] == ["bad"]
     assert rep["models"]["bad"]["l1"]["hard_by_expected"]["answer"] == {
         "urls": 1,
-        "citation_out_of_range": 1,
+        "citation_validity": 1,
     }
     d = rep["deltas"]["bad"]
     assert d["url_rate"]["delta"] == pytest.approx(0.2)
@@ -156,6 +160,8 @@ def test_cli_ok_writes_report(files: dict[str, Path], tmp_path: Path) -> None:
     assert payload["status"] == "ok" and payload["failed_models"] == []
     md = (tmp_path / "out" / "grounded-compare-t.md").read_text()
     assert "All models pass the hard limits." in md
+    assert str(tmp_path) not in md  # file names only, no local paths
+    assert str(tmp_path) not in (tmp_path / "out" / "grounded-compare-t.json").read_text()
     assert "### abstention_accuracy by domain" in md and "| abcd |" in md
     assert "## Deltas vs `plain`" in md
     data = json.loads((tmp_path / "out" / "grounded-compare-t.json").read_text())
@@ -243,7 +249,7 @@ def test_judge_path_with_fake_scorer(files: dict[str, Path], tmp_path: Path) -> 
     data = json.loads((tmp_path / "out" / "grounded-compare-j.json").read_text())
     assert "l2" not in data["models"]["plain"]
     l2 = data["models"]["good"]["l2"]
-    assert l2["sampled"] == 3 and l2["judged"] == 3 and l2["failed"] == {}
+    assert l2["sampled"] == 3 and l2["judged"] == 3 and l2["failed"] == 0
     assert l2["correctness_mean"] == 5.0
     assert "faithful" not in data["deltas"]["good"]  # baseline not judged: no L2 delta
     md = (tmp_path / "out" / "grounded-compare-j.md").read_text()
@@ -262,3 +268,47 @@ def test_judge_model_must_name_a_replies_file(files: dict[str, Path], tmp_path: 
         opts, lambda _: None, settings=_settings(tmp_path), scorer=FakeJudge(lambda it: GOOD)
     )
     assert code == 3 and payload["status"] == "refused"
+
+
+def test_bootstrap_ends_use_the_same_rounding() -> None:
+    """Symmetric data gives a symmetric interval (same nearest-rank rule at both ends)."""
+    pairs = [(0.0, 1.0), (1.0, 0.0)] * 25
+    d = bootstrap_delta(pairs, seed="sym", resamples=2001)
+    assert d.delta == 0.0 and d.lo is not None and d.hi is not None
+    assert d.lo < 0 < d.hi
+
+
+def test_l2_pairs_count_a_failure_against_its_model() -> None:
+    ok = L2Score("x", "answer", True, 0, 5, 5)
+    bad = L2Score("x", "answer", reason="bad_verdict")
+    skip = L2Score("x", "answer", reason=NOT_SAMPLED)
+    assert _l2_pairs([ok, ok, skip], [bad, ok, skip], "faithful") == [(1.0, 0.0), (1.0, 1.0)]
+    assert _l2_pairs([ok], [bad], "correctness") == [(5.0, 1.0)]
+
+
+def test_md2d_answer_item_without_domain_refuses(tmp_path: Path) -> None:
+    it = item("a")
+    assert it.retrieval is not None
+    no_hint = it.model_copy(
+        update={"retrieval": it.retrieval.model_copy(update={"query": "How do I renew?"})}
+    )
+    path = write_eval(tmp_path / "e.jsonl", [no_hint])
+    with pytest.raises(PreconditionError, match="have no domain"):
+        load_eval(path)
+    small = write_eval(tmp_path / "s.jsonl", [item("s", "small_talk")])  # allowed: unknown
+    assert len(load_eval(small)) == 1
+
+
+def test_template_from_manifest_or_code(tmp_path: Path) -> None:
+    from cx_voice.common.rag_prompt import template_info
+
+    ev = tmp_path / "grounded" / "eval" / "eval-grounded-v1.jsonl"
+    ev.parent.mkdir(parents=True)
+    ev.write_text("")
+    assert template_for(ev)["source"].startswith("code")
+    manifest = tmp_path / "grounded" / "manifest.json"
+    manifest.write_text(json.dumps({"template": template_info()}))
+    t = template_for(ev)
+    assert t["source"] == "grounded/manifest.json" and t["matches_code"] is True
+    manifest.write_text(json.dumps({"template": {**template_info(), "sha256": "0" * 64}}))
+    assert template_for(ev)["matches_code"] is False

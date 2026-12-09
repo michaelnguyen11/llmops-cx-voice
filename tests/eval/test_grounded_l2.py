@@ -13,7 +13,13 @@ from cx_voice.common.config import JudgeConfig
 from cx_voice.common.judge import JudgeError, JudgeItem, Usage, Verdict
 from cx_voice.eval import grounded_l2 as l2
 
-GOOD = {"faithful": True, "unbacked_claims": [], "human_likeness": 4, "correctness": 5}
+GOOD = {
+    "faithful": True,
+    "unbacked_claims": [],
+    "unbacked_by_cited_chunk": [],
+    "human_likeness": 4,
+    "correctness": 5,
+}
 
 
 class FakeJudge:
@@ -52,6 +58,8 @@ class FakeJudge:
         {**GOOD, "faithful": False, "unbacked_claims": ["x" * (l2.MAX_CLAIM_CHARS + 1)]},
         {**GOOD, "faithful": False, "unbacked_claims": ["c"] * (l2.MAX_CLAIMS + 1)},
         {**GOOD, "faithful": False, "unbacked_claims": [""]},
+        {k: v for k, v in GOOD.items() if k != "unbacked_by_cited_chunk"},
+        {**GOOD, "unbacked_by_cited_chunk": ["c"] * (l2.MAX_CLAIMS + 1)},
     ],
 )
 def test_strict_verdict_rejects(payload: dict[str, Any]) -> None:
@@ -61,6 +69,7 @@ def test_strict_verdict_rejects(payload: dict[str, Any]) -> None:
 
 def test_verdict_accepts_consistent_answers() -> None:
     l2.GroundedVerdict.model_validate(GOOD)
+    l2.GroundedVerdict.model_validate({**GOOD, "unbacked_by_cited_chunk": ["cites [2] for fee"]})
     l2.GroundedVerdict.model_validate(
         {**GOOD, "faithful": False, "unbacked_claims": ["the fee is 30 dollars"]}
     )
@@ -82,8 +91,40 @@ def test_malformed_and_missing_verdicts_fail_closed() -> None:
     assert [s.reason for s in scores] == ["schema_invalid", "bad_verdict", None]
     assert scores[0].faithful is None and scores[1].faithful is None
     rep = l2.l2_report(scores)
-    assert rep["judged"] == 1 and rep["failed"] == {"schema_invalid": 1, "bad_verdict": 1}
-    assert rep["complete"] is False and rep["faithful_rate"] == 1.0
+    assert rep["judged"] == 1 and rep["failed"] == 2
+    assert rep["failed_by_reason"] == {"schema_invalid": 1, "bad_verdict": 1}
+    assert rep["complete"] is False
+    # fail closed: the denominator is the sampled items; failures are not faithful and score 1
+    assert rep["faithful_rate"] == pytest.approx(1 / 3) and rep["faithful_rate_valid"] == 1.0
+    assert rep["correctness_mean"] == pytest.approx((1 + 1 + 5) / 3)
+    assert rep["correctness_mean_valid"] == 5.0
+
+
+def test_not_sampled_items_are_neither_judged_nor_failed() -> None:
+    it = item("a")
+    rep = l2.l2_report([l2.L2Score(it.id, "answer", reason=l2.NOT_SAMPLED)])
+    assert rep["sampled"] == 0 and rep["failed"] == 0 and rep["faithful_rate"] is None
+
+
+def test_cited_chunk_field_is_reported_and_checked() -> None:
+    items = [item("a"), item("b"), item("c")]
+    replies = {
+        "m": {
+            items[0].id: "Renew online [1].",
+            items[1].id: "Renew online [2].",
+            items[2].id: "Renew online.",  # no citation: the list must be empty
+        }
+    }
+    claim = {**GOOD, "unbacked_by_cited_chunk": ["renewal is online"]}
+
+    def answer(it: JudgeItem) -> dict[str, Any]:
+        return GOOD if "Renew online [1]." in it.user_text else claim
+
+    scores = l2.judge_replies(items, replies, FakeJudge(answer))["m"]
+    assert [s.reason for s in scores] == [None, None, "bad_verdict"]
+    assert [s.cites for s in scores] == [True, True, False]
+    rep = l2.l2_report(scores)
+    assert rep["cited_replies"] == 2 and rep["unbacked_by_cited_chunk_rate"] == 0.5
 
 
 def test_same_reply_is_judged_once_and_shared() -> None:
@@ -143,4 +184,6 @@ def test_rubric_states_the_limits() -> None:
     rubric = l2.load_rubric()
     assert f"at most {l2.MAX_CLAIM_CHARS} characters" in rubric
     assert f"at most {l2.MAX_CLAIMS} claims" in rubric
+    assert "unbacked_by_cited_chunk" in rubric
+    assert set(l2.GROUNDED_SCHEMA["required"]) == set(l2.GroundedVerdict.model_fields)
     assert len(l2.rubric_sha256()) == 64

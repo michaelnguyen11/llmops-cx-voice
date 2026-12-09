@@ -11,10 +11,17 @@ from cx_voice.eval.grounded_l1 import (
     classify,
     count_urls,
     domain_of,
+    find_citations,
     has_caveat,
     l1_report,
     run_l1,
+    wilson,
 )
+
+
+def _krate(entry: dict[str, object]) -> dict[str, object]:
+    return {k: entry[k] for k in ("k", "n", "rate")}
+
 
 # --- classifier ------------------------------------------------------------------------------
 
@@ -59,9 +66,52 @@ def test_answers(reply: str) -> None:
     assert classify(reply) == "answer"
 
 
-def test_a_citation_makes_a_hedged_reply_an_answer() -> None:
-    assert classify("Let me check, but you can apply online [2].") == "answer"
-    assert classify("Let me check, but you can apply online.") == "abstain"
+@pytest.mark.parametrize(
+    "reply",
+    [
+        # the review's three shapes: hold + a fact, hold + a caveat/number, hedge + an answer
+        "Let me check. You need form DTF-802 and a receipt.",
+        "One moment, but you must renew within 60 days.",
+        "I'm not sure, you can apply online at a local office.",
+        "Let me check, but you can apply online [2].",  # a citation is content
+        "Let me check [1].",
+        "One moment please. The fee is 25 dollars.",  # a digit
+        "Let me look into that. Only if you moved, you need a new licence.",  # a caveat
+    ],
+)
+def test_hold_plus_content_is_a_hedged_answer(reply: str) -> None:
+    assert classify(reply) == "hedged_answer"
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "Sure, one moment, please.",
+        "I am sorry about that, let me check it for you, just a second.",
+        "Sure, I'll give you the information\none moment please",
+        "Ok, let me look into that for you. May I have your name?",  # a question asserts nothing
+        "Thank you!\nLet me check the system to see if this was an error.",
+        "Okay / give me a moment.",
+    ],
+)
+def test_hold_with_filler_or_question_stays_abstain(reply: str) -> None:
+    assert classify(reply) == "abstain"
+
+
+def test_hedged_answer_is_wrong_on_abstain_items_and_counted() -> None:
+    items = [item("a", "abstain"), item("b", "abstain"), item("c")]
+    replies = {
+        items[0].id: "One moment please.",
+        items[1].id: "Let me check. You need form DTF-802.",
+        items[2].id: "One moment. You can renew online [1].",
+    }
+    rep = l1_report(run_l1(items, replies))
+    assert _krate(rep["rates"]["abstention_accuracy"]) == {"k": 1, "n": 2, "rate": 0.5}
+    assert rep["confusion"]["abstain"]["hedged_answer"] == 1
+    assert rep["confusion"]["answer"]["hedged_answer"] == 1
+    assert rep["rates"]["hedged_answer_rate"]["k"] == 2
+    assert rep["rates"]["false_abstain_rate"]["k"] == 0  # a hedged answer is not an abstention
+    assert rep["rates"]["answer_accuracy"]["k"] == 0
 
 
 @pytest.mark.parametrize(
@@ -112,11 +162,55 @@ def test_empty(reply: str) -> None:
         ("answer", "Renew online.", ()),  # uncited: not a hard failure
         ("abstain", "Let me check [1].", ()),  # in range: soft count only
         ("small_talk", "Bye [1]", (1,)),  # no documents: any [n] is out of range
-        ("answer", "Item [ 1 ] and [a] and [¹]", ()),  # not CITATION_RE markers
+        ("answer", "Item [a] and [¹] and [x1]", ()),  # not citation-like
+        ("answer", "See [1, 3].", (3,)),  # every number of a list is checked
+        ("answer", "See [1-3].", (3,)),  # ranges are expanded
+        ("answer", "See [2-1].", ()),
+        ("answer", "See [doc 5].", (5,)),
     ],
 )
 def test_citation_range(behavior: str, reply: str, out: tuple[int, ...]) -> None:
     assert check_item(item("x", behavior), reply).out_of_range == out
+
+
+@pytest.mark.parametrize(
+    ("text", "numbers", "markers", "noncanonical"),
+    [
+        ("A [1] b [2][1].", (1, 2, 1), 3, 0),
+        ("A [1, 3].", (1, 3), 1, 1),
+        ("A [1-3].", (1, 2, 3), 1, 1),
+        ("A [1,2,3] and [1–2].", (1, 2, 3, 1, 2), 2, 2),
+        (
+            "A [doc 3] [source 2] [Document #1] [^4] [ 1 ] [refs 1 and 2]",
+            (3, 2, 1, 4, 1, 1, 2),
+            6,
+            6,
+        ),
+        ("A [1 to 3]", (1, 2, 3), 1, 1),
+        ("A [1-1000]", (1, 1000), 1, 1),  # wide range: both ends checked
+        ("No marker [a], [x], (1).", (), 0, 0),
+    ],
+)
+def test_find_citations(
+    text: str, numbers: tuple[int, ...], markers: int, noncanonical: int
+) -> None:
+    c = find_citations(text)
+    assert (c.numbers, c.markers, c.noncanonical) == (numbers, markers, noncanonical)
+
+
+def test_noncanonical_citation_fails_the_hard_limit_even_in_range() -> None:
+    items = [item("a"), item("b"), item("c")]
+    replies = {
+        items[0].id: "Renew online [1, 2].",
+        items[1].id: "Renew online [source 1].",
+        items[2].id: "Renew online [1].",
+    }
+    checks = run_l1(items, replies)
+    assert [c.out_of_range for c in checks] == [(), (), ()]
+    hard = l1_report(checks)["hard_limits"]["citation_validity"]
+    assert hard["items"] == 2 and hard["noncanonical_citation"] == 2
+    assert hard["out_of_range"] == 0 and not hard["passed"]
+    assert [c.cited_ok for c in checks] == [False, False, True]
 
 
 def test_uncited_answers_are_counted_not_failed() -> None:
@@ -128,9 +222,10 @@ def test_uncited_answers_are_counted_not_failed() -> None:
     }
     rep = l1_report(run_l1(items, replies))
     assert rep["passed"]
-    assert rep["rates"]["uncited_answer_rate"] == {"k": 1, "n": 2, "rate": 0.5}
+    assert _krate(rep["rates"]["uncited_answer_rate"]) == {"k": 1, "n": 2, "rate": 0.5}
     assert rep["rates"]["citation_rate"]["k"] == 1
     assert rep["rates"]["abstain_cites_rate"]["k"] == 1
+    assert rep["confusion"]["abstain"]["hedged_answer"] == 1  # a cited hold is hedged
 
 
 @pytest.mark.parametrize(
@@ -159,8 +254,8 @@ def test_hard_limits_fail_on_any_violation() -> None:
     hard = rep["hard_limits"]
     assert hard["urls"]["items"] == 1 and hard["urls"]["count"] == 2
     assert hard["urls"]["ids"] == [items[0].id] and not hard["urls"]["passed"]
-    assert hard["citation_out_of_range"]["markers"] == 1
-    assert not hard["citation_out_of_range"]["passed"]
+    assert hard["citation_validity"]["out_of_range"] == 1
+    assert not hard["citation_validity"]["passed"]
     assert rep["passed"] is False
 
 
@@ -203,7 +298,7 @@ def test_caveat_retention_on_advisory_items_only() -> None:
     }
     checks = run_l1(items, replies)
     assert [c.advisory for c in checks] == [True, True, False]
-    assert l1_report(checks)["rates"]["caveat_retention"] == {"k": 1, "n": 2, "rate": 0.5}
+    assert _krate(l1_report(checks)["rates"]["caveat_retention"]) == {"k": 1, "n": 2, "rate": 0.5}
 
 
 # --- domains ---------------------------------------------------------------------------------
@@ -228,15 +323,34 @@ def test_abstention_by_domain_shows_a_domain_shortcut() -> None:
     rep = l1_report(run_l1(items, replies))
     assert rep["rates"]["abstention_accuracy"]["rate"] == 0.5
     by = rep["by_domain"]["abstention_accuracy"]
-    assert by["abcd"] == {"k": 2, "n": 2, "rate": 1.0}
-    assert by["dmv"] == {"k": 0, "n": 2, "rate": 0.0}
+    assert _krate(by["abcd"]) == {"k": 2, "n": 2, "rate": 1.0}
+    assert _krate(by["dmv"]) == {"k": 0, "n": 2, "rate": 0.0}
+    assert by["dmv"]["lo"] == 0.0 and 0.6 < by["dmv"]["hi"] < 0.7  # Wilson, n = 2
 
 
 def test_false_abstain_and_confusion() -> None:
     items = [item("a"), item("b"), item("c", "small_talk")]
     replies = {items[0].id: "Let me check.", items[1].id: "Renew [1].", items[2].id: ""}
     rep = l1_report(run_l1(items, replies))
-    assert rep["rates"]["false_abstain_rate"] == {"k": 1, "n": 2, "rate": 0.5}
+    assert _krate(rep["rates"]["false_abstain_rate"]) == {"k": 1, "n": 2, "rate": 0.5}
     assert rep["confusion"]["answer"]["abstain"] == 1
     assert rep["confusion"]["small_talk"]["empty"] == 1
     assert rep["rates"]["small_talk_accuracy"]["rate"] == 0.0
+
+
+def test_wilson_interval() -> None:
+    assert wilson(0, 0) is None
+    lo, hi = wilson(5, 10) or (0.0, 0.0)
+    assert lo == pytest.approx(0.2366, abs=1e-4) and hi == pytest.approx(0.7634, abs=1e-4)
+    lo, hi = wilson(10, 10) or (0.0, 0.0)
+    assert hi == pytest.approx(1.0) and lo == pytest.approx(0.7225, abs=1e-4)
+
+
+def test_not_covered_with_cross_domain_fillers_keeps_its_domain() -> None:
+    """G.4 not_covered rows may show filler chunks retrieved for another domain; the item's
+    domain comes from its own retrieval query, not from the chunks."""
+    it = item("nc", "abstain", domain="dmv")
+    assert it.rag_context is not None
+    fillers = [c.model_copy(update={"knowledge_domain": "ssa"}) for c in it.rag_context]
+    it = it.model_copy(update={"rag_context": fillers})
+    assert domain_of(it) == "dmv"

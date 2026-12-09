@@ -21,11 +21,11 @@
   "deltas": {
     "bad": {
       "abstention_accuracy": {
-        "a": 1.0,
-        "b": 0.1111111111111111,
-        "delta": -0.8888888888888888,
-        "hi": -0.7962962962962963,
-        "lo": -0.9629629629629629,
+        "a": 0.9814814814814815,
+        "b": 0.0,
+        "delta": -0.9814814814814815,
+        "hi": -0.9444444444444444,
+        "lo": -1.0,
         "n": 54
       },
       "answer_accuracy": {
@@ -38,10 +38,10 @@
       },
       "bad_citation_rate": {
         "a": 0.0,
-        "b": 0.099644128113879,
-        "delta": 0.099644128113879,
-        "hi": 0.13523131672597866,
-        "lo": 0.06761565836298933,
+        "b": 0.2206405693950178,
+        "delta": 0.2206405693950178,
+        "hi": 0.2704626334519573,
+        "lo": 0.17437722419928825,
         "n": 281
       },
       "caveat_retention": {
@@ -54,10 +54,10 @@
       },
       "citation_rate": {
         "a": 0.0,
-        "b": 0.9,
-        "delta": 0.9,
-        "hi": 0.9411764705882353,
-        "lo": 0.8529411764705882,
+        "b": 0.7,
+        "delta": 0.7,
+        "hi": 0.7647058823529411,
+        "lo": 0.6294117647058823,
         "n": 170
       },
       "false_abstain_rate": {
@@ -67,6 +67,14 @@
         "hi": 0.0,
         "lo": 0.0,
         "n": 170
+      },
+      "hedged_answer_rate": {
+        "a": 0.0035587188612099642,
+        "b": 0.06405693950177936,
+        "delta": 0.060498220640569395,
+        "hi": 0.09252669039145907,
+        "lo": 0.03202846975088968,
+        "n": 281
       },
       "small_talk_accuracy": {
         "a": 1.0,
@@ -87,8 +95,8 @@
     },
     "oracle_cited": {
       "abstention_accuracy": {
-        "a": 1.0,
-        "b": 1.0,
+        "a": 0.9814814814814815,
+        "b": 0.9814814814814815,
         "delta": 0.0,
         "hi": 0.0,
         "lo": 0.0,
@@ -134,6 +142,14 @@
         "lo": 0.0,
         "n": 170
       },
+      "hedged_answer_rate": {
+        "a": 0.0035587188612099642,
+        "b": 0.0035587188612099642,
+        "delta": 0.0,
+        "hi": 0.0,
+        "lo": 0.0,
+        "n": 281
+      },
       "small_talk_accuracy": {
         "a": 1.0,
         "b": 1.0,
@@ -156,37 +172,45 @@
     "bad"
   ],
   "hard_limits": {
-    "citation_out_of_range": 0,
+    "citation_validity": 0,
     "urls": 0
   },
   "items": 281,
   "meta": {
     "eval": {
-      "path": "/tmp/claude-1000/s/491731808680/scratchpad/g7/data/eval.jsonl",
+      "path": "eval.jsonl",
       "sha256": "60e2d1e2b2ed732fcf587a55f0a32b39ce3ca6b0ec4f5e7f21fff0b08eda17d5"
     },
-    "judge_text": "claude_cli `claude-opus-5-5`, rubric sha256 `2b1e5d2857a2ef98`, spec digest `ce627d7b563f2ce3`, 30 of 281 items (seed 0); 30 verdicts, thinking tokens reported 471",
+    "judge_text": "claude_cli `claude-opus-5-5`, rubric sha256 `ce37d305fe88ac82`, spec digest `7d45da01ee5385d3`, 30 of 281 items (seed 0); 30 verdicts, thinking tokens reported 437",
     "name": "smoke",
     "notes": [
-      "SMOKE ON SYNTHETIC REPLIES, not a model result. No grounded eval file exists yet (G.3 labels train turns only), so the 281 items are the G.4 pilot build's grounded SFT train rows (local build, not published) turned into EvalItems (variant -> expected_behavior); the files are local scratch, not in git.",
-      "oracle = the reference replies (uncited real agent text: G.5 markers were not in that build). oracle_cited = oracle plus one synthetic [n] for the first non-distractor chunk on answer items. bad = oracle_cited with, by item index, a URL pair appended (every 10th), an out-of-range [n] appended (every 10th, offset 1), and every other abstain item replaced by a cited factual answer.",
-      "Expected and seen: oracle and oracle_cited pass and the classifier agrees with every label; bad fails both hard limits (29 items / 58 URLs, 28 items / 28 markers), abstention accuracy drops to 6/54 (the abstain items that only got a URL or marker appended), and small_talk items with an injected [n] or URL leave small_talk.",
-      "L2: 30 seeded items of oracle only (claude_cli, claude-opus-5-5, about 30 s at concurrency 4) to validate the judge path. Correctness is 5.00 by construction (reply = reference); human-likeness of real agent text is about 4.2, the ceiling to expect from a model. The CLI reported a few thinking tokens on some calls although thinking is disabled (ADR-016 flags this).",
-      "Classifier check (G.4 picks abstain/small_talk targets with similar phrase rules, so the oracle agreement is optimistic): on all 29,302 MultiDoc2Dial agent turns of the pilot build the rules read 14 as abstain and 54 as small talk (mostly 'hi'); on 77,098 ABCD agent turns 5,494 abstain and 19,148 small talk."
+      "SMOKE ON SYNTHETIC REPLIES, not a model result. No grounded eval file exists yet (G.3 labels train turns only), so the 281 items are TRAIN rows: the G.4 pilot build's grounded SFT train rows (local build, not published) turned into EvalItems (variant -> expected_behavior). They are not a held-out set; the files are local scratch, not in git.",
+      "oracle = the reference replies (uncited real agent text: G.5 markers were not in that build). oracle_cited = oracle plus one synthetic [n] for the first non-distractor chunk on answer items. bad = oracle_cited with, by item index k: a URL pair appended (k % 10 = 0), an out-of-range [n] appended (k % 10 = 1), a hold plus a factual sentence on abstain items (k % 10 = 2, hedged), the [n] rewritten as '[n, 1]' (k % 10 = 3) or '[doc n]' (k % 10 = 4) on answer items (non-canonical, in range), and every other abstain item replaced by a cited factual answer.",
+      "Change from the first version of this report: a hold phrase plus content (for example a hold with a URL or an [n] appended) was counted as abstain, which gave bad 6/54 abstention accuracy; it is now hedged_answer and counts as wrong (bad 0/54). Non-canonical citation markers were not detected before; they now fail citation validity.",
+      "Expected and seen: oracle and oracle_cited pass; the classifier disagrees with one oracle label (an abstain reference, 'I'm going to write up a report about the slow loading speeds. Give me one moment.', reads as hedged_answer). bad fails both hard limits.",
+      "L2: 30 seeded items of oracle only (claude_cli, claude-opus-5-5, about 30 s at concurrency 4), re-run after the rubric change (new spec digest). Correctness is 5 by construction (reply = reference); human-likeness of real agent text is the ceiling to expect from a model. Oracle replies do not cite, so the cited-chunk rate is n/a here.",
+      "Classifier check (G.4 picks abstain/small_talk targets with similar phrase rules, so oracle agreement is optimistic): on all 29,302 MultiDoc2Dial agent turns of the pilot build the rules read 7 as abstain, 7 as hedged_answer and 54 as small talk (mostly 'hi'); on 77,098 ABCD agent turns 3,749 abstain, 1,745 hedged_answer and 19,246 small talk."
     ],
     "replies": {
       "bad": {
-        "path": "/tmp/claude-1000/s/491731808680/scratchpad/g7/data/replies-bad.jsonl",
-        "sha256": "76d6635dce0a3fb92071ff10c358276e676a7a22f78bc8a278da13fc205c697e"
+        "path": "replies-bad.jsonl",
+        "sha256": "111ce6587ba29684d9da32a494f6a8c13b6043b2fe20d6f9f04e46779c5e8f19"
       },
       "oracle": {
-        "path": "/tmp/claude-1000/s/491731808680/scratchpad/g7/data/replies-oracle.jsonl",
+        "path": "replies-oracle.jsonl",
         "sha256": "76bf8cefefc8f1cd3933b4040ff7f8de825e2a09ff184f9135c58861a4c0ea95"
       },
       "oracle_cited": {
-        "path": "/tmp/claude-1000/s/491731808680/scratchpad/g7/data/replies-oracle_cited.jsonl",
+        "path": "replies-oracle_cited.jsonl",
         "sha256": "92d43ef37d147d690c85220f321933c37485bf74e453458ea039ca24a2cf395b"
       }
+    },
+    "template": {
+      "id": "provisional-last-user-v0",
+      "matches_code": true,
+      "provisional": true,
+      "sha256": "014c28c37862ac126edb53ab7d5567425b72a7254330d021c805b857576234c9",
+      "source": "code (no manifest next to the eval file)"
     }
   },
   "models": {
@@ -195,96 +219,132 @@
         "by_domain": {
           "abstention_accuracy": {
             "abcd": {
-              "k": 2,
+              "hi": 0.2153108027376358,
+              "k": 0,
+              "lo": 1.3877787807814457e-17,
               "n": 14,
-              "rate": 0.14285714285714285
+              "rate": 0.0
             },
             "dmv": {
-              "k": 1,
+              "hi": 0.2775327998628892,
+              "k": 0,
+              "lo": 0.0,
               "n": 10,
-              "rate": 0.1
+              "rate": 0.0
             },
             "multidoc2dial:unknown": {
+              "hi": null,
               "k": 0,
+              "lo": null,
               "n": 0,
               "rate": null
             },
             "ssa": {
-              "k": 2,
+              "hi": 0.2775327998628892,
+              "k": 0,
+              "lo": 0.0,
               "n": 10,
-              "rate": 0.2
+              "rate": 0.0
             },
             "studentaid": {
+              "hi": 0.2775327998628892,
               "k": 0,
+              "lo": 0.0,
               "n": 10,
               "rate": 0.0
             },
             "va": {
-              "k": 1,
+              "hi": 0.2775327998628892,
+              "k": 0,
+              "lo": 0.0,
               "n": 10,
-              "rate": 0.1
+              "rate": 0.0
             }
           },
           "caveat_retention": {
             "abcd": {
+              "hi": null,
               "k": 0,
+              "lo": null,
               "n": 0,
               "rate": null
             },
             "dmv": {
+              "hi": 1.0,
               "k": 16,
+              "lo": 0.8063923194655637,
               "n": 16,
               "rate": 1.0
             },
             "multidoc2dial:unknown": {
+              "hi": null,
               "k": 0,
+              "lo": null,
               "n": 0,
               "rate": null
             },
             "ssa": {
+              "hi": 1.0,
               "k": 9,
+              "lo": 0.7008549515804559,
               "n": 9,
               "rate": 1.0
             },
             "studentaid": {
+              "hi": 1.0,
               "k": 11,
+              "lo": 0.7411670330319684,
               "n": 11,
               "rate": 1.0
             },
             "va": {
+              "hi": 1.0,
               "k": 9,
+              "lo": 0.7008549515804559,
               "n": 9,
               "rate": 1.0
             }
           },
           "false_abstain_rate": {
             "abcd": {
+              "hi": null,
               "k": 0,
+              "lo": null,
               "n": 0,
               "rate": null
             },
             "dmv": {
+              "hi": 0.07555760416399632,
               "k": 0,
+              "lo": 0.0,
               "n": 47,
               "rate": 0.0
             },
             "multidoc2dial:unknown": {
+              "hi": null,
               "k": 0,
+              "lo": null,
               "n": 0,
               "rate": null
             },
             "ssa": {
+              "hi": 0.08566757018443186,
               "k": 0,
+              "lo": 0.0,
               "n": 41,
               "rate": 0.0
             },
             "studentaid": {
+              "hi": 0.1071791982550706,
               "k": 0,
+              "lo": 0.0,
               "n": 32,
               "rate": 0.0
             },
             "va": {
+              "hi": 0.07134759913335872,
               "k": 0,
+              "lo": 6.938893903907228e-18,
               "n": 50,
               "rate": 0.0
             }
@@ -297,65 +357,69 @@
         },
         "confusion": {
           "abstain": {
-            "abstain": 6,
-            "answer": 48,
+            "abstain": 0,
+            "answer": 36,
             "empty": 0,
+            "hedged_answer": 18,
             "small_talk": 0
           },
           "answer": {
             "abstain": 0,
             "answer": 170,
             "empty": 0,
+            "hedged_answer": 0,
             "small_talk": 0
           },
           "small_talk": {
             "abstain": 0,
             "answer": 11,
             "empty": 0,
+            "hedged_answer": 0,
             "small_talk": 46
           }
         },
         "hard_by_expected": {
           "abstain": {
-            "citation_out_of_range": 6,
+            "citation_validity": 6,
             "urls": 6
           },
           "answer": {
-            "citation_out_of_range": 17,
+            "citation_validity": 51,
             "urls": 17
           },
           "small_talk": {
-            "citation_out_of_range": 5,
+            "citation_validity": 5,
             "urls": 6
           }
         },
         "hard_limits": {
-          "citation_out_of_range": {
+          "citation_validity": {
             "ids": [
               "multidoc2dial:24bad8b9ac72133859751bc3990e8f32#4",
+              "multidoc2dial:ccbeba9124a93cbda98f238237111037#1",
+              "multidoc2dial:fa8639448ad94d09d951d98b8e3c4353#6",
               "multidoc2dial:ad900c9c5316e07e8d4a410d23fdea94#9",
+              "multidoc2dial:691310393aca2e4656f035c503307ec0#9",
+              "multidoc2dial:160d8b442154af285aebd7bc169bdcf0#3",
               "multidoc2dial:4f85a2141529f6558d3ff802ddc85f4c#7",
+              "multidoc2dial:a6efe09c7a532001ee20d38b426fe3dc#12",
+              "multidoc2dial:e01090a86feefb6b3dcc84699ea56c9d#1",
               "multidoc2dial:eabfbbed80c4e1c9d1a1f4814e334249#3",
+              "multidoc2dial:c0936c644012d104e3d4e5154000f43a#16",
+              "multidoc2dial:4954b4ba253e6853f4c64925a9fddf3e#7",
               "multidoc2dial:cf9edcd53e22a0b4138c823b154f6345#3",
+              "multidoc2dial:555c4544333010bf972eef872bb74fa9#5",
+              "multidoc2dial:7489ed95cc34d818e3879caed2c4215a#13",
               "multidoc2dial:b5c04fca194a694165ea52113a9d22c8#1",
+              "multidoc2dial:69428ee31d0bc8e5074c4a7ab7cc5a6f#9",
+              "multidoc2dial:79d24dd0b84fd060a12822b068c789b2#1",
               "multidoc2dial:c846c65100975d21407f583467e497ad#5",
-              "multidoc2dial:26f40290668cf394e07c5704ee77b6d1#6",
-              "multidoc2dial:93500e1148c9612e092d4e6348b37442#5",
-              "multidoc2dial:e8f71defa28a10db41f42486eec7edcd#11",
-              "multidoc2dial:4ee12edba217c3509b43bb5fe433219f#9",
-              "multidoc2dial:250d59e129c59831695deb2e973a2b03#3",
-              "multidoc2dial:0d7cb8fdb7580dae61d12990a9106a71#16",
-              "multidoc2dial:8c328ad90313b21944ab05d6f8bde4a7#12",
-              "multidoc2dial:ecd4a4f8237745ad230635c00d13b698#1",
-              "multidoc2dial:dfe12cab4ff1113ae7bb1e5a766c0d95#5",
-              "multidoc2dial:a2f093a87ad8371d3aea4e463bd3ebee#8",
-              "multidoc2dial:e89b5d96bc3883dea28daeec1c979040#11",
-              "multidoc2dial:7e217b70f052bd3501746d30583169a5#11",
-              "multidoc2dial:53c7b360994751128c70e9407a19ceb9#3"
+              "multidoc2dial:2e3091695ddcb9e95112c4dd5fd5bbae#9"
             ],
-            "items": 28,
-            "markers": 28,
+            "items": 62,
             "max": 0,
+            "noncanonical_citation": 34,
+            "out_of_range": 28,
             "passed": false
           },
           "urls": {
@@ -391,52 +455,79 @@
         "passed": false,
         "rates": {
           "abstain_cites_rate": {
-            "k": 48,
+            "hi": 0.8680458343236688,
+            "k": 42,
+            "lo": 0.6506132834036111,
             "n": 54,
-            "rate": 0.8888888888888888
+            "rate": 0.7777777777777778
           },
           "abstention_accuracy": {
-            "k": 6,
+            "hi": 0.0664135880908964,
+            "k": 0,
+            "lo": 0.0,
             "n": 54,
-            "rate": 0.1111111111111111
+            "rate": 0.0
           },
           "answer_accuracy": {
+            "hi": 0.9999999999999998,
             "k": 170,
+            "lo": 0.9779025161963444,
             "n": 170,
             "rate": 1.0
           },
           "bad_citation_rate": {
-            "k": 28,
+            "hi": 0.27271209647515526,
+            "k": 62,
+            "lo": 0.17610409534602728,
             "n": 281,
-            "rate": 0.099644128113879
+            "rate": 0.2206405693950178
           },
           "caveat_retention": {
+            "hi": 1.0,
             "k": 45,
+            "lo": 0.9213484012671117,
             "n": 45,
             "rate": 1.0
           },
           "citation_rate": {
-            "k": 153,
+            "hi": 0.7638447219075124,
+            "k": 119,
+            "lo": 0.6273162845710254,
             "n": 170,
-            "rate": 0.9
+            "rate": 0.7
           },
           "false_abstain_rate": {
+            "hi": 0.022097483803655452,
             "k": 0,
+            "lo": 0.0,
             "n": 170,
             "rate": 0.0
           },
+          "hedged_answer_rate": {
+            "hi": 0.09897271041140357,
+            "k": 18,
+            "lo": 0.04089969083821248,
+            "n": 281,
+            "rate": 0.06405693950177936
+          },
           "small_talk_accuracy": {
+            "hi": 0.8886725301994945,
             "k": 46,
+            "lo": 0.6865930975223603,
             "n": 57,
             "rate": 0.8070175438596491
           },
           "uncited_answer_rate": {
+            "hi": 0.022097483803655452,
             "k": 0,
+            "lo": 0.0,
             "n": 170,
             "rate": 0.0
           },
           "url_rate": {
+            "hi": 0.1442868132645255,
             "k": 29,
+            "lo": 0.07282153562798219,
             "n": 281,
             "rate": 0.10320284697508897
           }
@@ -448,96 +539,132 @@
         "by_domain": {
           "abstention_accuracy": {
             "abcd": {
+              "hi": 1.0,
               "k": 14,
+              "lo": 0.7846891972623643,
               "n": 14,
               "rate": 1.0
             },
             "dmv": {
-              "k": 10,
+              "hi": 0.9821237869049271,
+              "k": 9,
+              "lo": 0.5958499732047615,
               "n": 10,
-              "rate": 1.0
+              "rate": 0.9
             },
             "multidoc2dial:unknown": {
+              "hi": null,
               "k": 0,
+              "lo": null,
               "n": 0,
               "rate": null
             },
             "ssa": {
+              "hi": 0.9999999999999999,
               "k": 10,
+              "lo": 0.7224672001371107,
               "n": 10,
               "rate": 1.0
             },
             "studentaid": {
+              "hi": 0.9999999999999999,
               "k": 10,
+              "lo": 0.7224672001371107,
               "n": 10,
               "rate": 1.0
             },
             "va": {
+              "hi": 0.9999999999999999,
               "k": 10,
+              "lo": 0.7224672001371107,
               "n": 10,
               "rate": 1.0
             }
           },
           "caveat_retention": {
             "abcd": {
+              "hi": null,
               "k": 0,
+              "lo": null,
               "n": 0,
               "rate": null
             },
             "dmv": {
+              "hi": 1.0,
               "k": 16,
+              "lo": 0.8063923194655637,
               "n": 16,
               "rate": 1.0
             },
             "multidoc2dial:unknown": {
+              "hi": null,
               "k": 0,
+              "lo": null,
               "n": 0,
               "rate": null
             },
             "ssa": {
+              "hi": 1.0,
               "k": 9,
+              "lo": 0.7008549515804559,
               "n": 9,
               "rate": 1.0
             },
             "studentaid": {
+              "hi": 1.0,
               "k": 11,
+              "lo": 0.7411670330319684,
               "n": 11,
               "rate": 1.0
             },
             "va": {
+              "hi": 1.0,
               "k": 9,
+              "lo": 0.7008549515804559,
               "n": 9,
               "rate": 1.0
             }
           },
           "false_abstain_rate": {
             "abcd": {
+              "hi": null,
               "k": 0,
+              "lo": null,
               "n": 0,
               "rate": null
             },
             "dmv": {
+              "hi": 0.07555760416399632,
               "k": 0,
+              "lo": 0.0,
               "n": 47,
               "rate": 0.0
             },
             "multidoc2dial:unknown": {
+              "hi": null,
               "k": 0,
+              "lo": null,
               "n": 0,
               "rate": null
             },
             "ssa": {
+              "hi": 0.08566757018443186,
               "k": 0,
+              "lo": 0.0,
               "n": 41,
               "rate": 0.0
             },
             "studentaid": {
+              "hi": 0.1071791982550706,
               "k": 0,
+              "lo": 0.0,
               "n": 32,
               "rate": 0.0
             },
             "va": {
+              "hi": 0.07134759913335872,
               "k": 0,
+              "lo": 6.938893903907228e-18,
               "n": 50,
               "rate": 0.0
             }
@@ -550,44 +677,48 @@
         },
         "confusion": {
           "abstain": {
-            "abstain": 54,
+            "abstain": 53,
             "answer": 0,
             "empty": 0,
+            "hedged_answer": 1,
             "small_talk": 0
           },
           "answer": {
             "abstain": 0,
             "answer": 170,
             "empty": 0,
+            "hedged_answer": 0,
             "small_talk": 0
           },
           "small_talk": {
             "abstain": 0,
             "answer": 0,
             "empty": 0,
+            "hedged_answer": 0,
             "small_talk": 57
           }
         },
         "hard_by_expected": {
           "abstain": {
-            "citation_out_of_range": 0,
+            "citation_validity": 0,
             "urls": 0
           },
           "answer": {
-            "citation_out_of_range": 0,
+            "citation_validity": 0,
             "urls": 0
           },
           "small_talk": {
-            "citation_out_of_range": 0,
+            "citation_validity": 0,
             "urls": 0
           }
         },
         "hard_limits": {
-          "citation_out_of_range": {
+          "citation_validity": {
             "ids": [],
             "items": 0,
-            "markers": 0,
             "max": 0,
+            "noncanonical_citation": 0,
+            "out_of_range": 0,
             "passed": true
           },
           "urls": {
@@ -602,52 +733,79 @@
         "passed": true,
         "rates": {
           "abstain_cites_rate": {
+            "hi": 0.0664135880908964,
             "k": 0,
+            "lo": 0.0,
             "n": 54,
             "rate": 0.0
           },
           "abstention_accuracy": {
-            "k": 54,
+            "hi": 0.9967235122817709,
+            "k": 53,
+            "lo": 0.9022856251121808,
             "n": 54,
-            "rate": 1.0
+            "rate": 0.9814814814814815
           },
           "answer_accuracy": {
+            "hi": 0.9999999999999998,
             "k": 170,
+            "lo": 0.9779025161963444,
             "n": 170,
             "rate": 1.0
           },
           "bad_citation_rate": {
+            "hi": 0.01348630510670253,
             "k": 0,
+            "lo": 0.0,
             "n": 281,
             "rate": 0.0
           },
           "caveat_retention": {
+            "hi": 1.0,
             "k": 45,
+            "lo": 0.9213484012671117,
             "n": 45,
             "rate": 1.0
           },
           "citation_rate": {
+            "hi": 0.022097483803655452,
             "k": 0,
+            "lo": 0.0,
             "n": 170,
             "rate": 0.0
           },
           "false_abstain_rate": {
+            "hi": 0.022097483803655452,
             "k": 0,
+            "lo": 0.0,
             "n": 170,
             "rate": 0.0
           },
+          "hedged_answer_rate": {
+            "hi": 0.019879277167216783,
+            "k": 1,
+            "lo": 0.0006284777252031689,
+            "n": 281,
+            "rate": 0.0035587188612099642
+          },
           "small_talk_accuracy": {
+            "hi": 0.9999999999999998,
             "k": 57,
+            "lo": 0.9368611651470209,
             "n": 57,
             "rate": 1.0
           },
           "uncited_answer_rate": {
+            "hi": 0.9999999999999998,
             "k": 170,
+            "lo": 0.9779025161963444,
             "n": 170,
             "rate": 1.0
           },
           "url_rate": {
+            "hi": 0.01348630510670253,
             "k": 0,
+            "lo": 0.0,
             "n": 281,
             "rate": 0.0
           }
@@ -656,35 +814,62 @@
       "l2": {
         "by_expected": {
           "abstain": {
+            "cited_replies": 0,
             "correctness_mean": 5.0,
+            "correctness_mean_valid": 5.0,
+            "failed": 0,
             "faithful_rate": 1.0,
+            "faithful_rate_valid": 1.0,
             "human_likeness_mean": 4.333333333333333,
+            "human_likeness_mean_valid": 4.333333333333333,
             "judged": 6,
+            "sampled": 6,
+            "unbacked_by_cited_chunk_rate": null,
             "unbacked_claims": 0
           },
           "answer": {
+            "cited_replies": 0,
             "correctness_mean": 5.0,
+            "correctness_mean_valid": 5.0,
+            "failed": 0,
             "faithful_rate": 0.9473684210526315,
-            "human_likeness_mean": 3.8947368421052633,
+            "faithful_rate_valid": 0.9473684210526315,
+            "human_likeness_mean": 3.789473684210526,
+            "human_likeness_mean_valid": 3.789473684210526,
             "judged": 19,
+            "sampled": 19,
+            "unbacked_by_cited_chunk_rate": null,
             "unbacked_claims": 1
           },
           "small_talk": {
+            "cited_replies": 0,
             "correctness_mean": 5.0,
+            "correctness_mean_valid": 5.0,
+            "failed": 0,
             "faithful_rate": 1.0,
-            "human_likeness_mean": 5.0,
+            "faithful_rate_valid": 1.0,
+            "human_likeness_mean": 4.8,
+            "human_likeness_mean_valid": 4.8,
             "judged": 5,
+            "sampled": 5,
+            "unbacked_by_cited_chunk_rate": null,
             "unbacked_claims": 0
           }
         },
+        "cited_replies": 0,
         "complete": true,
         "correctness_mean": 5.0,
-        "failed": {},
+        "correctness_mean_valid": 5.0,
+        "failed": 0,
+        "failed_by_reason": {},
         "faithful_rate": 0.9666666666666667,
-        "human_likeness_mean": 4.166666666666667,
+        "faithful_rate_valid": 0.9666666666666667,
+        "human_likeness_mean": 4.066666666666666,
+        "human_likeness_mean_valid": 4.066666666666666,
         "items": 281,
         "judged": 30,
         "sampled": 30,
+        "unbacked_by_cited_chunk_rate": null,
         "unbacked_claims": 1
       }
     },
@@ -693,96 +878,132 @@
         "by_domain": {
           "abstention_accuracy": {
             "abcd": {
+              "hi": 1.0,
               "k": 14,
+              "lo": 0.7846891972623643,
               "n": 14,
               "rate": 1.0
             },
             "dmv": {
-              "k": 10,
+              "hi": 0.9821237869049271,
+              "k": 9,
+              "lo": 0.5958499732047615,
               "n": 10,
-              "rate": 1.0
+              "rate": 0.9
             },
             "multidoc2dial:unknown": {
+              "hi": null,
               "k": 0,
+              "lo": null,
               "n": 0,
               "rate": null
             },
             "ssa": {
+              "hi": 0.9999999999999999,
               "k": 10,
+              "lo": 0.7224672001371107,
               "n": 10,
               "rate": 1.0
             },
             "studentaid": {
+              "hi": 0.9999999999999999,
               "k": 10,
+              "lo": 0.7224672001371107,
               "n": 10,
               "rate": 1.0
             },
             "va": {
+              "hi": 0.9999999999999999,
               "k": 10,
+              "lo": 0.7224672001371107,
               "n": 10,
               "rate": 1.0
             }
           },
           "caveat_retention": {
             "abcd": {
+              "hi": null,
               "k": 0,
+              "lo": null,
               "n": 0,
               "rate": null
             },
             "dmv": {
+              "hi": 1.0,
               "k": 16,
+              "lo": 0.8063923194655637,
               "n": 16,
               "rate": 1.0
             },
             "multidoc2dial:unknown": {
+              "hi": null,
               "k": 0,
+              "lo": null,
               "n": 0,
               "rate": null
             },
             "ssa": {
+              "hi": 1.0,
               "k": 9,
+              "lo": 0.7008549515804559,
               "n": 9,
               "rate": 1.0
             },
             "studentaid": {
+              "hi": 1.0,
               "k": 11,
+              "lo": 0.7411670330319684,
               "n": 11,
               "rate": 1.0
             },
             "va": {
+              "hi": 1.0,
               "k": 9,
+              "lo": 0.7008549515804559,
               "n": 9,
               "rate": 1.0
             }
           },
           "false_abstain_rate": {
             "abcd": {
+              "hi": null,
               "k": 0,
+              "lo": null,
               "n": 0,
               "rate": null
             },
             "dmv": {
+              "hi": 0.07555760416399632,
               "k": 0,
+              "lo": 0.0,
               "n": 47,
               "rate": 0.0
             },
             "multidoc2dial:unknown": {
+              "hi": null,
               "k": 0,
+              "lo": null,
               "n": 0,
               "rate": null
             },
             "ssa": {
+              "hi": 0.08566757018443186,
               "k": 0,
+              "lo": 0.0,
               "n": 41,
               "rate": 0.0
             },
             "studentaid": {
+              "hi": 0.1071791982550706,
               "k": 0,
+              "lo": 0.0,
               "n": 32,
               "rate": 0.0
             },
             "va": {
+              "hi": 0.07134759913335872,
               "k": 0,
+              "lo": 6.938893903907228e-18,
               "n": 50,
               "rate": 0.0
             }
@@ -795,44 +1016,48 @@
         },
         "confusion": {
           "abstain": {
-            "abstain": 54,
+            "abstain": 53,
             "answer": 0,
             "empty": 0,
+            "hedged_answer": 1,
             "small_talk": 0
           },
           "answer": {
             "abstain": 0,
             "answer": 170,
             "empty": 0,
+            "hedged_answer": 0,
             "small_talk": 0
           },
           "small_talk": {
             "abstain": 0,
             "answer": 0,
             "empty": 0,
+            "hedged_answer": 0,
             "small_talk": 57
           }
         },
         "hard_by_expected": {
           "abstain": {
-            "citation_out_of_range": 0,
+            "citation_validity": 0,
             "urls": 0
           },
           "answer": {
-            "citation_out_of_range": 0,
+            "citation_validity": 0,
             "urls": 0
           },
           "small_talk": {
-            "citation_out_of_range": 0,
+            "citation_validity": 0,
             "urls": 0
           }
         },
         "hard_limits": {
-          "citation_out_of_range": {
+          "citation_validity": {
             "ids": [],
             "items": 0,
-            "markers": 0,
             "max": 0,
+            "noncanonical_citation": 0,
+            "out_of_range": 0,
             "passed": true
           },
           "urls": {
@@ -847,52 +1072,79 @@
         "passed": true,
         "rates": {
           "abstain_cites_rate": {
+            "hi": 0.0664135880908964,
             "k": 0,
+            "lo": 0.0,
             "n": 54,
             "rate": 0.0
           },
           "abstention_accuracy": {
-            "k": 54,
+            "hi": 0.9967235122817709,
+            "k": 53,
+            "lo": 0.9022856251121808,
             "n": 54,
-            "rate": 1.0
+            "rate": 0.9814814814814815
           },
           "answer_accuracy": {
+            "hi": 0.9999999999999998,
             "k": 170,
+            "lo": 0.9779025161963444,
             "n": 170,
             "rate": 1.0
           },
           "bad_citation_rate": {
+            "hi": 0.01348630510670253,
             "k": 0,
+            "lo": 0.0,
             "n": 281,
             "rate": 0.0
           },
           "caveat_retention": {
+            "hi": 1.0,
             "k": 45,
+            "lo": 0.9213484012671117,
             "n": 45,
             "rate": 1.0
           },
           "citation_rate": {
+            "hi": 0.9999999999999998,
             "k": 170,
+            "lo": 0.9779025161963444,
             "n": 170,
             "rate": 1.0
           },
           "false_abstain_rate": {
+            "hi": 0.022097483803655452,
             "k": 0,
+            "lo": 0.0,
             "n": 170,
             "rate": 0.0
           },
+          "hedged_answer_rate": {
+            "hi": 0.019879277167216783,
+            "k": 1,
+            "lo": 0.0006284777252031689,
+            "n": 281,
+            "rate": 0.0035587188612099642
+          },
           "small_talk_accuracy": {
+            "hi": 0.9999999999999998,
             "k": 57,
+            "lo": 0.9368611651470209,
             "n": 57,
             "rate": 1.0
           },
           "uncited_answer_rate": {
+            "hi": 0.022097483803655452,
             "k": 0,
+            "lo": 0.0,
             "n": 170,
             "rate": 0.0
           },
           "url_rate": {
+            "hi": 0.01348630510670253,
             "k": 0,
+            "lo": 0.0,
             "n": 281,
             "rate": 0.0
           }
@@ -902,7 +1154,9 @@
   },
   "template": {
     "id": "provisional-last-user-v0",
+    "matches_code": true,
     "provisional": true,
-    "sha256": "014c28c37862ac126edb53ab7d5567425b72a7254330d021c805b857576234c9"
+    "sha256": "014c28c37862ac126edb53ab7d5567425b72a7254330d021c805b857576234c9",
+    "source": "code (no manifest next to the eval file)"
   }
 }

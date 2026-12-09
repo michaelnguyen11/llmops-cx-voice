@@ -8,11 +8,21 @@ and ``claude_cli`` (the Claude subscription, ``claude -p``, thinking off) by def
 ``anthropic`` API. The spec digest covers the rubric text; the report also records the rubric's
 sha256.
 
-Scores (:class:`GroundedVerdict`): ``faithful`` + ``unbacked_claims`` (every factual claim backed
-by a shown document, by the one it cites when it cites; for ``abstain`` / ``small_talk`` items: no
-invented facts), ``human_likeness`` 1-5 and ``correctness`` 1-5 against the reference. Fail
-closed: a missing, malformed or self-contradictory verdict (``faithful`` with unbacked claims, or
-not faithful with none) is a counted failure with no score; it never counts as faithful.
+Scores (:class:`GroundedVerdict`):
+
+* ``faithful`` + ``unbacked_claims``: every factual claim is backed by ANY shown document (for
+  ``abstain`` / ``small_talk`` items: no invented facts). Deliberately not "backed by the chunk it
+  cites": the plain voice model never cites, so a cite-based verdict would fail it by
+  construction and make the plain-vs-grounded comparison meaningless;
+* ``unbacked_by_cited_chunk``: claims that the chunk the reply cites for them does not back
+  (empty when the reply has no citation; a non-empty list for a reply without one is a bad
+  verdict). Reported as a rate over judged replies that cite;
+* ``human_likeness`` 1-5 and ``correctness`` 1-5 against the reference.
+
+Fail closed: a missing, malformed or self-contradictory verdict (``faithful`` with unbacked claims,
+or not faithful with none) is a counted failure. The headline rates and means are over the SAMPLED
+items with a failure counted as not faithful and scored 1 (:meth:`L2Score.value`); the
+valid-only versions (``*_valid``) and the failures per model are reported next to them.
 
 Not a gate judge: ``L2Thresholds`` rejects ``claude_cli`` (ADR-016), and the pairwise human-likeness
 test, traces and calibration are M4 (4.2-4.3). These are per-reply absolute scores only.
@@ -57,6 +67,7 @@ from cx_voice.common.judge import (
 from cx_voice.common.judge_cli import DEFAULT_CONCURRENCY, DEFAULT_TIMEOUT_S, ClaudeCliJudge
 from cx_voice.common.rag_prompt import render_documents
 from cx_voice.common.schemas import EvalItem, RagChunk
+from cx_voice.eval.grounded_l1 import find_citations
 
 RUBRIC_PATH: Final = Path(__file__).resolve().parents[3] / "resources" / "grounded_judge_rubric.md"
 L2_MAX_TOKENS: Final = 1024
@@ -74,10 +85,17 @@ GROUNDED_SCHEMA: dict[str, Any] = {
     "properties": {
         "faithful": {"type": "boolean"},
         "unbacked_claims": {"type": "array", "items": {"type": "string"}},
+        "unbacked_by_cited_chunk": {"type": "array", "items": {"type": "string"}},
         "human_likeness": {"type": "integer", "enum": [1, 2, 3, 4, 5]},
         "correctness": {"type": "integer", "enum": [1, 2, 3, 4, 5]},
     },
-    "required": ["faithful", "unbacked_claims", "human_likeness", "correctness"],
+    "required": [
+        "faithful",
+        "unbacked_claims",
+        "unbacked_by_cited_chunk",
+        "human_likeness",
+        "correctness",
+    ],
     "additionalProperties": False,
 }
 
@@ -91,6 +109,7 @@ class GroundedVerdict(BaseModel):
 
     faithful: bool
     unbacked_claims: list[Claim] = Field(max_length=MAX_CLAIMS)
+    unbacked_by_cited_chunk: list[Claim] = Field(max_length=MAX_CLAIMS)
     human_likeness: int = Field(ge=1, le=5)
     correctness: int = Field(ge=1, le=5)
 
@@ -218,22 +237,50 @@ class L2Score:
     human_likeness: int | None = None
     correctness: int | None = None
     reason: str | None = None
+    cites: bool = False
+    """The reply has a citation-like marker (only then is ``unbacked_by_cited_chunk`` judged)."""
+    unbacked_by_cited_chunk: int = 0
 
     @property
     def ok(self) -> bool:
         return self.reason is None
 
+    @property
+    def sampled(self) -> bool:
+        return self.reason != NOT_SAMPLED
 
-def _score(item: EvalItem, payload: Mapping[str, Any] | None, reason: str | None) -> L2Score:
+    def value(self, metric: str) -> float:
+        """Fail closed: a failed verdict scores the worst value (not faithful, 1 of 5)."""
+        if metric == "faithful":
+            return float(self.ok and bool(self.faithful))
+        if metric == "cited_backed":
+            return float(self.ok and self.unbacked_by_cited_chunk == 0)
+        score = self.human_likeness if metric == "human_likeness" else self.correctness
+        return float(score) if self.ok and score is not None else 1.0
+
+
+def _score(
+    item: EvalItem, reply: str, payload: Mapping[str, Any] | None, reason: str | None
+) -> L2Score:
     exp = str(item.expected_behavior)
+    cites = find_citations(reply).markers > 0
     if payload is None:
-        return L2Score(item.id, exp, reason=(reason or "no_verdict").split(":", 1)[0])
+        return L2Score(item.id, exp, reason=(reason or "no_verdict").split(":", 1)[0], cites=cites)
     try:
         v = GroundedVerdict.model_validate(payload)
     except ValidationError:
-        return L2Score(item.id, exp, reason="bad_verdict")
+        return L2Score(item.id, exp, reason="bad_verdict", cites=cites)
+    if v.unbacked_by_cited_chunk and not cites:  # the rubric says empty without citations
+        return L2Score(item.id, exp, reason="bad_verdict", cites=cites)
     return L2Score(
-        item.id, exp, v.faithful, len(v.unbacked_claims), v.human_likeness, v.correctness
+        item.id,
+        exp,
+        v.faithful,
+        len(v.unbacked_claims),
+        v.human_likeness,
+        v.correctness,
+        cites=cites,
+        unbacked_by_cited_chunk=len(v.unbacked_by_cited_chunk),
     )
 
 
@@ -275,8 +322,9 @@ def judge_replies(
     for model, model_replies in replies.items():
         scores: list[L2Score] = []
         for item in items:
-            v = verdicts.get(custom_id(item.id, model_replies[item.id]))
-            scores.append(_score(item, v.payload if v else None, v.reason if v else None))
+            reply = model_replies[item.id]
+            v = verdicts.get(custom_id(item.id, reply))
+            scores.append(_score(item, reply, v.payload if v else None, v.reason if v else None))
         out[model] = scores
     return out
 
@@ -286,18 +334,33 @@ def _mean(xs: Sequence[float]) -> float | None:
 
 
 def _agg(scores: Sequence[L2Score]) -> dict[str, Any]:
-    ok = [s for s in scores if s.ok]
-    return {
+    """Fail-closed means over the SAMPLED items (a failed verdict is not faithful and scores 1),
+    plus the same over valid verdicts only (``*_valid``)."""
+    sampled = [s for s in scores if s.sampled]
+    ok = [s for s in sampled if s.ok]
+    cited = [s for s in ok if s.cites]
+    out: dict[str, Any] = {
+        "sampled": len(sampled),
         "judged": len(ok),
-        "faithful_rate": _mean([float(bool(s.faithful)) for s in ok]),
-        "human_likeness_mean": _mean([float(s.human_likeness or 0) for s in ok]),
-        "correctness_mean": _mean([float(s.correctness or 0) for s in ok]),
+        "failed": len(sampled) - len(ok),
         "unbacked_claims": sum(s.unbacked_claims for s in ok),
+        "cited_replies": len(cited),
+        "unbacked_by_cited_chunk_rate": _mean(
+            [float(s.unbacked_by_cited_chunk > 0) for s in cited]
+        ),
     }
+    for m, key in (
+        ("faithful", "faithful_rate"),
+        ("human_likeness", "human_likeness_mean"),
+        ("correctness", "correctness_mean"),
+    ):
+        out[key] = _mean([s.value(m) for s in sampled])
+        out[key + "_valid"] = _mean([s.value(m) for s in ok])
+    return out
 
 
 def l2_report(scores: Sequence[L2Score]) -> dict[str, Any]:
-    """Aggregate of one model: means over judged items, failures by reason, per expected.
+    """Aggregate of one model (see :func:`_agg`), failures by reason, per expected behaviour.
 
     Items left out by a judge sample (:data:`NOT_SAMPLED`) are neither judged nor failed.
     """
@@ -305,9 +368,8 @@ def l2_report(scores: Sequence[L2Score]) -> dict[str, Any]:
     expected = sorted({s.expected for s in scores})
     return {
         "items": len(scores),
-        "sampled": sum(s.reason != NOT_SAMPLED for s in scores),
         **_agg(scores),
-        "failed": dict(failed),
+        "failed_by_reason": dict(failed),
         "complete": not failed,
         "by_expected": {e: _agg([s for s in scores if s.expected == e]) for e in expected},
     }

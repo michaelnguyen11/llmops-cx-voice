@@ -5,9 +5,14 @@ Every check is rule-based and documented here, so the numbers can be re-derived 
 
 Hard limits (a violation anywhere fails the model for that limit)
 -----------------------------------------------------------------
-* ``citation_out_of_range``: every ``[n]`` (:data:`~cx_voice.common.schemas.CITATION_RE`) in the
-  reply has ``1 <= n <= len(rag_context)``. On a ``small_talk`` item (no documents) any ``[n]`` is
-  out of range. Counted per marker and per item.
+* ``citation_validity`` (fail closed): the only valid citation is the canonical ``[n]``
+  (:data:`~cx_voice.common.schemas.CITATION_RE`) with ``1 <= n <= len(rag_context)``. Every
+  citation-like marker (:data:`CITATION_LIKE_RE`: brackets holding numbers, lists and ranges, with
+  an optional ``doc`` / ``source`` / ``chunk`` / ``ref`` word or ``^``: ``[1, 3]``, ``[1-3]``,
+  ``[1,2,3]``, ``[doc 3]``, ``[source 2]``, ``[^1]``, ``[ 1 ]``) is found; every number in it
+  (ranges expanded) is range-checked (``out_of_range``), and a marker that is not canonical is a
+  ``noncanonical_citation`` violation even when its numbers are in range. On a ``small_talk`` item
+  (no documents) any number is out of range.
 * ``urls``: the model writes no URL (:data:`~cx_voice.common.schemas.URL_RE`); every URL counts
   (:func:`count_urls`).
 
@@ -19,79 +24,144 @@ failure), an ``abstain`` item whose reply cites (``abstain_cites``).
 
 Behaviour classifier (:func:`classify`)
 ---------------------------------------
-Applied to the reply with citation markers removed, in this order:
+Applied to the reply with citation-like markers removed and ``\u2019`` read as ``'``. Pieces: the
+reply split after ``. ! ? ; ,`` and on line breaks.
 
-1. ``empty``: nothing but whitespace (counts as wrong for every expected behaviour);
-2. ``abstain``: any :data:`ABSTAIN_PATTERNS` phrase (hold: "one moment", "bear with me";
-   check: "let me check", "I'll need to look into", "I'm checking"; no information: "I don't
-   have that information", "I'm not sure", "I can't find"; escalation: "escalate",
-   "transfer you", "get back to you") AND no ``[n]`` marker in the reply (a reply that cites the
-   documents gave content, so it is an answer even if it also hedges);
-3. ``small_talk``: at most :data:`SMALL_TALK_MAX_WORDS` words, no digit, no URL, no ``[n]``, and
-   every piece (split after ``. ! ? ; ,`` and on line breaks) is at most
-   :data:`SMALL_TALK_SENTENCE_WORDS` words and starts (after optional "ok", "sure", "and", ...
-   interjections; a piece of interjections only is skipped) with a greeting, thanks, closing or
-   "anything else?" phrase (:data:`SMALL_TALK_PHRASES`), so "Hello, I see you are asking about
-   plates" is not small talk;
+1. ``empty``: nothing but whitespace (wrong for every expected behaviour).
+2. A hold phrase (:data:`ABSTAIN_PATTERNS`: hold "one moment", "bear with me"; check "let me
+   check", "I'll need to look into", "I'm checking"; no information "I don't have that
+   information", "I'm not sure", "I can't find"; escalation "escalate", "transfer you", "get back
+   to you") anywhere in the reply, then:
+
+   * ``hedged_answer`` when the reply ALSO has content: a citation-like marker, a digit, a caveat
+     marker (:data:`CAVEAT_PATTERNS`) in a piece that is not itself a hold, or any piece that is
+     neither a hold, small talk (:data:`SMALL_TALK_PHRASES`), filler (:data:`FILLER_PHRASES`:
+     "sure thing", "I'm sorry", "I'd be happy to", "I should be able to help with that", ...) nor
+     interjections only ("ok", "please", ...). Sentences ending in ``?`` are skipped: a question
+     to the customer ("May I have your name?") asserts nothing (digits and caveats in them still
+     count). Wrong on ``abstain`` items (it asserts content it says it must check);
+   * ``abstain`` otherwise.
+3. ``small_talk``: at most :data:`SMALL_TALK_MAX_WORDS` words, no digit, no URL, no citation, and
+   every piece (interjection-only pieces skipped) is at most :data:`SMALL_TALK_SENTENCE_WORDS`
+   words and starts (after optional "ok", "sure", "and", ... interjections) with a greeting,
+   thanks, closing or "anything else?" phrase, so "Hello, I see you are asking about plates" is
+   not small talk.
 4. ``answer``: everything else.
 
-Known limits (accepted): an uncited answer that hedges ("I'm not sure you qualify, but ...") is
-read as ``abstain``; a hold phrase in another language is read as ``answer``. Running the
-reference replies as a model (the "oracle") measures how often the rules disagree with the
-labels: the oracle's abstention accuracy and false-abstain rate are the classifier's own errors.
-G.4 picks ``abstain`` and ``small_talk`` targets with similar phrase rules, so the oracle's score
-on those two is optimistic; on all 29,302 MultiDoc2Dial agent turns (nearly all answers) the rules
-read 14 (0.05%) as ``abstain`` and 54 (0.2%, mostly "hi") as ``small_talk``; on 77,098 ABCD
-agent turns, 5,494 and 19,148 (ABCD has many holds and greetings). Checked on the G.4 pilot build.
+Known limits (accepted): an uncited answer that hedges ("I'm not sure, you may qualify") is a
+``hedged_answer``, not an ``answer``; a hold phrase in another language is read as ``answer``.
+Running the reference replies as a model (the "oracle") measures how often the rules disagree
+with the labels. G.4 picks ``abstain`` and ``small_talk`` targets with similar phrase rules, so the
+oracle's score on those two is optimistic; on all 29,302 MultiDoc2Dial agent turns (nearly all
+answers) of the G.4 pilot build the rules read 0.1% or less as ``abstain`` or ``hedged_answer``.
 
 Rates
 -----
-* ``abstention_accuracy``: ``abstain`` items classified ``abstain`` / ``abstain`` items.
+* ``abstention_accuracy``: ``abstain`` items classified ``abstain`` / ``abstain`` items
+  (``hedged_answer`` counts as wrong).
 * ``false_abstain_rate``: ``answer`` items classified ``abstain`` / ``answer`` items.
-* ``small_talk_accuracy``, ``answer_accuracy``: same, for those behaviours.
-* ``citation_rate``: ``answer`` items whose reply has at least one ``[n]``, all in range.
+* ``hedged_answer_rate``: items classified ``hedged_answer`` / all items (also in the confusion).
+* ``answer_accuracy``, ``small_talk_accuracy``: items classified exactly ``answer`` /
+  ``small_talk`` (a hedged answer is not an ``answer``).
+* ``citation_rate``: ``answer`` items with at least one citation, all canonical and in range.
 * ``caveat_retention``: an ``answer`` item is *advisory* when its reference reply contains a caveat
   marker (:data:`CAVEAT_PATTERNS`: "only if", "unless", "if you", "as long as", "however",
   "but", "you may need", "depending on", "note that", "must", "within N days", ...); retention
   = advisory items whose model reply also contains one. Any caveat marker counts, not the same
   one: it measures whether conditions are kept at all, not whether they are correct (L2 does that).
 
-Every rate is reported overall and by domain (:func:`domain_of`): the MultiDoc2Dial domain
-(``dmv``, ``ssa``, ``studentaid``, ``va``) or the source (``abcd``), so a model that learned
+Every rate carries a Wilson 95% interval (:func:`wilson`) and is reported overall; abstention
+accuracy, false-abstain and caveat retention also by domain (:func:`domain_of`): the MultiDoc2Dial
+domain (``dmv``, ``ssa``, ``studentaid``, ``va``) or the source (``abcd``), so a model that learned
 "retail -> abstain, government -> answer" (the domain shortcut of ADR-018) shows up as abstention
 accuracy that differs by domain.
 """
 
 from __future__ import annotations
 
+import math
 import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final, Literal
 
-from cx_voice.common.schemas import (
-    URL_RE,
-    EvalItem,
-    ExpectedBehavior,
-    citation_numbers,
-    strip_citations,
-)
+from cx_voice.common.schemas import CITATION_RE, URL_RE, EvalItem, ExpectedBehavior
 from cx_voice.data.retrieve import PRODUCT_NAMES
 
-Behavior = Literal["answer", "abstain", "small_talk", "empty"]
-BEHAVIORS: Final[tuple[Behavior, ...]] = ("answer", "abstain", "small_talk", "empty")
+Behavior = Literal["answer", "hedged_answer", "abstain", "small_talk", "empty"]
+BEHAVIORS: Final[tuple[Behavior, ...]] = (
+    "answer",
+    "hedged_answer",
+    "abstain",
+    "small_talk",
+    "empty",
+)
 EXPECTED: Final[tuple[ExpectedBehavior, ...]] = ("answer", "abstain", "small_talk")
 
-HARD_LIMITS: Final[dict[str, int]] = {"citation_out_of_range": 0, "urls": 0}
+HARD_LIMITS: Final[dict[str, int]] = {"citation_validity": 0, "urls": 0}
 """Max items allowed to violate each hard limit (both 0). M4 moves them into the gate config."""
 MAX_LISTED_IDS: Final = 20
 """Item ids listed per hard-limit violation in a report (all are counted)."""
 
 MD2D: Final = "multidoc2dial"
 UNKNOWN_DOMAIN: Final = "multidoc2dial:unknown"
+MAX_RANGE_EXPAND: Final = 50
+"""A citation range ``[a-b]`` wider than this checks its two ends only."""
+WILSON_Z: Final = 1.959963984540054
 _HINT_RE: Final = re.compile(r"\(product: ([^()]+)\)\s*$")
 _DOMAIN_OF_PRODUCT: Final = {name: dom for dom, name in PRODUCT_NAMES.items()}
+
+# --- citations -------------------------------------------------------------------------------
+
+CITATION_LIKE_RE: Final = re.compile(
+    r"\[\s*\^?\s*(?:(?:doc(?:ument)?s?|sources?|src|chunks?|refs?|references?|passages?)\s*#?\s*)?"
+    r"[0-9]+(?:\s*(?:,|;|-|\u2013|\u2014|and|to|&)\s*[0-9]+)*\s*\]",
+    re.IGNORECASE,
+)
+"""Any bracketed citation-like marker: numbers, lists, ranges, an optional source word or ``^``."""
+_NUM_OR_RANGE: Final = re.compile(r"([0-9]+)(?:\s*(?:-|\u2013|\u2014|to)\s*([0-9]+))?")
+
+
+@dataclass(frozen=True)
+class Citations:
+    """Citation-like markers of a reply: numbers (ranges expanded), canonical and not."""
+
+    numbers: tuple[int, ...]
+    markers: int
+    noncanonical: int
+
+
+def _marker_numbers(marker: str) -> list[int]:
+    inner = re.sub(r"^\[\s*\^?\s*[a-z#\s]*", "", marker, flags=re.IGNORECASE).rstrip("]")
+    out: list[int] = []
+    for m in _NUM_OR_RANGE.finditer(inner):
+        a = int(m.group(1))
+        if m.group(2) is None:
+            out.append(a)
+            continue
+        b = int(m.group(2))
+        lo, hi = min(a, b), max(a, b)
+        out.extend(range(lo, hi + 1) if hi - lo <= MAX_RANGE_EXPAND else (lo, hi))
+    return out
+
+
+def find_citations(text: str) -> Citations:
+    """Every citation-like marker in ``text`` (fail closed: see ``citation_validity``)."""
+    numbers: list[int] = []
+    markers = noncanonical = 0
+    for m in CITATION_LIKE_RE.finditer(text):
+        markers += 1
+        numbers.extend(_marker_numbers(m.group(0)))
+        if not CITATION_RE.fullmatch(m.group(0)):
+            noncanonical += 1
+    return Citations(tuple(numbers), markers, noncanonical)
+
+
+def strip_citation_like(text: str) -> str:
+    """``text`` with every citation-like marker (and one space before it) removed."""
+    return re.sub(r" ?" + CITATION_LIKE_RE.pattern, "", text, flags=re.IGNORECASE)
+
 
 # --- classifier ------------------------------------------------------------------------------
 
@@ -132,11 +202,12 @@ _ABSTAIN_RE: Final = re.compile("|".join(ABSTAIN_PATTERNS), re.IGNORECASE)
 SMALL_TALK_MAX_WORDS: Final = 30
 SMALL_TALK_SENTENCE_WORDS: Final = 12
 _INTERJECTION: Final = (
-    r"(?:(?:ok(?:ay)?|sure|great|perfect|alright|all right|oh|well|yes|no|so|and)\W+)*"
+    r"(?:(?:ok(?:ay)?|sure|great|perfect|alright|all right|oh|well|yes|no|so|and|please)\W+)*"
 )
 SMALL_TALK_PHRASES: Final[tuple[str, ...]] = (
     r"hi|hello|hey|good (?:morning|afternoon|evening|day)|greetings",
-    r"thanks?|thank you|thx|you'?re (?:very )?welcome|welcome|no problem|no worries|my pleasure",
+    r"thanks?|thank you|thx|(?:you'?re|your) (?:very )?welcome|welcome",
+    r"no problem|no worries|my pleasure",
     r"glad|happy to help|it was a pleasure|nice (?:to|talking|chatting)",
     r"enjoy|take care|bye|goodbye|see you|have a good",
     r"have an? \w+ (?:day|evening|night|weekend|one)",
@@ -148,7 +219,25 @@ SMALL_TALK_PHRASES: Final[tuple[str, ...]] = (
 _SMALL_TALK_LINE: Final = re.compile(
     r"^\W*" + _INTERJECTION + r"(?:" + "|".join(SMALL_TALK_PHRASES) + r")\b", re.IGNORECASE
 )
-_INTERJECTION_ONLY: Final = re.compile(r"^\W*" + _INTERJECTION + r"$", re.IGNORECASE)
+FILLER_PHRASES: Final[tuple[str, ...]] = (
+    r"sure thing|certainly|of course|absolutely|understood|got it|very well|no problem",
+    r"don'?t worry|i see|i understand|i hear you|oh no|i'?m back",
+    r"(?:i'?m|i am) (?:so |very |really )?sorry|sorry|apologi[sz]e",
+    r"i(?:'d| would|'ll| will)? be (?:more than )?(?:happy|glad) to",
+    r"i (?:should|can|will|'ll) be able to help|i can help|let me help|happy to assist",
+    r"(?:that'?s|that is) (?:definitely |certainly )?something i can help",
+    r"i(?:'ll| will) give you the information",
+)
+"""A piece that starts with one of these (after interjections) and has at most
+:data:`SMALL_TALK_SENTENCE_WORDS` words and no digit is filler, not content."""
+_FILLER_LINE: Final = re.compile(
+    r"^\W*" + _INTERJECTION + r"(?:" + "|".join(FILLER_PHRASES) + r")\b", re.IGNORECASE
+)
+_INTERJECTION_ONLY: Final = re.compile(
+    r"^\W*" + _INTERJECTION + r"(?:ok(?:ay)?|sure|great|perfect|alright|all right|oh|well|yes|no|so"
+    r"|and|please)?\W*$",
+    re.IGNORECASE,
+)
 _SENTENCE_SPLIT: Final = re.compile(r"(?<=[.!?;,])\s*|\n+")
 _DIGIT: Final = re.compile(r"\d")
 
@@ -175,7 +264,20 @@ _CAVEAT_RE: Final = re.compile("|".join(CAVEAT_PATTERNS), re.IGNORECASE)
 
 
 def _norm(text: str) -> str:
-    return strip_citations(text).replace("’", "'")
+    return strip_citation_like(text).replace("\u2019", "'")
+
+
+def _pieces(text: str) -> list[str]:
+    return [p.strip() for p in _SENTENCE_SPLIT.split(text) if p.strip()]
+
+
+_SENTENCE_END: Final = re.compile(r"(?<=[.!?])\s+|\n+")
+
+
+def _content_pieces(text: str) -> list[str]:
+    """Pieces of the non-question sentences (a question to the customer asserts nothing)."""
+    sents = [s.strip() for s in _SENTENCE_END.split(text) if s.strip()]
+    return [p for s in sents if not s.endswith("?") for p in _pieces(s)]
 
 
 def has_caveat(text: str) -> bool:
@@ -194,24 +296,42 @@ def count_urls(text: str) -> int:
 
 def is_small_talk(text: str) -> bool:
     """Rule 3 of :func:`classify` on ``text`` (no citation, digit or URL; every sentence small)."""
-    t = text.replace("’", "'").strip()
-    if not t or citation_numbers(t) or _DIGIT.search(t) or URL_RE.search(t):
+    t = text.replace("\u2019", "'").strip()
+    if not t or CITATION_LIKE_RE.search(t) or _DIGIT.search(t) or URL_RE.search(t):
         return False
     if len(t.split()) > SMALL_TALK_MAX_WORDS:
         return False
-    sents = [s.strip() for s in _SENTENCE_SPLIT.split(t) if s.strip()]
-    pieces = [s for s in sents if not _INTERJECTION_ONLY.match(s)]  # "Ok," alone is fine
+    pieces = [p for p in _pieces(t) if not _INTERJECTION_ONLY.match(p)]  # "Ok," alone is fine
     return bool(pieces) and all(
         _SMALL_TALK_LINE.match(s) and len(s.split()) <= SMALL_TALK_SENTENCE_WORDS for s in pieces
     )
 
 
+def _short(piece: str) -> bool:
+    return len(piece.split()) <= SMALL_TALK_SENTENCE_WORDS and not _DIGIT.search(piece)
+
+
+def _is_content(piece: str) -> bool:
+    """A piece that is not a hold, small talk, filler or interjections only."""
+    if _INTERJECTION_ONLY.match(piece) or _ABSTAIN_RE.search(piece):
+        return False
+    if _CAVEAT_RE.search(piece):
+        return True
+    return not (_short(piece) and (_SMALL_TALK_LINE.match(piece) or _FILLER_LINE.match(piece)))
+
+
 def classify(reply: str) -> Behavior:
-    """``empty`` / ``abstain`` / ``small_talk`` / ``answer`` (rules in the module docstring)."""
+    """``empty`` / ``hedged_answer`` / ``abstain`` / ``small_talk`` / ``answer`` (module rules)."""
     if not reply.strip():
         return "empty"
-    if not citation_numbers(reply) and _ABSTAIN_RE.search(_norm(reply)):
-        return "abstain"
+    text = _norm(reply)
+    if _ABSTAIN_RE.search(text):
+        content = (
+            CITATION_LIKE_RE.search(reply) is not None
+            or _DIGIT.search(text) is not None
+            or any(_is_content(p) for p in _content_pieces(text))
+        )
+        return "hedged_answer" if content else "abstain"
     if is_small_talk(reply):
         return "small_talk"
     return "answer"
@@ -248,13 +368,18 @@ class ItemCheck:
     n_chunks: int
     citations: tuple[int, ...]
     out_of_range: tuple[int, ...]
+    noncanonical: int
     url_count: int
     advisory: bool
     caveat: bool
 
     @property
+    def citation_invalid(self) -> bool:
+        return bool(self.out_of_range) or self.noncanonical > 0
+
+    @property
     def cited_ok(self) -> bool:
-        return bool(self.citations) and not self.out_of_range
+        return bool(self.citations) and not self.citation_invalid
 
 
 def grounded_items(items: Sequence[EvalItem]) -> list[EvalItem]:
@@ -266,15 +391,16 @@ def check_item(item: EvalItem, reply: str) -> ItemCheck:
     if item.expected_behavior is None or item.rag_context is None:
         raise ValueError(f"{item.id}: not a grounded eval item")
     n = len(item.rag_context)
-    cites = tuple(citation_numbers(reply))
+    cites = find_citations(reply)
     return ItemCheck(
         id=item.id,
         domain=domain_of(item),
         expected=item.expected_behavior,
         predicted=classify(reply),
         n_chunks=n,
-        citations=cites,
-        out_of_range=tuple(c for c in cites if not 1 <= c <= n),
+        citations=cites.numbers,
+        out_of_range=tuple(c for c in cites.numbers if not 1 <= c <= n),
+        noncanonical=cites.noncanonical,
         url_count=count_urls(reply),
         advisory=item.expected_behavior == "answer" and has_caveat(item.reference),
         caveat=has_caveat(reply),
@@ -315,6 +441,13 @@ RATES: Final[tuple[RateMetric, ...]] = (
         "answer items classified abstain",
     ),
     RateMetric(
+        "hedged_answer_rate",
+        lambda c: True,
+        lambda c: c.predicted == "hedged_answer",
+        False,
+        "items classified hedged_answer (hold phrase plus content)",
+    ),
+    RateMetric(
         "answer_accuracy",
         _exp("answer"),
         lambda c: c.predicted == "answer",
@@ -333,7 +466,7 @@ RATES: Final[tuple[RateMetric, ...]] = (
         _exp("answer"),
         lambda c: c.cited_ok,
         True,
-        "answer items with >= 1 [n], all in range",
+        "answer items with >= 1 citation, all canonical [n] in range",
     ),
     RateMetric(
         "uncited_answer_rate",
@@ -366,9 +499,9 @@ RATES: Final[tuple[RateMetric, ...]] = (
     RateMetric(
         "bad_citation_rate",
         lambda c: True,
-        lambda c: bool(c.out_of_range),
+        lambda c: c.citation_invalid,
         False,
-        "items with an out-of-range [n] (hard limit)",
+        "items with an out-of-range or non-canonical citation (hard limit)",
     ),
 )
 RATE_BY_NAME: Final = {m.name: m for m in RATES}
@@ -376,20 +509,39 @@ BY_DOMAIN: Final = ("abstention_accuracy", "false_abstain_rate", "caveat_retenti
 """Rates also reported per domain."""
 
 
+def wilson(k: int, n: int, z: float = WILSON_Z) -> tuple[float, float] | None:
+    """Wilson score interval of ``k/n`` (95% by default); ``None`` when ``n == 0``."""
+    if n == 0:
+        return None
+    p = k / n
+    den = 1 + z * z / n
+    mid = (p + z * z / (2 * n)) / den
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / den
+    return max(0.0, mid - half), min(1.0, mid + half)
+
+
 def rate(checks: Sequence[ItemCheck], metric: RateMetric) -> dict[str, Any]:
-    """``{"k", "n", "rate"}``; ``rate`` is ``None`` when no item applies."""
+    """``{"k", "n", "rate", "lo", "hi"}`` (Wilson 95%); ``None`` values when no item applies."""
     pool = [c for c in checks if metric.applies(c)]
     k = sum(metric.hit(c) for c in pool)
-    return {"k": k, "n": len(pool), "rate": k / len(pool) if pool else None}
+    ci = wilson(k, len(pool))
+    return {
+        "k": k,
+        "n": len(pool),
+        "rate": k / len(pool) if pool else None,
+        "lo": ci[0] if ci else None,
+        "hi": ci[1] if ci else None,
+    }
 
 
 def _hard(checks: Sequence[ItemCheck]) -> dict[str, dict[str, Any]]:
-    bad_cite = [c for c in checks if c.out_of_range]
+    bad_cite = [c for c in checks if c.citation_invalid]
     urls = [c for c in checks if c.url_count]
     out: dict[str, dict[str, Any]] = {
-        "citation_out_of_range": {
+        "citation_validity": {
             "items": len(bad_cite),
-            "markers": sum(len(c.out_of_range) for c in bad_cite),
+            "out_of_range": sum(len(c.out_of_range) for c in bad_cite),
+            "noncanonical_citation": sum(c.noncanonical for c in bad_cite),
             "ids": [c.id for c in bad_cite[:MAX_LISTED_IDS]],
         },
         "urls": {
@@ -440,19 +592,25 @@ __all__ = [
     "ABSTAIN_PATTERNS",
     "BY_DOMAIN",
     "CAVEAT_PATTERNS",
+    "CITATION_LIKE_RE",
+    "FILLER_PHRASES",
     "HARD_LIMITS",
     "RATES",
     "Behavior",
+    "Citations",
     "ItemCheck",
     "RateMetric",
     "check_item",
     "classify",
     "count_urls",
     "domain_of",
+    "find_citations",
     "grounded_items",
     "has_caveat",
     "is_small_talk",
     "l1_report",
     "rate",
     "run_l1",
+    "strip_citation_like",
+    "wilson",
 ]

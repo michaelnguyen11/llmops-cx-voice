@@ -38,13 +38,19 @@ from cx_voice.eval.grounded_l1 import (
     BY_DOMAIN,
     EXPECTED,
     HARD_LIMITS,
+    MD2D,
     RATE_BY_NAME,
+    UNKNOWN_DOMAIN,
     ItemCheck,
+    domain_of,
     grounded_items,
     l1_report,
     run_l1,
 )
 from cx_voice.eval.grounded_l2 import NOT_SAMPLED, L2Score, l2_report
+
+MANIFEST_NAMES: Final = ("manifest.json",)
+"""Looked up next to the eval file and one level up (``grounded/manifest.json`` of a build)."""
 
 BOOTSTRAP_RESAMPLES: Final = 2000
 BOOTSTRAP_SEED: Final = 0
@@ -52,6 +58,7 @@ CI_LEVEL: Final = 0.95
 L1_DELTAS: Final = (
     "abstention_accuracy",
     "false_abstain_rate",
+    "hedged_answer_rate",
     "answer_accuracy",
     "small_talk_accuracy",
     "citation_rate",
@@ -108,6 +115,19 @@ def load_eval(path: Path) -> list[EvalItem]:
     ids = [i.id for i in grounded]
     if len(set(ids)) != len(ids):
         raise PreconditionError(f"{path}: repeated eval item ids")
+    unknown = [
+        i.id
+        for i in grounded
+        if i.source == MD2D
+        and i.expected_behavior in ("answer", "abstain")
+        and domain_of(i) == UNKNOWN_DOMAIN
+    ]
+    if unknown:
+        raise PreconditionError(
+            f"{path.name}: {len(unknown)} MultiDoc2Dial answer/abstain items have no domain (the "
+            f"retrieval query lacks the '(product: <name>)' hint), so abstention by domain cannot "
+            f"be reported; first: {unknown[0]}"
+        )
     return grounded
 
 
@@ -172,7 +192,8 @@ def bootstrap_delta(
     Items are resampled with replacement ``resamples`` times with ``random.Random(seed)`` (a
     string seed is hashed with SHA-512 by ``random``, so the result does not depend on
     ``PYTHONHASHSEED``). The interval is the ``(1-level)/2`` and ``(1+level)/2`` quantiles of the
-    resampled deltas (nearest rank). Empty input gives ``None`` everywhere.
+    resampled deltas, both ends by the same nearest-rank rule (``round(q * (resamples - 1))``).
+    Empty input gives ``None`` everywhere.
     """
     n = len(pairs)
     if n == 0:
@@ -182,8 +203,8 @@ def bootstrap_delta(
     diffs = [p[1] - p[0] for p in pairs]
     rng = random.Random(seed)
     stats = sorted(sum(diffs[rng.randrange(n)] for _ in range(n)) / n for _ in range(resamples))
-    lo = stats[int((1 - level) / 2 * (resamples - 1))]
-    hi = stats[int(round((1 + level) / 2 * (resamples - 1)))]
+    lo = stats[round((1 - level) / 2 * (resamples - 1))]
+    hi = stats[round((1 + level) / 2 * (resamples - 1))]
     return Delta(n, a, b, b - a, lo, hi)
 
 
@@ -193,16 +214,11 @@ def _l1_pairs(base: Sequence[ItemCheck], other: Sequence[ItemCheck], metric: str
             if m.applies(a)]  # fmt: skip
 
 
-def _l2_value(s: L2Score, metric: str) -> float:
-    if metric == "faithful":
-        return float(bool(s.faithful))
-    value = s.human_likeness if metric == "human_likeness" else s.correctness
-    return float(value or 0)
-
-
 def _l2_pairs(base: Sequence[L2Score], other: Sequence[L2Score], metric: str) -> list[Any]:
-    return [(_l2_value(a, metric), _l2_value(b, metric)) for a, b in zip(base, other, strict=True)
-            if a.ok and b.ok]  # fmt: skip
+    """Pairs over items sampled for both models. Fail closed: a failed verdict scores the worst
+    value for the model whose verdict failed (:meth:`L2Score.value`); the item is kept."""
+    return [(a.value(metric), b.value(metric)) for a, b in zip(base, other, strict=True)
+            if a.sampled and b.sampled]  # fmt: skip
 
 
 # --- report ----------------------------------------------------------------------------------
@@ -224,8 +240,8 @@ def compare(
         rep["hard_by_expected"] = {
             e: {
                 "urls": sum(1 for c in checks[m] if c.expected == e and c.url_count),
-                "citation_out_of_range": sum(
-                    1 for c in checks[m] if c.expected == e and c.out_of_range
+                "citation_validity": sum(
+                    1 for c in checks[m] if c.expected == e and c.citation_invalid
                 ),
             }
             for e in EXPECTED
@@ -263,14 +279,44 @@ def compare(
     }
 
 
+def template_for(eval_path: Path) -> dict[str, Any]:
+    """The prompt template the eval file was built with: ``template`` of the build manifest
+    (next to the eval file or one level up, e.g. ``grounded/manifest.json``) when there is one,
+    else this code's :func:`template_info`. ``matches_code`` flags a layout drift."""
+    code = template_info()
+    for d in (eval_path.parent, eval_path.parent.parent):
+        for name in MANIFEST_NAMES:
+            path = d / name
+            try:
+                manifest = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            t = manifest.get("template") if isinstance(manifest, dict) else None
+            if isinstance(t, dict) and "id" in t and "sha256" in t:
+                return {**t, "source": f"{d.name}/{name}", "matches_code": t == code}
+    return {**code, "source": "code (no manifest next to the eval file)", "matches_code": True}
+
+
+def _template_text(t: Mapping[str, Any]) -> str:
+    text = f"`{t['id']}` sha256 `{str(t['sha256'])[:16]}`"
+    text += " (provisional)" if t.get("provisional") else ""
+    text += f", from {t['source']}"
+    if not t.get("matches_code", True):
+        text += " **DIFFERS from the code's template**"
+    return text
+
+
 def _f(x: float | None, pct: bool = True) -> str:
     if x is None:
         return "n/a"
     return f"{x:.1%}" if pct else f"{x:.2f}"
 
 
-def _r(entry: Mapping[str, Any]) -> str:
-    return f"{_f(entry['rate'])} ({entry['k']}/{entry['n']})"
+def _r(entry: Mapping[str, Any], ci: bool = False) -> str:
+    out = f"{_f(entry['rate'])} ({entry['k']}/{entry['n']})"
+    if ci and entry.get("lo") is not None:
+        out += f" [{entry['lo']:.0%}, {entry['hi']:.0%}]"
+    return out
 
 
 def _table(header: Sequence[str], rows: Sequence[Sequence[Any]]) -> list[str]:
@@ -282,6 +328,7 @@ def _table(header: Sequence[str], rows: Sequence[Sequence[Any]]) -> list[str]:
 _MAIN_RATES: Final = (
     "abstention_accuracy",
     "false_abstain_rate",
+    "hedged_answer_rate",
     "answer_accuracy",
     "small_talk_accuracy",
     "citation_rate",
@@ -304,13 +351,13 @@ def render_markdown(report: Mapping[str, Any], meta: Mapping[str, Any]) -> str:
         ["", ""],
         [
             ["eval file", f"`{meta['eval']['path']}` (sha256 `{meta['eval']['sha256'][:16]}`)"],
+            ["prompt template", _template_text(meta["template"])],
             ["grounded items", report["items"]],
             [
                 "by expected",
                 ", ".join(f"{k} {v}" for k, v in sorted(report["by_expected"].items())),
             ],
             ["by domain", ", ".join(f"{k} {v}" for k, v in report["by_domain"].items())],
-            ["prompt template", f"`{report['template']['id']}` (provisional)"],
             ["baseline (deltas vs)", f"`{report['baseline']}`"],
             *[
                 [f"replies `{m}`", f"`{r['path']}` (sha256 `{r['sha256'][:16]}`)"]
@@ -327,27 +374,30 @@ def render_markdown(report: Mapping[str, Any], meta: Mapping[str, Any]) -> str:
         "",
         "Limits (max violating items, module constants in `grounded_l1.HARD_LIMITS`): "
         + ", ".join(f"`{k}` {v}" for k, v in report["hard_limits"].items())
-        + ". Out of range: a `[n]` with n < 1 or n > number of documents (any `[n]` on a "
-        "small-talk item). URLs are counted per whitespace-separated token.",
+        + ". Citation validity (fail closed): every citation-like marker counts; a number with "
+        "n < 1 or n > number of documents is out of range (any number on a small-talk item), and "
+        "a marker other than a plain `[n]` (`[1, 3]`, `[1-3]`, `[doc 3]`, `[source 2]`, ...) is a "
+        "`noncanonical_citation`. URLs are counted per whitespace-separated token.",
         "",
     ]  # fmt: skip
     rows = []
     for m in names:
         h = report["models"][m]["l1"]["hard_limits"]
-        u, c = h["urls"], h["citation_out_of_range"]
+        u, c = h["urls"], h["citation_validity"]
         rows.append(
             [
                 f"`{m}`",
                 f"{u['items']} items, {u['count']} URLs" + ("" if u["passed"] else " **FAIL**"),
-                f"{c['items']} items, {c['markers']} markers"
+                f"{c['items']} items: {c['out_of_range']} out of range, "
+                f"{c['noncanonical_citation']} non-canonical"
                 + ("" if c["passed"] else " **FAIL**"),
                 "pass" if report["models"][m]["l1"]["passed"] else "**FAIL**",
             ]
         )
-    out += _table(["model", "URLs written", "citation out of range", "result"], rows)
+    out += _table(["model", "URLs written", "citation validity", "result"], rows)
     for m in failed:
         h = report["models"][m]["l1"]["hard_limits"]
-        for k in ("urls", "citation_out_of_range"):
+        for k in ("urls", "citation_validity"):
             if h[k]["ids"]:
                 out += [f"- `{m}` {k}: first ids " + ", ".join(f"`{i}`" for i in h[k]["ids"][:5])]
     if failed:
@@ -363,10 +413,13 @@ def render_markdown(report: Mapping[str, Any], meta: Mapping[str, Any]) -> str:
             for d, v in report["models"][names[0]]["l1"]["by_domain"][k].items()
             if v["n"]  # n depends on the items only, so it is the same for every model
         )
-        out += [f"### {k} by domain", ""]
+        out += [f"### {k} by domain (Wilson 95% interval)", ""]
         out += _table(
             ["domain", *[f"`{m}`" for m in names]],
-            [[d, *[_r(report["models"][m]["l1"]["by_domain"][k][d]) for m in names]] for d in doms],
+            [
+                [d, *[_r(report["models"][m]["l1"]["by_domain"][k][d], ci=True) for m in names]]
+                for d in doms
+            ],
         )
     out += ["## Per expected behaviour", ""]
     out += ["Rows: expected; columns: what the classifier read in the reply.", ""]
@@ -374,11 +427,11 @@ def render_markdown(report: Mapping[str, Any], meta: Mapping[str, Any]) -> str:
         l1 = report["models"][m]["l1"]
         out += [f"`{m}`", ""]
         out += _table(
-            ["expected", *BEHAVIORS, "URL items", "out-of-range items"],
+            ["expected", *BEHAVIORS, "URL items", "invalid-citation items"],
             [
                 [e, *[l1["confusion"][e][b] for b in BEHAVIORS],
                  l1["hard_by_expected"][e]["urls"],
-                 l1["hard_by_expected"][e]["citation_out_of_range"]]
+                 l1["hard_by_expected"][e]["citation_validity"]]
                 for e in EXPECTED
             ],
         )  # fmt: skip
@@ -387,32 +440,46 @@ def render_markdown(report: Mapping[str, Any], meta: Mapping[str, Any]) -> str:
         out += ["## L2 judge (absolute scores)", ""]
         if len(judged) < len(names):
             out += ["Not judged: " + ", ".join(f"`{m}`" for m in names if m not in judged), ""]
+        out += [
+            "Fail closed: rates and means are over the sampled items, a failed verdict counting "
+            "as not faithful and 1/5; the valid-only value follows in brackets. `faithful`: every "
+            "claim backed by any shown document (the plain model cannot cite). `cited-unbacked`: "
+            "share of judged replies that cite with a claim its cited chunk does not back.",
+            "",
+        ]
         rows = []
         for m in judged:
             l2 = report["models"][m]["l2"]
             rows.append(
-                [f"`{m}`", f"{l2['judged']}/{l2['sampled']}", _f(l2["faithful_rate"]),
-                 _f(l2["human_likeness_mean"], False), _f(l2["correctness_mean"], False),
-                 ", ".join(f"{k} {v}" for k, v in l2["failed"].items()) or "none"]
+                [f"`{m}`", f"{l2['judged']}/{l2['sampled']}", l2["failed"],
+                 f"{_f(l2['faithful_rate'])} ({_f(l2['faithful_rate_valid'])})",
+                 f"{_f(l2['human_likeness_mean'], False)} "
+                 f"({_f(l2['human_likeness_mean_valid'], False)})",
+                 f"{_f(l2['correctness_mean'], False)} ({_f(l2['correctness_mean_valid'], False)})",
+                 f"{_f(l2['unbacked_by_cited_chunk_rate'])} of {l2['cited_replies']}",
+                 ", ".join(f"{k} {v}" for k, v in l2["failed_by_reason"].items()) or "none"]
             )  # fmt: skip
         out += _table(
             [
                 "model",
                 "judged/sampled",
-                "faithful",
-                "human-likeness (1-5)",
-                "correctness (1-5)",
                 "failed",
+                "faithful (valid)",
+                "human-likeness 1-5 (valid)",
+                "correctness 1-5 (valid)",
+                "cited-unbacked",
+                "failures by reason",
             ],
             rows,
         )
         for m in judged:
             by = report["models"][m]["l2"]["by_expected"]
-            out += [f"`{m}` by expected behaviour", ""]
+            out += [f"`{m}` by expected behaviour (fail closed)", ""]
             out += _table(
-                ["expected", "judged", "faithful", "human-likeness", "correctness"],
-                [[e, v["judged"], _f(v["faithful_rate"]), _f(v["human_likeness_mean"], False),
-                  _f(v["correctness_mean"], False)] for e, v in by.items()],
+                ["expected", "judged/sampled", "faithful", "human-likeness", "correctness"],
+                [[e, f"{v['judged']}/{v['sampled']}", _f(v["faithful_rate"]),
+                  _f(v["human_likeness_mean"], False), _f(v["correctness_mean"], False)]
+                 for e, v in by.items()],
             )  # fmt: skip
     if report["deltas"]:
         b = report["bootstrap"]
@@ -422,7 +489,8 @@ def render_markdown(report: Mapping[str, Any], meta: Mapping[str, Any]) -> str:
             f"Paired bootstrap over items, {b['resamples']} resamples, seed {b['seed']}, "
             f"{b['level']:.0%} interval. `*`: the interval excludes 0. Rate deltas are "
             "differences of shares (+0.100 = +10 percentage points); L2 1-5 scores in points. "
-            "L2 deltas use the items judged for both models.",
+            "L2 deltas use the items sampled for both models; a failed verdict scores the worst "
+            "value for the model whose verdict failed.",
             "",
         ]
         for m, d in report["deltas"].items():
@@ -440,9 +508,11 @@ def render_markdown(report: Mapping[str, Any], meta: Mapping[str, Any]) -> str:
     out += ["## Notes", ""]
     out += [f"- {n}" for n in meta.get("notes", [])]
     out += [
-        "- The behaviour classifier is rule-based (hold / check / no-information / escalation "
-        "phrases without a citation = abstain; greeting / thanks / closing only = small talk). "
-        "Run the reference replies as a model to measure its own error rate.",
+        "- The behaviour classifier is rule-based: a hold / check / no-information / escalation "
+        "phrase is `abstain`, or `hedged_answer` when the reply also has content (a citation, a "
+        "digit, a caveat or a sentence that is not a hold, small talk or filler); greeting / "
+        "thanks / closing only is `small_talk`. `hedged_answer` is wrong on abstain items. Run "
+        "the reference replies as a model to measure the classifier's own error rate.",
         "- Domain: MultiDoc2Dial domain from the retrieval query's product hint, else the source. "
         "MultiDoc2Dial small-talk items have no retrieval: `multidoc2dial:unknown`.",
         "- Caveat retention counts any caveat marker in the reply, not the same condition; "
@@ -491,14 +561,17 @@ def run(opts: CompareOptions, judge: JudgeFn | None = None) -> tuple[int, dict[s
     replies = {n: load_replies(p, ids) for n, p in specs}
     meta: dict[str, Any] = {
         "name": opts.name,
-        "eval": {"path": str(opts.eval_path), "sha256": _sha256(opts.eval_path)},
-        "replies": {n: {"path": str(p), "sha256": _sha256(p)} for n, p in specs},
+        # file names only: local paths do not belong in a committed report
+        "eval": {"path": opts.eval_path.name, "sha256": _sha256(opts.eval_path)},
+        "replies": {n: {"path": p.name, "sha256": _sha256(p)} for n, p in specs},
+        "template": template_for(opts.eval_path),
         "notes": list(opts.notes),
     }
     l2 = None
     if judge is not None:
         l2, meta["judge_text"] = judge(items, replies)
     report = compare(items, replies, l2, seed=opts.seed)
+    report["template"] = meta["template"]
     report["meta"] = meta
     opts.out_dir.mkdir(parents=True, exist_ok=True)
     md = opts.out_dir / f"grounded-compare-{opts.name}.md"
@@ -552,5 +625,6 @@ __all__ = [
     "parse_replies_spec",
     "render_markdown",
     "run",
+    "template_for",
     "sampled_scores",
 ]
