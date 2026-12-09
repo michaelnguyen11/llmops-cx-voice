@@ -203,6 +203,44 @@ def eval_l2(
     _todo("eval l2", "4.2")
 
 
+@eval_app.command("grounded")
+def eval_grounded(
+    eval_file: Annotated[Path, typer.Option("--eval", help="Eval JSONL with grounded items")],
+    replies: Annotated[
+        list[str], typer.Option(help="name=path of a {id, reply} JSONL; first = baseline")
+    ],
+    judge: Annotated[bool, typer.Option("--judge/--no-judge", help="Run the L2 judge")] = False,
+    judge_limit: Annotated[
+        int | None, typer.Option(help="Judge a seeded sample of N items (needs --judge)")
+    ] = None,
+    judge_model: Annotated[
+        list[str] | None, typer.Option(help="Judge only these replies names (default all)")
+    ] = None,
+    judge_backend: Annotated[JudgeBackendChoice | None, typer.Option()] = None,
+    judge_concurrency: Annotated[int | None, typer.Option()] = None,
+    name: Annotated[str, typer.Option(help="Report name: grounded-compare-<name>.md")] = "latest",
+    out_dir: Annotated[Path | None, typer.Option(help="Default reports/eval")] = None,
+    note: Annotated[list[str] | None, typer.Option(help="Line for the report's notes")] = None,
+) -> None:
+    """Grounded L1 (+ L2) comparison of replies files on one eval set (G.7)."""
+    from cx_voice.eval import cli_ops as eval_ops
+
+    opts = eval_ops.GroundedOptions(
+        eval_file,
+        replies,
+        judge,
+        judge_limit,
+        judge_backend.value if judge_backend else None,
+        judge_concurrency,
+        name,
+        out_dir or eval_ops.DEFAULT_OUT_DIR,
+        judge_models=tuple(judge_model or ()),
+        notes=tuple(note or ()),
+    )
+    code, payload = eval_ops.run_grounded(opts, _err)
+    _emit(payload, code)
+
+
 @eval_app.command("calibrate")
 def eval_calibrate(labels: Annotated[Path, typer.Option()]) -> None:
     """Judge-human agreement and position bias."""
