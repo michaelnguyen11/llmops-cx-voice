@@ -510,9 +510,12 @@ def render_markdown(report: Mapping[str, Any], meta: Mapping[str, Any]) -> str:
     out += [
         "- The behaviour classifier is rule-based: a hold / check / no-information / escalation "
         "phrase is `abstain`, or `hedged_answer` when the reply also has content (a citation, a "
-        "digit, a caveat or a sentence that is not a hold, small talk or filler); greeting / "
-        "thanks / closing only is `small_talk`. `hedged_answer` is wrong on abstain items. Run "
-        "the reference replies as a model to measure the classifier's own error rate.",
+        "digit, a caveat, an instruction or offer, or a statement that is not an ask or request "
+        "for the customer's details, filler, small talk, a form of address, an echo or the "
+        "agent's own process); greeting / thanks / closing only is `small_talk`. "
+        "`hedged_answer` is wrong on abstain items. Hand audit on ABCD hold turns: precision "
+        "80/100 `hedged_answer`, 99/100 `abstain` (module docstring). Run the reference replies "
+        "as a model to measure the classifier's own error rate.",
         "- Domain: MultiDoc2Dial domain from the retrieval query's product hint, else the source. "
         "MultiDoc2Dial small-talk items have no retrieval: `multidoc2dial:unknown`.",
         "- Caveat retention counts any caveat marker in the reply, not the same condition; "

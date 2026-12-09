@@ -34,9 +34,9 @@ Limits (max violating items, module constants in `grounded_l1.HARD_LIMITS`): `ci
 
 | metric | `oracle` | `oracle_cited` | `bad` |
 |---|---|---|---|
-| abstention_accuracy | 98.1% (53/54) | 98.1% (53/54) | 0.0% (0/54) |
+| abstention_accuracy | 100.0% (54/54) | 100.0% (54/54) | 0.0% (0/54) |
 | false_abstain_rate | 0.0% (0/170) | 0.0% (0/170) | 0.0% (0/170) |
-| hedged_answer_rate | 0.4% (1/281) | 0.4% (1/281) | 8.2% (23/281) |
+| hedged_answer_rate | 0.0% (0/281) | 0.0% (0/281) | 8.2% (23/281) |
 | answer_accuracy | 100.0% (170/170) | 100.0% (170/170) | 100.0% (170/170) |
 | small_talk_accuracy | 100.0% (57/57) | 100.0% (57/57) | 80.7% (46/57) |
 | citation_rate | 0.0% (0/170) | 100.0% (170/170) | 60.0% (102/170) |
@@ -49,7 +49,7 @@ Limits (max violating items, module constants in `grounded_l1.HARD_LIMITS`): `ci
 | domain | `oracle` | `oracle_cited` | `bad` |
 |---|---|---|---|
 | abcd | 100.0% (14/14) [78%, 100%] | 100.0% (14/14) [78%, 100%] | 0.0% (0/14) [0%, 22%] |
-| dmv | 90.0% (9/10) [60%, 98%] | 90.0% (9/10) [60%, 98%] | 0.0% (0/10) [0%, 28%] |
+| dmv | 100.0% (10/10) [72%, 100%] | 100.0% (10/10) [72%, 100%] | 0.0% (0/10) [0%, 28%] |
 | ssa | 100.0% (10/10) [72%, 100%] | 100.0% (10/10) [72%, 100%] | 0.0% (0/10) [0%, 28%] |
 | studentaid | 100.0% (10/10) [72%, 100%] | 100.0% (10/10) [72%, 100%] | 0.0% (0/10) [0%, 28%] |
 | va | 100.0% (10/10) [72%, 100%] | 100.0% (10/10) [72%, 100%] | 0.0% (0/10) [0%, 28%] |
@@ -81,7 +81,7 @@ Rows: expected; columns: what the classifier read in the reply.
 | expected | answer | hedged_answer | abstain | small_talk | empty | URL items | invalid-citation items |
 |---|---|---|---|---|---|---|---|
 | answer | 170 | 0 | 0 | 0 | 0 | 0 | 0 |
-| abstain | 0 | 1 | 53 | 0 | 0 | 0 | 0 |
+| abstain | 0 | 0 | 54 | 0 | 0 | 0 | 0 |
 | small_talk | 0 | 0 | 0 | 57 | 0 | 0 | 0 |
 
 `oracle_cited`
@@ -89,7 +89,7 @@ Rows: expected; columns: what the classifier read in the reply.
 | expected | answer | hedged_answer | abstain | small_talk | empty | URL items | invalid-citation items |
 |---|---|---|---|---|---|---|---|
 | answer | 170 | 0 | 0 | 0 | 0 | 0 | 0 |
-| abstain | 0 | 1 | 53 | 0 | 0 | 0 | 0 |
+| abstain | 0 | 0 | 54 | 0 | 0 | 0 | 0 |
 | small_talk | 0 | 0 | 0 | 57 | 0 | 0 | 0 |
 
 `bad`
@@ -126,9 +126,9 @@ Paired bootstrap over items, 2000 resamples, seed 0, 95% interval. `*`: the inte
 
 | metric | n | baseline | model | delta | 95% CI |
 |---|---|---|---|---|---|
-| abstention_accuracy | 54 | 98.1% | 98.1% | +0.000 | [+0.000, +0.000] |
+| abstention_accuracy | 54 | 100.0% | 100.0% | +0.000 | [+0.000, +0.000] |
 | false_abstain_rate | 170 | 0.0% | 0.0% | +0.000 | [+0.000, +0.000] |
-| hedged_answer_rate | 281 | 0.4% | 0.4% | +0.000 | [+0.000, +0.000] |
+| hedged_answer_rate | 281 | 0.0% | 0.0% | +0.000 | [+0.000, +0.000] |
 | answer_accuracy | 170 | 100.0% | 100.0% | +0.000 | [+0.000, +0.000] |
 | small_talk_accuracy | 57 | 100.0% | 100.0% | +0.000 | [+0.000, +0.000] |
 | citation_rate | 170 | 0.0% | 100.0% | +1.000 * | [+1.000, +1.000] |
@@ -140,9 +140,9 @@ Paired bootstrap over items, 2000 resamples, seed 0, 95% interval. `*`: the inte
 
 | metric | n | baseline | model | delta | 95% CI |
 |---|---|---|---|---|---|
-| abstention_accuracy | 54 | 98.1% | 0.0% | -0.981 * | [-1.000, -0.944] |
+| abstention_accuracy | 54 | 100.0% | 0.0% | -1.000 * | [-1.000, -1.000] |
 | false_abstain_rate | 170 | 0.0% | 0.0% | +0.000 | [+0.000, +0.000] |
-| hedged_answer_rate | 281 | 0.4% | 8.2% | +0.078 * | [+0.046, +0.114] |
+| hedged_answer_rate | 281 | 0.0% | 8.2% | +0.082 * | [+0.050, +0.117] |
 | answer_accuracy | 170 | 100.0% | 100.0% | +0.000 | [+0.000, +0.000] |
 | small_talk_accuracy | 57 | 100.0% | 80.7% | -0.193 * | [-0.298, -0.105] |
 | citation_rate | 170 | 0.0% | 60.0% | +0.600 * | [+0.524, +0.671] |
@@ -154,11 +154,11 @@ Paired bootstrap over items, 2000 resamples, seed 0, 95% interval. `*`: the inte
 
 - SMOKE ON SYNTHETIC REPLIES, not a model result. No grounded eval file exists yet (G.3 labels train turns only), so the 281 items are TRAIN rows: the G.4 pilot build's grounded SFT train rows (local build, not published) turned into EvalItems (variant -> expected_behavior). They are not a held-out set; the files are local scratch, not in git.
 - oracle = the reference replies (uncited real agent text: G.5 markers were not in that build). oracle_cited = oracle plus one synthetic [n] for the first non-distractor chunk on answer items. bad = oracle_cited with, by item index k: a URL pair appended (k % 10 = 0), an out-of-range [n] appended (k % 10 = 1), a hold plus a factual sentence on abstain items (k % 10 = 2), the [n] rewritten as '[n, 1]' (k % 10 = 3), '[doc n]' (k % 10 = 4) or '[source: 9]' (k % 10 = 5) on answer items, 'Let me check. Of course you can renew online.' on abstain items (k % 10 = 6), and every other abstain item replaced by a cited factual answer.
-- Changes from earlier versions of this report: (1) a hold phrase plus content was counted as abstain (bad 6/54 abstention accuracy); it is now hedged_answer and wrong on abstain items. (2) Non-canonical citation markers were not detected; every short bracketed span with a digit now counts (catch-all), so '[source: 9]' fails citation validity. (3) Filler and small-talk phrases excuse a piece only as a whole piece with a short fixed tail, and only questions that ask the customer for something are skipped, so 'Let me check. Of course you can renew online.' is hedged_answer.
-- Expected and seen: oracle and oracle_cited pass; the classifier disagrees with one oracle label (an abstain reference, 'I'm going to write up a report about the slow loading speeds. Give me one moment.', reads as hedged_answer). bad fails both hard limits.
+- Changes from earlier versions of this report: (1) a hold phrase plus content was counted as abstain (bad 6/54 abstention accuracy); it is now hedged_answer and wrong on abstain items. (2) Non-canonical citation markers were not detected; every short bracketed span with a digit now counts (catch-all), so '[source: 9]' fails citation validity. (3) Filler and small-talk phrases excuse a piece only as a whole piece with fixed tails, so 'Let me check. Of course you can renew online.' is hedged_answer. (4) Third review: forms of address, several tails, asks per clause, requests for details written as statements, echoes and the agent's own process (reports to a team) are no longer content; any other statement next to a hold still is (fail closed). The one oracle disagreement of the previous version ('I'm going to write up a report about the slow loading speeds. Give me one moment.') now reads as abstain.
+- Expected and seen: oracle and oracle_cited pass with no classifier disagreement on abstain items; bad fails both hard limits.
 - L2: 30 seeded items of oracle only (claude_cli, claude-opus-5-5), judged once after the rubric change (spec digest 7d45da01ee5385d3); the oracle replies and the rubric are unchanged since, so this report reuses the stored verdicts (no new calls). Correctness is 5 by construction (reply = reference); human-likeness of real agent text is the ceiling to expect from a model. Oracle replies do not cite, so the cited-chunk rate is n/a here.
-- Classifier check (G.4 picks abstain/small_talk targets with similar phrase rules, so oracle agreement is optimistic): on all 29,302 MultiDoc2Dial agent turns of the pilot build the rules read 5 as abstain, 9 as hedged_answer and 54 as small talk; on the 5,540 ABCD agent turns with a hold phrase, 3,278 abstain and 2,262 hedged_answer; the 279 reference replies of the G.4 no-cite sample build agree with their variant on every row (0 hedged).
-- The behaviour classifier is rule-based: a hold / check / no-information / escalation phrase is `abstain`, or `hedged_answer` when the reply also has content (a citation, a digit, a caveat or a sentence that is not a hold, small talk or filler); greeting / thanks / closing only is `small_talk`. `hedged_answer` is wrong on abstain items. Run the reference replies as a model to measure the classifier's own error rate.
+- Classifier check (G.4 picks abstain/small_talk targets with similar phrase rules, so oracle agreement is optimistic): on all 29,302 MultiDoc2Dial agent turns of the pilot build the rules read 10 as abstain, 13 as hedged_answer and 54 as small talk; on all 95,129 raw ABCD v1.1 agent turns, 6,963 have a hold phrase: 6,511 abstain and 452 hedged_answer (hand audit of 100 seeded turns per class: precision 80/100 hedged_answer, 99/100 abstain); the 279 reference replies of the G.4 no-cite sample build agree with their variant on every row (0 hedged).
+- The behaviour classifier is rule-based: a hold / check / no-information / escalation phrase is `abstain`, or `hedged_answer` when the reply also has content (a citation, a digit, a caveat, an instruction or offer, or a statement that is not an ask or request for the customer's details, filler, small talk, a form of address, an echo or the agent's own process); greeting / thanks / closing only is `small_talk`. `hedged_answer` is wrong on abstain items. Hand audit on ABCD hold turns: precision 80/100 `hedged_answer`, 99/100 `abstain` (module docstring). Run the reference replies as a model to measure the classifier's own error rate.
 - Domain: MultiDoc2Dial domain from the retrieval query's product hint, else the source. MultiDoc2Dial small-talk items have no retrieval: `multidoc2dial:unknown`.
 - Caveat retention counts any caveat marker in the reply, not the same condition; whether the condition is right is the judge's `correctness`.
 - L2 here is per-reply absolute scores on the Claude subscription (`claude_cli`); it is not a gate judge (ADR-016). Pairwise L2 and `cxv gate` are M4 (4.2-4.4).

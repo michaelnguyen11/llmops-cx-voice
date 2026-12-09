@@ -125,6 +125,15 @@ def test_review_loopholes_are_hedged_answers(reply: str) -> None:
         ("There should be a credit on your account?", False),
         ("Are you aware the office closes at noon?", False),
         ("May I have your name.", False),  # not a question
+        # third review: modal asks only with a request verb
+        ("Could you tell me your account ID?", True),
+        ("Can I please have your name?", True),
+        ("What was the price of the item?", True),
+        ("Is that still valid?", True),
+        ("Can you bring your ID to the office?", False),
+        ("Could you try renewing online instead?", False),
+        ("Would you like me to issue a refund?", False),
+        ("Have you tried resetting your password?", False),
     ],
 )
 def test_is_ask_question(sentence: str, ask: bool) -> None:
@@ -150,6 +159,84 @@ def test_is_ask_question(sentence: str, ask: bool) -> None:
 )
 def test_hold_with_filler_or_question_stays_abstain(reply: str) -> None:
     assert classify(reply) == "abstain"
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        # third review B1: forms of address are not content (synthetic names)
+        "Thanks Maya. One moment please.",
+        "Thank you for waiting, Maya. Let me check.",
+        "Just a moment, Mr. Okafor.",
+        "Thank you Mr.Okafor. Please hold on a moment.",
+        "Thank you MR. Okafor. One moment while I pull up your purchase.",
+        "Allow me a moment to check, sir.",
+        "One moment, ma'am.",
+        "Okay Maya Lin, let me check.",
+        "thanks maya, let me pull up our policy information for you",
+        # several fixed tails in a row
+        "Let me help you with that. One moment please.",
+        "I'm sorry to hear about that. Let me check.",
+        "Thank you so much for waiting. Let me check.",
+        # whitespace is normalised
+        "Let me check. Can  I have your name?",
+        "Let me check.\tCan I   have your name?",
+        # asks per clause and wh-asks about the customer's case
+        "Let me look into that for you, can I please have your name?",
+        "Give me a moment. What was the price of the item?",
+        "One moment. Which boots were you looking at?",
+        "One moment. To reset that, can you please provide your full name?",
+        # requests for details written as statements, with their list items
+        "Let me check. I'll need your full name, account ID, and order ID.",
+        "Let me get your user name, e-mail and the order id.",
+        "Let me check. I need 2 of those: zip code, phone number or email.",
+        # more hold phrases
+        "Let me just pull up your account. One moment please.",
+        "I'm still looking.",
+        "Will do, one moment please.",
+        "Ok, will do!",
+        "One moment while I check our system.",
+        # escalation and what the team will do next
+        "Okay, I'll notify the purchasing department. They will get in touch with you.",
+        "I will write up a report so that they can fix it.",
+        # empathy and reactions
+        "That's strange, let me check that for you.",
+        "I'm sorry you're having this issue. Let me check.",
+        "I'm sorry to hear you are disappointed. Let me check.",
+        "That's a good question. Let me check.",
+    ],
+)
+def test_holds_with_names_tails_and_requests_stay_abstain(reply: str) -> None:
+    assert classify(reply) == "abstain"
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        # should-fix: a question that instructs or offers is content
+        "Let me check. Can you bring your ID and proof of address to the office?",
+        "One moment. Could you try renewing online instead?",
+        "Let me check. Would you like me to issue a refund?",
+        "One moment. Have you tried resetting your password?",
+        # fail closed: a plain statement next to a hold is content
+        "One moment. The office closes at noon.",
+        "Let me check. Renewal is available online.",
+        "Let me check. Veterans get free parking.",
+        "One moment. Free for veterans.",
+        "Let me check. The fee would be waived.",
+        "Let me check. So the fee is waived?",
+        # refusals and remedies
+        "Let me check. I can't waive the fee.",
+        "One moment. I'm unable to extend the deadline.",
+        "One moment. I will generate a new password for you.",
+        # a caveat inside a request still counts
+        "Let me check. Please send me your ID and note that you must bring it in person.",
+        # a name next to content does not excuse the content
+        "Thanks Maya. You can renew online. One moment.",
+    ],
+)
+def test_instructions_offers_and_statements_next_to_a_hold_are_hedged(reply: str) -> None:
+    assert classify(reply) == "hedged_answer"
 
 
 def test_hedged_answer_is_wrong_on_abstain_items_and_counted() -> None:
@@ -262,6 +349,19 @@ def test_find_citations(
 ) -> None:
     c = find_citations(text)
     assert (c.numbers, c.markers, c.noncanonical) == (numbers, markers, noncanonical)
+
+
+def test_marker_length_boundary_is_documented() -> None:
+    assert find_citations("A [" + "x" * 38 + " 1]").markers == 1  # 40 characters inside
+    assert find_citations("A [" + "x" * 39 + " 1]").markers == 0  # 41: escapes (accepted)
+
+
+def test_bracketed_year_counts_as_out_of_range() -> None:
+    it = item("a", n_chunks=3)
+    rep = l1_report(run_l1([it], {it.id: "The rule changed in [2023]."}))
+    hard = rep["hard_limits"]["citation_validity"]
+    assert hard["out_of_range"] == 1 and hard["noncanonical_citation"] == 0  # canonical form
+    assert not hard["passed"]
 
 
 def test_source_colon_marker_out_of_range_fails_citation_validity() -> None:
