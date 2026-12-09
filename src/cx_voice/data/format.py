@@ -555,8 +555,13 @@ def format_dataset(
     eval_version: int,
     persona: str,
     report: FormatReport | None = None,
+    strict_mix: bool = True,
 ) -> FormattedDataset:
-    """Split by conversation, then build every file's rows. Deterministic, input-order free."""
+    """Split by conversation, then build every file's rows. Deterministic, input-order free.
+
+    ``strict_mix=False`` (pilot builds that never publish) records an empty weighted OPD source
+    in ``mix.empty_sources`` instead of raising :class:`MixError`.
+    """
     rep = report if report is not None else FormatReport()
     min_score = cfg.score.min_score
     ordered = sorted(convs, key=lambda c: c.conversation_id)
@@ -596,28 +601,40 @@ def format_dataset(
             ds.eval_items += slop_eval_items(conv, rep)
         else:
             rep.excluded[f"negative_{split}"] += 1
-    _apply_mix(ds, cfg, voice_prompts, base_prompts)
+    _apply_mix(ds, cfg, voice_prompts, base_prompts, strict=strict_mix)
     ds.licenses = {k: sorted(v) for k, v in sorted(licenses.items())}
     _count_rows(ds, rep)
     return ds
 
 
-def _check_mix(available: Mapping[str, int], weights: Mapping[str, float]) -> None:
+def _empty_sources(available: Mapping[str, int], weights: Mapping[str, float]) -> list[str]:
+    """Sources with weight > 0 and no rows while another source has rows (else nothing to cap)."""
     empty = sorted(k for k, w in weights.items() if w > 0 and available.get(k, 0) == 0)
-    if empty and any(available.get(k, 0) > 0 for k in weights):
-        have = {k: available.get(k, 0) for k in sorted(weights)}
-        raise MixError(
-            f"opsd mix: source(s) {empty} have weight > 0 but no rows (available {have}); "
-            "fix the source (a clean/load drop?) or set its weight to 0"
-        )
+    return empty if empty and any(available.get(k, 0) > 0 for k in weights) else []
+
+
+def mix_error_message(empty: Sequence[str], available: Mapping[str, int]) -> str:
+    have = {k: available[k] for k in sorted(available)}
+    return (
+        f"opsd mix: source(s) {list(empty)} have weight > 0 but no rows (available {have}); "
+        "fix the source (a clean/load drop?), set its weight to 0, or raise --limit / "
+        "--score-limit if this is a pilot build"
+    )
 
 
 def _apply_mix(
-    ds: FormattedDataset, cfg: DataConfig, voice: list[OPSDRow], base: list[OPSDRow]
+    ds: FormattedDataset,
+    cfg: DataConfig,
+    voice: list[OPSDRow],
+    base: list[OPSDRow],
+    *,
+    strict: bool,
 ) -> None:
     weights: dict[str, float] = {k: float(v) for k, v in cfg.mix.opd_prompts.items()}
     available = {"voice": len(voice), "base": len(base)}
-    _check_mix(available, weights)
+    empty = _empty_sources(available, weights)
+    if empty and strict:
+        raise MixError(mix_error_message(empty, available))
     target = mix_counts(available, weights)
     ds.opsd_voice = _sample(voice, target.get("voice", 0), cfg.split.seed, "voice")
     ds.opsd_base = _sample(base, target.get("base", 0), cfg.split.seed, "base")
@@ -626,6 +643,8 @@ def _apply_mix(
         "available": available,
         "actual": {"voice": len(ds.opsd_voice), "base": len(ds.opsd_base)},
     }
+    if empty:  # pilot builds only (strict builds raised above)
+        ds.mix["empty_sources"] = empty
 
 
 def _count_rows(ds: FormattedDataset, rep: FormatReport) -> None:

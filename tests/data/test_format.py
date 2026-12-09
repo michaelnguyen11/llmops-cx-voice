@@ -385,6 +385,19 @@ def test_empty_weighted_source_fails_the_build() -> None:
     assert ds.opsd_voice == [] and ds.opsd_base == []
 
 
+def test_non_strict_mix_records_the_empty_source_instead_of_raising() -> None:
+    no_base = [c for c in load_convs() if c.source != "xlam"]
+    ds = format_dataset(
+        no_base,
+        make_cfg(),
+        eval_version=1,
+        persona=PERSONA,
+        report=FormatReport(),
+        strict_mix=False,
+    )
+    assert ds.mix["empty_sources"] == ["base"] and ds.opsd_base == [] and ds.opsd_voice == []
+
+
 def test_mix_applied_and_recorded() -> None:
     ds, _ = run()
     m = ds.mix

@@ -259,6 +259,10 @@ def publish(
     repo = cfg.output_repo
     if result.score_limit is not None:
         raise PublishRefused("a --score-limit pilot is a sample and is never published")
+    if result.manifest["build"].get("limit") is not None:
+        raise PublishRefused("a --limit pilot build is never published")
+    if (result.manifest.get("mix") or {}).get("empty_sources"):
+        raise PublishRefused("a pilot build with an empty OPD source is never published")
     if not hub.repo_exists(repo, "dataset"):
         raise PublishRefused(
             f"dataset repo {repo} does not exist; create it first (not created here)"

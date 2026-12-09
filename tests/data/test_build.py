@@ -12,6 +12,7 @@ from cx_voice.common.config import SourceConfig
 from cx_voice.common.schemas import Conversation
 from cx_voice.data import build as build_mod
 from cx_voice.data.build import STAGES, BuildResult, build_dataset
+from cx_voice.data.format import MixError
 from cx_voice.data.loaders import base as loaders_base
 
 PERSONA = Path(__file__).resolve().parents[2] / "resources" / "persona.md"
@@ -107,6 +108,73 @@ def test_without_scores_keeps_all_targets_and_is_marked(tmp_path: Path) -> None:
 
 
 def test_limit_is_recorded(tmp_path: Path) -> None:
-    res = run(tmp_path, limit=8)
-    assert res.manifest["build"]["limit"] == 8
-    assert max(res.stages[0].by_source.values()) == 8
+    res = run(tmp_path, limit=1)
+    assert res.manifest["build"]["limit"] == 1
+    assert max(res.stages[0].by_source.values()) == 1
+
+
+# --- OPD mix guard: strict for full builds, a warning for samples ----------------------------
+
+
+def _drop_sources(monkeypatch: pytest.MonkeyPatch, *names: str) -> None:
+    real = build_mod.load_source
+
+    def load(src_name: str, src: SourceConfig, limit: int | None = None) -> list[Conversation]:
+        return [] if src_name in names else real(src_name, src, limit)
+
+    monkeypatch.setattr(build_mod, "load_source", load)
+
+
+class ExplodingJudge:
+    def run(self, *a: Any, **k: Any) -> Any:
+        raise AssertionError("the judge must not be called")
+
+
+def test_sample_build_with_an_empty_opd_source_warns_and_records_it(tmp_path: Path) -> None:
+    notes: list[str] = []
+    res = run(tmp_path, limit=1, on_note=notes.append)
+    assert res.manifest["mix"]["empty_sources"] == ["voice"]
+    assert any(n.startswith("WARNING: opsd mix") and "raise --limit" in n for n in notes)
+
+
+def test_full_build_with_an_empty_opd_source_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _drop_sources(monkeypatch, "abcd", "twitter", "ubuntu")
+    with pytest.raises(MixError, match=r"\['voice'\]"):
+        run(tmp_path)
+
+
+def test_missing_base_source_fails_before_the_judge_is_called(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _drop_sources(monkeypatch, "xlam")
+    with pytest.raises(MixError, match=r"base source\(s\) \['xlam'\]"):
+        run(tmp_path, ExplodingJudge())
+
+
+def test_missing_base_source_in_a_sample_build_only_warns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _drop_sources(monkeypatch, "xlam")
+    notes: list[str] = []
+    run(tmp_path, limit=5, on_note=notes.append)
+    assert any("WARNING: base source(s) ['xlam']" in n for n in notes)
+
+
+def test_base_source_with_weight_zero_is_skipped_by_the_early_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _drop_sources(monkeypatch, "xlam")
+    cfg = make_cfg()
+    cfg.sources["xlam"].weight = 0.0
+    with pytest.raises(MixError, match="opsd mix") as exc:  # format still refuses, not the check
+        build_dataset(
+            cfg,
+            tmp_path / "o",
+            eval_version=1,
+            scorer=StubJudge(),
+            analyzer=no_pii,
+            persona_path=PERSONA,
+        )
+    assert "base source(s)" not in str(exc.value)

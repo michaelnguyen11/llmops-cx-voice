@@ -112,7 +112,7 @@ def test_input_change_misses(tmp_path: Path) -> None:
     run(out, [])
     reset_outputs(out)
     notes: list[str] = []
-    run(out, notes, limit=8)
+    run(out, notes, limit=1)
     assert cached(notes) == set()
 
 

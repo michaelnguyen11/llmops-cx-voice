@@ -15,13 +15,13 @@ from __future__ import annotations
 import json
 import logging
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from cx_voice.common import schemas as schemas_mod
-from cx_voice.common.config import DataConfig
+from cx_voice.common.config import DataConfig, SourceRole
 from cx_voice.common.judge import Scorer
 from cx_voice.common.schemas import Conversation
 from cx_voice.data import clean as clean_mod
@@ -34,8 +34,10 @@ from cx_voice.data.format import (
     MANIFEST,
     FormatReport,
     FormattedDataset,
+    MixError,
     format_dataset,
     load_persona,
+    mix_error_message,
     write_dataset,
 )
 from cx_voice.data.loaders import load_source
@@ -122,6 +124,36 @@ def _format_by_source(ds: FormattedDataset) -> dict[str, int]:
     for per_source in ds.split_counts.values():
         out.update(per_source)
     return dict(sorted(out.items()))
+
+
+def _check_base_sources(
+    cfg: DataConfig,
+    roles: Mapping[str, SourceRole],
+    convs: Sequence[Conversation],
+    *,
+    pilot: bool,
+    note: Callable[[str], None],
+) -> None:
+    """Fail early (before any judge call) when a base source has no rows after demacro.
+
+    Only when the OPD mix gives base a weight > 0. Pilot builds warn instead of failing.
+    """
+    if float(cfg.mix.opd_prompts.get("base", 0)) <= 0:
+        return
+    have = {c.source for c in convs}
+    empty = sorted(
+        n for n, r in roles.items() if r == "base" and cfg.sources[n].weight > 0 and n not in have
+    )
+    if not empty:
+        return
+    msg = (
+        f"base source(s) {empty} have no rows after clean/redact/demacro but the opsd mix gives "
+        "base weight > 0; check the source (load or clean drops) or raise --limit / --score-limit "
+        "if this is a pilot build"
+    )
+    if not pilot:
+        raise MixError(msg)
+    note(f"WARNING: {msg}")
 
 
 def load_all(cfg: DataConfig, limit: int | None) -> list[Conversation]:
@@ -304,6 +336,8 @@ def build_dataset(
     stages: list[StageCount] = []
 
     note("load")
+    # a pilot build (--limit or --score-limit) is never published: publish() refuses it
+    pilot = limit is not None or score_limit is not None
     loaded = load_all(cfg, limit)
     stages.append(_count("load", None, loaded))
     loader_drops = drop_counts()
@@ -379,6 +413,8 @@ def build_dataset(
         "demacro": {"key": dem.key, "cached": dem.cached},
     }
 
+    _check_base_sources(cfg, roles, demacroed, pilot=pilot, note=emit)
+
     note("score" if scorer is not None else "score (skipped: no scores)")
     score_rep = ScoreReport()
     scored_convs = (
@@ -406,7 +442,10 @@ def build_dataset(
         eval_version=eval_version,
         persona=load_persona(persona_path),
         report=fmt_rep,
+        strict_mix=not pilot,
     )
+    if ds.mix.get("empty_sources"):
+        emit("WARNING: " + mix_error_message(ds.mix["empty_sources"], ds.mix["available"]))
     by_source = _format_by_source(ds)
     stages.append(StageCount("format", len(scored_convs), sum(by_source.values()), by_source))
 
