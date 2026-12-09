@@ -2,12 +2,14 @@
 data:
   output_repo: "${HF_ORG}/cx-voice-data"
   sources:
+    # sample: true = drawn down by whole conversations to fit score.max_turns, by weight (ADR-017);
+    # abcd stays whole. Unsampled conversations reach no output file (sft, opsd or eval).
     abcd:    {role: voice, url: "https://github.com/asappresearch/abcd", weight: 1.0, license: "MIT"}
-    twitter: {role: voice, hf_id: "TNE-AI/customer-support-on-twitter-conversation", weight: 0.5, license: "CC-BY-NC-SA-4.0"}
+    twitter: {role: voice, hf_id: "TNE-AI/customer-support-on-twitter-conversation", weight: 0.5, license: "CC-BY-NC-SA-4.0", sample: true}
     # The canonical id "ubuntu_dialogs_corpus" is a loading script that `datasets` no longer runs, so
     # this is the CSV mirror. The original corpus is tagged license:unknown and the mirror's MIT tag
     # cannot relicense it, so the licence stays "unknown" until it is cleared.
-    ubuntu:  {role: voice, hf_id: "rojagtap/ubuntu_dialogs_corpus", weight: 0.2, license: "unknown"}
+    ubuntu:  {role: voice, hf_id: "rojagtap/ubuntu_dialogs_corpus", weight: 0.2, license: "unknown", sample: true}
     xlam:    {role: base,  hf_id: "Salesforce/xlam-function-calling-60k", weight: 1.0, license: "CC-BY-4.0"}
     bitext:  {role: negative, hf_id: "bitext/Bitext-customer-support-llm-chatbot-training-dataset", license: "CDLA-Sharing-1.0"}
   clean:
@@ -24,6 +26,10 @@ data:
     # The model is the same as l2.judge; the L2 gate keeps backend: anthropic.
     judge: {backend: claude_cli, model: "${CXV_JUDGE_MODEL}"}
     min_score: 0.6
+    # Subscription scoring budget: agent turns sent to the judge across voice sources (ADR-017).
+    # OPEN: on the 2026-12-09 full data abcd alone has 55,471 eligible turns, so with abcd whole a
+    # full build stops (BudgetError) until the budget is raised or abcd gets sample: true.
+    max_turns: 50000
   mix:
     opd_prompts: {voice: 0.7, base: 0.3}
   split:

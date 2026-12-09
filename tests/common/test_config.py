@@ -33,7 +33,7 @@ ENV = {"HF_ORG": "acme", "CXV_JUDGE_MODEL": "claude-judge"}
 
 # Pinned: SHA-256 of the fixture swift dict + data + gates. A change means every lineage
 # hash changes; update only with a contract PR that says so.
-GOLDEN_HASH = "ddd71c1b776e"
+GOLDEN_HASH = "e9456f83dcd1"  # ADR-017 added score.max_turns and sources.*.sample
 RAW_GOLDEN_HASH = "5589b775d85f"
 
 
@@ -54,6 +54,9 @@ def test_repo_configs_load() -> None:
     gates = load_gates(ROOT / "configs/gates/thresholds.yaml", env=ENV)
     assert gates.l2.judge.backend == "anthropic"  # L2 (M4) stays on the API
     assert data.score.judge.backend == "claude_cli"  # the data scorer defaults to the CLI
+    # ADR-017: subscription scoring budget; abcd whole, twitter and ubuntu sampled.
+    assert data.score.max_turns == 50000
+    assert {k for k, s in data.sources.items() if s.sample} == {"twitter", "ubuntu"}
     serve = load_serve_config(ROOT / "configs/serve/serve.yaml", env=ENV)
     assert serve.model_name("uat") == "cx-voice-uat"
     assert serve.host == "127.0.0.1"
@@ -120,11 +123,33 @@ def _data(**patch: Any) -> dict[str, Any]:
         {"clean": {"strip": ["emojis"]}},
         {"redact": {"engine": "regex"}},
         {"output_repo": "no-org"},
+        {"score": {"judge": {"backend": "anthropic", "model": "m"}, "max_turns": 0}},
+        # sample: true needs a budget, and only voice sources are scored
+        {"sources": {"a": {"role": "voice", "url": "https://x", "sample": True}}},
+        {"sources": {"a": {"role": "base", "url": "https://x", "sample": True}}},
     ],
 )
 def test_data_config_rejects(patch: dict[str, Any]) -> None:
     with pytest.raises(ValidationError):
         DataConfig.model_validate(_data(**patch))
+
+
+def test_score_budget_is_optional_and_off_by_default() -> None:
+    cfg = DataConfig.model_validate(_data())
+    assert cfg.score.max_turns is None and not cfg.sources["abcd"].sample
+    budget = {"judge": {"backend": "anthropic", "model": "m"}, "max_turns": 10}
+    ok = DataConfig.model_validate(
+        _data(
+            score=budget,
+            sources={
+                "abcd": {"role": "voice", "url": "https://x.org/abcd"},
+                "tw": {"role": "voice", "hf_id": "a/b", "sample": True},
+            },
+        )
+    )
+    assert ok.score.max_turns == 10 and ok.sources["tw"].sample
+    # a budget without sampled sources is a ceiling check only
+    assert DataConfig.model_validate(_data(score=budget)).score.max_turns == 10
 
 
 # --- gates ----------------------------------------------------------------------------------

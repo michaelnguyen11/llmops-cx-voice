@@ -1,0 +1,42 @@
+# ADR-017: Scoring budget, with voice sources sampled by whole conversation
+
+- **Status:** Proposed
+- **Date:** 2026-12-09
+- **Serves:** task 1.7; FR-D5 (and FR-D6, FR-D7 through the sample)
+
+## Context
+
+The data scorer runs `claude -p` once per agent turn on the user's Claude subscription, at 4-way concurrency and within usage-limit windows (ADR-016). After clean, redact and de-macro, the Phase -1 corpus (2026-12-09 pilot build) has 745,510 conversations and about 2M eligible voice turns:
+
+| Source | Role | Conversations | Eligible turns |
+|---|---|---|---|
+| abcd | voice | 10,037 | 55,471 |
+| twitter | voice | 189,301 | 458,822 |
+| ubuntu | voice (licence unknown) | 519,300 | 1,491,789 |
+| bitext | negative (not scored) | 26,872 | n/a |
+
+About 2M calls on a subscription is not feasible. The user chose a cap of about 50k turns ("Cap at ~50k turns"): keep ABCD whole and sample Twitter and Ubuntu.
+
+## Decision
+
+1. **Config (contract).** Two optional keys; leaving them out means no budget, and the build is unchanged:
+   - `score.max_turns: int | None` (>= 1): the budget of agent turns sent to the scorer, across all `voice` sources. It counts what `score.eligible_turns` would send (agent turns with text, not a macro, after a customer turn), before `--score-limit`.
+   - `sources.<name>.sample: bool` (default `false`, `voice` only): the source may be drawn down to fit. `sample: true` without `score.max_turns` is a config error.
+   A per-source `max_conversations` cap was considered and left out: it is not needed to express this choice, the unit that costs money is the turn and not the conversation, and it can be added later without breaking anything.
+2. **Allocation rule.** Sources with `sample: false` are kept whole and count first. If they alone exceed the budget, the build fails (`BudgetError`, exit 1), so the budget is never exceeded silently and no sampled source is silently emptied. The rest of the budget is split across `sample: true` sources in proportion to `weight`, water-filling (a source with fewer turns than its share is taken whole and the leftover is shared again), with shares floored to whole turns. This gives `sources.<name>.weight` its first meaning: the share of the scoring budget among sampled sources. It reuses the knob the config already has, and Ubuntu (weight 0.2, licence unknown, IRC tech support) stays a minor share. A share proportional to available turns was rejected: Ubuntu would take about 76% of the remainder.
+3. **Selection.** The unit is a whole conversation, or all conversations sharing `meta.dialogue_key` (the split key), so no dialogue is cut and the training context stays intact. Within a source, units are ranked by `sha256("<split.seed>:score-sample:<split key>")` and taken while the running total fits the share. The first unit that does not fit ends the sample, so each source ends under its share by less than one conversation. The result is deterministic across runs and machines and independent of input and source order. The salt keeps it independent of the split hash (`sha256("<seed>:<key>")`), so dev/eval fractions hold inside the sample. Because the ranking is fixed and the shares only grow, a larger budget gives a superset.
+4. **Where.** A `sample` stage runs between `demacro` and `score`. Before redaction was considered and rejected:
+   - the budget is in eligible turns, which are only known after de-macro (macro turns are not scored, and de-macro drops conversations), so an earlier sample could only estimate the budget;
+   - de-macro's template rule counts a reply across the corpus (more than K = 20 times). At a ~2.5% sample a reply would need about 800 corpus occurrences to be caught, so most macros would reach the scorer and the training targets (an FR-D4 regression).
+
+   Redaction stays on the full corpus. It is local CPU and stage-cached, and none of the upstream cache keys depend on the budget, so changing the budget reruns nothing upstream.
+5. **No leaks; eval.** Unsampled conversations are removed in the sample stage and reach no output file. SFT, OPSD and eval are all built from the sample. The eval set is the eval split of the sample. A held-out pool of unsampled conversations was rejected: it would be unscored, so its references would never pass the `claims_human` / `unsafe` hard-flag check. A budget change changes eval membership, so it needs a new `eval-vE` (the frozen-eval rule of spec §2.4 already enforces this).
+6. **Lineage.** The manifest `build.sample` records `max_turns`, `seed`, the rule, `whole_turns`, `turns_to_score` and, per voice source, `mode`, `weight`, `conversations_available`, `conversations_sampled`, `turns_eligible`, `turns_quota` and `turns_to_score`. The same values are `sample.*` build metrics. `stage_info.sample.key` hashes the input, budget, seed and per-source `role`, `sample` and `weight` (the stage is not cached, because it is cheap). The judge store name (`score_run_name`) leaves out the budget keys: verdicts are content-checked per turn, so a new budget reuses the verdicts of the turns it shares with the old one.
+
+## Consequences
+
+- **Data (A).** The new `sample` stage is in `cx_voice.data.sample`. Builds without a budget are unchanged apart from the hashes below. `--limit` builds are sampled too.
+- **Contracts.** `DataConfig` gains two defaulted fields, so `data_config_hash`, `run_config_hash` and the manifest `config_hash` change for every config (the golden hashes in tests were updated). The judge store name does not change, so the 205 pilot verdicts stay usable.
+- **Training (B) and eval (C).** Datasets built with a budget are smaller: on the real data, about 45k to 57k voice conversations instead of 719k. The eval split shrinks with them. L2 `min_pairs: 300` is still easily met.
+- **Ops.** A full build with `max_turns: 50000` and ABCD whole **fails** on the 2026-12-09 data: ABCD alone has 55,471 eligible turns. The user has to pick one of: raise the budget (75,000 gives Twitter 13,949 and Ubuntu 5,579 turns), sample ABCD as well (50,000 gives ABCD 29,405, Twitter 14,705 and Ubuntu 5,881), or apply the budget to the sampled sources only (`max_turns` 105,471).
+- The local build directory is named by `data_config_hash`, so a budget change starts a new directory and recomputes the cached stages. Copy `.stages/` from the earlier build, or pass `--out-dir`, to reuse them.

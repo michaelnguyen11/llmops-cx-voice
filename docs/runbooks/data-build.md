@@ -97,8 +97,11 @@ charge, but the subscription usage limits apply.
    ```
    The summary shows `score.cli.calls`, tokens and `score.cli.thinking_tokens` in the build
    metrics; thinking tokens should be near 0 (thinking is meant to be off).
-4. Full run: `uv run cxv data build --config configs/data/phase-minus-1.yaml`. About 50k turns
-   is ~50k calls: the plan line prints the expected wall time (assumes ~10 s per call, 4-way).
+4. Full run: `uv run cxv data build --config configs/data/phase-minus-1.yaml`. The scorer is sent
+   at most `score.max_turns` turns (ADR-017): the `sample:` log line and the manifest
+   `build.sample` give the per-source counts; the plan line prints the expected wall time
+   (assumes ~10 s per call, 4-way). A budget smaller than the whole (`sample: false`) voice
+   sources stops the build before scoring (`BudgetError`).
    It may span **several usage-limit windows**.
 5. **Resume.** When a limit is hit the build stops with exit 1, `status: paused_usage_limit` and
    the reset time if the CLI printed one. Everything finished is in

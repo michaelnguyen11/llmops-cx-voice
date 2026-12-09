@@ -6,6 +6,8 @@ commands, and so tests can inject the Hub, MLflow, judge and PII analyzer.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -91,8 +93,17 @@ def score_run_name(cfg: DataConfig) -> str:
     """Store name under ``$CXV_RUNS_DIR/score/``: the config hash with the backend neutralised.
 
     A run started on one backend can then be resumed on the other (verdicts say who scored).
+    The scoring-budget keys (``score.max_turns``, ``sources.*.sample``) are left out too: each
+    verdict is checked against its turn's content, so a new budget reuses the verdicts of the
+    turns it shares with the old one (ADR-017), and configs without a budget keep the name they
+    had before those keys existed (:func:`data_config_hash` convention otherwise).
     """
-    return data_config_hash(with_backend(cfg, "anthropic"))
+    dump = with_backend(cfg, "anthropic").model_dump(mode="json")
+    dump["score"].pop("max_turns", None)
+    for src in dump["sources"].values():
+        src.pop("sample", None)
+    blob = json.dumps(dump, sort_keys=True, allow_nan=False)
+    return hashlib.sha256(blob.encode()).hexdigest()[:12]
 
 
 def make_scorer(cfg: DataConfig, settings: Settings, concurrency: int | None = None) -> Scorer:

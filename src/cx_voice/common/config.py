@@ -94,11 +94,18 @@ class SourceConfig(ConfigModel):
     weight: float = Field(default=1.0, ge=0.0)
     license: str | None = None
     """SPDX-style ID. ``None`` means the loader supplies the row-level license (FR-D9)."""
+    sample: bool = False
+    """``voice`` only: drawn down by whole conversations to fit ``score.max_turns`` (ADR-017).
+    ``False`` keeps the source whole."""
 
     @model_validator(mode="after")
     def _one_location(self) -> SourceConfig:
         if (self.url is None) == (self.hf_id is None):
             raise ValueError("a source needs exactly one of 'url' or 'hf_id'")
+        if self.sample and self.role != "voice":
+            raise ValueError(
+                f"sample: true is only for voice sources (role {self.role!r} is never scored)"
+            )
         return self
 
 
@@ -130,6 +137,11 @@ class ScoreConfig(ConfigModel):
 
     judge: JudgeConfig
     min_score: float = Field(default=0.6, ge=0.0, le=1.0)
+    max_turns: int | None = Field(default=None, ge=1)
+    """Budget of agent turns sent to the scorer across all ``voice`` sources (ADR-017).
+
+    Whole sources count first; ``sample: true`` sources share the rest in proportion to their
+    ``weight``. Whole sources alone over the budget fail the build. ``None``: no budget."""
 
 
 class MixConfig(ConfigModel):
@@ -166,6 +178,13 @@ class DataConfig(ConfigModel):
     score: ScoreConfig
     mix: MixConfig = Field(default_factory=MixConfig)
     split: SplitConfig = Field(default_factory=SplitConfig)
+
+    @model_validator(mode="after")
+    def _sample_needs_budget(self) -> DataConfig:
+        sampled = sorted(name for name, src in self.sources.items() if src.sample)
+        if sampled and self.score.max_turns is None:
+            raise ValueError(f"sources {sampled} set sample: true but score.max_turns is not set")
+        return self
 
 
 # --- gates (configs/gates/thresholds.yaml, top level) ---------------------------------------
