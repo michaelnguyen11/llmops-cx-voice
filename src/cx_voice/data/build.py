@@ -49,7 +49,7 @@ from cx_voice.data.loaders import load_source
 from cx_voice.data.loaders.base import drop_counts, reset_drops
 from cx_voice.data.progress import Progress
 from cx_voice.data.redact import Analyzer, AnalyzerFactory, RedactReport, redact_all
-from cx_voice.data.sample import SampleReport, sample_for_scoring
+from cx_voice.data.sample import PassReport, SampleReport, sample_for_scoring, score_pass_rates
 from cx_voice.data.score import ScoreReport, score_conversations
 from cx_voice.data.stage_cache import StageCache
 
@@ -496,6 +496,9 @@ def build_dataset(
         metrics.update(score_rep.as_metrics())
     if sample_rep is not None:
         metrics.update(sample_rep.as_metrics())
+    pass_rep: PassReport | None = score_pass_rates(scored_convs, cfg) if scored else None
+    if pass_rep is not None:
+        metrics.update(pass_rep.as_metrics())
     metrics.update({f"load.drop.{k}": float(v) for k, v in loader_drops.items()})
     for st in stages:
         metrics[f"stage.{st.stage}.out"] = float(st.n_out)
@@ -515,6 +518,8 @@ def build_dataset(
     }
     if sample_rep is not None:
         manifest["build"]["sample"] = sample_rep.as_dict()
+    if pass_rep is not None:
+        manifest["build"]["score_pass"] = pass_rep.as_dict()
     (out_dir / MANIFEST).write_text(
         json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8"
     )
@@ -532,7 +537,7 @@ def build_dataset(
         score_limit=score_limit,
         min_score=cfg.score.min_score if scored else None,
         source_revisions=revisions,
-        reports={"redact": redact_rep, "score": score_rep if scored else None},
+        reports={"redact": redact_rep, "score": score_rep if scored else None, "pass": pass_rep},
         stage_info=stage_info,
         redact_workers=used_workers,
     )

@@ -55,7 +55,7 @@ def test_repo_configs_load() -> None:
     assert gates.l2.judge.backend == "anthropic"  # L2 (M4) stays on the API
     assert data.score.judge.backend == "claude_cli"  # the data scorer defaults to the CLI
     # ADR-017: subscription scoring budget; abcd whole, twitter and ubuntu sampled.
-    assert data.score.max_turns == 50000
+    assert data.score.max_turns == 75000 and data.score.min_score == 0.6
     assert {k for k, s in data.sources.items() if s.sample} == {"twitter", "ubuntu"}
     serve = load_serve_config(ROOT / "configs/serve/serve.yaml", env=ENV)
     assert serve.model_name("uat") == "cx-voice-uat"

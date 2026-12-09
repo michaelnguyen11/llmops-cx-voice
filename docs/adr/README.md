@@ -17,4 +17,4 @@ One file per decision: `NNN-short-title.md` (context, decision, consequences). A
 | 014 | [Agent self-introductions map to the persona name](014-agent-self-name.md) | Proposed |
 | 015 | [Eval item provenance and one shared student system prompt](015-eval-provenance-student-prompt.md) | Accepted |
 | 016 | [Claude Code CLI as a judge backend for the data scorer](016-claude-cli-judge.md) | Proposed |
-| 017 | [Scoring budget, with voice sources sampled by whole conversation](017-scoring-budget-sample.md) | Proposed |
+| 017 | [Scoring budget, with voice sources sampled by whole conversation](017-scoring-budget-sample.md) | Accepted |

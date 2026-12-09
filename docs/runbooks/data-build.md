@@ -101,7 +101,9 @@ charge, but the subscription usage limits apply.
    at most `score.max_turns` turns (ADR-017): the `sample:` log line and the manifest
    `build.sample` give the per-source counts; the plan line prints the expected wall time
    (assumes ~10 s per call, 4-way). A budget smaller than the whole (`sample: false`) voice
-   sources stops the build before scoring (`BudgetError`).
+   sources stops the build before scoring (`BudgetError`). The final SFT size is whatever passes
+   `min_score`: the manifest `build.score_pass`, the card and `score.pass_rate.<source>` give the
+   pass rate per source.
    It may span **several usage-limit windows**.
 5. **Resume.** When a limit is hit the build stops with exit 1, `status: paused_usage_limit` and
    the reset time if the CLI printed one. Everything finished is in

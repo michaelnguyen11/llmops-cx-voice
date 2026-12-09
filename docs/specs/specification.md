@@ -176,6 +176,8 @@ De-macro (`cx_voice.data.demacro`, FR-D4, runs after redaction): `voice` gets te
 
 Unsampled conversations are dropped there and reach no output file (SFT, OPSD or eval). `base` and `negative` sources pass through. The manifest `build.sample` records `max_turns`, `seed`, `rule`, `whole_turns`, `turns_to_score` and, per voice source, `mode` (`whole`/`sampled`), `weight`, `conversations_available`, `conversations_sampled`, `turns_eligible`, `turns_quota` (sampled only) and `turns_to_score`. The same values are `sample.*` build metrics, a `sample` entry in `build.stages` and `stage_info.sample.key` (input, budget, seed, per-source role/sample/weight). The judge store name leaves out `score.max_turns` and `sources.*.sample` (verdicts are content-checked per turn), so a new budget reuses the verdicts of the turns it shares with the old one.
 
+The budget is on turns *sent* to the scorer, not on the final set: the SFT set is whatever passes `min_score`, and sampled sources are never topped up to reach a target size. After scoring, `build.score_pass` in the manifest records `min_score`, `budget_turns` (= `score.max_turns` or `null`), totals and, per voice source, `turns_scored` (valid verdicts, hard-flagged included; failures and `--score-limit` excluded), `turns_passed` (score >= `min_score` and not hard-flagged, i.e. usable targets) and `pass_rate` = `turns_passed / turns_scored` (`null` when nothing was scored). The dataset card has a "Scoring" table with the budget mode, turns to score, scored, passed and pass rate per source. The build metrics are `score.budget_turns`, `score.pass_rate`, `score.pass_rate.<source>`, `score.turns_scored.<source>` and `score.turns_passed.<source>`. They are logged to the build run with the other build metrics (`cx_voice.data.sample.score_pass_rates`, `PassReport.as_metrics`).
+
 Format (`cx_voice.data.format`, FR-D6, FR-D7, FR-D9): split by conversation (groups sharing `meta.dialogue_key` stay together), then SFT, OPSD and eval files. `sources.<name>.weight` is used only to split the scoring budget among `sample: true` sources (above); the voice/base mix follows `mix.opd_prompts` only: each id gets `round(w * N)` rows for the largest N that fits. If an id with weight > 0 has no rows while another id has some, a full build fails (`MixError`, exit 1) instead of silently emitting an empty file. A pilot build (`--limit` or `--score-limit`, never published: `publish` refuses it) logs a warning and records the ids in `manifest.mix.empty_sources` instead. Right after de-macro, before any judge call, the build checks that every `base`-role source still has rows when `mix.opd_prompts.base > 0` (base sources with `weight: 0` are skipped): a full build fails with exit 1 naming the source, a pilot build warns. If every id is empty the files are empty and the build goes on. Clean counts base drops as `no_tools` / `no_expected_tool_call` (shape only); format counts `bad_tools` / `bad_answers` (stricter: a call to a tool that is not offered, or non-object arguments). The student system message comes from `resources/student_system.md` (§2.6) and `manifest.json` records its `student_system_sha256`. Eval item selection and the frozen-eval rule: §2.4.
 
 
@@ -273,7 +275,9 @@ l2:
 #   score:
 #     judge: {backend: claude_cli, model: "${CXV_JUDGE_MODEL}"}   # default; or anthropic
 #     min_score: 0.6
-#     max_turns: 50000      # optional; agent turns sent to the scorer, all voice sources
+#     max_turns: 75000      # optional; agent turns SENT to the scorer, all voice sources: abcd whole
+#                           # (sample: false), twitter + ubuntu sample: true; the final SFT size is
+#                           # whatever passes min_score (no top-up, min_score not lowered)
 ```
 
 Numbers in YAML: write floats with a dot (`1.0e-4`, not `1e-4`); PyYAML follows YAML 1.1 and reads `1e-4` as a string. `check_swift_config` rejects such strings.

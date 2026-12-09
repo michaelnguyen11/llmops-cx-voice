@@ -1,6 +1,6 @@
 # ADR-017: Scoring budget, with voice sources sampled by whole conversation
 
-- **Status:** Proposed
+- **Status:** Accepted (owner decision 2026-12-09: 75,000 turns sent to scoring)
 - **Date:** 2026-12-09
 - **Serves:** task 1.7; FR-D5 (and FR-D6, FR-D7 through the sample)
 
@@ -38,5 +38,6 @@ About 2M calls on a subscription is not feasible. The user chose a cap of about 
 - **Data (A).** The new `sample` stage is in `cx_voice.data.sample`. Builds without a budget are unchanged apart from the hashes below. `--limit` builds are sampled too.
 - **Contracts.** `DataConfig` gains two defaulted fields, so `data_config_hash`, `run_config_hash` and the manifest `config_hash` change for every config (the golden hashes in tests were updated). The judge store name does not change, so the 205 pilot verdicts stay usable.
 - **Training (B) and eval (C).** Datasets built with a budget are smaller: on the real data, about 45k to 57k voice conversations instead of 719k. The eval split shrinks with them. L2 `min_pairs: 300` is still easily met.
-- **Ops.** A full build with `max_turns: 50000` and ABCD whole **fails** on the 2026-12-09 data: ABCD alone has 55,471 eligible turns. The user has to pick one of: raise the budget (75,000 gives Twitter 13,949 and Ubuntu 5,579 turns), sample ABCD as well (50,000 gives ABCD 29,405, Twitter 14,705 and Ubuntu 5,881), or apply the budget to the sampled sources only (`max_turns` 105,471).
+- **Ops: decided 2026-12-09.** `max_turns: 50000` with ABCD whole cannot be met (ABCD alone has 55,471 eligible turns). The owner chose **75,000 turns sent to scoring**, with ABCD whole and Twitter and Ubuntu sampled (expected: Twitter 5,784 conversations / 13,949 turns, Ubuntu 1,930 / 5,579). `min_score` stays 0.6. The final SFT set is whatever passes (expected about 38k turns, about 74% ABCD); Twitter and Ubuntu are not topped up to reach a final count. Rejected: 50,000 with ABCD sampled, and 50,000 for the sampled sources only (105,471 in total).
+- **Outcome is recorded.** Per voice source, turns scored, turns passed and pass rate (`passed / scored`) go to the manifest `build.score_pass`, the dataset card and the `score.pass_rate.<source>` / `score.budget_turns` build metrics, so the next budget can be set from measured rates.
 - The local build directory is named by `data_config_hash`, so a budget change starts a new directory and recomputes the cached stages. Copy `.stages/` from the earlier build, or pass `--out-dir`, to reuse them.

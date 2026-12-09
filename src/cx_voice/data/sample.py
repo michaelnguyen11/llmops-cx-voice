@@ -25,6 +25,11 @@ split fractions hold inside the sample; a larger budget gives a superset (shares
 the ranking is fixed), so verdicts in the resumable judge store are reused. Conversations left
 out are removed here and reach no output file: SFT, OPSD and eval are all built from the sample.
 ``base`` and ``negative`` sources are never scored and pass through.
+
+After scoring, :func:`score_pass_rates` gives the outcome per voice source: turns scored (a valid
+verdict, hard-flagged ones included), turns passed (usable targets: score >= ``min_score``, not
+hard-flagged, i.e. ``score.sft_target_indices``) and the pass rate ``passed / scored``. The final
+SFT size is whatever passes; the sample is never topped up to reach a target count.
 """
 
 from __future__ import annotations
@@ -39,7 +44,7 @@ from typing import Any, Literal
 from cx_voice.common.config import DataConfig
 from cx_voice.common.schemas import Conversation
 from cx_voice.data.format import split_key
-from cx_voice.data.score import eligible_turns
+from cx_voice.data.score import eligible_turns, sft_target_indices
 
 SALT = "score-sample"
 RULE = "whole sources first; rest by weight (water-filling); hash-ranked whole conversations"
@@ -220,3 +225,89 @@ def sample_for_scoring(
             turns_to_score=(sum(units[name][k] for k in keep[name]) if is_sampled else turns[name]),
         )
     return out
+
+
+# --- outcome after scoring -------------------------------------------------------------------
+
+
+@dataclass
+class SourcePass:
+    """One voice source after scoring."""
+
+    turns_scored: int = 0
+    """Turns with a valid verdict (hard-flagged included; failures and score-limit excluded)."""
+    turns_passed: int = 0
+    """Usable targets: score >= ``min_score`` and not flagged ``claims_human``/``unsafe``."""
+
+    @property
+    def pass_rate(self) -> float | None:
+        return self.turns_passed / self.turns_scored if self.turns_scored else None
+
+    def as_dict(self) -> dict[str, Any]:
+        rate = self.pass_rate
+        return {
+            "turns_scored": self.turns_scored,
+            "turns_passed": self.turns_passed,
+            "pass_rate": None if rate is None else round(rate, 4),
+        }
+
+
+@dataclass
+class PassReport:
+    """Budget and pass rate per voice source: manifest ``build.score_pass``, card, MLflow."""
+
+    min_score: float = 0.0
+    budget_turns: int | None = None
+    by_source: dict[str, SourcePass] = field(default_factory=dict)
+
+    @property
+    def total(self) -> SourcePass:
+        return SourcePass(
+            sum(s.turns_scored for s in self.by_source.values()),
+            sum(s.turns_passed for s in self.by_source.values()),
+        )
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "min_score": self.min_score,
+            "budget_turns": self.budget_turns,
+            **self.total.as_dict(),
+            "by_source": {k: v.as_dict() for k, v in sorted(self.by_source.items())},
+        }
+
+    def as_metrics(self) -> dict[str, float]:
+        """``score.budget_turns`` and ``score.pass_rate[.<source>]`` / ``score.turns_*.<source>``.
+
+        A source with no scored turn has no pass-rate metric (0/0 is not a rate).
+        """
+        out: dict[str, float] = {}
+        if self.budget_turns is not None:
+            out["score.budget_turns"] = self.budget_turns
+        if self.total.pass_rate is not None:
+            out["score.pass_rate"] = self.total.pass_rate
+        for name, s in sorted(self.by_source.items()):
+            out[f"score.turns_scored.{name}"] = s.turns_scored
+            out[f"score.turns_passed.{name}"] = s.turns_passed
+            if s.pass_rate is not None:
+                out[f"score.pass_rate.{name}"] = s.pass_rate
+        return out
+
+
+def score_pass_rates(convs: Sequence[Conversation], cfg: DataConfig) -> PassReport:
+    """Pass rate per voice source from the scorer's meta (``turn_scores``, ``hard_flag_turns``).
+
+    Call on the scored conversations. Every voice source of the config is listed, scored or not.
+    """
+    rep = PassReport(min_score=cfg.score.min_score, budget_turns=cfg.score.max_turns)
+    voice = sorted(name for name, src in cfg.sources.items() if src.role == "voice")
+    rep.by_source = {name: SourcePass() for name in voice}
+    for c in convs:
+        s = rep.by_source.get(c.source)
+        if s is None:
+            continue
+        meta = c.meta or {}
+        s.turns_scored += len(meta.get("turn_scores") or {}) + len(
+            meta.get("hard_flag_turns") or []
+        )
+        s.turns_passed += len(sft_target_indices(c, cfg.score.min_score))
+    return rep

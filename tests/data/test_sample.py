@@ -13,9 +13,11 @@ import pytest
 from build_helpers import DATA, PERSONA, StubJudge, fixture_convs, no_pii
 
 from cx_voice.common.config import DataConfig, SourceConfig
+from cx_voice.common.judge import JudgeItem, Verdict
 from cx_voice.common.schemas import Conversation, Turn
 from cx_voice.data import build as build_mod
 from cx_voice.data import cli_ops
+from cx_voice.data import publish as pub
 from cx_voice.data.build import STAGES, BuildResult, build_dataset
 from cx_voice.data.format import SFT_DEV, SFT_TRAIN, data_config_hash, split_key
 from cx_voice.data.sample import (
@@ -23,8 +25,9 @@ from cx_voice.data.sample import (
     SampleReport,
     allocate,
     sample_for_scoring,
+    score_pass_rates,
 )
-from cx_voice.data.score import eligible_turns
+from cx_voice.data.score import custom_id_for, eligible_turns
 
 LICENSES = {"abcd": "MIT", "twitter": "CC-BY-NC-SA-4.0", "ubuntu": "unknown"}
 
@@ -363,3 +366,135 @@ def test_sampled_source_counts_by_split_follow_the_sample(tmp_path: Path) -> Non
     sample = res.manifest["build"]["sample"]["by_source"]
     for name in ("abcd", "twitter", "ubuntu"):
         assert total[name] == sample[name]["conversations_sampled"]
+
+
+# --- pass rate per source --------------------------------------------------------------------
+
+
+def _scored(source: str, i: int, scores: dict[str, float], hard: list[int]) -> Conversation:
+    c = conv(source, i, 4)  # agent turns at 1, 3, 5, 7
+    return c.model_copy(update={"meta": {"turn_scores": scores, "hard_flag_turns": hard}})
+
+
+def test_pass_rate_counts_scored_and_passed_turns() -> None:
+    convs = [
+        # 3 scored (one hard-flagged, never a pass even at 0.95), 1 passes at min_score 0.6
+        _scored("abcd", 0, {"1": 0.9, "3": 0.5}, [5]),
+        _scored("abcd", 1, {"1": 0.6, "7": 0.59}, []),  # 0.6 passes, 0.59 does not
+        _scored("twitter", 0, {"1": 0.1}, []),
+        conv("ubuntu", 0, 3),  # not scored (no score meta)
+    ] + fixture_convs()  # xlam/bitext never count
+    rep = score_pass_rates(convs, budget_cfg(75))
+    d = rep.as_dict()
+    assert d["min_score"] == 0.6 and d["budget_turns"] == 75
+    assert d["by_source"]["abcd"] == {"turns_scored": 5, "turns_passed": 2, "pass_rate": 0.4}
+    assert d["by_source"]["twitter"] == {"turns_scored": 1, "turns_passed": 0, "pass_rate": 0.0}
+    assert d["by_source"]["ubuntu"] == {"turns_scored": 0, "turns_passed": 0, "pass_rate": None}
+    assert set(d["by_source"]) == {"abcd", "twitter", "ubuntu"}
+    assert (d["turns_scored"], d["turns_passed"], d["pass_rate"]) == (6, 2, 0.3333)
+    m = rep.as_metrics()
+    assert m["score.budget_turns"] == 75
+    assert m["score.pass_rate.abcd"] == pytest.approx(0.4)
+    assert m["score.pass_rate.twitter"] == 0.0
+    assert "score.pass_rate.ubuntu" not in m  # 0/0 is not a rate
+    assert m["score.turns_scored.ubuntu"] == 0
+    assert m["score.pass_rate"] == pytest.approx(2 / 6)
+    assert "score.budget_turns" not in score_pass_rates(convs, cfg_with(None)).as_metrics()
+
+
+class SourceJudge:
+    """abcd scores 0.8, twitter 0.3, ubuntu 0.9 with its first turn flagged claims_human and
+    its second one failing (no verdict payload)."""
+
+    def __init__(self) -> None:
+        self.source: dict[str, str] = {}
+        for c in corpus():
+            for t in eligible_turns(c)[0]:
+                self.source[custom_id_for(c.conversation_id, t)] = c.source
+        self.sent: Counter[str] = Counter()
+
+    def run(self, items: Any, *, mode: str = "batch") -> dict[str, Verdict]:
+        out: dict[str, Verdict] = {}
+        for it in items:
+            assert isinstance(it, JudgeItem)
+            src = self.source[it.custom_id]
+            self.sent[src] += 1
+            payload: dict[str, Any] | None = {
+                "score": {"abcd": 0.8, "twitter": 0.3, "ubuntu": 0.9}[src],
+                "reasons": "r",
+                "flags": [],
+            }
+            if src == "ubuntu" and self.sent[src] == 1:
+                payload = {**(payload or {}), "flags": ["claims_human"]}
+            elif src == "ubuntu" and self.sent[src] == 2:
+                payload = None
+            out[it.custom_id] = Verdict(it.custom_id, payload, None if payload else "api_error")
+        return out
+
+
+def test_build_records_pass_rate_in_manifest_and_metrics(tmp_path: Path) -> None:
+    judge = SourceJudge()
+    res = build(budget_cfg(80), tmp_path / "out", judge)
+    sp = res.manifest["build"]["score_pass"]
+    sample = res.manifest["build"]["sample"]["by_source"]
+    assert sp["budget_turns"] == 80 and sp["min_score"] == 0.6
+    for name in ("abcd", "twitter"):
+        assert sp["by_source"][name]["turns_scored"] == sample[name]["turns_to_score"]
+        assert judge.sent[name] == sample[name]["turns_to_score"]
+    assert sp["by_source"]["abcd"]["pass_rate"] == 1.0
+    assert sp["by_source"]["twitter"]["pass_rate"] == 0.0
+    ub = sp["by_source"]["ubuntu"]
+    n = sample["ubuntu"]["turns_to_score"]
+    assert n >= 2
+    assert ub["turns_scored"] == n - 1  # the failed call is not scored
+    assert ub["turns_passed"] == n - 2  # the hard-flagged one is scored but never passes
+    assert res.metrics["score.pass_rate.twitter"] == 0.0
+    assert res.metrics["score.pass_rate.ubuntu"] == pytest.approx((n - 2) / (n - 1))
+    assert res.metrics["score.budget_turns"] == 80
+    on_disk = json.loads((tmp_path / "out" / "manifest.json").read_text())
+    assert on_disk["build"]["score_pass"] == sp
+    # no twitter row survives the filter: the set is what passes, never topped up
+    assert not any(r.source == "twitter" for r in res.dataset.sft_train + res.dataset.sft_dev)
+
+
+def test_unscored_build_has_no_pass_rate(tmp_path: Path) -> None:
+    res = build(budget_cfg(80), tmp_path / "out")
+    assert "score_pass" not in res.manifest["build"]
+    assert not any(k.startswith(("score.pass_rate", "score.budget_turns")) for k in res.metrics)
+
+
+def test_card_shows_budget_and_pass_rate(tmp_path: Path) -> None:
+    cfg = budget_cfg(80)
+    res = build(cfg, tmp_path / "out", SourceJudge())
+    card = pub.render_card(cfg, res, "v1", git_commit="abc", git_dirty=False)
+    sample = res.manifest["build"]["sample"]
+    sp = res.manifest["build"]["score_pass"]
+    assert "at most 80 agent turns sent to the judge" in card
+    assert f"{sample['turns_to_score']} were selected" in card
+    assert "Kept whole: abcd. Sampled by whole conversation: twitter, ubuntu." in card
+    assert "not topped up" in card
+    assert "| Source | Budget | Turns to score | Scored | Passed (>= 0.6) | Pass rate |" in card
+    a = sp["by_source"]["abcd"]
+    assert (
+        f"| abcd | whole | {sample['by_source']['abcd']['turns_to_score']} | "
+        f"{a['turns_scored']} | {a['turns_passed']} | 100.0% |"
+    ) in card
+    t = sp["by_source"]["twitter"]
+    assert f"| twitter | sampled | {sample['by_source']['twitter']['turns_to_score']} | " in card
+    assert f"| {t['turns_scored']} | 0 | 0.0% |" in card
+    assert "| **all** |" in card and "Pass rate = turns scored >= `min_score`" in card
+    # the section sits under Scoring, before Files
+    assert card.index("## Scoring") < card.index("Scoring budget") < card.index("## Files")
+
+
+def test_card_without_budget_or_scores_has_no_budget_section(tmp_path: Path) -> None:
+    cfg = cfg_with(None)
+    unscored = build(cfg, tmp_path / "a")
+    card = pub.render_card(cfg, unscored, "v1", git_commit="abc", git_dirty=False)
+    assert "Scoring budget" not in card and "Pass rate" not in card
+    assert pub.budget_lines(unscored.manifest["build"]) == []
+    assert "\n\n\n" not in card
+    scored = build(cfg, tmp_path / "b", StubJudge())  # scored, no budget: rates, no budget line
+    card = pub.render_card(cfg, scored, "v1", git_commit="abc", git_dirty=False)
+    assert "Scoring budget" not in card
+    assert "| twitter | no budget | n/a |" in card and "100.0%" in card

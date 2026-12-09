@@ -2,8 +2,9 @@
 data:
   output_repo: "${HF_ORG}/cx-voice-data"
   sources:
-    # sample: true = drawn down by whole conversations to fit score.max_turns, by weight (ADR-017);
-    # abcd stays whole. Unsampled conversations reach no output file (sft, opsd or eval).
+    # Scoring budget (ADR-017): abcd is kept whole (not sampled); twitter and ubuntu are sampled by
+    # whole conversation (sample: true) to fit score.max_turns, split by weight. Unsampled
+    # conversations reach no output file (sft, opsd or eval).
     abcd:    {role: voice, url: "https://github.com/asappresearch/abcd", weight: 1.0, license: "MIT"}
     twitter: {role: voice, hf_id: "TNE-AI/customer-support-on-twitter-conversation", weight: 0.5, license: "CC-BY-NC-SA-4.0", sample: true}
     # The canonical id "ubuntu_dialogs_corpus" is a loading script that `datasets` no longer runs, so
@@ -25,11 +26,12 @@ data:
     # claude_cli = `claude -p` on the Claude subscription (no API key); anthropic = Batches API.
     # The model is the same as l2.judge; the L2 gate keeps backend: anthropic.
     judge: {backend: claude_cli, model: "${CXV_JUDGE_MODEL}"}
-    min_score: 0.6
-    # Subscription scoring budget: agent turns sent to the judge across voice sources (ADR-017).
-    # OPEN: on the 2026-12-09 full data abcd alone has 55,471 eligible turns, so with abcd whole a
-    # full build stops (BudgetError) until the budget is raised or abcd gets sample: true.
-    max_turns: 50000
+    min_score: 0.6      # fixed; not lowered to grow the set
+    # Owner decision 2026-12-09: 75k = agent turns SENT to scoring (subscription budget), across
+    # voice sources: abcd whole (55,471) + twitter and ubuntu sampled into the rest. The final
+    # SFT size is whatever survives min_score (expected ~38k, ~74% abcd); twitter and ubuntu are
+    # not topped up to reach a final count.
+    max_turns: 75000
   mix:
     opd_prompts: {voice: 0.7, base: 0.3}
   split:
