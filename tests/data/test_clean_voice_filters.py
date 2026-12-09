@@ -1,4 +1,4 @@
-"""Voice-only clean rules: language filter and short agent turns (task 1.2, FR-D2).
+"""Voice-only clean rules: language filter and short agent turns as non-targets (task 1.2, FR-D2).
 
 These tests use the real lingua detector (extra ``data``, also in ``dev``).
 """
@@ -14,12 +14,12 @@ from cx_voice.common.config import CleanConfig
 from cx_voice.common.schemas import Conversation, Turn
 from cx_voice.data import clean as clean_mod
 from cx_voice.data.clean import (
+    DROP_NO_USABLE_AGENT,
     DROP_NON_ENGLISH,
-    DROP_SHORT_AGENT_TURN,
     CleanReport,
     clean_all,
     clean_conversation,
-    has_short_agent_turn,
+    is_short_target,
     word_count,
 )
 
@@ -158,13 +158,30 @@ def test_word_count(text: str, words: int) -> None:
     assert word_count(text) == (0 if text == "😀" else words)
 
 
-def test_one_word_agent_turn_drops_the_conversation() -> None:
-    turns = [*EN[:3], ("agent", "Okay.")]
+def test_one_word_agent_turn_is_kept_as_context() -> None:
+    turns = [*EN, ("customer", "Great, thank you for your help today."), ("agent", "Okay.")]
+    rep = CleanReport()
+    out = clean_conversation(conv(turns, source="ubuntu"), CFG, report=rep)
+    assert out is not None and out.turns[-1].text == "Okay."
+    assert not rep.dropped
+
+
+def test_conversation_with_only_short_agent_turns_is_dropped() -> None:
+    turns = [("customer", "Hello there, is anyone around?"), ("agent", "Yes."),
+             ("customer", "Great, I need help with my order."), ("agent", "Sure.")]  # fmt: skip
     rep = CleanReport()
     assert clean_conversation(conv(turns, source="ubuntu"), CFG, report=rep) is None
-    assert rep.dropped == {DROP_SHORT_AGENT_TURN: 1}
-    assert rep.by_role["voice.dropped.short_agent_turn"] == 1
-    assert rep.by_source["ubuntu.dropped.short_agent_turn"] == 1
+    assert rep.dropped == {DROP_NO_USABLE_AGENT: 1}
+    assert rep.by_role["voice.dropped.no_usable_agent_turn"] == 1
+    assert rep.by_source["ubuntu.dropped.no_usable_agent_turn"] == 1
+
+
+def test_is_short_target() -> None:
+    assert is_short_target(Turn(role="agent", text="ok"))
+    assert is_short_target(Turn(role="agent", text="😉"))
+    assert not is_short_target(Turn(role="agent", text="Will do."))
+    assert not is_short_target(Turn(role="customer", text="ok"))
+    assert not is_short_target(Turn(role="agent", text="ok", action={"name": "refund"}))
 
 
 def test_two_word_agent_turn_is_kept() -> None:
@@ -214,15 +231,14 @@ def test_rules_do_not_apply_to_base_or_negative_rows() -> None:
     assert not rep.dropped
 
 
-def test_has_short_agent_turn_ignores_other_roles() -> None:
-    assert not has_short_agent_turn([Turn(role="customer", text="ok")])
-    assert has_short_agent_turn([Turn(role="agent", text="ok")])
-
-
 def test_per_source_counters_in_metrics() -> None:
     rep = CleanReport()
     clean_all(
-        [conv(EN, "abcd"), conv(ES, "twitter"), conv([*EN[:3], ("agent", "ok")], "ubuntu")],
+        [
+            conv(EN, "abcd"),
+            conv(ES, "twitter"),
+            conv([EN[0], ("agent", "ok"), EN[2], ("agent", "yes")], "ubuntu"),
+        ],
         CFG,
         roles={"abcd": "voice", "twitter": "voice", "ubuntu": "voice"},
         report=rep,
@@ -230,5 +246,39 @@ def test_per_source_counters_in_metrics() -> None:
     m = rep.as_metrics()
     assert m["clean.source.abcd.kept"] == 1
     assert m["clean.source.twitter.dropped.non_english"] == 1
-    assert m["clean.source.ubuntu.dropped.short_agent_turn"] == 1
+    assert m["clean.source.ubuntu.dropped.no_usable_agent_turn"] == 1
     assert m["clean.dropped.non_english"] == 1
+
+
+# --- one predicate for scorer and format -----------------------------------------------------
+
+
+def test_scorer_sft_opsd_and_eval_agree_on_short_targets() -> None:
+    from cx_voice.data.format import (
+        FormatReport,
+        opsd_voice_rows,
+        sft_rows,
+        voice_eval_items,
+    )
+    from cx_voice.data.score import eligible_turns
+
+    turns = [
+        ("customer", "Hi, my order has not arrived yet and it was supposed to be here."),
+        ("agent", "Okay."),  # 1: short, context only
+        ("customer", "So can you check the carrier status for me please?"),
+        ("agent", "Yes, I can check that now and will come back to you shortly."),  # 3: target
+        ("customer", "Thanks, and can you send me the tracking number as well?"),
+        ("agent", "Sure"),  # 5: short
+    ]
+    c = conv(turns, source="abcd")
+    idx, skipped = eligible_turns(c)
+    assert idx == [3] and skipped["short_target"] == 2
+    rep = FormatReport()
+    rows = sft_rows(c, rep)
+    assert [r.id.split("#")[1] for r in rows] == ["3"]
+    # the short turn stays in the history of the later target
+    assert [m.content for m in rows[0].messages if m.role == "assistant"][0] == "Okay."
+    assert rep.skipped["short_target"] == 2 and rep.skipped["short_target.abcd"] == 2
+    assert [i.id.split("#")[1] for i in voice_eval_items(c, FormatReport())] == ["3"]
+    prompts = opsd_voice_rows(c, "persona", FormatReport())
+    assert [p.id.split("#")[1] for p in prompts] == ["2"]  # the prompt before the target only

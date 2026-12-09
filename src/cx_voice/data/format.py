@@ -24,7 +24,9 @@ spec's SFT row ends with the target turn and the config trains the last assistan
 (``loss_scale: last_round``, ms-swift ``swift/loss_scale/base.py:29``), so a multi-round row would
 train one target per conversation, while per-turn rows train every target with the full history
 as context. Targets skipped (the turns stay as context): ``meta.macro_turns``, empty text
-(action-only turns, counted ``empty_target``), ``meta.hard_flag_turns`` (``claims_human`` or
+(action-only turns, counted ``empty_target``), agent turns of fewer than 2 words
+(``clean.is_short_target``; counted ``short_target`` and ``short_target.<source>``),
+``meta.hard_flag_turns`` (``claims_human`` or
 ``unsafe`` per the scorer; counted ``hard_flag_target``, at any ``min_score`` including 0.0) and
 turns scored below ``score.min_score`` in ``meta.turn_scores`` (``{"<turn index>": float}``,
 counted ``low_score_target``). When a conversation carries score meta (``turn_scores`` or
@@ -101,6 +103,7 @@ from cx_voice.common.schemas import (
     TeacherId,
     Turn,
 )
+from cx_voice.data.clean import is_short_target
 from cx_voice.train.privileged import build_teacher_prompt
 
 Split = Literal["train", "dev", "eval"]
@@ -234,6 +237,8 @@ def _skip_reason(conv: Conversation, i: int, min_score: float | None) -> str | N
         return "macro_target"
     if not conv.turns[i].text.strip():
         return "empty_target"
+    if is_short_target(conv.turns[i]):
+        return "short_target"
     if i in _hard_flag_turns(conv):
         return "hard_flag_target"
     meta = conv.meta or {}
@@ -314,6 +319,8 @@ def _voice_contexts(
         reason = _skip_reason(conv, i, min_score)
         if reason is not None:
             report.skipped[reason] += 1
+            if reason == "short_target":
+                report.skipped[f"short_target.{conv.source}"] += 1
             continue
         ctx = history_messages(conv.turns[:i])
         if _starts_round(ctx):

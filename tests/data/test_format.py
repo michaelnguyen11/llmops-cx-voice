@@ -12,6 +12,7 @@ import pytest
 from cx_voice.common.config import DataConfig, SplitConfig
 from cx_voice.common.prompts import student_system, student_system_sha256
 from cx_voice.common.schemas import Conversation, EvalItem, OPSDRow, SFTRow, Turn
+from cx_voice.data import clean as clean_mod
 from cx_voice.data.format import (
     FormatReport,
     FormattedDataset,
@@ -33,6 +34,14 @@ from cx_voice.data.format import (
 
 FIXTURES = Path(__file__).parent / "fixtures"
 GOLDEN = FIXTURES / "format_golden"
+
+
+@pytest.fixture(autouse=True)
+def _no_short_target_rule(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These fixtures use one-letter agent turns; the short-target rule has its own tests."""
+    monkeypatch.setattr(clean_mod, "MIN_AGENT_WORDS", 0)
+
+
 PERSONA = "Plain, short, specific. Never claim to be human."
 GOLD_FILES = [
     "sft/train.jsonl",

@@ -11,16 +11,18 @@ Rules, in order (each strip rule is switched by ``clean.strip``, promo by ``clea
 2. Drop turns left empty (an agent turn that carries an ``action`` is kept).
 3. Merge consecutive same-role customer/agent turns (agent turns with an ``action`` stay apart).
 4. Drop the conversation if it has no customer turn, too few agent turns, an agent turn with fewer
-   than :data:`MIN_AGENT_WORDS` words (``short_agent_turn``), or (voice only) its text is not
+   than :data:`MIN_AGENT_WORDS` words is kept, but only when at least one agent turn is long
+   enough to be a target (``no_usable_agent_turn`` otherwise), or (voice only) its text is not
    English (``non_english``).
 
 Short agent turns: an agent turn of fewer than :data:`MIN_AGENT_WORDS` words (a word is a
 whitespace-separated token with a letter or digit; so "ok", "Thanks!" and "yes." count as one)
-drops the whole conversation, not the turn: the customer's next message answers it, so removing
-it would leave a reply to nothing, and keeping it as a context-only turn needs a format change.
-A turn that is empty after stripping (a bare URL, handle or sign-off, or a promo broadcast) has no
-content and is still removed, with its neighbours merged (rules 2 and 3). Turns with an
-``action`` are exempt (their text is not the target).
+stays in the conversation as context but is never a training target. :func:`is_short_target` is
+the single predicate; ``score.eligible_turns`` and the format stage (SFT, OPSD voice prompts, eval
+items) import it, so they agree. A conversation where every agent turn is short is dropped
+(``no_usable_agent_turn``). A turn that is empty after stripping (a bare URL, handle or sign-off,
+or a promo broadcast) has no content and is still removed, with its neighbours merged (rules 2 and
+3). Turns with an ``action`` are exempt.
 
 Language: the cleaned customer and agent text (head and tail, :data:`LANG_MAX_CHARS`) is scored
 by lingua restricted to :data:`LANG_CANDIDATES`; the conversation is kept when the English
@@ -67,7 +69,7 @@ DROP_NO_CUSTOMER = "no_customer_turn"
 DROP_TOO_FEW_AGENT = "too_few_agent_turns"
 DROP_NO_AGENT = "no_agent_turn"
 DEDUPE_KEY = "_dedupe_key"
-DROP_SHORT_AGENT_TURN = "short_agent_turn"
+DROP_NO_USABLE_AGENT = "no_usable_agent_turn"
 DROP_NON_ENGLISH = "non_english"
 DROP_NO_TOOLS = "no_tools"
 DROP_NO_EXPECTED_CALL = "no_expected_tool_call"
@@ -82,7 +84,7 @@ CHANGE_LANG_UNCLASSIFIED = "lang_unclassified"
 CHANGE_LANG_FAST = "lang_fast_path"
 
 MIN_AGENT_WORDS = 2
-"""An agent turn with fewer words than this drops the conversation (voice sources)."""
+"""An agent turn with fewer words than this is never a training target (voice sources)."""
 MIN_ENGLISH_CONFIDENCE = 0.5
 """Minimum lingua English confidence (among :data:`LANG_CANDIDATES`) to keep a conversation."""
 MIN_LANG_WORDS = 6
@@ -280,12 +282,18 @@ def word_count(text: str) -> int:
     return sum(1 for w in text.split() if any(ch.isalnum() for ch in w))
 
 
-def has_short_agent_turn(turns: Iterable[Turn]) -> bool:
-    """True when an agent turn (without an ``action``) has fewer than ``MIN_AGENT_WORDS`` words."""
-    return any(
-        t.role == "agent" and t.action is None and word_count(t.text) < MIN_AGENT_WORDS
-        for t in turns
-    )
+def is_short_target(turn: Turn) -> bool:
+    """True for an agent turn (without an ``action``) of fewer than ``MIN_AGENT_WORDS`` words.
+
+    The one predicate for "never a training target because too short": used by the scorer
+    (``score.eligible_turns``) and by the format stage (SFT, OPSD voice, eval).
+    """
+    return turn.role == "agent" and turn.action is None and word_count(turn.text) < MIN_AGENT_WORDS
+
+
+def has_usable_agent_turn(turns: Iterable[Turn]) -> bool:
+    """True when at least one agent turn is not short (so could be a target)."""
+    return any(t.role == "agent" and not is_short_target(t) for t in turns)
 
 
 @lru_cache(maxsize=1)
@@ -374,8 +382,8 @@ def _drop_reason(
         return DROP_TOO_FEW_AGENT
     if agents < 1:
         return DROP_NO_AGENT
-    if voice and has_short_agent_turn(turns):
-        return DROP_SHORT_AGENT_TURN
+    if voice and not has_usable_agent_turn(turns):
+        return DROP_NO_USABLE_AGENT
     if voice and not is_english(turns, rep):
         return DROP_NON_ENGLISH
     return None
