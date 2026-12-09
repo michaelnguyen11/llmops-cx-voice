@@ -124,8 +124,8 @@ def render_report(
     out: list[str] = [f"# {title}", ""]
     out += [
         "Rows built by the variants stage (ADR-018, spec 2.2-2.4, 2.7). Every target is real "
-        "human agent text; Claude only labelled chunks (G.3). Grounded targets carry no `[n]` "
-        "markers yet (G.5 inserts them through the `cite` hook).",
+        "human agent text; Claude only labelled chunks (G.3) and chose where `[n]` markers go "
+        "in grounded train/dev targets (G.5, section Citations).",
         "",
     ]
     if t.get("provisional"):
@@ -176,6 +176,7 @@ def render_report(
     out += _drops_section(m)
     out += _mix_section(m)
     out += _hold_section(m)
+    out += _cite_section(m)
     out += _share_section(m)
     out += ["", "## Examples", ""]
     out += [
@@ -320,6 +321,49 @@ def _hold_section(m: Mapping[str, Any]) -> list[str]:
     )
     out += ["", "Most used:", ""]
     out += _table(["text", "uses"], [[f"`{t!r}`", n] for t, n in h["top"]])
+    return out
+
+
+def _cite_section(m: Mapping[str, Any]) -> list[str]:
+    c = m.get("cite")
+    out = ["", "## Citations (G.5)", ""]
+    if not c:
+        return [*out, "Not cited (`--no-cite` or no citation judge): grounded targets are plain."]
+    out += [
+        "Grounded SFT train/dev targets get `[n]` markers from the G.5 citation stage, run after "
+        "the final chunk shuffle (every kept row is checked with `cite.assert_matches` against "
+        "its `rag_context`). Claude picks which sentence cites which `supports` chunk; code "
+        "inserts the markers, so stripping them gives the real reply back. Eval references and "
+        "OPSD prompts are not cited. Dropped rows are left out of the files.",
+        "",
+    ]
+    out += _table(
+        ["", "value"],
+        [
+            [
+                "judge",
+                f"{c.get('backend')} {c.get('model')} (CLI {c.get('cli_version')}), "
+                f"spec `{c.get('judge_digest')}`",
+            ],
+            ["limit / cite_all", f"{c.get('limit')} / {c.get('cite_all')}"],
+            [
+                "grounded train/dev rows / sent / cited / not sent",
+                f"{c.get('items')} / {c.get('sent', 0)} / {c.get('cited', 0)} / "
+                f"{c.get('not_sent', 0)}",
+            ],
+            ["dropped by reason", c.get("dropped") or "none"],
+            ["markers per kept row (markers: rows)", c.get("markers_per_row")],
+            [
+                "sentences cited (kept rows)",
+                f"{c.get('sentences_cited', 0)} / {c.get('sentences', 0)} "
+                f"({c.get('sentences_cited_share', 0):.1%})",
+            ],
+            [
+                "wall seconds, thinking tokens",
+                f"{c.get('wall_seconds')}, {c.get('thinking_tokens')}",
+            ],
+        ],
+    )
     return out
 
 

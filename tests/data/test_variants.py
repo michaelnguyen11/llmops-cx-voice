@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -13,6 +14,7 @@ from build_helpers import DATA
 from build_helpers import PERSONA as PERSONA_PATH
 
 from cx_voice.common.config import DataConfig
+from cx_voice.common.judge import JudgeItem, Usage, Verdict
 from cx_voice.common.rag_prompt import render_documents, template_info
 from cx_voice.common.schemas import (
     GROUNDED_JSONL_KEYS,
@@ -23,10 +25,13 @@ from cx_voice.common.schemas import (
     RetrievalRecord,
     SFTRow,
     Turn,
+    citation_numbers,
+    strip_citations,
 )
 from cx_voice.data import variants as vm
 from cx_voice.data.format import MixError, load_persona, split_of
 from cx_voice.data.grounded import GroundedResult, RetrieveReport, run_variants
+from cx_voice.data.score import custom_id_for
 from cx_voice.data.variants import (
     CiteRequest,
     VariantReport,
@@ -494,25 +499,38 @@ def test_label_failed_vs_no_label() -> None:
     assert rep.drops["md2d.label_failed"] == 1 and rep.drops["md2d.no_label"] == 0
 
 
-def test_cite_hook_gets_final_order_and_can_drop() -> None:
-    seen: list[CiteRequest] = []
+class RecordingCite(vm.NoCitations):
+    """Cites the supports chunk of every row except the first; records requests and checks."""
 
-    def cite(items: Sequence[CiteRequest]) -> dict[str, str | None]:
-        seen.extend(items)
+    def __init__(self) -> None:
+        self.seen: list[CiteRequest] = []
+        self.verified: list[str] = []
+
+    def __call__(self, items: Sequence[CiteRequest]) -> dict[str, str | None]:
+        self.seen.extend(items)
         out: dict[str, str | None] = {}
         for k, it in enumerate(items):
-            n = it.labels.index("supports") + 1
+            n = [c.id for c in it.chunks].index("s1") + 1
             out[it.key] = None if k == 0 else f"{it.reply} [{n}]"
         return out
 
+    def verify(self, key: str, rag_context: Sequence[RagChunk]) -> None:
+        req = next(s for s in self.seen if s.key == key)
+        assert [c.id for c in req.chunks] == [c.id for c in rag_context]
+        self.verified.append(key)
+
+
+def test_cite_hook_gets_final_order_and_can_drop() -> None:
+    cite = RecordingCite()
     res = build([md_conv(f"g{k}", GOOD) for k in range(6)], abcd_pool(), cite=cite)
     g = [r for r in res.sft_train if r.variant == "grounded"]
-    assert seen and len(g) == len(seen) - 1
+    assert cite.seen and len(g) == len(cite.seen) - 1
+    assert sorted(cite.verified) == sorted(r.id for r in g)
     assert res.report.drops["grounded.cite_dropped"] == 1
     for r in g:
-        req = next(s for s in seen if s.key == r.id)
-        assert [c.id for c in req.chunks] == [c.id for c in r.rag_context or []]
-        n = req.labels.index("supports") + 1
+        req = next(s for s in cite.seen if s.key == r.id)
+        assert dict(req.labels) == {c.id: GOOD.get(c.id, "irrelevant") for c in req.chunks}
+        n = [c.id for c in req.chunks].index("s1") + 1
         assert r.messages[-1].content.endswith(f"[{n}]")
         assert (r.rag_context or [])[n - 1].id == "s1"
 
@@ -654,3 +672,125 @@ def test_not_covered_md2d_rows_carry_both_licences() -> None:
         for r in res.sft_train
         if r.variant == "not_covered" and r.source == "multidoc2dial"
     )
+
+
+# --- G.5 citation stage -----------------------------------------------------------------------
+
+
+class FakeCiteJudge:
+    """Cites sentence 1 with the chunk the prompt labels ``supports``; ``fail`` keys get none."""
+
+    backend = "claude_cli"
+    concurrency = 4
+
+    def __init__(self, fail: Sequence[str] = ()) -> None:
+        self.fail = set(fail)
+        self.seen: list[JudgeItem] = []
+
+    def run(self, items: Sequence[JudgeItem], *, mode: str = "batch") -> dict[str, Verdict]:
+        self.seen += list(items)
+        out: dict[str, Verdict] = {}
+        for it in items:
+            if it.custom_id in self.fail:
+                out[it.custom_id] = Verdict(it.custom_id, None, reason="timeout: slow")
+                continue
+            n = int(re.search(r"^C(\d+) \(supports\)", it.user_text, re.M).group(1))  # type: ignore[union-attr]
+            payload = {"citations": [{"sentence": 1, "chunks": [n]}]}
+            out[it.custom_id] = Verdict(it.custom_id, payload, usage=Usage())
+        return out
+
+
+def _cite_run(tmp_path: Path, judge: FakeCiteJudge, **kw: Any) -> dict[str, Any]:
+    md = [md_conv(f"g{k}", GOOD) for k in range(12)]
+    md += [md_conv(f"e{k}", GOOD, split="eval") for k in range(12)]
+    return run_variants(
+        make_cfg(),
+        tmp_path,
+        _grounded_result(md),
+        abcd_pool(8, 20),
+        persona=PERSONA,
+        eval_version=1,
+        retriever=FakeRetriever(GOV),
+        clock=CLOCK,
+        pilot=True,
+        cite_judge=judge,  # type: ignore[arg-type]
+        **kw,
+    )
+
+
+def test_cite_stage_marks_train_targets_only(tmp_path: Path) -> None:
+    judge = FakeCiteJudge()
+    m = _cite_run(tmp_path, judge, cite_all=True)
+    rows = [SFTRow.model_validate_json(x) for x in (tmp_path / vm.GROUNDED_SFT_TRAIN).open()]
+    g = [r for r in rows if r.variant == "grounded"]
+    assert g and m["cite"]["cited"] == len(g) and m["cite"]["not_sent"] == 0
+    for r in g:
+        t = r.messages[-1].content
+        n = citation_numbers(t)
+        assert n and (r.rag_context or [])[n[0] - 1].id == "s1"
+        assert strip_citations(t) == "You can apply online within ten days."
+    for r in rows:
+        if r.variant != "grounded":
+            assert not citation_numbers(r.messages[-1].content)
+    evals = (tmp_path / vm.grounded_eval_path(1)).read_text().splitlines()
+    assert evals and not any(citation_numbers(json.loads(x)["reference"]) for x in evals)
+    opsd = (tmp_path / vm.GROUNDED_OPSD_VOICE).read_text()
+    assert "within ten days [" not in opsd
+    sent = {it.custom_id for it in judge.seen}
+    assert sent == {custom_id_for(r.id.split("#")[0], 1) for r in g}  # eval rows never sent
+
+
+def test_cite_limit_and_failures_drop_rows(tmp_path: Path) -> None:
+    judge = FakeCiteJudge()
+    m = _cite_run(tmp_path / "a", judge, cite_limit=2)
+    assert m["cite"]["sent"] == 2 and m["cite"]["not_sent"] > 0
+    assert m["rows"]["train"]["grounded"] == 2
+    assert m["drops"]["grounded.cite_dropped"] == m["cite"]["not_sent"]
+    first = judge.seen[0].custom_id
+    m2 = _cite_run(tmp_path / "b", FakeCiteJudge(fail=[first]), cite_limit=2)
+    assert m2["rows"]["train"]["grounded"] == 1 and m2["cite"]["dropped"] == {"timeout": 1}
+
+
+def test_cite_stage_checks_the_row_order_and_needs_a_choice() -> None:
+    from cx_voice.common.judge import JudgeError
+    from cx_voice.data.grounded import CiteStage
+
+    with pytest.raises(JudgeError, match="cite-all"):
+        CiteStage(make_cfg(), FakeCiteJudge())  # type: ignore[arg-type]
+    stage = CiteStage(make_cfg(), FakeCiteJudge(), cite_all=True)  # type: ignore[arg-type]
+    chunks = [chunk("s1"), chunk("i1")]
+    req = CiteRequest(
+        "multidoc2dial:x#1", "You can apply.", chunks, {"s1": "supports", "i1": "irrelevant"}, "q"
+    )
+    assert stage([req]) == {"multidoc2dial:x#1": "You can apply [1]."}
+    stage.verify("multidoc2dial:x#1", chunks)
+    with pytest.raises(ValueError, match="order"):
+        stage.verify("multidoc2dial:x#1", chunks[::-1])
+
+
+def test_cite_flags_guard() -> None:
+    from cx_voice.data import cli_ops
+
+    g = make_cfg()
+    opts = cli_ops.BuildOptions
+    cfg_path = Path("x.yaml")
+    assert "--cite-limit N" in (cli_ops.cite_guard(g, opts(cfg_path, label_limit=5)) or "")
+    assert cli_ops.cite_guard(g, opts(cfg_path, label_limit=5, cite_limit=3)) is None
+    assert cli_ops.cite_guard(g, opts(cfg_path, label_limit=5, no_cite=True)) is None
+    assert cli_ops.cite_guard(g, opts(cfg_path, no_label=True)) is None
+    assert cli_ops.cite_guard(g, opts(cfg_path, no_label=True, cite_all=True))
+    check = cli_ops._check_options
+    assert "--no-publish" in (check(opts(cfg_path, cite_limit=3)) or "")
+    assert ">= 1" in (check(opts(cfg_path, no_publish=True, cite_limit=0)) or "")
+    assert "only one" in (check(opts(cfg_path, no_publish=True, cite_limit=1, cite_all=True)) or "")
+
+
+def test_grounded_turns_without_a_not_covered_twin_are_not_moved() -> None:
+    w = {"grounded": 0.6, "not_covered": 0.2, "small_talk": 0.2}
+    p = plan_counts(grounded=30, nc_free=0, nc_abcd=0, small_talk=100, weights=w, movable=2)
+    assert p.nc_md2d_moved <= 2 and p.grounded + p.nc_md2d_moved <= 30
+    md = [md_conv(f"g{k}", GOOD, customer="Yes, everything is updated.") for k in range(20)]
+    md += [md_conv(f"q{k}", GOOD) for k in range(3)]
+    res = build(md, abcd_pool(n_hold=8, n_small=20))  # used to raise KeyError
+    nc = [r for r in res.sft_train if r.variant == "not_covered" and r.source == "multidoc2dial"]
+    assert all(r.id.startswith("multidoc2dial:q") for r in nc)

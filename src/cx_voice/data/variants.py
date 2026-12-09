@@ -7,7 +7,7 @@ the plain format reads, never a second load. Output: rows for ``grounded/sft/{tr
 ``grounded/opsd/voice.jsonl`` and ``grounded/eval/eval-grounded-vE.jsonl`` plus a manifest.
 
 Targets are always real human agent text. Claude only labelled the chunks (G.3); nothing here
-writes text. Citation markers are G.5: grounded targets go through :data:`CiteHook` (identity here).
+writes text. Citation markers come from G.5 through :class:`CiteHook` (train/dev grounded targets).
 
 Variants (spec 2.2, 2.7; owner rules)
 -------------------------------------
@@ -68,7 +68,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Final, cast
+from typing import Any, Final, Protocol, cast
 
 from cx_voice.common.config import DataConfig
 from cx_voice.common.prompts import student_system_sha256
@@ -296,30 +296,52 @@ def is_small_talk_pair(customer: str | None, agent: str) -> bool:
 
 @dataclass(frozen=True)
 class CiteRequest:
-    """One selected grounded row for the G.5 citation stage (mirrors ``cite.CiteItem``).
+    """One selected grounded train/dev row for the G.5 citation stage (``cite.CiteItem``).
 
     ``chunks`` is the row's FINAL ``rag_context`` (after the seeded shuffle), so a ``[n]`` the
-    citation stage assigns is the n-th chunk the model is shown; ``labels`` are the G.3 labels of
-    those chunks in the same order; ``context`` is the customer message.
+    citation stage assigns is the n-th chunk the model is shown; ``labels`` maps each chunk id to
+    its G.3 label (cross-domain fillers: ``irrelevant``); ``context`` is the customer message.
     """
 
     key: str
     reply: str
     chunks: Sequence[RagChunk]
-    labels: Sequence[str]
+    labels: Mapping[str, str]
     context: str
 
 
-CiteHook = Callable[[Sequence[CiteRequest]], Mapping[str, str | None]]
-"""G.5 hook, one call for all selected grounded rows: ``key -> cited target`` (only ``[n]``
-markers inserted, ``strip_citations(out) == reply``) or ``None`` to drop the row (counted
-``grounded.cite_dropped``). Targets with a URL or a literal ``[n]`` never reach it (dropped as
-``has_url`` / ``preexisting_bracket`` before)."""
+class CiteHook(Protocol):
+    """G.5 hook (:class:`cx_voice.data.grounded.CiteStage` wires ``cite.run_cite_stage``).
+
+    ``__call__`` runs once for all selected grounded train/dev rows: ``key -> cited target``
+    (only ``[n]`` markers inserted) or ``None`` to drop the row (counted
+    ``grounded.cite_dropped``; the stage keeps the reason). ``verify`` is called with each written
+    row's ``rag_context`` and raises unless it is the order the markers were assigned for
+    (``cite.assert_matches``). Eval references and OPSD prompts are never cited. Targets with a
+    URL or a literal ``[n]`` never reach it (dropped as ``has_url`` / ``preexisting_bracket``).
+    """
+
+    def __call__(self, items: Sequence[CiteRequest]) -> Mapping[str, str | None]: ...
+
+    def verify(self, key: str, rag_context: Sequence[RagChunk]) -> None: ...
+
+    def summary(self) -> dict[str, Any] | None: ...
 
 
-def no_citations(items: Sequence[CiteRequest]) -> dict[str, str | None]:
-    """G.4 default: the plain real reply (G.5 inserts the markers)."""
-    return {it.key: it.reply for it in items}
+class NoCitations:
+    """Default hook: grounded targets stay the plain real reply (``--no-cite``, unit tests)."""
+
+    def __call__(self, items: Sequence[CiteRequest]) -> dict[str, str | None]:
+        return {it.key: it.reply for it in items}
+
+    def verify(self, key: str, rag_context: Sequence[RagChunk]) -> None:
+        return None
+
+    def summary(self) -> dict[str, Any] | None:
+        return None
+
+
+no_citations: Final = NoCitations()
 
 
 def _h(*parts: object) -> int:
@@ -417,6 +439,8 @@ class VariantReport:
     doc_overlap: dict[str, Any] = field(default_factory=dict)
     top_k: int = 0
     chunks_with_numbers: int = 0
+    cite: dict[str, Any] | None = None
+    """The citation stage summary (``None``: targets not cited)."""
     """Shown chunks whose content holds a literal ``[n]`` (clash with citation numbering)."""
 
     def as_dict(self) -> dict[str, Any]:
@@ -473,6 +497,7 @@ class VariantReport:
             },
             "doc_overlap": self.doc_overlap,
             "chunks_with_bracket_numbers": self.chunks_with_numbers,
+            "cite": self.cite,
         }
 
 
@@ -790,19 +815,23 @@ def plan_counts(
     small_talk: int,
     weights: Mapping[str, float],
     md2d_share: float = NC_MD2D_MIN_SHARE,
+    movable: int | None = None,
 ) -> Plan:
     """Largest total N with ``round(w_v * N)`` rows per variant that the pools can fill.
 
     ``grounded`` turns can also be MultiDoc2Dial not_covered rows (moved), ``nc_free`` only the
     latter. not_covered rows are at least ``md2d_share`` MultiDoc2Dial (more when ABCD runs out).
+    ``movable`` (default all of ``grounded``) is how many grounded turns also have a not_covered
+    candidate (a customer turn that is no request has none).
     """
+    movable = grounded if movable is None else min(movable, grounded)
     wg, wn, ws = (float(weights.get(v, 0.0)) for v in ("grounded", "not_covered", "small_talk"))
     for n in range(grounded + nc_free + nc_abcd + small_talk, 0, -1):
         g, nc, st = round(wg * n), round(wn * n), round(ws * n)
         if g > grounded or st > small_talk:
             continue
         md = max(math.ceil(md2d_share * nc - 1e-9), nc - nc_abcd)
-        if md > nc_free + grounded - g:
+        if md > nc_free + min(movable, grounded - g):
             continue
         free = min(nc_free, md)
         return Plan(g, free, md - free, nc - md, st)
@@ -847,8 +876,9 @@ def _select(
         nc_abcd=len(nc_ab),
         small_talk=len(st),
         weights=weights,
+        movable=len(nc_shared),
     )
-    moved = _top((nc_shared[c.row_id] for c in g_all), plan.nc_md2d_moved, seed)
+    moved = _top(nc_shared.values(), plan.nc_md2d_moved, seed)
     moved_ids = {c.row_id for c in moved}
     g_keep = _top((c for c in g_all if c.row_id not in moved_ids), plan.grounded, seed)
     # small talk: the scarce MultiDoc2Dial turns first (domain mix), then ABCD
@@ -1055,19 +1085,28 @@ def build_variants(
             if target is not None:
                 ready.append((c, target))
     requests = [
-        CiteRequest(c.row_id, t, c.chunks, c.labels, last_customer_message(c.conv, c.turn) or "")
+        CiteRequest(
+            c.row_id,
+            t,
+            c.chunks,
+            {ch.id: lab for ch, lab in zip(c.chunks, c.labels, strict=True)},
+            last_customer_message(c.conv, c.turn) or "",
+        )
         for c, t in ready
-        if c.variant == "grounded" and c.conv is not None
+        if c.variant == "grounded" and c.split != "eval" and c.conv is not None
     ]
     cited = cite(requests) if requests else {}
     for c, target in ready:
-        if c.variant == "grounded":
+        if c.variant == "grounded" and c.split != "eval":  # eval references stay plain
             got = cited.get(c.row_id)
             if got is None:
                 rep.drops["grounded.cite_dropped"] += 1
                 continue
             target = got
-        _emit(c, target, c.split, persona, out, rep)
+        row = _emit(c, target, c.split, persona, out, rep)
+        if isinstance(row, SFTRow) and row.variant == "grounded":
+            cite.verify(row.id, row.rag_context or [])
+    rep.cite = cite.summary()
     rep.grounded_rows = rep.rows[("train", "grounded")] + rep.rows[("dev", "grounded")]
     rep.share = rep.grounded_rows / rep.eligible_turns if rep.eligible_turns else 0.0
     rep.share_ok = rep.share >= g.min_grounded_share
@@ -1109,14 +1148,18 @@ def _finalise(
 
 def _emit(
     c: Candidate, target: str, split: str, persona: str, out: VariantsResult, rep: VariantReport
-) -> None:
+) -> SFTRow | EvalItem:
+    row: SFTRow | EvalItem
     if split == "train":
-        out.sft_train.append(_sft(c, target))
-        out.opsd_voice.append(_opsd(c, persona))
+        row = _sft(c, target)
+        out.sft_train.append(row)
+        out.opsd_voice.append(_opsd(c, persona))  # the prompt only: no target, no markers
     elif split == "dev":
-        out.sft_dev.append(_sft(c, target))
+        row = _sft(c, target)
+        out.sft_dev.append(row)
     else:
-        out.eval_items.append(_eval(c, target))
+        row = _eval(c, target)
+        out.eval_items.append(row)
     rep.rows[(split, c.variant)] += 1
     rep.domain_variant[(split, c.domain, c.variant)] += 1
     rep.origin_variant[(split, c.origin, c.variant)] += 1
@@ -1124,6 +1167,7 @@ def _emit(
     rep.fillers[c.variant] += c.filler
     rep.gold_injected += c.gold_injected
     rep.chunks_with_numbers += sum(bool(CITATION_RE.search(x.content)) for x in c.chunks)
+    return row
 
 
 def manifest_metrics(m: Mapping[str, Any]) -> dict[str, float]:
@@ -1132,6 +1176,11 @@ def manifest_metrics(m: Mapping[str, Any]) -> dict[str, float]:
     for split, per in m["rows"].items():
         out.update({f"variants.rows.{split}.{v}": float(n) for v, n in per.items()})
     out.update({f"variants.drop.{k}": float(n) for k, n in m["drops"].items()})
+    cite = m.get("cite") or {}
+    for k in ("items", "sent", "cited", "not_sent", "sentences_cited_share", "wall_seconds"):
+        if isinstance(cite.get(k), int | float):
+            out[f"cite.{k}"] = float(cite[k])
+    out.update({f"cite.drop.{k}": float(n) for k, n in (cite.get("dropped") or {}).items()})
     return out
 
 
@@ -1207,6 +1256,7 @@ __all__ = [
     "is_generic_hold",
     "is_request",
     "is_small_talk_pair",
+    "NoCitations",
     "no_citations",
     "plan_counts",
 ]

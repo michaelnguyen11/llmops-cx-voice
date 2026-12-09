@@ -414,6 +414,9 @@ def build_dataset(
     label_judge: Scorer | None = None,
     label_limit: int | None = None,
     label_all: bool = False,
+    cite_judge: Scorer | None = None,
+    cite_limit: int | None = None,
+    cite_all: bool = False,
     analyzer: Analyzer | None = None,
     persona_path: Path = PERSONA_PATH,
     on_stage: Callable[[str], None] | None = None,
@@ -454,7 +457,12 @@ def build_dataset(
 
     note("load")
     # a pilot build (--limit or --score-limit) is never published: publish() refuses it
-    pilot = limit is not None or score_limit is not None or label_limit is not None
+    pilot = (
+        limit is not None
+        or score_limit is not None
+        or label_limit is not None
+        or cite_limit is not None
+    )
     loaded = load_all(cfg, limit)
     stages.append(_count("load", None, loaded))
     stage_done("load", None, len(loaded))
@@ -624,6 +632,9 @@ def build_dataset(
                 persona=load_persona(persona_path),
                 eval_version=eval_version,
                 pilot=pilot,
+                cite_judge=cite_judge,
+                cite_limit=cite_limit,
+                cite_all=cite_all,
                 note=note,
             )
 
