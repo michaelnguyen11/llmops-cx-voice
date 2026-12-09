@@ -21,7 +21,8 @@ Rules per source role (spec 3.4, ``SourceRole``)
     4. ``meta.dialogue_key`` groups (overlapping windows of one dialogue): keep the longest.
     5. Near-duplicates: MinHash + LSH over the normalised agent+customer text at Jaccard
        ``demacro.minhash_threshold``; one representative per cluster (longest, ties by id).
-``base`` (xLAM): exact-duplicate removal only (identical turns, actions included).
+``base`` (xLAM): exact-duplicate removal only (identical turns, actions, ``meta.tools`` and
+``meta.answers``); never MinHash: tool rows share boilerplate queries and must not collapse.
 ``negative`` (Bitext): untouched. These rows ARE the slop examples used in eval.
 
 Method notes: the MinHash is one-permutation hashing (128 bins, rotation densification, 16 bands
@@ -362,8 +363,13 @@ def _item(index: int, conv: Conversation) -> _Item:
 # --- base: exact duplicates ------------------------------------------------------------------
 
 
-def _turns_key(turns: Sequence[Turn]) -> str:
-    return json.dumps([t.model_dump(mode="json") for t in turns], sort_keys=True)
+def _turns_key(turns: Sequence[Turn], meta: Mapping[str, Any] | None = None) -> str:
+    """Identity of a base row: its turns plus the xLAM ``tools``/``answers`` (same query with
+    different tools or gold calls is a different row, not a duplicate)."""
+    extra = {k: (meta or {}).get(k) for k in ("tools", "answers")}
+    return json.dumps(
+        [[t.model_dump(mode="json") for t in turns], extra], sort_keys=True, ensure_ascii=False
+    )
 
 
 def _exact_drops(items: list[tuple[int, Conversation]], report: DemacroReport) -> set[int]:
@@ -371,7 +377,7 @@ def _exact_drops(items: list[tuple[int, Conversation]], report: DemacroReport) -
     dropped: set[int] = set()
     dup_keys: set[str] = set()
     for idx, c in sorted(items, key=lambda p: p[1].conversation_id):
-        key = _turns_key(c.turns)
+        key = _turns_key(c.turns, c.meta)
         if key in first:
             dropped.add(idx)
             dup_keys.add(key)

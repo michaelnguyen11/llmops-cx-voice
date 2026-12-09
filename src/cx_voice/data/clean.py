@@ -18,7 +18,12 @@ Source roles (spec 3.4, ``SourceRole``): ``voice`` sources get every rule. ``bas
 ``negative`` (Bitext) rows are not human agent voice, so they skip the voice-only rules (promo,
 sign-offs, ``min_agent_turns``); handles/URLs are kept for ``base`` and for any conversation with
 an action turn (they must match the tool-call arguments). ``negative`` text still loses them.
-Both keep a customer turn and an agent turn as the minimum.
+
+``negative`` rows keep a customer turn and an agent turn as the minimum. ``base`` rows are a
+single customer query plus ``meta.tools`` and ``meta.answers`` (the xLAM loader emits no agent
+turn: the gold calls live in ``meta``), so they need a customer turn, a non-empty ``tools`` list
+and a non-empty ``answers`` list of ``{name, ...}`` calls instead of an agent turn. The drop
+counters are also kept per role (``CleanReport.by_role``).
 """
 
 from __future__ import annotations
@@ -34,6 +39,8 @@ from cx_voice.common.schemas import Conversation, Turn
 DROP_NO_CUSTOMER = "no_customer_turn"
 DROP_TOO_FEW_AGENT = "too_few_agent_turns"
 DROP_NO_AGENT = "no_agent_turn"
+DROP_NO_TOOLS = "no_tools"
+DROP_NO_EXPECTED_CALL = "no_expected_tool_call"
 CHANGE_PROMO = "promo_turn_dropped"
 CHANGE_EMPTY = "empty_turn_dropped"
 CHANGE_MERGED = "turns_merged"
@@ -51,12 +58,15 @@ class CleanReport:
     kept: int = 0
     dropped: Counter[str] = field(default_factory=Counter)
     changed: Counter[str] = field(default_factory=Counter)
+    # per source role: "<role>.seen", "<role>.kept", "<role>.dropped.<reason>"
+    by_role: Counter[str] = field(default_factory=Counter)
 
     def as_metrics(self) -> dict[str, float]:
         """Flat ``clean.*`` metrics for MLflow."""
         out: dict[str, float] = {"clean.seen": self.seen, "clean.kept": self.kept}
         out.update({f"clean.dropped.{k}": v for k, v in sorted(self.dropped.items())})
         out.update({f"clean.changed.{k}": v for k, v in sorted(self.changed.items())})
+        out.update({f"clean.role.{k}": v for k, v in sorted(self.by_role.items())})
         return out
 
 
@@ -207,9 +217,26 @@ def _merge(turns: list[Turn], report: CleanReport) -> list[Turn]:
 # --- conversation level ----------------------------------------------------------------------
 
 
-def _drop_reason(turns: list[Turn], cfg: CleanConfig, voice: bool) -> str | None:
+def _base_drop_reason(conv: Conversation) -> str | None:
+    meta = conv.meta or {}
+    tools, answers = meta.get("tools"), meta.get("answers")
+    if not isinstance(tools, list) or not tools:
+        return DROP_NO_TOOLS
+    if not isinstance(answers, list) or not answers:
+        return DROP_NO_EXPECTED_CALL
+    if not all(isinstance(a, dict) and a.get("name") for a in answers):
+        return DROP_NO_EXPECTED_CALL
+    return None
+
+
+def _drop_reason(
+    conv: Conversation, turns: list[Turn], cfg: CleanConfig, role: SourceRole
+) -> str | None:
+    voice = role == "voice"
     if not any(t.role == "customer" for t in turns):
         return DROP_NO_CUSTOMER
+    if role == "base":  # the gold calls are in meta, not in an agent turn
+        return _base_drop_reason(conv)
     agents = sum(1 for t in turns if t.role == "agent")
     if voice and agents < cfg.min_agent_turns:
         return DROP_TOO_FEW_AGENT
@@ -232,16 +259,19 @@ def clean_conversation(
     """
     rep = report if report is not None else CleanReport()
     rep.seen += 1
+    rep.by_role[f"{role}.seen"] += 1
     voice = role == "voice"
     # Handles and URLs in the request must match the tool-call arguments: keep them for base
     # sources and for any conversation with an action turn.
     keep_refs = role == "base" or any(t.action is not None for t in conv.turns)
     turns = _merge(_clean_turns(conv.turns, cfg, voice, keep_refs, rep), rep)
-    reason = _drop_reason(turns, cfg, voice)
+    reason = _drop_reason(conv, turns, cfg, role)
     if reason is not None:
         rep.dropped[reason] += 1
+        rep.by_role[f"{role}.dropped.{reason}"] += 1
         return None
     rep.kept += 1
+    rep.by_role[f"{role}.kept"] += 1
     return conv.model_copy(update={"turns": turns})
 
 
