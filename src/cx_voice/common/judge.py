@@ -395,6 +395,8 @@ class JudgeStore:
         self._verdicts = root / "verdicts.jsonl"
         self._check_spec(spec.digest())
         self._registry: dict[str, dict[str, Any]] = self._read_json(self._batches, {})
+        self.torn_lines = 0
+        """Truncated final lines skipped on load (0 or 1)."""
         self._stored: dict[str, tuple[str, Verdict]] = dict(self._load_verdicts())
 
     @staticmethod
@@ -424,26 +426,48 @@ class JudgeStore:
         tmp.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
         os.replace(tmp, path)
 
+    @staticmethod
+    def _parse_verdict(raw: bytes) -> tuple[str, tuple[str, Verdict]]:
+        row = json.loads(raw.decode("utf-8"))
+        v = Verdict(
+            row["id"],
+            row["payload"],
+            row["reason"],
+            Usage.from_json(row["usage"]),
+            bool(row["batch"]),
+            backend=str(row.get("backend", "anthropic")),  # rows before 1.5-cli
+            thinking_tokens=int(row.get("thinking_tokens", 0)),
+        )
+        return row["id"], (row["sha"], v)
+
     def _load_verdicts(self) -> Iterator[tuple[str, tuple[str, Verdict]]]:
+        """Stored verdicts. A bad *final* line is a torn append (SIGKILL, OOM): it is skipped,
+        counted in ``torn_lines``, logged, and cut from the file so the next append starts on a
+        clean line (that turn is scored again). A bad line anywhere else raises ``JudgeError``.
+        """
+        self.torn_lines = 0
         if not self._verdicts.is_file():
             return
-        for line in self._verdicts.read_text(encoding="utf-8").splitlines():
+        data = self._verdicts.read_bytes()
+        lines = data.split(b"\n")
+        last = max((i for i, ln in enumerate(lines) if ln.strip()), default=-1)
+        offset = 0
+        for i, line in enumerate(lines):
+            start, offset = offset, offset + len(line) + 1
             if not line.strip():
                 continue
             try:
-                row = json.loads(line)
-                v = Verdict(
-                    row["id"],
-                    row["payload"],
-                    row["reason"],
-                    Usage.from_json(row["usage"]),
-                    bool(row["batch"]),
-                    backend=str(row.get("backend", "anthropic")),  # rows before 1.5-cli
-                    thinking_tokens=int(row.get("thinking_tokens", 0)),
+                yield self._parse_verdict(line)
+            except (json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError):
+                if i != last:
+                    raise JudgeError("corrupt verdicts.jsonl") from None
+                self.torn_lines += 1
+                os.truncate(self._verdicts, start)
+                log.warning(
+                    "judge store: skipped a truncated last line in verdicts.jsonl (%d bytes); "
+                    "that turn will be scored again",
+                    len(line),
                 )
-                yield row["id"], (row["sha"], v)
-            except (json.JSONDecodeError, KeyError, TypeError):
-                raise JudgeError("corrupt verdicts.jsonl") from None
 
     def get(self, item: JudgeItem) -> Verdict | None:
         """Stored verdict for this item, only if its content is unchanged."""

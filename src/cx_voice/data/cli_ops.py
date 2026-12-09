@@ -127,7 +127,9 @@ def migrate_score_store(
 
     Copies ``<score_root>/<legacy name>`` to ``<score_root>/<judge name>`` only when the new
     store does not exist yet and the legacy one pins the same spec digest (same model, rubric,
-    schema, effort, max tokens). The legacy directory is left in place. Idempotent.
+    schema, effort, max tokens). The legacy directory is left in place. Idempotent and atomic:
+    the copy goes to ``<new>.tmp-<pid>`` and is renamed into place; if ``<new>`` exists by then
+    (another build won), the temp copy is deleted and the existing store is used.
     """
     new = score_root / score_run_name(cfg)
     old = score_root / legacy_score_run_name(cfg)
@@ -142,7 +144,24 @@ def migrate_score_store(
         if log is not None:
             log(f"judge store: legacy {old.name} has another judge spec; not reused")
         return False
-    shutil.copytree(old, new)
+    # Atomic: copy into a private temp dir, then rename. An interrupted copy leaves only the temp
+    # dir (never read as a store), and of two builds migrating at once one rename wins.
+    tmp = new.with_name(f"{new.name}.tmp-{os.getpid()}")
+    shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        shutil.copytree(old, tmp)
+        try:
+            os.rename(tmp, new)
+        except OSError:
+            if not new.is_dir():
+                raise
+            shutil.rmtree(tmp, ignore_errors=True)
+            if log is not None:
+                log(f"judge store: {new.name} appeared during the copy; using the existing store")
+            return False
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
     if log is not None:
         log(f"judge store: copied legacy {old.name} to {new.name} (verdicts reused)")
     return True

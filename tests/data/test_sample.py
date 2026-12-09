@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import random
+import shutil
 import string
 from collections import Counter
 from pathlib import Path
@@ -303,6 +305,56 @@ def test_legacy_store_of_another_judge_is_not_reused(tmp_path: Path) -> None:
     assert not (tmp_path / cli_ops.score_run_name(cfg)).exists()
     assert len(logs) == 1 and "not reused" in logs[0]
     assert not cli_ops.migrate_score_store(tmp_path / "missing", cfg)
+
+
+def test_interrupted_migration_leaves_no_store_and_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = budget_cfg(120)
+    _legacy_store(tmp_path, cfg, score_mod.build_spec(cfg.score).digest())
+    new = tmp_path / cli_ops.score_run_name(cfg)
+    real_copytree = shutil.copytree
+
+    def torn_copy(src: Path, dst: Path, **kw: Any) -> Any:
+        Path(dst).mkdir()
+        (Path(dst) / "verdicts.jsonl").write_text('{"id": "t', encoding="utf-8")  # half a line
+        raise KeyboardInterrupt  # Ctrl-C (or a kill) during the copy
+
+    monkeypatch.setattr(cli_ops.shutil, "copytree", torn_copy)
+    with pytest.raises(KeyboardInterrupt):
+        cli_ops.migrate_score_store(tmp_path, cfg)
+    assert not new.exists()  # no torn store under the real name
+    assert not list(tmp_path.glob(f"{new.name}.tmp-*"))  # temp copy removed
+    # a SIGKILL cannot clean up: a stale temp dir of this pid is replaced, never used
+    stale = new.with_name(f"{new.name}.tmp-{os.getpid()}")
+    stale.mkdir()
+    (stale / "verdicts.jsonl").write_text("torn", encoding="utf-8")
+    monkeypatch.setattr(cli_ops.shutil, "copytree", real_copytree)
+    assert cli_ops.migrate_score_store(tmp_path, cfg)
+    assert (new / "verdicts.jsonl").read_text() == '{"id": "t1"}\n'
+    assert not stale.exists()
+
+
+def test_migration_uses_a_store_that_appeared_during_the_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = budget_cfg(120)
+    _legacy_store(tmp_path, cfg, score_mod.build_spec(cfg.score).digest())
+    new = tmp_path / cli_ops.score_run_name(cfg)
+    real_copytree = shutil.copytree
+
+    def racing_copy(src: Path, dst: Path, **kw: Any) -> Any:
+        out = real_copytree(src, dst, **kw)
+        new.mkdir()  # another build finished its migration and started writing
+        (new / "verdicts.jsonl").write_text("theirs\n", encoding="utf-8")
+        return out
+
+    monkeypatch.setattr(cli_ops.shutil, "copytree", racing_copy)
+    logs: list[str] = []
+    assert not cli_ops.migrate_score_store(tmp_path, cfg, logs.append)
+    assert (new / "verdicts.jsonl").read_text() == "theirs\n"  # the existing store is kept
+    assert not list(tmp_path.glob(f"{new.name}.tmp-*"))  # the temp copy is deleted
+    assert logs == [f"judge store: {new.name} appeared during the copy; using the existing store"]
 
 
 def test_legacy_name_ignores_backend_and_budget_keys() -> None:

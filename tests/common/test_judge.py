@@ -525,6 +525,55 @@ def test_store_corruption_is_an_error_not_a_silent_reset(tmp_path: Path) -> None
         JudgeStore(tmp_path, spec())
 
 
+def _three_verdicts(run: Path) -> Path:
+    judge(FakeClient(), JudgeStore(run, spec())).run(items(3), mode="batch")
+    path = run / "verdicts.jsonl"
+    assert len(path.read_text(encoding="utf-8").splitlines()) == 3
+    return path
+
+
+def test_truncated_last_verdict_line_is_skipped_counted_and_cut(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = _three_verdicts(tmp_path)
+    good = path.read_bytes()
+    last = good.rstrip(b"\n").rsplit(b"\n", 1)[1]
+    torn = good[: len(good) - len(last) // 2 - 1]  # SIGKILL half way through the last append
+    path.write_bytes(torn)
+    caplog.set_level(logging.WARNING, logger="cx_voice.common.judge")
+    store = JudgeStore(tmp_path, spec())
+    assert store.torn_lines == 1
+    assert "truncated last line" in caplog.text and "user text" not in caplog.text
+    kept = [it for it in items(3) if store.get(it) is not None]
+    assert len(kept) == 2  # the torn one is scored again
+    assert json.loads(last)["id"] not in {it.custom_id for it in kept}
+    assert path.read_bytes() == good[: len(good) - len(last) - 1]  # the torn bytes are cut
+    # the next append starts on a clean line, and the store reloads without loss
+    c = FakeClient()
+    out = judge(c, JudgeStore(tmp_path, spec())).run(items(3), mode="batch")
+    assert all(v.scored for v in out.values())
+    again = JudgeStore(tmp_path, spec())
+    assert again.torn_lines == 0
+    assert all(again.get(it) is not None for it in items(3))
+
+
+def test_torn_multibyte_tail_is_also_skipped(tmp_path: Path) -> None:
+    path = _three_verdicts(tmp_path)
+    with path.open("ab") as f:
+        f.write('{"id": "x", "reason": "café'.encode()[:-1])  # cut inside a UTF-8 char
+    assert JudgeStore(tmp_path, spec()).torn_lines == 1
+
+
+def test_bad_line_in_the_middle_still_raises(tmp_path: Path) -> None:
+    path = _three_verdicts(tmp_path)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    lines[1] = lines[1][: len(lines[1]) // 2]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with pytest.raises(JudgeError, match="corrupt verdicts.jsonl"):
+        JudgeStore(tmp_path, spec())
+    assert path.read_text(encoding="utf-8").splitlines() == lines  # nothing was cut
+
+
 def test_store_never_holds_prompts(tmp_path: Path) -> None:
     c = FakeClient()
     judge(c, JudgeStore(tmp_path, spec())).run([JudgeItem("a", "SECRET PROMPT TEXT")], mode="batch")

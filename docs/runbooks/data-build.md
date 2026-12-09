@@ -112,7 +112,9 @@ charge, but the subscription usage limits apply.
    finish a run with `--judge-backend anthropic` (each verdict records which backend scored it).
 6. Failure handling per turn: malformed output is retried once, then the turn stays unscored
    (never a target); timeouts (`CXV_CLAUDE_TIMEOUT_S`, default 180) retry once and are tried again
-   on the next run; ten failed calls in a row stop the run.
+   on the next run; ten failed calls in a row stop the run. A build killed mid-append (SIGKILL, OOM) leaves
+   a truncated last line in `verdicts.jsonl`: the next run skips and cuts it, logs a warning and
+   scores that one turn again. A bad line in the middle of the file stops the run (inspect it).
 
 The manifest, dataset card and MLflow run record the backend and `claude --version`.
 
