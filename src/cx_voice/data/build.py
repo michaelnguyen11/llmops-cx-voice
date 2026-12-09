@@ -59,9 +59,9 @@ log = logging.getLogger(__name__)
 
 PERSONA_PATH = Path(__file__).resolve().parents[3] / "resources" / "persona.md"
 STAGES = ("load", "clean", "redact", "demacro", "score", "format")
+"""Stages of every build. ``sample`` (between demacro and score) runs only with a budget."""
 STEP_ORDER = ("load", "clean", "redact", "demacro", "sample", "score", "format")
 """MLflow step of each stage's metrics; ``sample`` (budget builds only) sits before ``score``."""
-"""Stages of every build. ``sample`` (between demacro and score) runs only with a budget."""
 LANG_ROOTS = ("lingua-language-detector",)
 REDACT_ROOTS = ("presidio-analyzer", "spacy")
 REDACT_EXTRA_LIBRARIES = (
