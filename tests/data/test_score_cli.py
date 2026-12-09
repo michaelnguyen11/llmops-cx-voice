@@ -113,11 +113,11 @@ def test_mixed_backends_are_reported_together() -> None:
 
 def test_build_records_backend_in_manifest_and_prints_plan(tmp_path: Path) -> None:
     notes: list[str] = []
-    res = build_result(tmp_path / "o", CliStub(), on_note=notes.append, score_limit=12)
+    res = build_result(tmp_path / "o", CliStub(), on_note=notes.append, score_limit=2)
     build = res.manifest["build"]
-    assert build["score_backend"] == CLI_BACKEND and build["score_limit"] == 12
+    assert build["score_backend"] == CLI_BACKEND and build["score_limit"] == 2
     assert build["score_cli_version"] == "2.1.337"
-    assert res.score_backend == CLI_BACKEND and res.score_limit == 12
+    assert res.score_backend == CLI_BACKEND and res.score_limit == 2
     assert any("subscription, no API charge" in n for n in notes)
     plain = build_result(tmp_path / "p", StubJudge())
     assert plain.manifest["build"]["score_backend"] == "anthropic"
@@ -174,12 +174,12 @@ def test_pilot_build_with_cli_backend_needs_no_key(
         write_config(tmp_path),
         no_publish=True,
         judge_backend="claude_cli",
-        score_limit=12,
+        score_limit=2,
     )
     code, out = cli_ops.run_build(settings, opts, logs.append, analyzer=lambda t: [])
     assert code == 0 and out["status"] == "built_local" and out["scored"] is True
-    assert out["score_backend"] == "claude_cli" and out["score_limit"] == 12
-    assert out["out_dir"].endswith("-scored-score12")
+    assert out["score_backend"] == "claude_cli" and out["score_limit"] == 2
+    assert out["out_dir"].endswith("-scored-score2")
     assert any("subscription login" in m for m in logs)
     manifest = json.loads((Path(out["out_dir"]) / "manifest.json").read_text())
     assert manifest["build"]["score_backend"] == "claude_cli"
@@ -221,7 +221,7 @@ def test_usage_limit_pauses_with_reset_and_a_resumable_exit(
 
 
 def test_publish_refuses_a_pilot(tmp_path: Path) -> None:
-    res = build_result(tmp_path / "o", CliStub(), score_limit=12)
+    res = build_result(tmp_path / "o", CliStub(), score_limit=2)
     with pytest.raises(PublishRefused, match="pilot"):
         pub.publish(None, None, make_cfg(), res, git=GIT)  # type: ignore[arg-type]
 

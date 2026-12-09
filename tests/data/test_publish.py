@@ -468,7 +468,7 @@ def test_sample_run_then_full_run_both_succeed(
     patch_loaders(monkeypatch)
     cfg = write_config(tmp_path)
     kw: dict[str, Any] = {"analyzer": lambda t: []}
-    sample = cli_ops.BuildOptions(cfg, no_score=True, no_publish=True, limit=8)
+    sample = cli_ops.BuildOptions(cfg, no_score=True, no_publish=True, limit=1)
     full = cli_ops.BuildOptions(cfg, no_score=True, no_publish=True)
     c1, p1 = cli_ops.run_build(settings, sample, logs()[1], **kw)
     c2, p2 = cli_ops.run_build(settings, full, logs()[1], **kw)
