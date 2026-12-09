@@ -27,6 +27,8 @@ One entry point, `cxv` (Typer), running on the host. GPU work is ms-swift inside
 | `cxv feedback export --since <date>` | Export reviewed UAT feedback as a source dataset | Feedback dataset on the Hub | FR-U4 |
 | `cxv queue submit --image swift -- <cmd...>` / `status` / `list` / `cancel` / `worker` | One-GPU FIFO queue. The worker stops `cx-voice-serve`, runs the job under the watchdog as a labelled, memory-capped `docker run` (ADR-011), and restarts serve only if alias `uat` exists | Job ID, state, logs under `CXV_CACHE_DIR/queue` | FR-O1, FR-O2, NFR-4 |
 
+`cxv data build` also takes `--eval-version E` (default 1), `--version vN`, `--no-score` (build without quality scores: `scored=false` in the manifest, card and MLflow, and `cxv data approve` then needs `--allow-unscored`), `--no-publish` (local files only) and `--limit N` (with `--no-publish`). It refuses to publish `eval-vE` when the Hub tag exists with a different `sha256` (§2.4). Runbook: `docs/runbooks/data-build.md`.
+
 Preconditions (exit 3): training on an unapproved dataset; `--adapter` not on the Hub; publishing without a `candidate` alias; `set-stage uat` on a version without a model card; MLflow unreachable or rejecting the login; a dirty git tree for a release run.
 
 ## 2. Data contracts

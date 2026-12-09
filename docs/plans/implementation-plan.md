@@ -89,7 +89,7 @@ Owner decision (2026-12-08): remove everything from the previous setup and rebui
 | 1.4 | De-macro: template match + MinHash | 1 | Not started |
 | 1.5 | Scorer via the judge client (Claude by default) | 1 | Not started |
 | 1.6 | Format to ms-swift JSONL (sft, opsd/voice with `teacher_prompt`, opsd/base with `tools`, eval); split by conversation | 1.5 | Not started |
-| 1.7 | Publish to Hub with tag + card; MLflow input; `cxv data approve`. Refuse to publish `eval-vE` if the Hub tag exists with a different file `sha256` (spec 2.4, ADR-015); log `student_system_sha256` from the manifest | 1 | Not started |
+| 1.7 | Publish to Hub with tag + card; MLflow input; `cxv data approve`. Refuse to publish `eval-vE` if the Hub tag exists with a different file `sha256` (spec 2.4, ADR-015); log `student_system_sha256` from the manifest | 1 | In review |
 
 ### M2 SFT (ms-swift)
 | # | Task | Est. | Status |

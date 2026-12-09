@@ -74,15 +74,47 @@ def main(
 
 
 @data_app.command("build")
-def data_build(config: Annotated[Path, typer.Option(help="configs/data/*.yaml")]) -> None:
+def data_build(
+    config: Annotated[Path, typer.Option(help="configs/data/*.yaml")],
+    eval_version: Annotated[int, typer.Option(help="Eval set version E (tag eval-vE)")] = 1,
+    version: Annotated[str | None, typer.Option(help="Dataset tag vN (default: next free)")] = None,
+    no_score: Annotated[
+        bool, typer.Option("--no-score", help="Build WITHOUT quality scores (scored=false)")
+    ] = False,
+    no_publish: Annotated[
+        bool, typer.Option("--no-publish", help="Write files locally; no Hub or MLflow")
+    ] = False,
+    limit: Annotated[int | None, typer.Option(help="Rows per source (needs --no-publish)")] = None,
+    out_dir: Annotated[Path | None, typer.Option(help="Local output directory")] = None,
+) -> None:
     """Load, clean, redact, de-macro, score, format, split, publish (Hub tag vN)."""
-    _todo("data build", "1.1-1.7")
+    from cx_voice.data import cli_ops
+
+    settings = _settings()
+    opts = cli_ops.BuildOptions(config, eval_version, version, no_score, no_publish, limit, out_dir)
+    code, payload = cli_ops.run_build(settings, opts, _err)
+    _emit(payload, code)
+
+
+def _err(message: str) -> None:
+    typer.echo(message, err=True)
 
 
 @data_app.command("approve")
-def data_approve(version: Annotated[str, typer.Argument(help="Dataset tag, e.g. v1")]) -> None:
+def data_approve(
+    version: Annotated[str, typer.Argument(help="Dataset tag, e.g. v1")],
+    allow_unscored: Annotated[
+        bool, typer.Option("--allow-unscored", help="Approve a build that has no scores")
+    ] = False,
+    config: Annotated[Path | None, typer.Option(help="Data config naming the repo")] = None,
+) -> None:
     """Mark a dataset version approved after sample review."""
-    _todo("data approve", "1.7")
+    from cx_voice.data import cli_ops
+
+    code, payload = cli_ops.run_approve(
+        _settings(), version, allow_unscored, config=config or cli_ops.DEFAULT_CONFIG
+    )
+    _emit(payload, code)
 
 
 @train_app.command("run")

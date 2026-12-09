@@ -28,22 +28,38 @@ from typing import Any
 
 from cx_voice.common.config import SourceConfig
 from cx_voice.common.schemas import Conversation, Turn, TurnRole
-from cx_voice.data.loaders.base import build, drop, hf_rows, lineage_meta, require_hf_id
+from cx_voice.data.loaders.base import (
+    build,
+    drop,
+    hf_revision,
+    hf_rows,
+    lineage_meta,
+    require_hf_id,
+)
 
 SPLIT = "train"
 _POSITIVE = {"1", "1.0", "True"}
 
 
-def fetch_rows(cfg: SourceConfig) -> Iterator[dict[str, Any]]:
-    return hf_rows(require_hf_id("ubuntu", cfg), SPLIT)
+def fetch_rows(cfg: SourceConfig, revision: str | None = None) -> Iterator[dict[str, Any]]:
+    return hf_rows(require_hf_id("ubuntu", cfg), SPLIT, revision)
 
 
-def dialogue_key(context: str) -> str | None:
-    """Hash of the first context turn (all windows of a dialogue share it), or ``None``."""
-    first = " ".join(context.split("__eot__")[0].replace("__eou__", " ").split())
-    if not first:
+def _flat(raw_turn: str) -> str:
+    return " ".join(raw_turn.replace("__eou__", " ").split())
+
+
+def dialogue_key(context: str, utterance: str = "") -> str | None:
+    """Hash of the first two turns (all windows of a dialogue share it), or ``None``.
+
+    The turns are the context turns followed by the final utterance, so a window with a
+    one-turn context keys the same as the longer windows of its dialogue.
+    """
+    raw = [p for p in (*context.split("__eot__"), utterance) if _flat(p)]
+    if not raw:
         return None
-    return hashlib.sha1(first.lower().encode()).hexdigest()[:16]  # noqa: S324 (not security)
+    first_two = "\x1f".join(_flat(p).lower() for p in raw[:2])
+    return hashlib.sha1(first_two.encode()).hexdigest()[:16]  # noqa: S324 (not security)
 
 
 def _join_utterances(raw_turn: str) -> str:
@@ -69,11 +85,11 @@ def _is_positive(row: dict[str, Any]) -> bool:
     return str(row.get("Label", "1")) in _POSITIVE
 
 
-def longest_rows(cfg: SourceConfig) -> set[int]:
+def longest_rows(cfg: SourceConfig, revision: str | None = None) -> set[int]:
     """Pass 1: stream indexes of the longest row of every dialogue."""
     best: dict[str, tuple[int, int]] = {}
-    for index, row in enumerate(fetch_rows(cfg)):
-        key = dialogue_key(row.get("Context") or "")
+    for index, row in enumerate(fetch_rows(cfg, revision)):
+        key = dialogue_key(row.get("Context") or "", row.get("Utterance") or "")
         if not _is_positive(row):
             drop("ubuntu", "label_0")
         elif key is None:
@@ -89,15 +105,17 @@ def longest_rows(cfg: SourceConfig) -> set[int]:
 
 def to_conversation(row: dict[str, Any], index: int, cfg: SourceConfig) -> Conversation | None:
     context = row.get("Context") or ""
-    meta = {"dialogue_key": dialogue_key(context), **lineage_meta(row)}
+    key = dialogue_key(context, row.get("Utterance") or "")
+    meta = {"dialogue_key": key, **lineage_meta(row)}
     turns = parse_turns(context, row.get("Utterance") or "")
     return build("ubuntu", f"{SPLIT}-{index}", cfg, turns, meta=meta)
 
 
 def load(cfg: SourceConfig) -> Iterator[Conversation]:
-    keep = longest_rows(cfg)
+    revision = hf_revision(require_hf_id("ubuntu", cfg))  # pinned for both passes
+    keep = longest_rows(cfg, revision)
     emitted = 0
-    for index, row in enumerate(fetch_rows(cfg)):
+    for index, row in enumerate(fetch_rows(cfg, revision)):
         if index not in keep:
             continue
         conv = to_conversation(row, index, cfg)

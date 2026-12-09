@@ -47,22 +47,25 @@ def hf_revision(hf_id: str) -> str | None:
         return None
 
 
-def hf_rows(hf_id: str, split: str = "train") -> Iterator[dict[str, Any]]:
+def hf_rows(
+    hf_id: str, split: str = "train", revision: str | None = None
+) -> Iterator[dict[str, Any]]:
     """Stream rows of a Hugging Face dataset (HF_HOME cache, HF_TOKEN from the env).
 
-    Each row also carries ``_hf_id`` and ``_hf_revision`` (see :func:`lineage_meta`).
+    Each row also carries ``_hf_id`` and ``_hf_revision`` (see :func:`lineage_meta`). Pass
+    ``revision`` (a commit sha) to read exactly that revision, e.g. across two passes.
     """
     from datasets import load_dataset
     from datasets.exceptions import DatasetNotFoundError
 
     try:
-        ds = load_dataset(hf_id, split=split, streaming=True)
+        ds = load_dataset(hf_id, split=split, streaming=True, revision=revision)
     except DatasetNotFoundError as e:
         # Gated datasets need the terms accepted on the Hub with the HF_TOKEN account.
         raise LoaderError(f"cannot load '{hf_id}' (missing, private or gated): {e}") from e
     except (RuntimeError, OSError) as e:  # OSError covers HTTP and connection errors
         raise LoaderError(f"cannot load '{hf_id}': {type(e).__name__}: {e}") from e
-    revision = hf_revision(hf_id)
+    revision = revision or hf_revision(hf_id)
     try:
         for row in ds:
             yield {**row, "_hf_id": hf_id, "_hf_revision": revision}
