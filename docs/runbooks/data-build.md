@@ -47,8 +47,10 @@ estimate is `score.estimate_scoring_cost`).
 `claude_cli` scores each turn with `claude -p` on your Claude subscription: no API key, no API
 charge, but the subscription usage limits apply.
 
-1. Log in once, as the user that runs `cxv`: run `claude`, then `/login`. Check with
-   `claude auth status`. The build refuses to start (exit 3) when `claude` is not on PATH or not
+1. Log in once, as the user that runs `cxv`: run `claude`, then `/login`. Log in with your Claude
+   **subscription** (claude.ai account), not a Console/API login. Check with
+   `claude auth status`: `authMethod` must be `claude.ai`; `api_key`, `api_key_helper`, `oauth_token`
+   and cloud providers are refused (they bill an API account). The build refuses to start (exit 3) when `claude` is not on PATH or not
    logged in.
 2. **Do not export `ANTHROPIC_API_KEY` in the shell** for this backend. `cxv` removes it (and
    `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_PROFILE`, every `CLAUDE*` variable except `CLAUDE_CONFIG_DIR`)

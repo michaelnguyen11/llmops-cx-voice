@@ -16,3 +16,4 @@ One file per decision: `NNN-short-title.md` (context, decision, consequences). A
 | 013 | [ms-swift-native repository: keep only what ms-swift does not do](013-ms-swift-native-repo.md) | Accepted |
 | 014 | [Agent self-introductions map to the persona name](014-agent-self-name.md) | Proposed |
 | 015 | [Eval item provenance and one shared student system prompt](015-eval-provenance-student-prompt.md) | Accepted |
+| 016 | [Claude Code CLI as a judge backend for the data scorer](016-claude-cli-judge.md) | Proposed |

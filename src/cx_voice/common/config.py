@@ -196,6 +196,15 @@ class L2Thresholds(ConfigModel):
     policy_drop_max: float = Field(ge=0.0)
     min_pairs: int = Field(gt=0)
 
+    @model_validator(mode="after")
+    def _judge_not_claude_cli(self) -> L2Thresholds:
+        if self.judge.backend == "claude_cli":
+            raise ValueError(
+                "l2.judge.backend 'claude_cli' is for the data scorer only; gates use "
+                "'anthropic' or 'openai_compatible' (docs/adr/016-claude-cli-judge.md)"
+            )
+        return self
+
 
 class GateThresholds(ConfigModel):
     """All thresholds are required: a missing threshold is an error, never a default."""

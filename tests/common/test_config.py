@@ -71,6 +71,13 @@ def test_judge_base_url_iff_openai_compatible() -> None:
         JudgeConfig(backend="anthropic", model="m", base_url="http://h/v1")
 
 
+def test_gates_reject_claude_cli_judge() -> None:
+    g = _gates()
+    g["l2"]["judge"] = {"backend": "claude_cli", "model": "m"}
+    with pytest.raises(ValidationError, match="data scorer only"):
+        GateThresholds.model_validate(g)
+
+
 def test_judge_claude_cli_backend_forbids_base_url() -> None:
     assert JudgeConfig(backend="claude_cli", model="m").backend == "claude_cli"
     with pytest.raises(ValidationError, match="only for"):

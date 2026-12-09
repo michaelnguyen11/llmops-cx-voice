@@ -7,11 +7,13 @@ every stored verdict records its backend).
 
 How one call runs (flags checked against ``claude --help``, version 2.1.337)
 ---------------------------------------------------------------------------
-``claude -p --output-format json --json-schema <schema> --model M --system-prompt <rubric>
+``claude -p --output-format json --json-schema <schema> --model M --system-prompt-file <rubric file>
 --effort low --tools "" --strict-mcp-config --setting-sources "" --disable-slash-commands
 --no-session-persistence``; the prompt goes on stdin; the process runs in a neutral temp dir
-with list argv (never a shell).
+with list argv (never a shell). The rubric is written to the temp dir and passed as a file.
 
+* **Interrupts.** Children run in their own process group and are tracked; on Ctrl-C or any
+  exception no new call starts and the running ones are killed before the error propagates.
 * **No ``--bare``.** Its help says auth is then strictly ``ANTHROPIC_API_KEY`` / ``apiKeyHelper``
   and OAuth (the subscription login) is never read.
 * **Child env** drops ``ANTHROPIC_*`` (key, auth token, profile, base url), every ``CLAUDE*``
@@ -40,11 +42,13 @@ Privacy: logs carry counts and ids only; never prompts, never env values.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -76,8 +80,10 @@ SECONDS_PER_CALL = 10.0
 """Assumed latency of one call, for the wall-time estimate only (a pilot measures the real one)."""
 MAX_ATTEMPTS = 2
 MAX_CONSECUTIVE_FAILURES = 10
-MAX_ARG_CHARS = 100_000
-"""Linux caps one argv string at 128 KiB; the rubric is passed as one."""
+SYSTEM_FILE = "system-prompt.md"
+SUBSCRIPTION_AUTH = "claude.ai"
+"""The only ``authMethod`` accepted: a Claude subscription login (see :meth:`check_ready`)."""
+FIRST_PARTY = "firstParty"
 KEEP_VARS = frozenset({"CLAUDE_CONFIG_DIR"})
 THINKING_OFF_ENV: Mapping[str, str] = {
     "CLAUDE_CODE_DISABLE_THINKING": "1",
@@ -130,10 +136,12 @@ def auth_mode_intended(environ: Mapping[str, str]) -> tuple[str, list[str]]:
     return "subscription", dropped
 
 
-def build_argv(spec: JudgeSpec, claude: str = CLAUDE_BIN) -> list[str]:
-    """Argument list for one scoring call (prompt on stdin). Never contains ``--bare``."""
-    if len(spec.system) > MAX_ARG_CHARS:
-        raise JudgeError("rubric is too large to pass as one command-line argument")
+def build_argv(spec: JudgeSpec, system_file: str, claude: str = CLAUDE_BIN) -> list[str]:
+    """Argument list for one scoring call (prompt on stdin). Never contains ``--bare``.
+
+    The rubric is read from ``system_file`` (``--system-prompt-file``), so its size is not
+    limited by the command-line length.
+    """
     return [
         claude,
         "-p",
@@ -143,8 +151,8 @@ def build_argv(spec: JudgeSpec, claude: str = CLAUDE_BIN) -> list[str]:
         json.dumps(spec.canonical_schema(), separators=(",", ":")),
         "--model",
         spec.model,
-        "--system-prompt",
-        spec.system,
+        "--system-prompt-file",
+        system_file,
         "--effort",
         spec.effort,
         "--tools",
@@ -158,26 +166,11 @@ def build_argv(spec: JudgeSpec, claude: str = CLAUDE_BIN) -> list[str]:
 
 
 class Runner(Protocol):
+    """Starts ``claude`` and waits for it; tests inject a fake."""
+
     def __call__(
         self, argv: Sequence[str], *, input: str, env: Mapping[str, str], cwd: str, timeout: float
     ) -> subprocess.CompletedProcess[str]: ...
-
-
-def run_subprocess(
-    argv: Sequence[str], *, input: str, env: Mapping[str, str], cwd: str, timeout: float
-) -> subprocess.CompletedProcess[str]:
-    """The only place that starts ``claude``: list argv, no shell, captured output."""
-    return subprocess.run(  # noqa: S603
-        list(argv),
-        input=input,
-        env=dict(env),
-        cwd=cwd,
-        timeout=timeout,
-        capture_output=True,
-        text=True,
-        shell=False,
-        check=False,
-    )
 
 
 # --- envelope --------------------------------------------------------------------------------
@@ -228,34 +221,49 @@ def _classify_error(envelope: Mapping[str, Any], usage: Usage) -> CliOutcome:
 
 
 def _structured(envelope: Mapping[str, Any]) -> Any:
-    """``structured_output`` if present, else the ``result`` text parsed as JSON."""
+    """``structured_output`` if present, else the ``result`` text parsed as JSON.
+
+    Raises ``LookupError`` when there is no text at all, ``json.JSONDecodeError`` when it is not
+    JSON.
+    """
     if envelope.get("structured_output") is not None:
         return envelope["structured_output"]
     text = envelope.get("result")
-    if not isinstance(text, str):
-        raise ValueError("no result")
+    if not isinstance(text, str) or not text.strip():
+        raise LookupError("no result")
     return json.loads(_FENCE.sub("", text.strip()))
 
 
 def parse_envelope(stdout: str, output_model: type[BaseModel]) -> CliOutcome:
-    """Map the ``--output-format json`` result object to a :class:`CliOutcome`."""
+    """Map the ``--output-format json`` result object to a :class:`CliOutcome`.
+
+    Unscored reasons match the API path: ``invalid_json``, ``schema_invalid``, ``no_text_block``.
+    """
     try:
         envelope = json.loads(stdout)
     except json.JSONDecodeError:
-        return CliOutcome("malformed", detail="invalid_envelope")
+        return CliOutcome("malformed", detail="invalid_json")
     if not isinstance(envelope, dict):
-        return CliOutcome("malformed", detail="invalid_envelope")
+        return CliOutcome("malformed", detail="invalid_json")
     usage, thinking = usage_from_envelope(envelope)
     if envelope.get("is_error"):
         return _classify_error(envelope, usage)
+
+    def bad(reason: str) -> CliOutcome:
+        return CliOutcome("malformed", usage=usage, thinking_tokens=thinking, detail=reason)
+
     if str(envelope.get("subtype", "")).startswith("error_max_structured"):
-        return CliOutcome("malformed", usage=usage, detail="structured_output_retries")
+        return bad("schema_invalid")
     try:
-        parsed = output_model.model_validate(_structured(envelope))
-    except (ValueError, TypeError, ValidationError):  # JSONDecodeError is a ValueError
-        return CliOutcome(
-            "malformed", usage=usage, thinking_tokens=thinking, detail="schema_invalid"
-        )
+        raw = _structured(envelope)
+    except LookupError:
+        return bad("no_text_block")
+    except json.JSONDecodeError:
+        return bad("invalid_json")
+    try:
+        parsed = output_model.model_validate(raw)
+    except ValidationError:
+        return bad("schema_invalid")
     return CliOutcome("ok", parsed.model_dump(mode="json"), usage, thinking)
 
 
@@ -310,7 +318,7 @@ class ClaudeCliJudge:
         concurrency: int = DEFAULT_CONCURRENCY,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         claude: str = CLAUDE_BIN,
-        runner: Runner = run_subprocess,
+        runner: Runner | None = None,
         environ: Mapping[str, str] | None = None,
     ) -> None:
         if concurrency < 1:
@@ -320,14 +328,58 @@ class ClaudeCliJudge:
         self.concurrency = concurrency
         self.timeout_s = timeout_s
         self.claude = claude
-        self._runner = runner
+        self._runner: Runner = runner or self._run_tracked
         self._environ = environ if environ is not None else os.environ
         self._tmp = tempfile.TemporaryDirectory(prefix="cxv-claude-")  # neutral cwd, not the repo
+        self._system_file = str(Path(self._tmp.name) / SYSTEM_FILE)
+        Path(self._system_file).write_text(spec.system, encoding="utf-8")
+        self._children: set[subprocess.Popen[str]] = set()
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._stop_error: JudgeError | None = None
         self._failures = 0
         self.info: CliInfo | None = None
+
+    # -- child processes --------------------------------------------------------------------
+
+    def _run_tracked(
+        self, argv: Sequence[str], *, input: str, env: Mapping[str, str], cwd: str, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        """The only place that starts ``claude``: list argv, no shell, own process group.
+
+        Children are tracked so an interrupt can kill them (:meth:`_kill_children`).
+        """
+        child = subprocess.Popen(  # noqa: S603
+            list(argv),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=dict(env),
+            cwd=cwd,
+            shell=False,
+            start_new_session=True,
+        )
+        with self._lock:
+            self._children.add(child)
+        try:
+            if self._stop.is_set():  # stopped between the check and the spawn
+                _kill_group(child)
+            out, err = child.communicate(input, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_group(child)
+            child.communicate()
+            raise
+        finally:
+            with self._lock:
+                self._children.discard(child)
+        return subprocess.CompletedProcess(list(argv), child.returncode, out, err)
+
+    def _kill_children(self) -> None:
+        with self._lock:
+            children = list(self._children)
+        for child in children:
+            _kill_group(child)
 
     # -- readiness --------------------------------------------------------------------------
 
@@ -346,9 +398,24 @@ class ClaudeCliJudge:
             ) from None
         except subprocess.TimeoutExpired:
             raise JudgeError(f"`{self.claude} {args[0]}` timed out") from None
+        except OSError as exc:
+            raise JudgeError(f"cannot start `{self.claude}`: {type(exc).__name__}") from None
 
     def check_ready(self) -> CliInfo:
-        """Fail fast unless ``claude`` runs and is logged in; logs the auth mode, no values."""
+        """Fail fast unless ``claude`` runs on a subscription login; logs the mode, no values.
+
+        Accepted: ``authMethod == "claude.ai"`` and, when reported, ``apiProvider ==
+        "firstParty"``. Everything else bills an API account or a cloud provider and is refused:
+        ``api_key``, ``api_key_helper``, ``third_party`` (Bedrock/Vertex), ``none``, and
+        ``oauth_token`` too. A long-lived OAuth token is a subscription token, but it can only
+        reach the child through ``CLAUDE_CODE_OAUTH_TOKEN``, which :func:`child_env` removes; if
+        ``claude`` reports it anyway we cannot tell which account it bills, so we fail closed.
+
+        ``auth status`` runs with the same :func:`child_env` and neutral cwd as the scoring calls.
+        It has no ``--setting-sources`` option (checked on 2.1.337), so a user-settings
+        ``apiKeyHelper`` shows up here as ``api_key_helper`` and is refused even though the
+        scoring calls (which pass ``--setting-sources ""``) would not load it.
+        """
         if self.info is not None:
             return self.info
         if shutil.which(self.claude) is None and not Path(self.claude).is_file():
@@ -364,9 +431,13 @@ class ClaudeCliJudge:
         if status.returncode != 0 or not isinstance(data, dict) or not data.get("loggedIn"):
             raise JudgeAuthError(f"claude is not logged in: {LOGIN_HINT}")
         method = str(data.get("authMethod") or "unknown")
-        if re.sub(r"[^a-z]", "", method.lower()) in {"apikey", "apikeyhelper"}:
-            log.warning(
-                "judge: claude auth method is an API key (%s), not the subscription", method
+        provider = str(data.get("apiProvider")) if "apiProvider" in data else None
+        if method != SUBSCRIPTION_AUTH or (provider is not None and provider != FIRST_PARTY):
+            raise JudgeAuthError(
+                f"claude is logged in with auth method '{method}'"
+                f"{'' if provider is None else f' (provider {provider})'}, not a Claude "
+                "subscription login, so calls would bill an API account. Run `claude`, then "
+                "`/login` and choose your Claude subscription (claude.ai account)."
             )
         mode, dropped = auth_mode_intended(self._environ)
         log.info(
@@ -384,7 +455,7 @@ class ClaudeCliJudge:
     def _call(self, item: JudgeItem) -> CliOutcome:
         try:
             proc = self._runner(
-                build_argv(self.spec, self.claude),
+                build_argv(self.spec, self._system_file, self.claude),
                 input=item.user_text,
                 env=child_env(self._environ),
                 cwd=self._tmp.name,
@@ -394,6 +465,8 @@ class ClaudeCliJudge:
             return CliOutcome("error", detail="timeout")
         except FileNotFoundError:
             return CliOutcome("auth", detail="claude_missing")
+        except OSError as exc:  # permissions, resource limits: not worth retrying
+            raise JudgeError(f"cannot start `{self.claude}`: {type(exc).__name__}") from None
         out = parse_envelope(proc.stdout or "", self.spec.output_model)
         if out.kind == "malformed" and proc.returncode != 0 and not (proc.stdout or "").strip():
             return CliOutcome("error", detail=f"exit_{proc.returncode}")
@@ -411,9 +484,15 @@ class ClaudeCliJudge:
         for _ in range(MAX_ATTEMPTS):
             if self._stop.is_set():
                 return None
-            out = self._call(item)
+            try:
+                out = self._call(item)
+            except JudgeError as exc:
+                self._stop_run(exc)
+                return None
             if out.kind in ("ok", "limit", "auth"):
                 break
+            if self._stop.is_set():  # killed by an interrupt: not a real failure, store nothing
+                return None
         if out.kind == "limit":
             self._stop_run(_limit_error(out.reset))
             return None
@@ -427,7 +506,7 @@ class ClaudeCliJudge:
         v = Verdict(
             item.custom_id,
             out.payload,
-            None if scored else ("invalid_output" if out.kind == "malformed" else out.detail),
+            None if scored else out.detail,
             out.usage,
             batch=False,
             retryable=out.kind == "error",
@@ -480,7 +559,8 @@ class ClaudeCliJudge:
         self._stop_error = None
         self._failures = 0
         done = 0
-        with ThreadPoolExecutor(max_workers=self.concurrency) as pool:
+        pool = ThreadPoolExecutor(max_workers=self.concurrency)
+        try:
             futures = [pool.submit(self._one, i) for i in pending]
             for fut in as_completed(futures):
                 v = fut.result()
@@ -489,6 +569,12 @@ class ClaudeCliJudge:
                 done += 1
                 if done % 100 == 0:
                     log.info("judge: claude_cli %d/%d calls finished", done, len(pending))
+        except BaseException:  # Ctrl-C or a bug: no new claude children, kill the running ones
+            self._stop.set()
+            self._kill_children()
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
+        pool.shutdown(wait=True)
         if self._stop_error is not None:
             raise self._stop_error
         return results
@@ -504,3 +590,9 @@ def _limit_error(reset: str | None) -> JudgeLimitReached:
         "the reset to resume (finished turns are not scored again).",
         reset,
     )
+
+
+def _kill_group(child: subprocess.Popen[str]) -> None:
+    """SIGKILL the child's whole process group (it was started with ``start_new_session``)."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(child.pid, signal.SIGKILL)
