@@ -18,6 +18,7 @@ from cx_voice.common.schemas import Conversation, Turn
 from cx_voice.data import build as build_mod
 from cx_voice.data import cli_ops
 from cx_voice.data import publish as pub
+from cx_voice.data import score as score_mod
 from cx_voice.data.build import STAGES, BuildResult, build_dataset
 from cx_voice.data.format import SFT_DEV, SFT_TRAIN, data_config_hash, split_key
 from cx_voice.data.sample import (
@@ -228,19 +229,89 @@ def test_report_counts() -> None:
 # --- score store name ------------------------------------------------------------------------
 
 
-def test_score_store_name_ignores_the_budget() -> None:
+def _with(cfg: DataConfig, **patch: Any) -> DataConfig:
+    """``cfg`` with ``a__b__c=value`` paths set, re-validated."""
+    data: dict[str, Any] = cfg.model_dump(mode="json")
+    for path, value in patch.items():
+        *parents, leaf = path.split("__")
+        node = data
+        for key in parents:
+            node = node[key]
+        node[leaf] = value
+    return DataConfig.model_validate(data)
+
+
+def test_store_name_is_the_judge_identity_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = budget_cfg(120)
+    name = cli_ops.score_run_name(cfg)
+    assert name == "judge-" + score_mod.build_spec(cfg.score).digest()
+    same = [
+        _with(cfg, sources__twitter__weight=0.9),
+        _with(cfg, split__seed=7),
+        _with(cfg, split__eval=0.2),
+        _with(cfg, score__max_turns=75_000),
+        _with(cfg, sources__ubuntu__sample=False),
+        cfg_with(None),
+        _with(cfg, clean__min_agent_turns=3, clean__drop_promo=False),
+        _with(cfg, demacro__minhash_threshold=0.9),
+        _with(cfg, redact__surrogates=False),
+        _with(cfg, score__min_score=0.1),  # filters after the verdict, never changes it
+        _with(cfg, output_repo="other/repo"),
+        cli_ops.with_backend(cfg, "claude_cli"),  # a run can switch backend
+    ]
+    for other in same:
+        assert cli_ops.score_run_name(other) == name
+    # the dataset config hash (lineage) still sees those changes
+    assert len({data_config_hash(c) for c in same}) == len(same)
+    assert cli_ops.score_run_name(_with(cfg, score__judge__model="other-model")) != name
+    rubric = tmp_path / "rubric.md"
+    rubric.write_text(score_mod.load_rubric() + "\nOne more rule.\n", encoding="utf-8")
+    monkeypatch.setattr(score_mod, "RUBRIC_PATH", rubric)
+    assert cli_ops.score_run_name(cfg) != name
+
+
+def _legacy_store(root: Path, cfg: DataConfig, digest: str) -> Path:
+    old = root / cli_ops.legacy_score_run_name(cfg)
+    old.mkdir(parents=True)
+    (old / "meta.json").write_text(json.dumps({"spec_digest": digest}), encoding="utf-8")
+    (old / "verdicts.jsonl").write_text('{"id": "t1"}\n', encoding="utf-8")
+    return old
+
+
+def test_legacy_store_is_copied_once(tmp_path: Path) -> None:
+    cfg = budget_cfg(120)
+    old = _legacy_store(tmp_path, cfg, score_mod.build_spec(cfg.score).digest())
+    logs: list[str] = []
+    assert cli_ops.migrate_score_store(tmp_path, cfg, logs.append)
+    new = tmp_path / cli_ops.score_run_name(cfg)
+    assert (new / "verdicts.jsonl").read_text() == '{"id": "t1"}\n'
+    assert old.is_dir()  # copied, not moved
+    assert logs == [f"judge store: copied legacy {old.name} to {new.name} (verdicts reused)"]
+    (new / "verdicts.jsonl").write_text("newer\n", encoding="utf-8")
+    assert not cli_ops.migrate_score_store(tmp_path, cfg, logs.append)  # once only
+    assert (new / "verdicts.jsonl").read_text() == "newer\n"
+    assert len(logs) == 1
+
+
+def test_legacy_store_of_another_judge_is_not_reused(tmp_path: Path) -> None:
+    cfg = budget_cfg(120)
+    _legacy_store(tmp_path, cfg, "0000000000000000")
+    logs: list[str] = []
+    assert not cli_ops.migrate_score_store(tmp_path, cfg, logs.append)
+    assert not (tmp_path / cli_ops.score_run_name(cfg)).exists()
+    assert len(logs) == 1 and "not reused" in logs[0]
+    assert not cli_ops.migrate_score_store(tmp_path / "missing", cfg)
+
+
+def test_legacy_name_ignores_backend_and_budget_keys() -> None:
+    """The pilot store (``f21d819be0bf``) was named this way; the migration must recompute it."""
     plain = cfg_with(None)
-    capped = budget_cfg(120)
-    other = budget_cfg(999)
-    assert cli_ops.score_run_name(plain) == cli_ops.score_run_name(capped)
-    assert cli_ops.score_run_name(capped) == cli_ops.score_run_name(other)
-    # but the dataset config hash (lineage) sees it
-    assert data_config_hash(plain) != data_config_hash(capped) != data_config_hash(other)
-    # and the judge settings still change the store
-    stricter = capped.score.model_copy(update={"min_score": 0.1})
-    assert cli_ops.score_run_name(
-        capped.model_copy(update={"score": stricter})
-    ) != cli_ops.score_run_name(capped)
+    legacy = cli_ops.legacy_score_run_name(plain)
+    assert legacy == cli_ops.legacy_score_run_name(budget_cfg(120))  # only budget keys differ
+    assert legacy == cli_ops.legacy_score_run_name(cli_ops.with_backend(plain, "claude_cli"))
+    assert legacy != cli_ops.score_run_name(plain)
 
 
 # --- the build -------------------------------------------------------------------------------
@@ -498,3 +569,43 @@ def test_card_without_budget_or_scores_has_no_budget_section(tmp_path: Path) -> 
     card = pub.render_card(cfg, scored, "v1", git_commit="abc", git_dirty=False)
     assert "Scoring budget" not in card
     assert "| twitter | no budget | n/a |" in card and "100.0%" in card
+
+
+# --- weight 0 and empty sampled sources ------------------------------------------------------
+
+
+def test_sampled_source_with_weight_zero_is_rejected() -> None:
+    with pytest.raises(ValueError, match="weight 0"):
+        _with(budget_cfg(120), sources__twitter__weight=0.0)
+    with pytest.raises(ValueError, match="weight 0"):
+        SourceConfig(role="voice", hf_id="a/b", weight=0.0, sample=True)
+    # weight 0 stays fine on a whole source
+    assert _with(budget_cfg(120), sources__abcd__weight=0.0).sources["abcd"].weight == 0.0
+
+
+def test_empty_sampled_source_is_warned(tmp_path: Path) -> None:
+    abcd = turns_of([c for c in corpus() if c.source == "abcd"])
+    notes: list[str] = []
+    res = build_dataset(
+        budget_cfg(abcd),  # exactly the whole sources: nothing left for twitter and ubuntu
+        tmp_path / "empty",
+        eval_version=1,
+        analyzer=no_pii,
+        persona_path=PERSONA,
+        on_note=notes.append,
+    )
+    warned = [n for n in notes if n.startswith("WARNING: sample:")]
+    assert len(warned) == 2
+    assert "'twitter' ends with 0 conversations" in warned[0]
+    assert "'ubuntu' ends with 0 conversations" in warned[1]
+    assert res.manifest["build"]["sample"]["by_source"]["twitter"]["conversations_sampled"] == 0
+    notes.clear()
+    build_dataset(
+        budget_cfg(80),
+        tmp_path / "ok",
+        eval_version=1,
+        analyzer=no_pii,
+        persona_path=PERSONA,
+        on_note=notes.append,
+    )
+    assert not any(n.startswith("WARNING: sample:") for n in notes)

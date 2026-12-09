@@ -449,6 +449,11 @@ def build_dataset(
             f"sample: {sample_rep.turns_to_score}/{cfg.score.max_turns} turns to score, "
             f"{len(to_score)}/{len(demacroed)} conversations kept"
         )
+        for name in sample_rep.empty_sampled:
+            emit(
+                f"WARNING: sample: sampled source {name!r} ends with 0 conversations "
+                "(no room left in score.max_turns, or no conversation fits its share)"
+            )
 
     note("score" if scorer is not None else "score (skipped: no scores)")
     score_rep = ScoreReport()

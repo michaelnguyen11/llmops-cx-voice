@@ -107,7 +107,7 @@ charge, but the subscription usage limits apply.
    It may span **several usage-limit windows**.
 5. **Resume.** When a limit is hit the build stops with exit 1, `status: paused_usage_limit` and
    the reset time if the CLI printed one. Everything finished is in
-   `$CXV_RUNS_DIR/score/<config hash>/verdicts.jsonl`; re-run the same command after the reset and
+   `$CXV_RUNS_DIR/score/judge-<spec digest>/verdicts.jsonl` (named from the judge model, rubric, schema and effort only, so data-config changes keep it; the first build after ADR-017 copies the old config-hash store there once and logs it); re-run the same command after the reset and
    only the remaining turns are scored. The store is the same for both backends, so you can also
    finish a run with `--judge-backend anthropic` (each verdict records which backend scored it).
 6. Failure handling per turn: malformed output is retried once, then the turn stays unscored

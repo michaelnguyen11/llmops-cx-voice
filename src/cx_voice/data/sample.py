@@ -94,6 +94,15 @@ class SampleReport:
     def turns_to_score(self) -> int:
         return sum(s.turns_to_score for s in self.by_source.values())
 
+    @property
+    def empty_sampled(self) -> list[str]:
+        """Sampled sources left with no conversation (the budget gave them nothing usable)."""
+        return sorted(
+            k
+            for k, v in self.by_source.items()
+            if v.mode == "sampled" and not v.conversations_sampled
+        )
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "max_turns": self.max_turns,

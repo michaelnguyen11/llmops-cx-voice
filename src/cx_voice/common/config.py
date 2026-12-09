@@ -95,8 +95,8 @@ class SourceConfig(ConfigModel):
     license: str | None = None
     """SPDX-style ID. ``None`` means the loader supplies the row-level license (FR-D9)."""
     sample: bool = False
-    """``voice`` only: drawn down by whole conversations to fit ``score.max_turns`` (ADR-017).
-    ``False`` keeps the source whole."""
+    """``voice`` only, ``weight > 0``: drawn down by whole conversations to fit
+    ``score.max_turns`` (ADR-017). ``False`` keeps the source whole."""
 
     @model_validator(mode="after")
     def _one_location(self) -> SourceConfig:
@@ -105,6 +105,11 @@ class SourceConfig(ConfigModel):
         if self.sample and self.role != "voice":
             raise ValueError(
                 f"sample: true is only for voice sources (role {self.role!r} is never scored)"
+            )
+        if self.sample and self.weight == 0:
+            raise ValueError(
+                "sample: true with weight 0 would always get an empty share of the scoring "
+                "budget; give it a weight > 0 or drop sample"
             )
         return self
 

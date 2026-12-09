@@ -127,6 +127,10 @@ def _data(**patch: Any) -> dict[str, Any]:
         # sample: true needs a budget, and only voice sources are scored
         {"sources": {"a": {"role": "voice", "url": "https://x", "sample": True}}},
         {"sources": {"a": {"role": "base", "url": "https://x", "sample": True}}},
+        {  # a sampled source with weight 0 would always get an empty share
+            "sources": {"a": {"role": "voice", "url": "https://x", "sample": True, "weight": 0}},
+            "score": {"judge": {"backend": "anthropic", "model": "m"}, "max_turns": 10},
+        },
     ],
 )
 def test_data_config_rejects(patch: dict[str, Any]) -> None:
