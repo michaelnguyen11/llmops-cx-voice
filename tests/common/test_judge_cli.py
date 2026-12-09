@@ -574,17 +574,33 @@ def test_sigterm_stops_the_run_like_ctrl_c_and_restores_handlers() -> None:
 
     judge = ClaudeCliJudge(spec(), runner=slow, concurrency=4, environ={})
     before = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP))
-    t0 = time.monotonic()
-    timer = threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGTERM))
+    sent: list[float] = []
+
+    def send() -> None:
+        sent.append(time.monotonic())
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    timer = threading.Timer(0.5, send)
     timer.start()
     try:
         with pytest.raises(KeyboardInterrupt):
             judge.run([JudgeItem(f"i{n}", f"t{n}") for n in range(80)])
     finally:
         timer.cancel()
-    assert time.monotonic() - t0 < 1.5
-    assert sum(1 for t in starts if t > t0 + 0.5 + 0.05) == 0
+    assert time.monotonic() - sent[0] < 1.0
+    assert sum(1 for t in starts if t > sent[0] + 0.05) == 0
     assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP)) == before
+
+
+def test_ignored_sighup_stays_ignored_under_nohup() -> None:
+    old = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        with judge_cli._signals_as_interrupt():
+            assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+            assert signal.getsignal(signal.SIGTERM) is judge_cli._raise_interrupt
+        assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGHUP, old)
 
 
 def test_interrupt_while_waiting_on_a_child_kills_it() -> None:

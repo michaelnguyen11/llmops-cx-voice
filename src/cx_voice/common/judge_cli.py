@@ -630,8 +630,14 @@ def _signals_as_interrupt() -> Iterator[None]:
     if threading.current_thread() is not threading.main_thread():
         yield
         return
-    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGHUP)}
-    for sig in previous:
+    previous: dict[signal.Signals, Any] = {}
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        handler = signal.getsignal(sig)
+        # Leave ignored signals alone (``nohup`` sets SIGHUP to SIG_IGN) and handlers set from C
+        # (``getsignal`` returns None for those and they cannot be restored from Python).
+        if handler is None or handler == signal.SIG_IGN:
+            continue
+        previous[sig] = handler
         signal.signal(sig, _raise_interrupt)
     try:
         yield
