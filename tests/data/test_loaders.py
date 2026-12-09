@@ -46,10 +46,12 @@ def abcd_rows() -> list[dict[str, Any]]:
 
 
 def patch(monkeypatch: pytest.MonkeyPatch, module: Any, rows: list[dict[str, Any]]) -> None:
-    def fake(cfg: SourceConfig) -> Iterator[dict[str, Any]]:
+    def fake(cfg: SourceConfig, revision: str | None = None) -> Iterator[dict[str, Any]]:
         yield from rows
 
     monkeypatch.setattr(module, "fetch_rows", fake)
+    if hasattr(module, "hf_revision"):  # no network: the pinned revision is resolved once
+        monkeypatch.setattr(module, "hf_revision", lambda _id: "rev0")
 
 
 def cfg(role: str = "voice", **kw: Any) -> SourceConfig:
@@ -156,20 +158,47 @@ def test_ubuntu_dialogue_key_and_drop_counts(monkeypatch: pytest.MonkeyPatch) ->
     convs = list(load_source("ubuntu", cfg()))
     keys = [c.meta["dialogue_key"] for c in convs if c.meta]
     assert len(set(keys)) == 3
-    assert keys[0] == ubuntu.dialogue_key(rows[4]["Context"])  # shared by all windows
+    assert keys[0] == ubuntu.dialogue_key(
+        rows[4]["Context"], rows[4]["Utterance"]
+    )  # shared by all windows
     assert drop_counts() == {"ubuntu.label_0": 1, "ubuntu.collapsed_window": 2}
 
 
 def test_ubuntu_reads_the_configured_dataset(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[tuple[str, str]] = []
 
-    def fake_hf_rows(hf_id: str, split: str = "train") -> Iterator[dict[str, Any]]:
+    def fake_hf_rows(
+        hf_id: str, split: str = "train", revision: str | None = None
+    ) -> Iterator[dict[str, Any]]:
         seen.append((hf_id, split))
         return iter([])
 
     monkeypatch.setattr(ubuntu, "hf_rows", fake_hf_rows)
     list(ubuntu.fetch_rows(cfg(hf_id="someone/else")))
     assert seen == [("someone/else", "train")]
+
+
+def test_ubuntu_passes_share_one_pinned_revision(monkeypatch: pytest.MonkeyPatch) -> None:
+    revisions: list[str | None] = []
+
+    def fake_hf_rows(
+        hf_id: str, split: str = "train", revision: str | None = None
+    ) -> Iterator[dict[str, Any]]:
+        revisions.append(revision)
+        return iter([])
+
+    monkeypatch.setattr(ubuntu, "hf_rows", fake_hf_rows)
+    monkeypatch.setattr(ubuntu, "hf_revision", lambda _id: "pinned123")
+    assert list(ubuntu.load(cfg())) == []
+    assert revisions == ["pinned123", "pinned123"]
+
+
+def test_ubuntu_key_uses_first_two_turns() -> None:
+    a = ubuntu.dialogue_key("hi __eou__ __eot__ ", "how do i mount ? __eou__")
+    b = ubuntu.dialogue_key("hi __eou__ __eot__ how do i mount ? __eou__ __eot__ ", "sdb1")
+    c = ubuntu.dialogue_key("hi __eou__ __eot__ ", "wifi dies __eou__")
+    assert a == b and a != c  # same opener, different dialogue
+    assert ubuntu.dialogue_key("", "") is None
 
 
 def test_xlam(monkeypatch: pytest.MonkeyPatch) -> None:

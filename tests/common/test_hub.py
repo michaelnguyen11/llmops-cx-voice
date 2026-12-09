@@ -12,7 +12,8 @@ from cx_voice.common.hub import HubClient, check_tag
 def test_check_tag() -> None:
     assert check_tag("v3") == "v3"
     assert check_tag("eval-v1") == "eval-v1"
-    for bad in ("3", "latest", "v1-approved", "v"):
+    assert check_tag("v1-approved") == "v1-approved"
+    for bad in ("3", "latest", "v1-approved-x", "eval-v1-approved", "v"):
         with pytest.raises(ValueError):
             check_tag(bad)
 
@@ -65,3 +66,26 @@ def test_ensure_repo_refuses_public() -> None:
     with pytest.raises(ValueError):
         HubClient("tok", api).ensure_repo("acme/x", "model", private=False)
     api.create_repo.assert_not_called()
+
+
+def test_repo_exists_list_tags_and_read_file(tmp_path: Path) -> None:
+    api = MagicMock()
+    api.repo_exists.return_value = True
+    api.list_repo_refs.return_value = SimpleNamespace(
+        tags=[SimpleNamespace(name="v1"), SimpleNamespace(name="eval-v1")]
+    )
+    f = tmp_path / "x.jsonl"
+    f.write_bytes(b"abc")
+    api.hf_hub_download.return_value = str(f)
+    hub = HubClient("tok", api)
+    assert hub.repo_exists("acme/x", "dataset")
+    assert hub.list_tags("acme/x", "dataset") == ["v1", "eval-v1"]
+    assert hub.read_file("acme/x", "dataset", "eval/eval-v1.jsonl", "eval-v1") == b"abc"
+    assert api.hf_hub_download.call_args.kwargs["revision"] == "eval-v1"
+
+
+def test_upload_folder_passes_ignore_patterns(tmp_path: Path) -> None:
+    api = MagicMock()
+    api.upload_folder.return_value = SimpleNamespace(oid="c0ffee")
+    HubClient("tok", api).upload_folder("a/b", "dataset", tmp_path, "m", ignore_patterns=["eval/*"])
+    assert api.upload_folder.call_args.kwargs["ignore_patterns"] == ["eval/*"]

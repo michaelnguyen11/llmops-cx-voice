@@ -12,10 +12,9 @@ from cx_voice.cli import app
 
 runner = CliRunner()
 
-# Queue commands are implemented (tests/ops/test_cli_queue.py); the rest are stubs.
+# Queue commands (tests/ops/test_cli_queue.py) and data build/approve (tests/data/test_publish.py)
+# are implemented; the rest are stubs.
 SPEC_COMMANDS = [
-    ["data", "build", "--config", "x.yaml"],
-    ["data", "approve", "v1"],
     ["train", "run", "configs/swift/sft-qwen35-4b.yaml", "--data", "v1"],
     ["eval", "l1", "--candidate", "c"],
     ["eval", "l2", "--candidate", "c", "--baseline", "b"],
@@ -32,6 +31,11 @@ def test_version() -> None:
     result = runner.invoke(app, ["--version"])
     assert result.exit_code == 0
     assert result.stdout.strip() == __version__
+
+
+def test_data_commands_exist() -> None:
+    for name in ("build", "approve"):
+        assert runner.invoke(app, ["data", name, "--help"]).exit_code == 0
 
 
 def test_queue_commands_exist() -> None:

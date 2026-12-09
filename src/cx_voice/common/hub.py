@@ -9,13 +9,13 @@ from typing import Literal
 from huggingface_hub import HfApi, snapshot_download
 
 RepoType = Literal["dataset", "model"]
-_TAG = re.compile(r"^(v\d+|eval-v\d+)$")
+_TAG = re.compile(r"^(v\d+|v\d+-approved|eval-v\d+)$")
 
 
 def check_tag(tag: str) -> str:
-    """Accept ``vN`` (version) or ``eval-vE`` (eval set)."""
+    """Accept ``vN`` (version), ``vN-approved`` (approval, spec 4) or ``eval-vE`` (eval set)."""
     if not _TAG.fullmatch(tag):
-        raise ValueError(f"invalid tag '{tag}': expected vN or eval-vE")
+        raise ValueError(f"invalid tag '{tag}': expected vN, vN-approved or eval-vE")
     return tag
 
 
@@ -40,6 +40,9 @@ class HubClient:
         folder: Path,
         message: str,
         path_in_repo: str | None = None,
+        ignore_patterns: list[str] | None = None,
+        allow_patterns: list[str] | None = None,
+        parent_commit: str | None = None,
     ) -> str:
         """Upload ``folder`` as one commit under ``path_in_repo``; returns the commit sha."""
         info = self.api.upload_folder(
@@ -48,8 +51,26 @@ class HubClient:
             folder_path=str(folder),
             path_in_repo=path_in_repo or None,
             commit_message=message,
+            ignore_patterns=ignore_patterns,
+            allow_patterns=allow_patterns,
+            parent_commit=parent_commit,
         )
         return str(info.oid)
+
+    def repo_exists(self, repo_id: str, repo_type: RepoType) -> bool:
+        return bool(self.api.repo_exists(repo_id, repo_type=repo_type))
+
+    def list_tags(self, repo_id: str, repo_type: RepoType) -> list[str]:
+        """Names of all tags of the repo."""
+        refs = self.api.list_repo_refs(repo_id, repo_type=repo_type)
+        return [t.name for t in refs.tags]
+
+    def read_file(self, repo_id: str, repo_type: RepoType, path: str, revision: str) -> bytes:
+        """Bytes of ``path`` at ``revision`` (tag, branch or sha), through the HF cache."""
+        local = self.api.hf_hub_download(
+            repo_id, path, repo_type=repo_type, revision=revision, token=self._token
+        )
+        return Path(local).read_bytes()
 
     def create_tag(
         self, repo_id: str, repo_type: RepoType, tag: str, revision: str | None = None

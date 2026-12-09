@@ -1,0 +1,112 @@
+"""Pipeline tests for `cxv data build` (task 1.7): stage order, counts, scoring. Offline."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+from build_helpers import StubJudge, fixture_convs, make_cfg, no_pii, patch_loaders
+
+from cx_voice.common.config import SourceConfig
+from cx_voice.common.schemas import Conversation
+from cx_voice.data import build as build_mod
+from cx_voice.data.build import STAGES, BuildResult, build_dataset
+from cx_voice.data.loaders import base as loaders_base
+
+PERSONA = Path(__file__).resolve().parents[2] / "resources" / "persona.md"
+
+
+@pytest.fixture(autouse=True)
+def _fake_loaders(monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_loaders(monkeypatch)
+
+
+def run(tmp_path: Path, scorer: Any = None, **kw: Any) -> BuildResult:
+    return build_dataset(
+        make_cfg(),
+        tmp_path / "out",
+        eval_version=1,
+        scorer=scorer,
+        analyzer=no_pii,
+        persona_path=PERSONA,
+        **kw,
+    )
+
+
+def test_stages_run_in_order_with_counts_propagating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    order: list[str] = []
+    for name, fn in (
+        ("clean", "clean_all"),
+        ("redact", "redact_all"),
+        ("demacro", "demacro_all"),
+        ("score", "score_conversations"),
+        ("format", "format_dataset"),
+    ):
+        orig = getattr(build_mod, fn)
+
+        def wrapped(*a: Any, _o: Any = orig, _n: str = name, **k: Any) -> Any:
+            order.append(_n)
+            return _o(*a, **k)
+
+        monkeypatch.setattr(build_mod, fn, wrapped)
+    seen: list[str] = []
+    res = run(tmp_path, StubJudge(), on_stage=seen.append)
+    assert order == ["clean", "redact", "demacro", "score", "format"]
+    assert seen == ["load", "clean", "redact", "demacro", "score", "format", "write"]
+    assert [s.stage for s in res.stages] == list(STAGES)
+    for prev, cur in zip(res.stages, res.stages[1:], strict=False):
+        assert cur.n_in == prev.n_out  # each stage starts from what the last one produced
+    assert res.stages[0].n_out == len(fixture_convs())
+    assert res.stages[1].n_out <= res.stages[0].n_out
+    assert res.manifest["build"]["stages"][0]["by_source"]["abcd"] > 0
+
+
+def test_reset_drops_at_start(tmp_path: Path) -> None:
+    loaders_base.drop("xlam", "stale_from_earlier_build")
+    res = run(tmp_path, StubJudge())
+    assert not any("stale_from_earlier_build" in k for k in res.drops)
+
+
+def test_load_drops_are_recorded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    convs = fixture_convs()
+
+    def counting_load(name: str, src: SourceConfig, limit: int | None = None) -> list[Conversation]:
+        loaders_base.drop(name, "bad_json")
+        return [c for c in convs if c.source == name]
+
+    monkeypatch.setattr(build_mod, "load_source", counting_load)
+    res = run(tmp_path, StubJudge())
+    assert res.drops["load.xlam.bad_json"] == 1
+    assert res.metrics["load.drop.xlam.bad_json"] == 1
+
+
+def test_counts_in_manifest_and_metrics(tmp_path: Path) -> None:
+    res = run(tmp_path, StubJudge())
+    build = res.manifest["build"]
+    assert build["drops"] == res.drops and build["limit"] is None
+    assert res.metrics["stage.load.out"] == len(fixture_convs())
+    for key in ("clean.seen", "redact.seen", "demacro.seen", "format.seen", "score.scored"):
+        assert key in res.metrics
+
+
+def test_without_scores_keeps_all_targets_and_is_marked(tmp_path: Path) -> None:
+    scored = run(tmp_path / "a", StubJudge())
+    unscored = run(tmp_path / "b")
+    assert unscored.scored is False and unscored.manifest["build"]["scored"] is False
+    assert unscored.manifest["build"]["score_model"] is None
+    assert unscored.stages[4].stage == "score_skipped"
+    assert "score.scored" not in unscored.metrics
+    rows = unscored.dataset.sft_train + unscored.dataset.sft_dev
+    assert rows and all(r.score is None for r in rows)
+    assert len(rows) >= len(scored.dataset.sft_train + scored.dataset.sft_dev)
+    assert scored.scored and scored.manifest["build"]["score_model"] == "claude-test"
+    assert all(r.score == 0.9 for r in scored.dataset.sft_train)
+
+
+def test_limit_is_recorded(tmp_path: Path) -> None:
+    res = run(tmp_path, limit=1)
+    assert res.manifest["build"]["limit"] == 1
+    assert max(res.stages[0].by_source.values()) == 1

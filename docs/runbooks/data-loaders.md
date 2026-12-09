@@ -33,7 +33,8 @@ answers); ABCD rows carry `meta.git_commit`. Pinning revisions in the config nee
   3-turn dialogue is customer, agent, customer.
 - The mirror's rows are sliding windows over the same dialogue. A window split across train and
   dev would leak, so the loader keeps the longest row per dialogue. The dialogue key is a hash of
-  the first context turn and is emitted as `meta.dialogue_key`. This needs two passes over the
+  the first two turns (a one-turn key collides on openers like "hi") and is emitted as
+  `meta.dialogue_key`. Both passes read one pinned dataset revision (resolved once). This needs two passes over the
   stream (the first keeps only keys and lengths), about two minutes for the full train split, even
   with a small `limit`.
 - Licence: the original corpus is tagged `license:unknown`; the mirror's MIT tag cannot relicense

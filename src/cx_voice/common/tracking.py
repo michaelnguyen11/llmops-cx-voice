@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -25,7 +26,8 @@ from typing import Any
 
 import yaml
 from mlflow import MlflowClient
-from mlflow.entities import RunStatus
+from mlflow.entities import Dataset, DatasetInput, InputTag, RunStatus
+from mlflow.entities.metric import Metric
 from mlflow.entities.param import Param
 from mlflow.exceptions import MlflowException
 
@@ -184,6 +186,14 @@ class Tracker:
                 )
         return self._experiment_id
 
+    def lookup_experiment_id(self) -> str | None:
+        """The experiment's id, or ``None`` if it does not exist. Never creates it."""
+        if self._experiment_id is None:
+            with self._guard("experiment lookup"):
+                exp = self.client.get_experiment_by_name(self.settings.mlflow_experiment_name)
+            self._experiment_id = exp.experiment_id if exp else None
+        return self._experiment_id
+
     def create_child_run(self, name: str, parent_run_id: str | None = None) -> str:
         """Create a run, child of ``parent_run_id`` or ``$CXV_PARENT_RUN_ID`` if set."""
         parent = parent_run_id or os.environ.get(PARENT_RUN_ENV) or None
@@ -227,6 +237,61 @@ class Tracker:
             )
             self.client.log_dict(run_id, lineage.model_dump(mode="json"), "lineage.json")
             self.client.log_text(run_id, lineage.to_markdown(), "lineage.md")
+
+    def set_tags(self, run_id: str, tags: Mapping[str, str]) -> None:
+        with self._guard("set_tags"):
+            for key, value in tags.items():
+                self.client.set_tag(run_id, key, value)
+
+    def log_params(self, run_id: str, params: Mapping[str, str]) -> None:
+        items = [Param(k, v[:_MAX_PARAM]) for k, v in params.items()]
+        with self._guard("log_params"):
+            for i in range(0, len(items), _BATCH):
+                self.client.log_batch(run_id, params=items[i : i + _BATCH])
+
+    def log_metrics(self, run_id: str, metrics: Mapping[str, float]) -> None:
+        now = int(time.time() * 1000)
+        items = [Metric(k, float(v), now, 0) for k, v in metrics.items()]
+        with self._guard("log_metrics"):
+            for i in range(0, len(items), _BATCH):
+                self.client.log_batch(run_id, metrics=items[i : i + _BATCH])
+
+    def log_text(self, run_id: str, text: str, artifact_file: str) -> None:
+        with self._guard("log_text"):
+            self.client.log_text(run_id, text, artifact_file)
+
+    def log_dict(self, run_id: str, data: Mapping[str, Any], artifact_file: str) -> None:
+        with self._guard("log_dict"):
+            self.client.log_dict(run_id, dict(data), artifact_file)
+
+    def log_dataset_input(
+        self, run_id: str, name: str, digest: str, source_uri: str, *, context: str = "training"
+    ) -> None:
+        """Record a dataset (a Hub repo at a revision) as an input of the run."""
+        source = json.dumps({"uri": source_uri})
+        ds = Dataset(name=name, digest=digest, source_type="http", source=source)
+        tags = [InputTag(key="mlflow.data.context", value=context)]
+        with self._guard("log_dataset_input"):
+            self.client.log_inputs(run_id, datasets=[DatasetInput(ds, tags)])
+
+    def find_run_by_tag(self, key: str, value: str) -> str | None:
+        """Newest run of the experiment with tag ``key=value`` (``None`` if there is none)."""
+        safe = value.replace("'", "''")
+        exp_id = self.lookup_experiment_id()  # lookup only: approve must not create anything
+        if exp_id is None:
+            return None
+        with self._guard("find_run_by_tag"):
+            runs = self.client.search_runs(
+                [exp_id],
+                filter_string=f"tags.`{key}` = '{safe}'",
+                order_by=["attributes.start_time DESC"],
+                max_results=1,
+            )
+        return str(runs[0].info.run_id) if runs else None
+
+    def get_run_tags(self, run_id: str) -> dict[str, str]:
+        with self._guard("get_run"):
+            return dict(self.client.get_run(run_id).data.tags)
 
     def finish_run(self, run_id: str, ok: bool = True) -> None:
         status = RunStatus.FINISHED if ok else RunStatus.FAILED
