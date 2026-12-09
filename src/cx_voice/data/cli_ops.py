@@ -12,8 +12,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import psutil
+
 from cx_voice.common.config import DataConfig, JudgeBackend, JudgeConfig, load_data_config
-from cx_voice.common.env import Settings
+from cx_voice.common.env import Settings, default_redact_workers
 from cx_voice.common.hub import HubClient
 from cx_voice.common.judge import CLI_BACKEND, JudgeError, Scorer, make_client
 from cx_voice.common.judge_cli import ClaudeCliJudge, JudgeAuthError, JudgeLimitReached
@@ -50,6 +52,10 @@ class BuildOptions:
     score_limit: int | None = None
     """Pilot: score only the first N eligible turns (needs ``--no-publish``)."""
     judge_concurrency: int | None = None
+    redact_workers: int | None = None
+    """Redaction processes (default ``CXV_REDACT_WORKERS`` or ``min(8, cpus - 2)``; 1 = serial)."""
+    no_stage_cache: bool = False
+    """Recompute every stage instead of reusing ``<build_dir>/.stages``."""
 
 
 Result = tuple[int, dict[str, Any]]
@@ -114,6 +120,25 @@ def make_scorer(cfg: DataConfig, settings: Settings, concurrency: int | None = N
     return make_judge(cfg.score, run_dir, client=client)
 
 
+GB_PER_REDACT_WORKER = 2.0
+"""Resident memory budget per redaction worker (spaCy en_core_web_lg plus Presidio)."""
+
+
+def redact_workers(settings: Settings, opts: BuildOptions, log: Callable[[str], None]) -> int:
+    """Worker count: option, then ``CXV_REDACT_WORKERS``, then the default; capped by free memory.
+
+    Memory is unified on the GB10 and the watchdog floor is ``CXV_MEM_FLOOR_GB``: never plan
+    workers that would take the box below it.
+    """
+    want = opts.redact_workers or settings.cxv_redact_workers or default_redact_workers()
+    avail_gb = psutil.virtual_memory().available / 1024**3
+    fits = max(1, int((avail_gb - settings.cxv_mem_floor_gb) // GB_PER_REDACT_WORKER))
+    log(f"redact: {avail_gb:.1f} GB available, floor {settings.cxv_mem_floor_gb:g} GB")
+    if want > fits:
+        log(f"redact: {want} workers requested, {fits} fit above the memory floor")
+    return min(want, fits)
+
+
 def local_dir(settings: Settings, opts: BuildOptions, cfg_hash: str) -> Path:
     if opts.out_dir is not None:
         return opts.out_dir
@@ -134,6 +159,8 @@ def _check_options(opts: BuildOptions) -> str | None:
         return "--score-limit must be >= 1"
     if opts.judge_concurrency is not None and opts.judge_concurrency < 1:
         return "--judge-concurrency must be >= 1"
+    if opts.redact_workers is not None and opts.redact_workers < 1:
+        return "--redact-workers must be >= 1"
     if opts.no_publish and opts.version:
         return "--version has no effect with --no-publish"
     return None
@@ -196,6 +223,8 @@ def run_build(
             analyzer=analyzer,
             on_stage=lambda s: log(f"stage: {s}"),
             on_note=log,
+            redact_workers=lambda: redact_workers(settings, opts, log),
+            stage_cache=not opts.no_stage_cache,
         )
         payload = {"status": "built_local", **_summary(result)}
         if opts.no_publish:

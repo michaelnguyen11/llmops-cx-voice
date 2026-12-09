@@ -142,6 +142,18 @@ def test_publish_tags_and_logs_lineage(tracker: Tracker, built: BuildResult) -> 
     assert {"README.md", "manifest.json", "lineage.json"} <= names
 
 
+def test_publish_never_uploads_stage_checkpoints(tracker: Tracker, built: BuildResult) -> None:
+    stages = built.out_dir / ".stages"
+    assert stages.is_dir() and any(stages.iterdir())  # the build did write checkpoints
+    hub = FakeHub()
+    run_publish(hub, tracker, built)
+    upload = hub.uploads[0]
+    assert not any(f.startswith(".stages") for f in upload["files"])
+    assert not any(a.startswith(".stages") or "*" in a for a in upload["allow"])
+    allowed = {*built.manifest["files"], "manifest.json", "README.md"}
+    assert set(upload["allow"]) == allowed
+
+
 def test_next_version_and_taken_version(tracker: Tracker, built: BuildResult) -> None:
     hub = FakeHub()
     hub.tags = {"v1": "1" * 40, "v3": "3" * 40, "v1-approved": "1" * 40, "eval-v7": "7" * 40}

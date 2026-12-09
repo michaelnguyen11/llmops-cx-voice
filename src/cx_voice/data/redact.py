@@ -31,11 +31,21 @@ to every language; the 6+ digit sweep also hits long numbers that are not ids.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import logging
+import math
+import multiprocessing
+import os
 import random
 import re
+import signal
+import sys
+import threading
+import time
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from concurrent.futures import Future, ProcessPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date
 from typing import TYPE_CHECKING, Any, Protocol
@@ -45,6 +55,8 @@ from cx_voice.common.schemas import Conversation, Turn
 
 if TYPE_CHECKING:
     from faker import Faker
+
+log = logging.getLogger(__name__)
 
 AGENT_PERSONA_NAME = "Ozzy"
 """Name an agent's self-introduction is mapped to (the product persona; ADR-014)."""
@@ -98,6 +110,14 @@ class RedactReport:
     """``(source, entity type)`` to number of replaced spans."""
     sweep: Counter[tuple[str, str]] = field(default_factory=Counter)
     """``(source, entity type)`` to hits of the final sweep (what pass 2 missed)."""
+
+    def merge(self, other: RedactReport) -> None:
+        """Add the counters of ``other`` (a worker's report) to this one."""
+        self.seen += other.seen
+        self.touched += other.touched
+        self.agent_self_name += other.agent_self_name
+        self.entities.update(other.entities)
+        self.sweep.update(other.sweep)
 
     @staticmethod
     def _by_entity(c: Counter[tuple[str, str]]) -> Counter[str]:
@@ -1012,6 +1032,15 @@ def _redact_answers(meta: dict[str, Any] | None, red: _Redactor) -> dict[str, An
     return {**meta, "answers": out}
 
 
+AnalyzerFactory = Callable[[], Analyzer]
+"""Builds an analyzer inside a worker process; must be picklable (a module-level callable)."""
+
+ProgressFn = Callable[[int], None]
+"""Called with the number of conversations just finished."""
+
+MAX_CHUNK = 50
+
+
 def redact_all(
     convs: Iterable[Conversation],
     cfg: RedactConfig,
@@ -1019,13 +1048,201 @@ def redact_all(
     report: RedactReport,
     seed: int,
     analyzer: Analyzer | None = None,
+    workers: int = 1,
+    analyzer_factory: AnalyzerFactory | None = None,
+    on_progress: ProgressFn | None = None,
 ) -> list[Conversation]:
-    """Redact many conversations (one Faker, one analyzer)."""
-    an = analyzer if analyzer is not None else default_analyzer()
+    """Redact many conversations, in input order.
+
+    ``workers=1`` (or an injected ``analyzer`` instance, which cannot be sent to another process)
+    is the serial path: one Faker, one analyzer. With ``workers > 1`` the conversations are split
+    over spawned processes, each building its own analyzer once (``analyzer_factory``, default
+    :func:`presidio_analyzer`). A surrogate depends only on ``(seed, conversation_id, entity,
+    value)``, so the output and the report are identical to the serial path.
+    """
+    items = list(convs)
+    if workers > 1 and analyzer is None and len(items) > 1:
+        return _redact_parallel(
+            items, cfg, report, seed, workers, analyzer_factory or presidio_analyzer, on_progress
+        )
+    if workers > 1 and analyzer is not None:
+        log.info("redact: injected analyzer instance, running serially")
+    if analyzer is not None:
+        an = analyzer
+    else:
+        an = analyzer_factory() if analyzer_factory is not None else default_analyzer()
     fk = _new_faker()
-    return [
-        redact_conversation(c, cfg, report=report, analyzer=an, seed=seed, faker=fk) for c in convs
-    ]
+    out: list[Conversation] = []
+    for c in items:
+        out.append(redact_conversation(c, cfg, report=report, analyzer=an, seed=seed, faker=fk))
+        if on_progress:
+            on_progress(1)
+    return out
+
+
+# --- parallel path ---------------------------------------------------------------------------
+
+_WORKER: tuple[Analyzer, Faker, RedactConfig, int] | None = None
+"""Per-process state of a redaction worker (set by :func:`_init_worker`)."""
+
+
+THREAD_ENV = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+)
+"""One thread per worker: ``workers`` processes already use the cores."""
+
+_PR_SET_PDEATHSIG = 1
+
+
+PARENT_POLL_SECONDS = 1.0
+
+
+def _set_pdeathsig() -> bool:
+    """``prctl(PR_SET_PDEATHSIG, SIGKILL)``; False (and a warning) when it is unavailable."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        rc = int(libc.prctl(_PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0))
+        err = ctypes.get_errno()
+    except (OSError, AttributeError) as exc:  # pragma: no cover - no libc prctl
+        log.warning("redact worker: prctl unavailable (%s); relying on the parent poll", exc)
+        return False
+    if rc != 0:
+        log.warning("redact worker: prctl(PDEATHSIG) failed (errno %d); relying on the poll", err)
+    return rc == 0
+
+
+def _watch_parent(parent_pid: int, interval: float = PARENT_POLL_SECONDS) -> None:
+    """Backstop: exit the worker when it is re-parented (the parent is gone)."""
+
+    def loop() -> None:
+        while True:
+            if os.getppid() != parent_pid:
+                os._exit(1)
+            time.sleep(interval)
+
+    threading.Thread(target=loop, name="parent-watch", daemon=True).start()
+
+
+def _die_with_parent(parent_pid: int) -> None:
+    """Exit when the parent dies (SIGKILL, OOM killer), so no worker is orphaned.
+
+    Two layers: ``PR_SET_PDEATHSIG`` (immediate) and a daemon thread polling ``getppid`` about
+    once a second (covers a failed or lost prctl). The ``getppid`` check here closes the race where
+    the parent died before either was armed.
+    """
+    _set_pdeathsig()
+    if os.getppid() != parent_pid:
+        os._exit(1)
+    _watch_parent(parent_pid)
+
+
+def _init_worker(factory: AnalyzerFactory, cfg: RedactConfig, seed: int, parent_pid: int) -> None:
+    """Runs once per worker: build the (large) analyzer. Ctrl-C is handled by the parent."""
+    global _WORKER
+    _die_with_parent(parent_pid)
+    for var in THREAD_ENV:
+        os.environ[var] = "1"
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    _WORKER = (factory(), _new_faker(), cfg, seed)
+
+
+def _redact_chunk(chunk: list[Conversation]) -> tuple[list[Conversation], RedactReport]:
+    assert _WORKER is not None, "worker not initialised"
+    an, fk, cfg, seed = _WORKER
+    rep = RedactReport()
+    out = [redact_conversation(c, cfg, report=rep, analyzer=an, seed=seed, faker=fk) for c in chunk]
+    return out, rep
+
+
+def _chunks(items: list[Conversation], workers: int) -> list[list[Conversation]]:
+    size = max(1, min(MAX_CHUNK, math.ceil(len(items) / (workers * 4))))
+    return [items[i : i + size] for i in range(0, len(items), size)]
+
+
+@contextlib.contextmanager
+def _sigterm_as_exit() -> Iterator[None]:
+    """Turn SIGTERM into ``SystemExit`` so the ``finally`` blocks kill the workers."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def handler(signum: int, _frame: object) -> None:
+        raise SystemExit(128 + signum)
+
+    old = signal.signal(signal.SIGTERM, handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, old)
+
+
+def _stop_workers(ex: ProcessPoolExecutor) -> None:
+    """Cancel pending work and kill every worker process (no orphans after Ctrl-C or SIGTERM)."""
+    # ``_processes`` is private (CPython 3.12: pid -> Process); the executor has no public way to
+    # kill its workers. Missing attribute: the PDEATHSIG fallback still ends them with the parent.
+    procs = list((getattr(ex, "_processes", None) or {}).values())
+    ex.shutdown(wait=False, cancel_futures=True)
+    for p in procs:
+        if p.is_alive():
+            p.terminate()
+    for p in procs:
+        p.join(5)
+        if p.is_alive():
+            p.kill()
+            p.join(5)
+
+
+def _collect_chunks(
+    futures: list[Future[tuple[list[Conversation], RedactReport]]],
+    chunks: list[list[Conversation]],
+    report: RedactReport,
+    on_progress: ProgressFn | None,
+) -> list[Conversation]:
+    out: list[Conversation] = []
+    for fut, chunk in zip(futures, chunks, strict=True):  # in submission order: output order
+        done, rep = fut.result()
+        out.extend(done)
+        report.merge(rep)
+        if on_progress:
+            on_progress(len(chunk))
+    return out
+
+
+def _redact_parallel(
+    items: list[Conversation],
+    cfg: RedactConfig,
+    report: RedactReport,
+    seed: int,
+    workers: int,
+    factory: AnalyzerFactory,
+    on_progress: ProgressFn | None,
+) -> list[Conversation]:
+    chunks = _chunks(items, workers)
+    n = min(workers, len(chunks))
+    ctx = multiprocessing.get_context("spawn")  # no fork of a process that holds big models
+    ex = ProcessPoolExecutor(
+        max_workers=n,
+        mp_context=ctx,
+        initializer=_init_worker,
+        initargs=(factory, cfg, seed, os.getpid()),
+    )
+    try:
+        with _sigterm_as_exit():
+            futures = [ex.submit(_redact_chunk, ch) for ch in chunks]
+            out = _collect_chunks(futures, chunks, report, on_progress)
+            ex.shutdown(wait=True)
+    except BaseException:
+        _stop_workers(ex)
+        raise
+    return out
 
 
 def sample_for_review(convs: list[Conversation], n: int, *, seed: int) -> list[Conversation]:

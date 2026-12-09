@@ -623,3 +623,12 @@ def test_interrupt_while_waiting_on_a_child_kills_it() -> None:
     assert time.monotonic() - t0 < 5 and not judge._children
     left = subprocess.run(["pgrep", "-f", marker], capture_output=True, text=True, check=False)
     assert left.returncode == 1, left.stdout
+
+
+def test_settings_reject_bad_redact_workers() -> None:
+    from cx_voice.common.env import SettingsError, load_settings
+
+    env = {"CXV_JOB_ID": "j", "HF_TOKEN": "t", "HF_ORG": "o", "MLFLOW_TRACKING_URI": "http://h"}
+    for bad in ("0", "-2", "many"):
+        with pytest.raises(SettingsError, match="CXV_REDACT_WORKERS"):
+            load_settings(environ={**env, "CXV_REDACT_WORKERS": bad})

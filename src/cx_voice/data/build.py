@@ -20,9 +20,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from cx_voice.common import schemas as schemas_mod
 from cx_voice.common.config import DataConfig
 from cx_voice.common.judge import Scorer
 from cx_voice.common.schemas import Conversation
+from cx_voice.data import clean as clean_mod
+from cx_voice.data import demacro as demacro_mod
+from cx_voice.data import redact as redact_mod
+from cx_voice.data import stage_cache as sc
 from cx_voice.data.clean import CleanReport, clean_all, roles_by_source
 from cx_voice.data.demacro import DemacroReport, demacro_all
 from cx_voice.data.format import (
@@ -35,13 +40,27 @@ from cx_voice.data.format import (
 )
 from cx_voice.data.loaders import load_source
 from cx_voice.data.loaders.base import drop_counts, reset_drops
-from cx_voice.data.redact import Analyzer, RedactReport, redact_all
+from cx_voice.data.progress import Progress
+from cx_voice.data.redact import Analyzer, AnalyzerFactory, RedactReport, redact_all
 from cx_voice.data.score import ScoreReport, score_conversations
+from cx_voice.data.stage_cache import StageCache
 
 log = logging.getLogger(__name__)
 
 PERSONA_PATH = Path(__file__).resolve().parents[3] / "resources" / "persona.md"
 STAGES = ("load", "clean", "redact", "demacro", "score", "format")
+REDACT_ROOTS = ("presidio-analyzer", "spacy")
+REDACT_EXTRA_LIBRARIES = (
+    "en-core-web-lg",
+    "faker",
+    "phonenumbers",
+    "regex",
+    "tldextract",
+    "thinc",
+    "blis",
+    "numpy",
+)
+WorkerCount = int | Callable[[], int]
 
 
 @dataclass
@@ -78,6 +97,10 @@ class BuildResult:
     min_score: float | None
     source_revisions: dict[str, list[str]]
     reports: dict[str, Any] = field(default_factory=dict)
+    stage_info: dict[str, dict[str, Any]] = field(default_factory=dict)
+    """Per cacheable stage: ``key`` (hash) and whether it was ``cached``."""
+    redact_workers: int | None = None
+    """Worker count used by redaction (``None``: redaction came from the stage cache)."""
 
     @property
     def eval_sha256(self) -> str:
@@ -134,6 +157,119 @@ def _drop_reasons(
     return dict(sorted(out.items()))
 
 
+@dataclass
+class _Stage:
+    """Result of one cacheable stage: output, its report and the sha256 of the saved output."""
+
+    convs: list[Conversation]
+    report: Any
+    sha: str
+    key: str
+    cached: bool
+
+
+def _code(module: Any, libraries: Sequence[str] = ()) -> dict[str, Any]:
+    """Code version of a stage: its module, the contracts and the cache format itself."""
+    return sc.code_version([module, schemas_mod, sc], libraries)
+
+
+def _run_stage[R](
+    cache: StageCache,
+    name: str,
+    *,
+    input_sha: str,
+    config: Any,
+    code: dict[str, Any],
+    report_cls: type[R],
+    compute: Callable[[R], list[Conversation]],
+    note: Callable[[str], None],
+) -> _Stage:
+    """Run ``compute`` or reuse the saved output of an identical earlier run (same key)."""
+    key = sc.stage_key(input_sha, config, code)
+    hit = cache.load(name, key)
+    if hit is not None:
+        note(f"{name} (cached)")
+        return _Stage(hit.convs, sc.report_from_json(report_cls, hit.report), hit.sha256, key, True)
+    note(name)
+    report = report_cls()
+    out = compute(report)
+    blob = sc.jsonl_bytes(out)
+    cache.save(name, key, blob, len(out), sc.report_to_json(report))
+    return _Stage(out, report, sc.sha256_hex(blob), key, False)
+
+
+def _redact_identity(
+    analyzer: Analyzer | None,
+    analyzer_id: str | None,
+    factory: AnalyzerFactory | None,
+) -> str | None:
+    """Cache identity of the analyzer: the default Presidio setup, a named one, or ``None``.
+
+    Anything injected (an instance or a factory) is cached only when ``analyzer_id`` names it, so
+    a fake analyzer's output is never served to a real build.
+    """
+    if analyzer is None and factory is None:
+        return "presidio"
+    return analyzer_id
+
+
+def _resolve_workers(workers: WorkerCount) -> int:
+    return workers() if callable(workers) else workers
+
+
+@dataclass
+class _Clean:
+    """Clean stage outcome. ``convs`` is ``None`` when redact came from the cache."""
+
+    convs: list[Conversation] | None
+    report: CleanReport
+    n_out: int
+    by_source: dict[str, int]
+    sha: str
+    key: str
+    cached: bool
+
+
+def _clean_stage(
+    cache: StageCache,
+    cfg: DataConfig,
+    roles: dict[str, Any],
+    loaded: list[Conversation],
+    *,
+    redact_hit: Callable[[str], Any],
+    emit: Callable[[str], None],
+    note: Callable[[str], None],
+) -> _Clean:
+    """Clean, or skip it when its key and the redact key (``redact_hit(sha)``) both match.
+
+    Only the meta is saved (never the unredacted text). On a redact miss clean is recomputed.
+    """
+    config = {"clean": cfg.clean.model_dump(mode="json"), "roles": roles}
+    key = sc.stage_key(sc.sha256_hex(sc.jsonl_bytes(loaded)), config, _code(clean_mod))
+    meta = cache.load_meta("clean", key)
+    if meta is not None and redact_hit(str(meta["sha256"])) is not None:
+        note("clean (cached)")
+        rep = sc.report_from_json(CleanReport, meta["report"])
+        return _Clean(None, rep, int(meta["n"]), meta["by_source"], meta["sha256"], key, True)
+    note("clean" if meta is None else "clean (recompute: its output is never stored)")
+    rep = CleanReport()
+    prog = Progress("clean", len(loaded), emit=emit)
+    cleaned = clean_all(prog.wrap(loaded), cfg.clean, roles=roles, report=rep)
+    sha = sc.sha256_hex(sc.jsonl_bytes(cleaned))
+    by_source = _by_source(cleaned)
+    cache.save_meta(
+        "clean",
+        key,
+        {
+            "n": len(cleaned),
+            "by_source": by_source,
+            "sha256": sha,
+            "report": sc.report_to_json(rep),
+        },
+    )
+    return _Clean(cleaned, rep, len(cleaned), by_source, sha, key, False)
+
+
 def build_dataset(
     cfg: DataConfig,
     out_dir: Path,
@@ -146,9 +282,23 @@ def build_dataset(
     persona_path: Path = PERSONA_PATH,
     on_stage: Callable[[str], None] | None = None,
     on_note: Callable[[str], None] | None = None,
+    redact_workers: WorkerCount = 1,
+    analyzer_factory: AnalyzerFactory | None = None,
+    stage_cache: bool = True,
+    analyzer_id: str | None = None,
 ) -> BuildResult:
-    """Run the stages in order and write ``out_dir``. ``scorer=None`` means no scores."""
+    """Run the stages in order and write ``out_dir``. ``scorer=None`` means no scores.
+
+    ``redact_workers > 1`` redacts in that many processes (identical output; the default Presidio
+    analyzer only); a callable is evaluated just before redaction runs (not on a cache hit).
+    ``redact`` and ``demacro`` save their output under ``out_dir/.stages`` and reuse it when the
+    input, config and code are unchanged, unless ``stage_cache`` is False; ``clean`` saves only a
+    meta file (its output is unredacted text). An injected ``analyzer`` or ``analyzer_factory`` is
+    cached only when ``analyzer_id`` names it.
+    """
     note = on_stage or (lambda _s: None)
+    emit = on_note or (lambda m: log.info("%s", m))
+    cache = StageCache(out_dir, reuse=stage_cache)
     reset_drops()  # the loaders count into a process-wide counter: start every build at zero
     roles = roles_by_source(cfg.sources)
     stages: list[StageCount] = []
@@ -158,22 +308,76 @@ def build_dataset(
     stages.append(_count("load", None, loaded))
     loader_drops = drop_counts()
 
-    note("clean")
-    clean_rep = CleanReport()
-    cleaned = clean_all(loaded, cfg.clean, roles=roles, report=clean_rep)
-    stages.append(_count("clean", len(loaded), cleaned))
+    ident = _redact_identity(analyzer, analyzer_id, analyzer_factory)
+    redact_cache = StageCache(out_dir, enabled=ident is not None, reuse=stage_cache)
+    redact_config = {
+        "redact": cfg.redact.model_dump(mode="json"),
+        "seed": cfg.split.seed,
+        "id": ident,
+    }
+    libs = sc.runtime_libraries(REDACT_ROOTS, REDACT_EXTRA_LIBRARIES)
+    redact_code = _code(redact_mod, libs)
 
-    note("redact")
-    redact_rep = RedactReport()
-    redacted = redact_all(
-        cleaned, cfg.redact, report=redact_rep, seed=cfg.split.seed, analyzer=analyzer
+    looked_up: dict[str, Any] = {}
+
+    def redact_hit(clean_sha: str) -> Any:
+        """The saved redact stage for this clean output; each checkpoint is read at most once."""
+        if clean_sha not in looked_up:
+            key = sc.stage_key(clean_sha, redact_config, redact_code)
+            looked_up[clean_sha] = redact_cache.load("redact", key)
+        return looked_up[clean_sha]
+
+    clean = _clean_stage(cache, cfg, roles, loaded, redact_hit=redact_hit, emit=emit, note=note)
+    cleaned, clean_rep = clean.convs, clean.report
+    stages.append(StageCount("clean", len(loaded), clean.n_out, clean.by_source))
+
+    used_workers: int | None = None
+    rkey = sc.stage_key(clean.sha, redact_config, redact_code)
+    hit = redact_hit(clean.sha)
+    if hit is not None:
+        note("redact (cached)")
+        redacted, redact_rep = hit.convs, sc.report_from_json(RedactReport, hit.report)
+        red_sha, red_cached = hit.sha256, True
+    else:
+        if cleaned is None:  # clean only skips itself on a redact hit: never reached
+            raise RuntimeError("redact stage cache entry vanished after clean was skipped")
+        note("redact")
+        used_workers = _resolve_workers(redact_workers)
+        emit(f"redact: {used_workers} worker(s)" if used_workers > 1 else "redact: serial")
+        redact_rep = RedactReport()
+        prog = Progress("redact", len(cleaned), emit=emit)
+        redacted = redact_all(
+            cleaned,
+            cfg.redact,
+            report=redact_rep,
+            seed=cfg.split.seed,
+            analyzer=analyzer,
+            workers=used_workers,
+            analyzer_factory=analyzer_factory,
+            on_progress=prog.advance,
+        )
+        blob = sc.jsonl_bytes(redacted)
+        redact_cache.save("redact", rkey, blob, len(redacted), sc.report_to_json(redact_rep))
+        red_sha, red_cached = sc.sha256_hex(blob), False
+    stages.append(_count("redact", clean.n_out, redacted))
+
+    dem = _run_stage(
+        cache,
+        "demacro",
+        input_sha=red_sha,
+        config={"demacro": cfg.demacro.model_dump(mode="json"), "roles": roles},
+        code=_code(demacro_mod),
+        report_cls=DemacroReport,
+        compute=lambda rep: demacro_all(redacted, cfg.demacro, roles=roles, report=rep),
+        note=note,
     )
-    stages.append(_count("redact", len(cleaned), redacted))
-
-    note("demacro")
-    demacro_rep = DemacroReport()
-    demacroed = demacro_all(redacted, cfg.demacro, roles=roles, report=demacro_rep)
+    demacroed, demacro_rep = dem.convs, dem.report
     stages.append(_count("demacro", len(redacted), demacroed))
+    stage_info = {
+        "clean": {"key": clean.key, "cached": clean.cached},
+        "redact": {"key": rkey, "cached": red_cached, "enabled": ident is not None},
+        "demacro": {"key": dem.key, "cached": dem.cached},
+    }
 
     note("score" if scorer is not None else "score (skipped: no scores)")
     score_rep = ScoreReport()
@@ -187,7 +391,7 @@ def build_dataset(
             roles=roles,
             report=score_rep,
             score_limit=score_limit,
-            on_plan=on_note or (lambda m: log.info("%s", m)),
+            on_plan=emit,
         )
     )
     stages.append(
@@ -230,6 +434,8 @@ def build_dataset(
         "stages": [s.as_dict() for s in stages],
         "drops": drops,
         "source_revisions": revisions,
+        "stage_cache": stage_info,
+        "redact_workers": used_workers,
     }
     (out_dir / MANIFEST).write_text(
         json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8"
@@ -249,4 +455,6 @@ def build_dataset(
         min_score=cfg.score.min_score if scored else None,
         source_revisions=revisions,
         reports={"redact": redact_rep, "score": score_rep if scored else None},
+        stage_info=stage_info,
+        redact_workers=used_workers,
     )
