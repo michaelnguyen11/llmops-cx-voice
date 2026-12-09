@@ -355,8 +355,7 @@ def test_mix_error_ends_failed_with_only_the_class(
 ) -> None:
     from cx_voice.data import build as build_mod
 
-    class MixError(ValueError):
-        pass
+    from cx_voice.data.format import MixError
 
     def boom(*a: Any, **k: Any) -> Any:
         raise MixError("source 'abcd' has 3 rows, below the minimum; row text lives here")
