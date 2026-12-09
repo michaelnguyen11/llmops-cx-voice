@@ -124,6 +124,62 @@ def _scoring_lines(result: BuildResult) -> list[str]:
     ]
 
 
+def _pct(rate: float | None) -> str:
+    return "n/a" if rate is None else f"{rate:.1%}"
+
+
+def budget_lines(build: dict[str, Any]) -> list[str]:
+    """Card lines for the scoring budget and the pass rate per source (ADR-017).
+
+    ``build`` is the manifest ``build`` section; uses ``sample`` and ``score_pass`` when present.
+    Empty without either; otherwise ends with a blank line.
+    """
+    sample = build.get("sample")
+    passes = build.get("score_pass")
+    if sample is None and passes is None:
+        return []
+    lines: list[str] = []
+    if sample is not None:
+        sampled = [k for k, v in sample["by_source"].items() if v["mode"] == "sampled"]
+        whole = [k for k, v in sample["by_source"].items() if v["mode"] == "whole"]
+        lines += [
+            f"Scoring budget: at most {sample['max_turns']} agent turns sent to the judge "
+            f"(`score.max_turns`, ADR-017); {sample['turns_to_score']} were selected. "
+            f"Kept whole: {', '.join(whole) or 'none'}. Sampled by whole conversation: "
+            f"{', '.join(sampled) or 'none'}. The final SFT set is whatever passes the filter; "
+            "sampled sources are not topped up to reach a target size.",
+            "",
+        ]
+    min_score = passes["min_score"] if passes is not None else None
+    passed_head = f"Passed (>= {min_score})" if min_score is not None else "Passed"
+    lines += [
+        f"| Source | Budget | Turns to score | Scored | {passed_head} | Pass rate |",
+        "|---|---|---|---|---|---|",
+    ]
+    by_sample = (sample or {}).get("by_source", {})
+    by_pass = (passes or {}).get("by_source", {})
+    for name in sorted(set(by_sample) | set(by_pass)):
+        smp, ps = by_sample.get(name), by_pass.get(name)
+        mode = smp["mode"] if smp else "no budget"
+        to_score = smp["turns_to_score"] if smp else "n/a"
+        scored = ps["turns_scored"] if ps else "n/a"
+        passed = ps["turns_passed"] if ps else "n/a"
+        rate = _pct(ps["pass_rate"]) if ps else "n/a"
+        lines.append(f"| {name} | {mode} | {to_score} | {scored} | {passed} | {rate} |")
+    if passes is not None:
+        lines.append(
+            f"| **all** | | {(sample or {}).get('turns_to_score', 'n/a')} | "
+            f"{passes['turns_scored']} | {passes['turns_passed']} | {_pct(passes['pass_rate'])} |"
+        )
+    lines += [
+        "",
+        "Pass rate = turns scored >= `min_score` (and not flagged `claims_human`/`unsafe`) "
+        "divided by turns scored.",
+        "",
+    ]
+    return lines
+
+
 def render_card(
     cfg: DataConfig,
     result: BuildResult,
@@ -190,6 +246,7 @@ def render_card(
         "",
         *_scoring_lines(result),
         "",
+        *budget_lines(m.get("build", {})),
         "## Files",
         "",
         "| File | Rows | sha256 |",

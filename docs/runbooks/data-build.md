@@ -97,17 +97,24 @@ charge, but the subscription usage limits apply.
    ```
    The summary shows `score.cli.calls`, tokens and `score.cli.thinking_tokens` in the build
    metrics; thinking tokens should be near 0 (thinking is meant to be off).
-4. Full run: `uv run cxv data build --config configs/data/phase-minus-1.yaml`. About 50k turns
-   is ~50k calls: the plan line prints the expected wall time (assumes ~10 s per call, 4-way).
+4. Full run: `uv run cxv data build --config configs/data/phase-minus-1.yaml`. The scorer is sent
+   at most `score.max_turns` turns (ADR-017): the `sample:` log line and the manifest
+   `build.sample` give the per-source counts; the plan line prints the expected wall time
+   (assumes ~10 s per call, 4-way). A budget smaller than the whole (`sample: false`) voice
+   sources stops the build before scoring (`BudgetError`). The final SFT size is whatever passes
+   `min_score`: the manifest `build.score_pass`, the card and `score.pass_rate.<source>` give the
+   pass rate per source.
    It may span **several usage-limit windows**.
 5. **Resume.** When a limit is hit the build stops with exit 1, `status: paused_usage_limit` and
    the reset time if the CLI printed one. Everything finished is in
-   `$CXV_RUNS_DIR/score/<config hash>/verdicts.jsonl`; re-run the same command after the reset and
+   `$CXV_RUNS_DIR/score/judge-<spec digest>/verdicts.jsonl` (named from the judge model, rubric, schema and effort only, so data-config changes keep it; the first build after ADR-017 copies the old config-hash store there once and logs it); re-run the same command after the reset and
    only the remaining turns are scored. The store is the same for both backends, so you can also
    finish a run with `--judge-backend anthropic` (each verdict records which backend scored it).
 6. Failure handling per turn: malformed output is retried once, then the turn stays unscored
    (never a target); timeouts (`CXV_CLAUDE_TIMEOUT_S`, default 180) retry once and are tried again
-   on the next run; ten failed calls in a row stop the run.
+   on the next run; ten failed calls in a row stop the run. A build killed mid-append (SIGKILL, OOM) leaves
+   a truncated last line in `verdicts.jsonl`: the next run skips and cuts it, logs a warning and
+   scores that one turn again. A bad line in the middle of the file stops the run (inspect it).
 
 The manifest, dataset card and MLflow run record the backend and `claude --version`.
 

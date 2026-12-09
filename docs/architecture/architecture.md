@@ -57,7 +57,7 @@ flowchart LR
 ```mermaid
 flowchart TB
     subgraph ours["cx_voice (host)"]
-        D["data<br/>load → clean → redact → demacro → score → format → split → publish"]
+        D["data<br/>load → clean → redact → demacro → sample → score → format → split → publish"]
         T["train.run<br/>lineage wrapper"]
         E["eval<br/>l1 · l2 · calibrate · gate"]
         P["publish / serve<br/>aliases, model card"]
@@ -156,7 +156,7 @@ sequenceDiagram
     participant H as HF Hub
     participant W as MLflow
     Eng->>P: cxv data build --config configs/data/phase-minus-1.yaml
-    P->>P: load → clean → redact → de-macro
+    P->>P: load → clean → redact → de-macro → sample (score.max_turns, ADR-017)
     P->>J: score agent turns
     J-->>P: scores
     P->>P: format (sft, opsd-voice, opsd-base, eval) → split
@@ -252,3 +252,4 @@ Security: private HF repos. Tokens (`HF_TOKEN`, MLflow, `ANTHROPIC_API_KEY`) liv
 | [012](../adr/012-ms-swift-opsd.md) | ms-swift for SFT and OPSD; Qwen4-35B-A3B self-teacher | Accepted |
 | [013](../adr/013-ms-swift-native-repo.md) | ms-swift-native repo: keep data, gates, lineage, ops, UAT only | Accepted |
 | [014](../adr/014-agent-self-name.md) | Agent self-introductions map to the persona name, not a human name | Proposed |
+| [017](../adr/017-scoring-budget-sample.md) | Scoring budget: whole voice sources first, sampled sources by weight, whole conversations | Accepted |

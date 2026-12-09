@@ -4,6 +4,10 @@
 ``format.write_dataset`` plus the ``build`` section of ``manifest.json``: per-stage counts, drop
 reasons, whether the data was scored). Publishing is :mod:`cx_voice.data.publish`.
 
+With ``score.max_turns`` set, a ``sample`` stage runs between de-macro and score
+(:mod:`cx_voice.data.sample`, ADR-017): it keeps a budget-sized set of whole voice conversations,
+and everything after it (score, SFT, OPSD, eval) sees only that set.
+
 Scoring needs a judge backend (Claude CLI on the subscription, or the Anthropic API).
 ``scorer=None`` builds *without scores* (``--no-score``): every
 target is kept, the manifest says ``scored: false`` and ``approve`` refuses it by default.
@@ -27,6 +31,7 @@ from cx_voice.common.schemas import Conversation
 from cx_voice.data import clean as clean_mod
 from cx_voice.data import demacro as demacro_mod
 from cx_voice.data import redact as redact_mod
+from cx_voice.data import sample as sample_mod
 from cx_voice.data import stage_cache as sc
 from cx_voice.data.clean import CleanReport, clean_all, roles_by_source
 from cx_voice.data.demacro import DemacroReport, demacro_all
@@ -44,6 +49,7 @@ from cx_voice.data.loaders import load_source
 from cx_voice.data.loaders.base import drop_counts, reset_drops
 from cx_voice.data.progress import Progress
 from cx_voice.data.redact import Analyzer, AnalyzerFactory, RedactReport, redact_all
+from cx_voice.data.sample import PassReport, SampleReport, sample_for_scoring, score_pass_rates
 from cx_voice.data.score import ScoreReport, score_conversations
 from cx_voice.data.stage_cache import StageCache
 
@@ -51,6 +57,7 @@ log = logging.getLogger(__name__)
 
 PERSONA_PATH = Path(__file__).resolve().parents[3] / "resources" / "persona.md"
 STAGES = ("load", "clean", "redact", "demacro", "score", "format")
+"""Stages of every build. ``sample`` (between demacro and score) runs only with a budget."""
 REDACT_ROOTS = ("presidio-analyzer", "spacy")
 REDACT_EXTRA_LIBRARIES = (
     "en-core-web-lg",
@@ -245,6 +252,19 @@ def _redact_identity(
     return analyzer_id
 
 
+def _sample_key(input_sha: str, cfg: DataConfig) -> str:
+    """Stage key of the sample: its input, the budget, seed and per-source sample settings."""
+    config = {
+        "max_turns": cfg.score.max_turns,
+        "seed": cfg.split.seed,
+        "sources": {
+            name: {"role": s.role, "sample": s.sample, "weight": s.weight}
+            for name, s in sorted(cfg.sources.items())
+        },
+    }
+    return sc.stage_key(input_sha, config, _code(sample_mod))
+
+
 def _resolve_workers(workers: WorkerCount) -> int:
     return workers() if callable(workers) else workers
 
@@ -407,7 +427,7 @@ def build_dataset(
     )
     demacroed, demacro_rep = dem.convs, dem.report
     stages.append(_count("demacro", len(redacted), demacroed))
-    stage_info = {
+    stage_info: dict[str, dict[str, Any]] = {
         "clean": {"key": clean.key, "cached": clean.cached},
         "redact": {"key": rkey, "cached": red_cached, "enabled": ident is not None},
         "demacro": {"key": dem.key, "cached": dem.cached},
@@ -415,13 +435,33 @@ def build_dataset(
 
     _check_base_sources(cfg, roles, demacroed, pilot=pilot, note=emit)
 
+    sample_rep: SampleReport | None = None
+    to_score = demacroed
+    if cfg.score.max_turns is not None:
+        note("sample")
+        sample_rep = SampleReport()
+        to_score = sample_for_scoring(demacroed, cfg, sample_rep)
+        stages.append(_count("sample", len(demacroed), to_score))
+        # Not cached (it is cheap), but keyed like a stage so that lineage, and any later cached
+        # stage built on it, changes with the budget, the sources sampled or their weights.
+        stage_info["sample"] = {"key": _sample_key(dem.sha, cfg), "cached": False}
+        emit(
+            f"sample: {sample_rep.turns_to_score}/{cfg.score.max_turns} turns to score, "
+            f"{len(to_score)}/{len(demacroed)} conversations kept"
+        )
+        for name in sample_rep.empty_sampled:
+            emit(
+                f"WARNING: sample: sampled source {name!r} ends with 0 conversations "
+                "(no room left in score.max_turns, or no conversation fits its share)"
+            )
+
     note("score" if scorer is not None else "score (skipped: no scores)")
     score_rep = ScoreReport()
     scored_convs = (
-        demacroed
+        to_score
         if scorer is None
         else score_conversations(
-            demacroed,
+            to_score,
             cfg.score,
             scorer,
             roles=roles,
@@ -431,7 +471,7 @@ def build_dataset(
         )
     )
     stages.append(
-        _count("score" if scorer is not None else "score_skipped", len(demacroed), scored_convs)
+        _count("score" if scorer is not None else "score_skipped", len(to_score), scored_convs)
     )
 
     note("format")
@@ -459,6 +499,11 @@ def build_dataset(
         metrics.update(rep.as_metrics())
     if scored:
         metrics.update(score_rep.as_metrics())
+    if sample_rep is not None:
+        metrics.update(sample_rep.as_metrics())
+    pass_rep: PassReport | None = score_pass_rates(scored_convs, cfg) if scored else None
+    if pass_rep is not None:
+        metrics.update(pass_rep.as_metrics())
     metrics.update({f"load.drop.{k}": float(v) for k, v in loader_drops.items()})
     for st in stages:
         metrics[f"stage.{st.stage}.out"] = float(st.n_out)
@@ -476,6 +521,10 @@ def build_dataset(
         "stage_cache": stage_info,
         "redact_workers": used_workers,
     }
+    if sample_rep is not None:
+        manifest["build"]["sample"] = sample_rep.as_dict()
+    if pass_rep is not None:
+        manifest["build"]["score_pass"] = pass_rep.as_dict()
     (out_dir / MANIFEST).write_text(
         json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8"
     )
@@ -493,7 +542,7 @@ def build_dataset(
         score_limit=score_limit,
         min_score=cfg.score.min_score if scored else None,
         source_revisions=revisions,
-        reports={"redact": redact_rep, "score": score_rep if scored else None},
+        reports={"redact": redact_rep, "score": score_rep if scored else None, "pass": pass_rep},
         stage_info=stage_info,
         redact_workers=used_workers,
     )
