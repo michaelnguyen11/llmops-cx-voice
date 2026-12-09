@@ -61,7 +61,7 @@ def _fence(text: str) -> list[str]:
     return [f"{fence}text", text, fence]
 
 
-def _example(row: SFTRow | EvalItem) -> list[str]:
+def _example(row: SFTRow | EvalItem, hold_sources: Mapping[str, str]) -> list[str]:
     variant: str | None
     if isinstance(row, SFTRow):
         variant, prompt, target = row.variant, row.messages[:-1], row.messages[-1].content
@@ -79,6 +79,9 @@ def _example(row: SFTRow | EvalItem) -> list[str]:
             f"; k {rec.top_k}; distractor ids {len(rec.distractor_ids or [])}; "
             f"removed ids {len(rec.removed_ids or [])}"
         )
+    hold = hold_sources.get(row.id)
+    if hold:
+        extra += f"; target = ABCD hold turn `{hold}`; license `{row.license}`"
     head = (
         f"**`{row.id}`** ({variant}; {len(row.rag_context or [])} chunks; "
         f"{turns - 1} earlier turns not shown{extra})"
@@ -188,7 +191,7 @@ def render_report(
         if not picks:
             out += ["No rows.", ""]
         for r in picks:
-            out += [*_example(r), ""]
+            out += [*_example(r, m.get("hold_sources", {})), ""]
     out += _gap_section(m)
     out += _open_items(m)
     return "\n".join(out).rstrip() + "\n"
@@ -263,8 +266,13 @@ def _mix_section(m: Mapping[str, Any]) -> list[str]:
                 f"{ab_nc} ({_pct(ab_nc, md_nc + ab_nc)})",
             ],
             [
-                "MultiDoc2Dial not_covered using the cross-domain filler fallback (no chunk "
-                "labelled irrelevant)",
+                "MultiDoc2Dial not_covered with in-domain chunks (labelled irrelevant, from an "
+                "article other than every gold / supports / partial one)",
+                f"{md_nc - fill.get('not_covered', 0)} "
+                f"({_pct(md_nc - fill.get('not_covered', 0), md_nc)})",
+            ],
+            [
+                "MultiDoc2Dial not_covered with cross-domain fillers (no such in-domain chunk)",
                 f"{fill.get('not_covered', 0)} ({_pct(fill.get('not_covered', 0), md_nc)})",
             ],
             [
@@ -329,11 +337,17 @@ def _share_section(m: Mapping[str, Any]) -> list[str]:
         f"{s['labelled_eligible_turns']} "
         f"are labelled: grounded rows / labelled eligible turns = "
         f"{_pct(s['grounded_rows'], s['labelled_eligible_turns'])}.",
+        "",
+        "Reading of spec 3.4 used here (owner decision, no contract change for now): 'a customer "
+        "message precedes' means the message directly before the agent turn (only those turns "
+        "can become rows), and the share counts train + dev (eval items are not training rows).",
     ]
 
 
 def _gap_section(m: Mapping[str, Any]) -> list[str]:
     k = m["top_k"]
+    g = _sum_split(m["rows"], "grounded")
+    gold = f"{m['gold_injected']} of {g} grounded rows ({_pct(m['gold_injected'], g)})"
     return [
         "## Train/serve gap (read before trusting any number here)",
         "",
@@ -344,10 +358,10 @@ def _gap_section(m: Mapping[str, Any]) -> list[str]:
         f"- **Layout**: `{m['template']['id']}` is PROVISIONAL (docs in the last user message, "
         "`[n] title` + content, no url or date). OSCAR's real layout is not known; a change "
         "re-renders the rows (raw chunks are kept), never relabels them.",
-        "- **Supports beyond top-k**: grounded rows also show gold sections the retriever did "
-        "not return (count above), because MultiDoc2Dial BM25 recall@3 is ~0.20. Production "
-        "shows only what retrieval returns, so the pilot over-represents 'the answer is in the "
-        "docs'.",
+        f"- **Supports beyond top-k**: {gold} show a gold section the retriever did not return "
+        "(kept by owner decision: a grounded row has a supporting chunk by construction). "
+        "MultiDoc2Dial BM25 recall@3 is ~0.20; production shows only what retrieval returns, so "
+        "the pilot over-represents 'the answer is in the docs'.",
         "- **Retriever**: MultiDoc2Dial BM25 over gov-services sections, not DevHub; chunk "
         "lengths and titles differ from production chunks.",
         "",
@@ -369,21 +383,22 @@ def _open_items(m: Mapping[str, Any]) -> list[str]:
         "no tags, `docId`, domain or dates, so the doc_id dedupe, the access-safety tag rules "
         "and per-domain reporting cannot run on production chunks (Phase 0 decision, owner + "
         "rag team).",
-        "- **Labels for dev and eval**: G.3 labels train turns only; MultiDoc2Dial dev/eval turns "
-        "are skipped (`no_label`), and the per-split mix then trims dev and eval to the "
-        "variants that have candidates. The full labelling run should include dev + eval turns.",
-        "- **'irrelevant' is judged against the reply, not the question** (G.3 rubric): a "
-        "MultiDoc2Dial not_covered row can keep a chunk that partly answers the customer's "
-        "question while the real reply used another one, so the model learns to hold when the "
-        "docs partly cover the question. Options: a question-relevance label in G.3, or "
-        "cross-domain fillers only for not_covered. Also, the customer turn of such a row is "
-        "not always a question (e.g. 'Yes I might just need to.').",
+        "- **Labels for dev and eval** (waiting on the owner): G.3 labels train turns only; "
+        "MultiDoc2Dial dev/eval turns are skipped (`no_label`), and the per-split mix then "
+        "trims dev and eval to the variants that have candidates. The full labelling run "
+        "should include dev + eval turns.",
+        "- **not_covered chunks** (owner decision): an abstain row shows only chunks labelled "
+        "`irrelevant` from an article (doc_id) other than every gold section's and every "
+        "supports / partial chunk's (G.3 labels are about the reply, so a same-article chunk "
+        "could still answer the question), else cross-domain fillers; customer turns that are "
+        "no question or request are not used (`not_covered.nc_not_a_request`).",
         "- **`[n]` inside chunk content**: MultiDoc2Dial sections carry their own link markers "
         "(`[1]`, `[10]`); they only reach the prompt (targets with a literal `[n]` are dropped), "
         "but they can be confused with the `[n]` chunk numbering.",
-        "- **Lineage of MultiDoc2Dial not_covered rows**: the conversation is MultiDoc2Dial "
-        "(`source`, `license` Apache-2.0) but the target is an ABCD hold turn (MIT); the hold "
-        "turn's id is in `grounded/manifest.json` `hold_sources` (no row column for it).",
+        "- **Lineage of MultiDoc2Dial not_covered rows** (owner decision): `source` stays "
+        "`multidoc2dial` (the prompt), `license` is the SPDX expression `Apache-2.0 AND MIT` "
+        "(the target is an ABCD hold turn); the ABCD turn id is in `grounded/manifest.json` "
+        "`hold_sources` and in the examples above.",
         "",
     ]
 

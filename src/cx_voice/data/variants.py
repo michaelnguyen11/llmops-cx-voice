@@ -262,6 +262,27 @@ def is_small_talk_customer(text: str) -> bool:
     )
 
 
+_QUESTION_START_RE = re.compile(
+    r"^\W*(and |but |so |also |ok(ay)?,? |then )?(how|what|when|where|why|who|which|can|could|"
+    r"would|will|should|do|does|did|is|are|am|may|tell|explain|show|give|list|describe)\b",
+    re.IGNORECASE,
+)
+_REQUEST_RE = re.compile(
+    r"\?|\b(tell me|explain|help me|i need|i want|i'?d like|i would like|i'?m looking|"
+    r"looking for|want to know|need to know|wondering|please (tell|explain|let me know)|"
+    r"information (about|on|regarding)|more (info|information|details))\b",
+    re.IGNORECASE,
+)
+
+
+def is_request(text: str) -> bool:
+    """A question or a request (simple heuristic): a ``?``, a request phrase, or a sentence that
+    starts with a question word or an imperative. "ok thanks" and "Yes, unfortunately." are not."""
+    return bool(_REQUEST_RE.search(text)) or any(
+        _QUESTION_START_RE.match(s) for s in _sentences(text)
+    )
+
+
 def is_small_talk_pair(customer: str | None, agent: str) -> bool:
     """A small-talk exchange: the customer message AND the agent reply are both small talk, and
     an agent greeting answers a customer greeting (not a "that's all")."""
@@ -481,11 +502,12 @@ def _record(conv: Conversation, i: int) -> RetrievalRecord | None:
 class _Fillers:
     """Cross-domain filler chunks per split: ``(domain, chunk id)`` sorted by id."""
 
-    by_split: dict[str, list[tuple[str, str]]]
+    by_split: dict[str, list[tuple[str, str, str]]]
+    """Split -> ``(domain, chunk id, doc id)``."""
 
     @classmethod
     def build(cls, convs: Sequence[Conversation], chunks: Mapping[str, RagChunk]) -> _Fillers:
-        seen: dict[str, set[tuple[str, str]]] = {}
+        seen: dict[str, set[tuple[str, str, str]]] = {}
         for conv in convs:
             split = str((conv.meta or {}).get("assigned_split") or "")
             for r in ((conv.meta or {}).get("retrieval") or {}).values():
@@ -493,13 +515,23 @@ class _Fillers:
                     c = chunks.get(cid)
                     if c is None or len(c.content) < FILLER_MIN_CHARS:
                         continue
-                    seen.setdefault(split, set()).add((c.knowledge_domain or "", cid))
+                    seen.setdefault(split, set()).add((c.knowledge_domain or "", cid, _doc_of(c)))
         return cls({s: sorted(v, key=lambda t: t[1]) for s, v in seen.items()})
 
     def pick(
-        self, split: str, domain: str, n: int, rng: random.Random, avoid: set[str]
+        self,
+        split: str,
+        domain: str,
+        n: int,
+        rng: random.Random,
+        avoid: set[str],
+        avoid_docs: frozenset[str] | set[str] = frozenset(),
     ) -> list[str]:
-        pool = [cid for d, cid in self.by_split.get(split, []) if d != domain and cid not in avoid]
+        pool = [
+            cid
+            for d, cid, doc in self.by_split.get(split, [])
+            if d != domain and cid not in avoid and doc not in avoid_docs
+        ]
         return rng.sample(pool, min(n, len(pool)))
 
 
@@ -557,14 +589,27 @@ def _md2d_candidates(
         supports = by_label["supports"]
         # --- not_covered candidate (built even when the turn is grounded-eligible) ---
         nc: Candidate | None = None
-        if has_claims and supports:
+        if has_claims and supports and not is_request(prompt[-1].content):
+            rep.drops["not_covered.nc_not_a_request"] += 1
+        elif has_claims and supports:
             rng = _rng(seed, "not_covered", row_id)
-            keep = [cid for cid in by_label["irrelevant"] if cid in chunks]
+            # an abstain row never shows a doc that could answer: no chunk of a gold article or
+            # of an article that holds a supports / partial chunk (labels are about the reply)
+            banned = _gold_docs(conv, i, chunks) | {
+                _doc_of(chunks[c]) for c in [*supports, *by_label["partial"]] if c in chunks
+            }
+            keep = [
+                cid
+                for cid in by_label["irrelevant"]
+                if cid in chunks and _doc_of(chunks[cid]) not in banned
+            ]
+            if len(keep) < len([c for c in by_label["irrelevant"] if c in chunks]):
+                rep.drops["not_covered.irrelevant_same_doc_removed"] += 1
             n_show = rng.randint(dmin, dmax) + 1
             filler = False
             if not keep:
                 removed = set(supports) | set(by_label["partial"])
-                keep = fillers.pick(split, domain, n_show, rng, removed)
+                keep = fillers.pick(split, domain, n_show, rng, removed, banned)
                 filler = True
             else:
                 keep = keep[:n_show]
@@ -651,6 +696,22 @@ def _cand(
         conv=conv,
         turn=i,
     )
+
+
+def _doc_of(c: RagChunk) -> str:
+    """The article of a chunk (``doc_id``; MultiDoc2Dial ids are ``<doc_id>#<section>``)."""
+    return c.doc_id or c.id.split("#", 1)[0]
+
+
+def _gold_docs(conv: Conversation, i: int, chunks: Mapping[str, RagChunk]) -> set[str]:
+    """Articles of the turn's gold sections and referenced spans."""
+    meta = conv.meta or {}
+    g = (meta.get("grounding") or {}).get(str(i)) or {}
+    r = (meta.get("retrieval") or {}).get(str(i)) or {}
+    out = {str(ref["doc_id"]) for ref in g.get("refs") or [] if ref.get("doc_id")}
+    for cid in [*(g.get("gold_sections") or []), *(r.get("gold_sections") or [])]:
+        out.add(_doc_of(chunks[cid]) if cid in chunks else str(cid).split("#", 1)[0])
+    return out
 
 
 def _grounded_reason(reply: str, labels: Mapping[str, Any], supports: Sequence[str]) -> str | None:
@@ -969,6 +1030,7 @@ def build_variants(
     for conv in md2d:
         cands += _md2d_candidates(conv, cfg, chunks, fillers, rep, sent)
     holds: dict[str, list[tuple[str, str]]] = {}
+    licenses = {c.conversation_id: c.license for c in filler_convs}
     for conv in sorted(filler_convs, key=lambda c: c.conversation_id):
         if conv.source != g.filler_source:
             continue
@@ -987,7 +1049,9 @@ def build_variants(
             pool = "grounded_eligible_nc" if c.grounded_eligible else f"{c.origin}.{c.variant}"
             rep.pools[(split, pool)] += 1
         for c in _select(split_cands, weights, seed, rep):
-            target = _finalise(c, pools.get(split), seed, retriever, g.retriever.top_k, clock, rep)
+            target = _finalise(
+                c, pools.get(split), seed, retriever, g.retriever.top_k, clock, rep, licenses
+            )
             if target is not None:
                 ready.append((c, target))
     requests = [
@@ -1019,8 +1083,13 @@ def _finalise(
     top_k: int,
     clock: Callable[[], str],
     rep: VariantReport,
+    hold_licenses: Mapping[str, str],
 ) -> str | None:
-    """The target of a selected candidate (hold text / ABCD retrieval resolved), or None."""
+    """The target of a selected candidate (hold text / ABCD retrieval resolved), or None.
+
+    A MultiDoc2Dial not_covered row whose target is ABCD text gets the SPDX expression of both
+    licences (``Apache-2.0 AND MIT``); ``source`` stays the conversation's (lineage of the prompt).
+    """
     if c.variant == "not_covered" and c.origin == "md2d":
         got = pool.assign(seed, c.row_id) if pool else None
         if got is None:
@@ -1029,6 +1098,9 @@ def _finalise(
         c.target, c.hold_id = got
         rep.hold_use[got[0]] += 1
         rep.hold_sources[c.row_id] = got[1]
+        hold_license = hold_licenses.get(got[1].rsplit("#", 1)[0], "unknown")
+        if hold_license != c.license:
+            c.license = f"{c.license} AND {hold_license}"
     elif c.variant == "not_covered" and not _retrieve_abcd(c, retriever, top_k, clock):
         rep.drops["not_covered.abcd_no_retrieval"] += 1
         return None
@@ -1133,6 +1205,7 @@ __all__ = [
     "write_variants",
     "grounded_eval_path",
     "is_generic_hold",
+    "is_request",
     "is_small_talk_pair",
     "no_citations",
     "plan_counts",

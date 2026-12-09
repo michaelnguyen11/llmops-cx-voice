@@ -591,3 +591,66 @@ def test_report_renders_every_section(tmp_path: Path) -> None:
     ):
         assert head in text
     assert "<documents>" in text
+    assert "target = ABCD hold turn `abcd:h" in text and "Apache-2.0 AND MIT" in text
+
+
+# --- owner decisions on PR #39 ---------------------------------------------------------------
+
+
+def _nc(conv: Conversation, chunks: dict[str, RagChunk] | None = None) -> tuple[Any, VariantReport]:
+    rep = VariantReport()
+    filler = md_conv("filler", None, domain="va", retrieved=["va1#1", "va2#1"])
+    allc = chunks_for([conv, filler]) if chunks is None else {**chunks_for([filler]), **chunks}
+    cands = vm._md2d_candidates(
+        conv, make_cfg(), allc, vm._Fillers.build([conv, filler], allc), rep, None
+    )
+    return next((c for c in cands if c.variant == "not_covered"), None), rep
+
+
+def test_not_covered_skips_irrelevant_chunks_of_an_answering_article() -> None:
+    conv = md_conv("a", {"docA#1": "supports", "docA#2": "irrelevant", "docB#1": "irrelevant"})
+    nc, rep = _nc(conv)
+    assert nc is not None and [c.id for c in nc.chunks] == ["docB#1"]  # docA holds the answer
+    assert rep.drops["not_covered.irrelevant_same_doc_removed"] == 1
+
+
+def test_not_covered_skips_gold_articles_and_falls_back() -> None:
+    conv = md_conv("a", {"s1#1": "supports", "golddoc#3": "irrelevant"})
+    (conv.meta or {})["grounding"]["1"]["refs"] = [{"doc_id": "golddoc"}]
+    nc, _ = _nc(conv)
+    assert nc is not None and nc.filler
+    assert all(c.knowledge_domain == "va" for c in nc.chunks)
+
+
+@pytest.mark.parametrize(
+    ("text", "ok"),
+    [
+        ("ok thanks", False),
+        ("Yes, unfortunately.", False),
+        ("Yes, everything is updated.", False),
+        ("what about other benefits for family?", True),
+        ("I need to renew my license", True),
+        ("Tell me about the fees", True),
+        ("but what would be the requirements", True),
+    ],
+)
+def test_is_request(text: str, ok: bool) -> None:
+    assert vm.is_request(text) is ok
+
+
+def test_not_covered_needs_a_request() -> None:
+    nc, rep = _nc(md_conv("a", GOOD, customer="Yes, everything is updated."))
+    assert nc is None and rep.drops["not_covered.nc_not_a_request"] == 1
+
+
+def test_not_covered_md2d_rows_carry_both_licences() -> None:
+    res = build([md_conv(f"g{k}", GOOD) for k in range(30)], abcd_pool(n_hold=8, n_small=20))
+    by = {(r.variant, r.source, r.license) for r in res.sft_train}
+    assert ("not_covered", "multidoc2dial", "Apache-2.0 AND MIT") in by
+    assert ("grounded", "multidoc2dial", "Apache-2.0") in by
+    assert ("not_covered", "abcd", "MIT") in by
+    assert all(
+        r.license == "Apache-2.0 AND MIT"
+        for r in res.sft_train
+        if r.variant == "not_covered" and r.source == "multidoc2dial"
+    )
