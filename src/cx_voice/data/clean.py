@@ -10,10 +10,10 @@ Rules, in order (each strip rule is switched by ``clean.strip``, promo by ``clea
    trailing agent sign-offs, normalise whitespace.
 2. Drop turns left empty (an agent turn that carries an ``action`` is kept).
 3. Merge consecutive same-role customer/agent turns (agent turns with an ``action`` stay apart).
-4. Drop the conversation if it has no customer turn, too few agent turns, an agent turn with fewer
-   than :data:`MIN_AGENT_WORDS` words is kept, but only when at least one agent turn is long
-   enough to be a target (``no_usable_agent_turn`` otherwise), or (voice only) its text is not
-   English (``non_english``).
+4. Drop the conversation if it has no customer turn or too few agent turns.
+5. Voice only: drop it if no agent turn is long enough to be a target (``no_usable_agent_turn``;
+   an agent turn of fewer than :data:`MIN_AGENT_WORDS` words, or one with an ``action``, is not).
+6. Voice only: drop it if its text is not English (``non_english``).
 
 Short agent turns: an agent turn of fewer than :data:`MIN_AGENT_WORDS` words (a word is a
 whitespace-separated token with a letter or digit; so "ok", "Thanks!" and "yes." count as one)
@@ -292,8 +292,12 @@ def is_short_target(turn: Turn) -> bool:
 
 
 def has_usable_agent_turn(turns: Iterable[Turn]) -> bool:
-    """True when at least one agent turn is not short (so could be a target)."""
-    return any(t.role == "agent" and not is_short_target(t) for t in turns)
+    """True when at least one agent turn could be a target: not short and without an ``action``.
+
+    Agent turns with an ``action`` are never targets (``score.eligible_turns``), so they do not
+    count.
+    """
+    return any(t.role == "agent" and t.action is None and not is_short_target(t) for t in turns)
 
 
 @lru_cache(maxsize=1)

@@ -19,6 +19,7 @@ from cx_voice.data.clean import (
     CleanReport,
     clean_all,
     clean_conversation,
+    has_usable_agent_turn,
     is_short_target,
     word_count,
 )
@@ -282,3 +283,19 @@ def test_scorer_sft_opsd_and_eval_agree_on_short_targets() -> None:
     assert [i.id.split("#")[1] for i in voice_eval_items(c, FormatReport())] == ["3"]
     prompts = opsd_voice_rows(c, "persona", FormatReport())
     assert [p.id.split("#")[1] for p in prompts] == ["2"]  # the prompt before the target only
+
+
+def test_conversation_whose_only_long_agent_turns_carry_actions_is_dropped() -> None:
+    # action turns are never targets, so they do not make a conversation usable (ABCD)
+    turns = [
+        ("customer", "Hi, I need to reset the password on my account please."),
+        ("agent", "Sure"),
+        ("customer", "My email address is on the account already, can you look it up?"),
+        ("agent", "Pulling up your account details right now"),
+    ]
+    c = conv(turns, source="abcd", actions={3: {"name": "pull-up-account"}})
+    rep = CleanReport()
+    assert clean_conversation(c, CFG, report=rep) is None
+    assert rep.dropped == {DROP_NO_USABLE_AGENT: 1}
+    assert has_usable_agent_turn([Turn(role="agent", text="Pulling it up now please")])
+    assert not has_usable_agent_turn([Turn(role="agent", text="ok")])

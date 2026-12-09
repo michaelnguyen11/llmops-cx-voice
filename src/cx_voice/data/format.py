@@ -231,13 +231,15 @@ def turn_scores(conv: Conversation) -> dict[int, float]:
     return {int(k): float(v) for k, v in raw.items()}
 
 
-def _skip_reason(conv: Conversation, i: int, min_score: float | None) -> str | None:
+def _skip_reason(
+    conv: Conversation, i: int, min_score: float | None, *, allow_short: bool = False
+) -> str | None:
     """Why agent turn ``i`` cannot be a training target (``None`` if it can)."""
     if i in _macro_turns(conv):
         return "macro_target"
     if not conv.turns[i].text.strip():
         return "empty_target"
-    if is_short_target(conv.turns[i]):
+    if not allow_short and is_short_target(conv.turns[i]):
         return "short_target"
     if i in _hard_flag_turns(conv):
         return "hard_flag_target"
@@ -303,7 +305,11 @@ class FormattedDataset:
 
 
 def _voice_contexts(
-    conv: Conversation, report: FormatReport, min_score: float | None = None
+    conv: Conversation,
+    report: FormatReport,
+    min_score: float | None = None,
+    *,
+    allow_short: bool = False,
 ) -> list[tuple[int, list[Message]]]:
     """``(target turn index, student-view history)`` for each usable agent target.
 
@@ -316,7 +322,7 @@ def _voice_contexts(
     for i, t in enumerate(conv.turns):
         if t.role != "agent":
             continue
-        reason = _skip_reason(conv, i, min_score)
+        reason = _skip_reason(conv, i, min_score, allow_short=allow_short)
         if reason is not None:
             report.skipped[reason] += 1
             if reason == "short_target":
@@ -500,7 +506,8 @@ def tool_eval_item(conv: Conversation, report: FormatReport) -> EvalItem | None:
 def slop_eval_items(conv: Conversation, report: FormatReport) -> list[EvalItem]:
     """Templated Bitext replies as ``slop_negative`` eval items."""
     out: list[EvalItem] = []
-    for i, ctx in _voice_contexts(conv, report):
+    # the templated replies are the slop examples as they are: short ones count too
+    for i, ctx in _voice_contexts(conv, report, allow_short=True):
         out.append(
             EvalItem(
                 id=f"{conv.conversation_id}#{i}",

@@ -618,3 +618,14 @@ def test_load_persona_strips_comment(tmp_path: Path) -> None:
     p.write_text("<!-- hidden -->\nBe brief.\n")
     assert load_persona(p) == "Be brief."
     assert "<!--" not in load_persona(Path(__file__).parents[2] / "resources" / "persona.md")
+
+
+def test_slop_negative_items_keep_short_replies(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(clean_mod, "MIN_AGENT_WORDS", 2)
+    c = mk("n", ("customer", "where is my refund"), ("agent", "Soon."))
+    c = c.model_copy(update={"source": "bitext", "conversation_id": "bitext:n"})
+    rep = FormatReport()
+    assert [i.kind for i in slop_eval_items(c, rep)] == ["slop_negative"]
+    assert not rep.skipped
+    assert sft_rows(c.model_copy(update={"source": "abcd"}), rep) == []
+    assert rep.skipped["short_target"] == 1
