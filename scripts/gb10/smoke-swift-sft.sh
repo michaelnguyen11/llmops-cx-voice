@@ -39,6 +39,29 @@ else
   OTHERS=$(uv run cxv queue list | python3 -c "import json,sys; print(sum(j['status'] in ('queued','running') for j in json.load(sys.stdin)['jobs']))")
   [[ "$OTHERS" == "0" ]] || { echo "refusing: $OTHERS other job(s) queued/running; --once would run them all"; exit 2; }
 fi
+# One run per job: create it here and hand it to the job, so the ms-swift loss curves (HF MLflow
+# callback) and the queue record (wait, run time, memory, GPU) land in the same MLflow run.
+MLFLOW_RUN_ID=$(MLFLOW_DISABLE_AGENT_HINT=1 uv run python -c "
+import sys
+from cx_voice.common.env import load_settings
+from cx_voice.common.tracking import Tracker
+print(Tracker(load_settings()).create_child_run(sys.argv[1]))" "$RUN") \
+  || { echo "cannot create the MLflow run (see the error above)" >&2; exit 1; }
+[[ -n "$MLFLOW_RUN_ID" ]] || { echo "MLflow run id is empty" >&2; exit 1; }
+export MLFLOW_RUN_ID
+# If the script exits before the job finished, do not leave the run RUNNING.
+JOB_FINISHED=0
+close_run() {
+  [[ "$JOB_FINISHED" == 1 ]] && return 0
+  MLFLOW_DISABLE_AGENT_HINT=1 uv run python -c "
+import sys
+from cx_voice.common.env import load_settings
+from cx_voice.common.tracking import Tracker
+Tracker(load_settings()).fail_run_if_running(sys.argv[1])" "$MLFLOW_RUN_ID" \
+    || echo "warning: could not end MLflow run $MLFLOW_RUN_ID" >&2
+}
+trap close_run EXIT
+echo "mlflow run: $MLFLOW_RUN_ID"
 SUBMIT=$(uv run cxv queue submit --image swift -- \
   swift sft configs/swift/smoke/sft-qwen35-0.8b.yaml \
   --dataset "$OUT/data.jsonl" --output_dir "$OUT/out" --add_version false --run_name "$RUN")
@@ -53,6 +76,7 @@ if [[ "$USE_SERVICE" == 1 ]]; then
 else
   uv run cxv queue worker --once || true
 fi
+JOB_FINISHED=1  # the queue worker ended the job; it also closes the run
 uv run cxv queue status "$JOB" | python3 -c "
 import json, sys
 j = json.load(sys.stdin)

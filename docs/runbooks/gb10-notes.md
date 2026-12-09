@@ -134,3 +134,9 @@ mark it FAILED.
 
 **Thinking.** The vLLM raw-prompt generation in the smoke started with `<think>`. Training and
 serving set `enable_thinking` to false.
+
+## nvidia-smi on unified memory (checked 2026-12-09)
+
+`nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits` prints `0, [N/A], [N/A]`: utilisation works, GPU memory fields are `[N/A]` because the GPU shares host memory. The queue therefore logs `gpu.util_pct` only. Memory is the HOST-wide `host.mem_*` family from `/proc/meminfo`: it covers GPU allocations (unified memory) but also any other work running on the machine at the same time, so compare `host.mem_peak_delta_gb` (peak minus the level at job start) and note concurrent jobs. A per-container figure (cgroup `memory.peak`) is not logged: GPU allocations on the GB10 may not be charged to the container cgroup (see above).
+
+`nvidia-smi` can hang in the driver (D state). The probe runs in its own daemon thread with a 2 s timeout and no wait on the killed child, so the watchdog never waits for it. It stops asking only on `[N/A]` or a missing binary, not on a timeout.

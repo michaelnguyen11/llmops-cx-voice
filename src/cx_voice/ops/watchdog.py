@@ -14,6 +14,7 @@ import logging
 import os
 import signal
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -47,6 +48,7 @@ class MemoryWatchdog:
         poll_ms: int = DEFAULT_POLL_MS,
         meminfo: Path = MEMINFO,
         on_kill: Callable[[], object] | None = None,
+        on_sample: Callable[[MemoryWatchdog], object] | None = None,
     ) -> None:
         self.pgid = pgid
         self.floor_gb = floor_gb
@@ -54,6 +56,7 @@ class MemoryWatchdog:
         self.poll_s = poll_ms / 1000
         self.meminfo = meminfo
         self.on_kill = on_kill
+        self.on_sample = on_sample  # called each poll after a good read; errors are ignored
         self.read_failures = 0
         self.triggered = False  # MemAvailable fell below the floor
         self.blind = False  # meminfo unreadable too often (fail closed)
@@ -61,6 +64,9 @@ class MemoryWatchdog:
         self.reading_gb: float | None = None  # MemAvailable at the breach
         self.total_gb: float | None = None
         self.min_available_gb: float | None = None
+        self.last_available_gb: float | None = None
+        self.first_available_gb: float | None = None
+        self._sample_log_at = 0.0
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="cxv-watchdog", daemon=True)
 
@@ -77,7 +83,8 @@ class MemoryWatchdog:
     def stop(self) -> None:
         self._stop.set()
         if self._thread.is_alive():
-            self._thread.join()
+            # Bounded: a thread stuck in on_kill must not hold up the worker forever.
+            self._thread.join(max(5.0, 10 * self.poll_s))
 
     def check_once(self) -> bool:
         """Read memory once; kill the job if below the floor or blind. True if it killed."""
@@ -87,6 +94,9 @@ class MemoryWatchdog:
             return self._read_failed()
         self.read_failures = 0
         self.total_gb = total
+        self.last_available_gb = avail
+        if self.first_available_gb is None:
+            self.first_available_gb = avail
         if self.min_available_gb is None or avail < self.min_available_gb:
             self.min_available_gb = avail
         if avail >= self.floor_gb:
@@ -129,11 +139,23 @@ class MemoryWatchdog:
             self.error = True
             log.exception("watchdog: on_kill failed")
 
+    def _sample(self) -> None:
+        if self.on_sample is None:
+            return
+        try:
+            self.on_sample(self)
+        except Exception:  # noqa: BLE001 - observability must never disturb the guard
+            now = time.monotonic()
+            if now - self._sample_log_at >= 60.0:  # rate limited: one line a minute
+                self._sample_log_at = now
+                log.warning("watchdog: on_sample failed", exc_info=True)
+
     def _run(self) -> None:
         try:
             while not self._stop.is_set():
                 if self.check_once():
                     return
+                self._sample()
                 self._stop.wait(self.poll_s)
         except Exception:  # noqa: BLE001 - the thread must never die silently
             log.exception("watchdog: loop crashed; killing group %d", self.pgid)

@@ -26,7 +26,7 @@ from typing import Any
 
 import yaml
 from mlflow import MlflowClient
-from mlflow.entities import Dataset, DatasetInput, InputTag, RunStatus
+from mlflow.entities import Dataset, DatasetInput, InputTag, RunStatus, RunTag
 from mlflow.entities.metric import Metric
 from mlflow.entities.param import Param
 from mlflow.exceptions import MlflowException
@@ -48,6 +48,7 @@ ALIASES = frozenset().union(*CALLER_ALIASES.values())
 _HUB_TAG = re.compile(r"^v\d+$")
 _MAX_PARAM = 5000
 _BATCH = 100
+_METRIC_BATCH = 1000  # MLflow log_batch limit per request
 
 
 class TrackingError(RuntimeError):
@@ -256,6 +257,45 @@ class Tracker:
             for i in range(0, len(items), _BATCH):
                 self.client.log_batch(run_id, metrics=items[i : i + _BATCH])
 
+    def create_gpu_job_run(self, job_id: str, parent_run_id: str | None = None) -> str:
+        """Lightweight run ``queue-<job_id>`` for a queue job that has no MLflow run of its own."""
+        tags = {RUN_NAME_TAG: f"queue-{job_id}", "cxv.kind": "gpu_job", "cxv.queue.job_id": job_id}
+        if parent_run_id:
+            tags[PARENT_TAG] = parent_run_id
+        with self._guard("create_run"):
+            run = self.client.create_run(self.experiment_id(), tags=tags)
+        return str(run.info.run_id)
+
+    def log_job_record(
+        self,
+        run_id: str,
+        params: Mapping[str, str],
+        tags: Mapping[str, str],
+        metrics: Mapping[str, float],
+        series: list[tuple[str, int, float]],
+    ) -> None:
+        """Queue record of a GPU job: final metrics, a stepped time series, tags, then params.
+
+        Params go last because MLflow rejects a changed value of an existing param: on a reused
+        run that must not cost the metrics. Series points are ``(key, step, value)``. The caller
+        bounds the calls in time (``ops.jobtrack.run_bounded``).
+        """
+        now = int(time.time() * 1000)
+        points = [Metric(k, float(v), now, 0) for k, v in metrics.items()]
+        points += [Metric(k, float(v), now, step) for k, step, v in series]
+        with self._guard("log_job_record"):
+            for i in range(0, len(points), _METRIC_BATCH):
+                self.client.log_batch(run_id, metrics=points[i : i + _METRIC_BATCH])
+            self.client.log_batch(run_id, tags=[RunTag(k, v) for k, v in tags.items()])
+            self.client.log_batch(
+                run_id, params=[Param(k, v[:_MAX_PARAM]) for k, v in params.items()]
+            )
+
+    def end_run(self, run_id: str, status: str) -> None:
+        """End the run as ``FINISHED``, ``FAILED`` or ``KILLED``."""
+        with self._guard("end_run"):
+            self.client.set_terminated(run_id, status)
+
     def log_text(self, run_id: str, text: str, artifact_file: str) -> None:
         with self._guard("log_text"):
             self.client.log_text(run_id, text, artifact_file)
@@ -313,11 +353,28 @@ class Tracker:
 
     def fail_run_if_running(self, run_id: str) -> bool:
         """Mark the run FAILED if it is still RUNNING; True if it was changed."""
-        with self._guard("fail_run_if_running"):
-            status = self.client.get_run(run_id).info.status
-            if status != RunStatus.to_string(RunStatus.RUNNING):
-                return False
-            self.client.set_terminated(run_id, RunStatus.to_string(RunStatus.FAILED))
+        return self._end_if_running(run_id, RunStatus.FAILED)
+
+    def finish_run_if_running(self, run_id: str) -> bool:
+        """Mark the run FINISHED if it is still RUNNING (a done job); True if changed."""
+        return self._end_if_running(run_id, RunStatus.FINISHED)
+
+    def kill_run_if_running(self, run_id: str) -> bool:
+        """Mark the run KILLED if it is still RUNNING (a cancelled job); True if changed."""
+        return self._end_if_running(run_id, RunStatus.KILLED)
+
+    def _end_if_running(self, run_id: str, status: int) -> bool:
+        with self._guard("end_run_if_running"):
+            try:
+                current = self.client.get_run(run_id).info.status
+                if current != RunStatus.to_string(RunStatus.RUNNING):
+                    return False
+                self.client.set_terminated(run_id, RunStatus.to_string(status))
+            except MlflowException as exc:
+                gone = "RESOURCE_DOES_NOT_EXIST" in str(exc.error_code)
+                if gone or "lifecycle_stage" in str(exc) or "deleted" in str(exc).lower():
+                    return False  # missing or deleted run: nothing left to close
+                raise
         return True
 
     @contextmanager

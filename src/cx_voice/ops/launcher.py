@@ -65,6 +65,23 @@ class LaunchError(RuntimeError):
     """The job cannot be launched safely (the queue refuses it, exit 3)."""
 
 
+def clean_env() -> dict[str, str]:
+    """This process's environment without ``MLFLOW_*``: ``Tracker`` puts credentials in
+    ``os.environ`` while a call runs, and helper processes (docker, git, nvidia-smi) must not
+    inherit them.
+
+    Never raises. Another thread may add or remove ``MLFLOW_*`` keys while we copy, which can
+    raise ``KeyError`` or ``RuntimeError``: retry a few times, then fall back to the allowlisted
+    ``HOST_BASE_ENV`` variables read one by one (never the unfiltered environment).
+    """
+    for _ in range(5):
+        try:
+            return {k: v for k, v in dict(os.environ).items() if not k.startswith("MLFLOW_")}
+        except (KeyError, RuntimeError):
+            continue
+    return {n: v for n in HOST_BASE_ENV if (v := os.environ.get(n))}
+
+
 def docker_prefix(environ: Mapping[str, str]) -> list[str]:
     return shlex.split(environ.get(DOCKER_CMD_ENV) or "docker")
 
@@ -127,7 +144,9 @@ def resolve_image_id(prefix: list[str], image: str, run: Runner = subprocess.run
     ref = image_ref(image)
     argv = docker_argv(prefix, ["image", "inspect", "--format", "{{.Id}}", ref])
     try:
-        out = run(argv, capture_output=True, text=True, check=True, timeout=30).stdout.strip()
+        out = run(
+            argv, capture_output=True, text=True, check=True, timeout=30, env=clean_env()
+        ).stdout.strip()
     except (OSError, subprocess.SubprocessError) as exc:
         raise LaunchError(f"cannot resolve image {ref}: {type(exc).__name__}") from exc
     if not out:
@@ -151,7 +170,7 @@ def hf_cache_dir(base: Mapping[str, str]) -> Path:
 
 def _git(repo: Path, run: Runner, *args: str) -> str:
     argv = ["git", "-C", str(repo), *args]
-    return run(argv, capture_output=True, text=True, check=True, timeout=30).stdout
+    return run(argv, capture_output=True, text=True, check=True, timeout=30, env=clean_env()).stdout
 
 
 def git_state(repo: Path, run: Runner = subprocess.run) -> tuple[str, bool]:

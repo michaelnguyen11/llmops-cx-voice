@@ -13,7 +13,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Protocol
 
-from cx_voice.ops.launcher import Runner, docker_argv, docker_prefix
+from cx_voice.ops.launcher import Runner, clean_env, docker_argv, docker_prefix
 
 COMPOSE_PROJECT = "cx-voice-serve"
 CTL = Path("deploy") / "serve" / "ctl.sh"
@@ -71,7 +71,9 @@ class ComposeServe:
         args = ["ps", "-aq", "--filter", f"label=com.docker.compose.project={COMPOSE_PROJECT}"]
         argv = docker_argv(docker_prefix(self._environ), args)
         try:
-            out = self._run(argv, check=True, capture_output=True, text=True, timeout=30)
+            out = self._run(
+                argv, check=True, capture_output=True, text=True, timeout=30, env=clean_env()
+            )
         except (OSError, subprocess.SubprocessError) as exc:
             raise ServeError(f"cannot list serve containers: {type(exc).__name__}") from exc
         return str(out.stdout).strip()

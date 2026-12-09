@@ -10,12 +10,15 @@ import pytest
 from fakes import DOCKER_SCRIPT, FAKE_IMAGE_ID, SECRET_VALUES, FakeServe, write_meminfo
 
 from cx_voice.common.env import Settings
+from cx_voice.ops import jobtrack
 from cx_voice.ops.queue import JobQueue, WorkerDeps
 
 
 @pytest.fixture(autouse=True)
 def _isolate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(jobtrack, "_inflight", None)  # an abandoned call of an earlier test
+    monkeypatch.setattr(jobtrack, "_child", None)
     for var in ("CXV_ENV_FILE", "CXV_PARENT_RUN_ID", "MLFLOW_RUN_ID", "CXV_DOCKER_CMD"):
         monkeypatch.delenv(var, raising=False)
 
