@@ -10,6 +10,7 @@ Which turns are scored (``eligible_turns``)
 Only conversations whose source role is ``voice``, and in them only agent turns that
 
 * have no ``action`` and non-empty text (action-only turns are not SFT targets),
+* have at least 2 words (``clean.is_short_target``: "ok" is context only; ``short_target``),
 * are not in ``meta.macro_turns`` (1.4 already excluded them),
 * have at least one earlier customer turn (an SFT row needs a user message).
 
@@ -79,6 +80,7 @@ from cx_voice.common.judge_cli import (
     estimate_cli_run,
 )
 from cx_voice.common.schemas import Conversation, Turn
+from cx_voice.data.clean import is_short_target
 
 RUBRIC_PATH = Path(__file__).resolve().parents[3] / "resources" / "scorer_rubric.md"
 DEFAULT_MAX_CONTEXT_CHARS = 8000
@@ -143,6 +145,8 @@ def eligible_turns(conv: Conversation) -> tuple[list[int], Counter[str]]:
             continue
         if t.action is not None or not t.text.strip():
             skipped["action_or_empty"] += 1
+        elif is_short_target(t):
+            skipped["short_target"] += 1
         elif i in macros:
             skipped["macro"] += 1
         elif not seen_customer:
