@@ -59,6 +59,8 @@ class Settings(BaseModel, frozen=True):
     cxv_judge_model: str | None = None
     cxv_judge_concurrency: int = 4
     """Parallel ``claude -p`` calls for the ``claude_cli`` judge backend."""
+    cxv_redact_workers: int | None = None
+    """Redaction processes (``CXV_REDACT_WORKERS``); ``None``: ``default_redact_workers()``."""
     cxv_claude_timeout_s: float = 180.0
     cxv_claude_bin: str = "claude"
 
@@ -99,6 +101,12 @@ def _read_file(env_file: Path | None, environ: Mapping[str, str]) -> dict[str, s
     if path.stat().st_mode & (stat.S_IRWXG | stat.S_IRWXO):
         raise SettingsError(f"env file {path} is accessible by others; run: chmod 600 {path}")
     return parse_env_file(path)
+
+
+def default_redact_workers(cpus: int | None = None) -> int:
+    """``min(8, cpu_count - 2)``, at least 1: each worker holds a ~1-2 GB spaCy model."""
+    n = cpus if cpus is not None else (os.cpu_count() or 1)
+    return max(1, min(8, n - 2))
 
 
 def _number(name: str, raw: str, kind: type[float] | type[int]) -> float:
@@ -151,6 +159,9 @@ def load_settings(
     if merged.get("CXV_JUDGE_CONCURRENCY"):
         raw = merged["CXV_JUDGE_CONCURRENCY"]
         kw["cxv_judge_concurrency"] = int(_number("CXV_JUDGE_CONCURRENCY", raw, int))
+    if merged.get("CXV_REDACT_WORKERS"):
+        raw = merged["CXV_REDACT_WORKERS"]
+        kw["cxv_redact_workers"] = int(_number("CXV_REDACT_WORKERS", raw, int))
     for var, field in _PATHS.items():
         if merged.get(var):
             kw[field] = Path(merged[var]).expanduser()
