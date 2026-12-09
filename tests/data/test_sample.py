@@ -18,6 +18,7 @@ from cx_voice.common.config import DataConfig, SourceConfig
 from cx_voice.common.judge import JudgeItem, Verdict
 from cx_voice.common.schemas import Conversation, Turn
 from cx_voice.data import build as build_mod
+from cx_voice.data import clean as clean_mod
 from cx_voice.data import cli_ops
 from cx_voice.data import publish as pub
 from cx_voice.data import score as score_mod
@@ -33,6 +34,12 @@ from cx_voice.data.sample import (
 from cx_voice.data.score import custom_id_for, eligible_turns
 
 LICENSES = {"abcd": "MIT", "twitter": "CC-BY-NC-SA-4.0", "ubuntu": "unknown"}
+
+
+@pytest.fixture(autouse=True)
+def _english(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The synthetic corpus is random letters, not a language: skip the language rule."""
+    monkeypatch.setattr(clean_mod, "is_english", lambda *_a, **_k: True)
 
 
 def _words(rng: random.Random, n: int = 7) -> str:
@@ -661,3 +668,27 @@ def test_empty_sampled_source_is_warned(tmp_path: Path) -> None:
         on_note=notes.append,
     )
     assert not any(n.startswith("WARNING: sample:") for n in notes)
+
+
+def test_short_agent_turns_cost_no_budget() -> None:
+    """Short turns are never scored (clean.is_short_target), so the sampler does not count them."""
+    shortened: list[Conversation] = []
+    for c in corpus():
+        agents = 0
+        turns = []
+        for t in c.turns:
+            if t.role == "agent":
+                agents += 1
+                if agents % 2 == 0:
+                    t = t.model_copy(update={"text": "Okay."})
+            turns.append(t)
+        shortened.append(c.model_copy(update={"turns": turns}))
+    all_agent = sum(
+        1 for c in shortened if c.source in LICENSES for t in c.turns if t.role == "agent"
+    )
+    rep = SampleReport()
+    out = sample_for_scoring(shortened, budget_cfg(10_000), rep)
+    assert rep.turns_to_score == turns_of(out) < all_agent
+    for c in out:
+        scored = eligible_turns(c)[0]
+        assert all(i not in scored for i, t in enumerate(c.turns) if t.text == "Okay.")
