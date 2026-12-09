@@ -1,0 +1,33 @@
+# swift sft, grounded voice run (task G.6, ADR-018). A copy of sft-qwen35-4b.yaml; lines marked
+# "G.6:" are the only changes. Data: the grounded files of the dataset vN (grounded/sft/train.jsonl,
+# grounded/sft/dev.jsonl), rendered with the PROVISIONAL RAG layout provisional-last-user-v0
+# (cx_voice.common.rag_prompt, spec 2.7). Token measurements and estimates:
+# docs/runbooks/grounded-training.md. Trailing comments cite ms-swift at commit 93e0f54.
+model: Qwen/Qwen3.5-4B                      # swift/arguments/base_args/model_args.py:68
+model_revision: 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a   # swift/arguments/base_args/model_args.py:71
+use_hf: true                                # swift/arguments/base_args/base_args.py:151
+enable_thinking: false                      # swift/arguments/base_args/template_args.py:148
+torch_dtype: bfloat16                       # swift/arguments/base_args/model_args.py:74
+attn_impl: sdpa                             # swift/arguments/base_args/model_args.py:79
+tuner_type: lora                            # swift/arguments/base_args/base_args.py:126
+lora_rank: 64                               # swift/arguments/tuner_args.py:133
+lora_alpha: 128                             # swift/arguments/tuner_args.py:134
+target_modules: all-linear                  # swift/arguments/tuner_args.py:126
+loss_scale: last_round                      # swift/arguments/base_args/template_args.py:141 (strategies: swift/loss_scale/base.py:9)
+# G.6: 4096 -> 3072. Measured with the Qwen3.5-4B tokenizer (chat template, thinking off): grounded
+# SFT rows p99 713-731, max 1541 tokens (G.4 rows; whole MultiDoc2Dial train pool, 24.5k turns); ABCD-native
+# not_covered rows can reach ~2k (estimate: ABCD history max 860 + docs max 1099). 3072 covers all
+# of it with ~1k margin. A longer row is skipped, never cut: truncation_strategy defaults to 'delete'
+# (template_args.py:133, :168-169), encoded as 'raise' (:182-184) and skipped on MaxLengthError
+# (swift/dataset/preprocessor/core.py:247, swift/dataset/utils.py:106). Batches pad to their longest
+# row, so 3072 is a ceiling, not a per-step cost.
+max_length: 3072                            # swift/arguments/base_args/template_args.py:131
+num_train_epochs: 2                         # HF TrainingArguments field, inherited: swift/trainers/arguments.py:335
+learning_rate: 1.0e-4                       # swift/arguments/sft_args.py:167
+per_device_train_batch_size: 4              # swift/trainers/arguments.py:130
+gradient_accumulation_steps: 4              # swift/trainers/arguments.py:132
+gradient_checkpointing: true                # swift/trainers/arguments.py:135
+save_steps: 200                             # HF TrainingArguments field, inherited: swift/trainers/arguments.py:335
+seed: 42                                    # swift/arguments/base_args/base_args.py:139
+report_to: [mlflow]                         # swift/trainers/arguments.py:150
+external_plugins: [plugins/gb10_conv3d_no_cudnn.py]   # swift/arguments/base_args/base_args.py:128; GB10 cuDNN Conv3d gap (gb10-notes.md)

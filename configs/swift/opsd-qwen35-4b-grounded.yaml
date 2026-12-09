@@ -1,0 +1,74 @@
+# swift rlhf, grounded voice run (task G.6, ADR-018; OPSD via GKD, ms-swift
+# examples/train/rlhf/opsd/opsd.sh). A copy of opsd-qwen35-4b.yaml; lines marked "G.6:" are the only
+# changes. Data: grounded/opsd/voice.jsonl of the dataset vN; --adapter is the grounded SFT LoRA.
+# The docs sit in the last user message (PROVISIONAL layout provisional-last-user-v0, spec 2.7), and
+# teacher_prompt (persona + that whole message) replaces it for the teacher only
+# (swift/rl_core/data.py:85-108), so the teacher sees the docs too. The JSON-string columns
+# rag_context / retrieval / variant go to OnPolicySample.extra (data.py:158-182) and never reach
+# encode (data.py:184-200) or the colocate rollout request (swift/rlhf_trainers/rollout_mixin.py:1635).
+# Measurements, memory arithmetic and estimates: docs/runbooks/grounded-training.md.
+# Comments cite ms-swift at 93e0f54.
+rlhf_type: gkd                              # swift/arguments/rlhf_args.py:233
+model: Qwen/Qwen3.5-4B                      # swift/arguments/base_args/model_args.py:68
+model_revision: 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a   # swift/arguments/base_args/model_args.py:71
+use_hf: true                                # swift/arguments/base_args/base_args.py:151
+enable_thinking: false                      # swift/arguments/base_args/template_args.py:148
+remove_unused_columns: false                # swift/arguments/base_args/data_args.py:106 (keeps teacher_id / lineage / grounded columns)
+# teacher_tag_key: teacher_id               # swift/rlhf_trainers/args_mixin.py:198; only with --teacher_model_server routing (M3 open question, spec 2.3)
+torch_dtype: bfloat16                       # swift/arguments/base_args/model_args.py:74
+attn_impl: sdpa                             # swift/arguments/base_args/model_args.py:79
+tuner_type: lora                            # swift/arguments/base_args/base_args.py:126
+lora_rank: 64                               # swift/arguments/tuner_args.py:133
+lora_alpha: 128                             # swift/arguments/tuner_args.py:134
+target_modules: all-linear                  # swift/arguments/tuner_args.py:126
+# no teacher_model -> dynamic self-teacher (student weights) reading teacher_prompt; teacher_model is swift/arguments/rlhf_args.py:71
+lmbda: 1.0                                  # swift/arguments/rlhf_args.py:263 (fully on-policy)
+beta: 1.0                                   # swift/arguments/rlhf_args.py:240 (reverse KL)
+temperature: 1.0                            # swift/arguments/rlhf_args.py:258
+sft_alpha: 0                                # swift/arguments/rlhf_args.py:262
+# G.6: kept at 4096 (owner decision after review). The binding view is the TEACHER view, not the
+# student prompt: it is encoded with truncation 'raise' and no resample
+# (swift/rlhf_trainers/gkd_helpers.py:46; template_args.py:182-184), so one over-long teacher view
+# stops the run, while over-long student prompts are resampled (swift/rlhf_trainers/gkd_trainer.py:306-307).
+# Measured (Qwen3.5-4B tokenizer, chat template, thinking off): teacher views (persona + docs +
+# customer) p99 771-805, max 1630 over the whole MultiDoc2Dial train pool; + 128 completion = 1758.
+# With G.4's docs cap the theoretical bound is ~3.1k, so 3072 had no margin. Invariant (tested):
+# measured teacher-view max + max_completion_length <= max_length. A pre-flight token-length check in
+# `cxv train run` (2.1) is an open M2 item.
+max_length: 4096                            # swift/arguments/base_args/template_args.py:131
+# G.6: 256 -> 128. Grounded targets with [n] markers: p99 73-78 tokens (incl. <|im_end|>), 0.07%
+# over 128. Rollouts stop at EOS, so this only cuts runaway replies.
+max_completion_length: 128                  # swift/arguments/rlhf_args.py:242
+use_vllm: true                              # swift/rlhf_trainers/args_mixin.py:169
+vllm_mode: colocate                         # swift/rlhf_trainers/args_mixin.py:170
+# G.6: 0.5 -> 0.25. vLLM reserves util x total (~121.6 GiB) and takes KV = reserved - weights -
+# profile peak - CUDA graphs (vllm/v1/worker/gpu_worker.py:606-610). On the GB10 (integrated GPU,
+# vllm/platforms/cuda.py:684) "free" is psutil `available` (vllm/utils/mem_utils.py:148-155), so
+# page cache counts as free but must actually be reclaimed when vLLM allocates; R.8's
+# CUBLAS_STATUS_INTERNAL_ERROR in determine_available_memory was that. Drop the page cache before
+# the job (grounded-training.md). 0.25 = 30.4 GiB: weights 8.7 + profile/graphs ~4 + KV ~17.7 GiB,
+# several times one rollout (16 sequences, rollout_mixin.py:466-468). Rollout-phase peak ~44-53 GiB
+# vs ~74-83 GiB at 0.5 (gb10-notes.md).
+vllm_gpu_memory_utilization: 0.25           # swift/rlhf_trainers/args_mixin.py:37
+# G.6: new. Default None makes vLLM use the model's 262,144 tokens (config.json) and size the KV
+# cache for one such request. = max_length, so a rollout never yields a student sequence the trainer
+# cannot encode: max_tokens is capped at max_model_len - prompt (swift/infer_engine/infer_engine.py:245-256).
+vllm_max_model_len: 4096                    # swift/rlhf_trainers/args_mixin.py:42 (passed at rollout_mixin.py:520)
+# G.6: new. Text-only rollouts: no image or video slots, so vLLM builds no vision tower and does not
+# profile it at start-up (vllm/model_executor/models/interfaces.py:374 in the image). Parsed for rlhf
+# at swift/rlhf_trainers/args_mixin.py:45, :59-60 (VllmArguments.__post_init__, reached through
+# args_mixin.py:488-489), passed to the colocate engine at rollout_mixin.py:518 and to vLLM at
+# swift/infer_engine/vllm_engine.py:328-329. Open: the per-step weight sync also sends visual.* weights
+# (rollout_mixin.py:619-640); confirm on the first run that language-only vLLM skips them.
+vllm_limit_mm_per_prompt: '{"image": 0, "video": 0}'   # swift/rlhf_trainers/args_mixin.py:45
+sleep_level: 1                              # swift/rlhf_trainers/args_mixin.py:188
+per_device_train_batch_size: 4              # swift/trainers/arguments.py:130
+gradient_accumulation_steps: 4              # swift/trainers/arguments.py:132
+learning_rate: 2.0e-5                       # swift/arguments/sft_args.py:167
+max_steps: 500                              # HF TrainingArguments field, inherited: swift/trainers/arguments.py:335
+save_steps: 50                              # HF TrainingArguments field, inherited: swift/trainers/arguments.py:335
+gradient_checkpointing: true                # swift/trainers/arguments.py:135
+deepspeed: zero0                            # HF TrainingArguments field, inherited: swift/trainers/arguments.py:335
+seed: 42                                    # swift/arguments/base_args/base_args.py:139
+report_to: [mlflow]                         # swift/trainers/arguments.py:150
+external_plugins: [plugins/gb10_conv3d_no_cudnn.py]   # swift/arguments/base_args/base_args.py:128; GB10 cuDNN Conv3d gap (gb10-notes.md)

@@ -310,6 +310,13 @@ seed: 42
 report_to: [mlflow]
 external_plugins: [plugins/gb10_conv3d_no_cudnn.py]   # GB10: Conv3d without cuDNN (gb10-notes.md)
 
+# configs/swift/{sft,opsd}-qwen35-4b-grounded.yaml (task G.6, ADR-018): copies of the two files above for the grounded
+# files of vN (grounded/sft/{train,dev}.jsonl, grounded/opsd/voice.jsonl). Only these differ, from token measurements and
+# the GB10 memory plan (docs/runbooks/grounded-training.md): SFT max_length 3072; OPSD keeps max_length 4096 (the binding
+# length is the teacher view: measured max + max_completion_length <= max_length) and sets max_completion_length 128,
+# vllm_gpu_memory_utilization 0.25, vllm_max_model_len 4096, vllm_limit_mm_per_prompt {"image": 0, "video": 0}.
+# tests/test_swift_configs.py pins the difference.
+
 # configs/swift/placeholders/*-qwen4-35b.yaml (not matched by configs/swift/*.yaml, so not runnable): same keys; model Qwen/Qwen4-35B-A3B, FP8 or 4-bit base,
 # lora_rank 8-16, experts_impl grouped_mm, router_aux_loss_coef 1e-3 (ms-swift examples/models/qwen4_moe/).
 # Values are set from the M7 memory check, not guessed.
