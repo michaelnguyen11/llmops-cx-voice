@@ -21,14 +21,21 @@ from cx_voice.common.config import DataConfig, JudgeBackend, JudgeConfig, load_d
 from cx_voice.common.env import Settings, default_redact_workers
 from cx_voice.common.hub import HubClient
 from cx_voice.common.judge import CLI_BACKEND, JudgeError, Scorer, make_client
-from cx_voice.common.judge_cli import ClaudeCliJudge, JudgeAuthError, JudgeLimitReached
+from cx_voice.common.judge_cli import (
+    ClaudeCliJudge,
+    JudgeAuthError,
+    JudgeLimitReached,
+    signals_as_interrupt,
+)
+from cx_voice.common.prompt_registry import sync_prompts
 from cx_voice.common.tracking import Tracker, TrackingError, TrackingServerError
 from cx_voice.data.build import BuildResult, build_dataset
+from cx_voice.data.build_tracking import BuildRecorder
 from cx_voice.data.format import FrozenEvalError, data_config_hash
 from cx_voice.data.loaders import LoaderError
 from cx_voice.data.publish import PublishRefused, approve, publish
 from cx_voice.data.redact import Analyzer
-from cx_voice.data.score import build_spec, make_judge
+from cx_voice.data.score import build_spec, make_judge, rubric_sha
 from cx_voice.ops.launcher import git_state
 
 EXIT_ERROR, EXIT_REFUSED = 1, 3
@@ -64,8 +71,12 @@ class BuildOptions:
 Result = tuple[int, dict[str, Any]]
 
 
-def _fail(code: int, error: str) -> Result:
-    return code, {"status": "refused" if code == EXIT_REFUSED else "error", "error": error}
+def _fail(code: int, error: str, exc: BaseException | None = None) -> Result:
+    """``error_type`` (the class) goes to MLflow; ``error`` may hold row text and is stdout only."""
+    payload = {"status": "refused" if code == EXIT_REFUSED else "error", "error": error}
+    if exc is not None:
+        payload["error_type"] = type(exc).__name__
+    return code, payload
 
 
 def config_env(settings: Settings, *, no_score: bool = False) -> dict[str, str]:
@@ -258,6 +269,23 @@ def _summary(result: BuildResult) -> dict[str, Any]:
     }
 
 
+def run_params(cfg: DataConfig, opts: BuildOptions, workers: int | None) -> dict[str, object]:
+    """Flags and judge identity of the build, logged as MLflow params (``build.*``, ``judge.*``)."""
+    return {
+        "build.eval_version": opts.eval_version,
+        "build.limit": opts.limit,
+        "build.score_limit": opts.score_limit,
+        "build.no_score": opts.no_score,
+        "build.no_publish": opts.no_publish,
+        "build.judge_backend": None if opts.no_score else cfg.score.judge.backend,
+        "build.judge_concurrency": opts.judge_concurrency,
+        "build.redact_workers": workers if workers is not None else opts.redact_workers,
+        "build.stage_cache": not opts.no_stage_cache,
+        "judge.model": None if opts.no_score else cfg.score.judge.model,
+        "judge.rubric_sha": None if opts.no_score else rubric_sha(),
+    }
+
+
 def run_build(
     settings: Settings,
     opts: BuildOptions,
@@ -268,10 +296,40 @@ def run_build(
     scorer: Scorer | None = None,
     analyzer: Analyzer | None = None,
 ) -> Result:
-    """Build (and publish unless ``--no-publish``). Returns ``(exit code, JSON payload)``."""
+    """Build (and publish unless ``--no-publish``). Returns ``(exit code, JSON payload)``.
+
+    Every build that gets past option and judge checks has an MLflow run (``BuildRecorder``),
+    published or not; it ends FINISHED, FAILED, or KILLED (Ctrl-C, usage-limit pause).
+    """
     bad = _check_options(opts)
     if bad:
         return _fail(EXIT_REFUSED, bad)
+    rec = BuildRecorder(log)
+    try:
+        with signals_as_interrupt():  # SIGTERM/SIGHUP stop the run like Ctrl-C, at any stage
+            code, payload = _execute(settings, opts, log, rec, hub, tracker, scorer, analyzer)
+            rec.finish(code, payload)
+    except (KeyboardInterrupt, SystemExit):  # SystemExit: redaction turns SIGTERM into it
+        rec.interrupted()
+        raise
+    except BaseException as exc:
+        rec.crashed(exc)
+        raise
+    finally:
+        rec.close()
+    return code, payload
+
+
+def _execute(
+    settings: Settings,
+    opts: BuildOptions,
+    log: Callable[[str], None],
+    rec: BuildRecorder,
+    hub: HubClient | None,
+    tracker: Tracker | None,
+    scorer: Scorer | None,
+    analyzer: Analyzer | None,
+) -> Result:
     try:
         cfg = with_backend(
             load_data_config(opts.config, env=config_env(settings, no_score=opts.no_score)),
@@ -292,6 +350,16 @@ def run_build(
             if isinstance(scorer, ClaudeCliJudge):  # fail before the long pipeline
                 info = scorer.check_ready()
                 log(f"judge: claude_cli {info.version}, subscription login (no API key used)")
+        git = git_state(REPO_ROOT)
+        rec.begin(
+            settings, tracker, cfg, cfg_hash, run_params(cfg, opts, None), git,
+            publish=not opts.no_publish,
+        )  # fmt: skip
+        rec.sync_prompts(git)
+        rec.start_system_metrics(settings)
+        rec.attach_judge(
+            settings, cfg, None if opts.no_score else scorer, score_limit=opts.score_limit
+        )
         result = build_dataset(
             cfg,
             local_dir(settings, opts, cfg_hash),
@@ -304,7 +372,10 @@ def run_build(
             on_note=log,
             redact_workers=lambda: redact_workers(settings, opts, log),
             stage_cache=not opts.no_stage_cache,
+            on_metrics=rec.stage_metrics,
+            on_progress=rec.progress,
         )
+        rec.after_build(result)
         payload = {"status": "built_local", **_summary(result)}
         if opts.no_publish:
             return 0, payload
@@ -313,18 +384,19 @@ def run_build(
             tracker,
             cfg,
             result,
-            git=git_state(REPO_ROOT),
+            git=git,
             version=opts.version,
             freeze_unscored_eval=opts.freeze_unscored_eval,
+            run_id=rec.run_id,
         )
     except JudgeLimitReached as exc:
         return EXIT_ERROR, {"status": "paused_usage_limit", "reset": exc.reset, "error": str(exc)}
     except JudgeAuthError as exc:
-        return _fail(EXIT_REFUSED, str(exc))
+        return _fail(EXIT_REFUSED, str(exc), exc)
     except (PublishRefused, FrozenEvalError, TrackingServerError) as exc:
-        return _fail(EXIT_REFUSED, str(exc))
+        return _fail(EXIT_REFUSED, str(exc), exc)
     except (JudgeError, LoaderError, TrackingError, ValueError, OSError) as exc:
-        return _fail(EXIT_ERROR, f"{type(exc).__name__}: {exc}")
+        return _fail(EXIT_ERROR, f"{type(exc).__name__}: {exc}", exc)
     payload.update(
         status="published",
         version=pub.version,
@@ -334,6 +406,30 @@ def run_build(
         eval_state=pub.eval_state,
     )
     return 0, payload
+
+
+def run_prompts_sync(
+    settings: Settings, *, tracker: Tracker | None = None, git: tuple[str, bool] | None = None
+) -> Result:
+    """``cxv prompts sync``: register changed prompts, print ``name -> version``.
+
+    A dirty tree registers nothing (versions name commits); the alias ``in-use`` is moved only by
+    a published build from a clean tree, never here.
+    """
+    try:
+        tracker = tracker or Tracker(settings)
+        tracker.check_server()
+        git = git or git_state(REPO_ROOT)
+        synced = sync_prompts(tracker, git, create=not git[1], move_alias=False)
+    except TrackingServerError as exc:
+        return _fail(EXIT_REFUSED, str(exc), exc)
+    except (TrackingError, ValueError, OSError) as exc:
+        return _fail(EXIT_ERROR, f"{type(exc).__name__}: {exc}", exc)
+    return 0, {
+        "status": "synced",
+        "git_dirty": git[1],
+        "prompts": {n: {"version": s.version, "created": s.created} for n, s in synced.items()},
+    }
 
 
 def _preflight(hub: HubClient, tracker: Tracker, cfg: DataConfig, opts: BuildOptions) -> None:

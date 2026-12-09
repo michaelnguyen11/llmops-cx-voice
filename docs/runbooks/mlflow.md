@@ -193,3 +193,73 @@ tags.`cxv.queue.job_id` = '<job_id>'
 metrics.`host.mem_peak_used_gb` > 100
 params.`queue.cmd_kind` = 'swift sft' and metrics.`queue.run_s` > 3600
 ```
+
+## Observing CX Voice in MLflow
+
+Tracking is part of `cxv data build` (task 1.7, FR-D9). Browse the `cx-voice` experiment (UI: `http://localhost:5000` through the SSH tunnel). MLflow 3.18 has two views of the same experiment: **Model training** (runs, metrics, artifacts) and **GenAI** (Traces, Prompts, Evaluations).
+
+### What a data build writes
+
+Every build gets a run from its first second, published or not (`--no-publish`, `--limit` and `--score-limit` pilots included). Name `data-build-<UTC stamp>`; after a successful publish the same run is renamed `data-build-vN` (there is one run per build, never two). It ends FINISHED, FAILED, or KILLED (Ctrl-C, or a Claude usage-limit pause: tag `cxv.status=paused_usage_limit`; re-run the same command to resume).
+
+| What | Where in the UI | Notes |
+|---|---|---|
+| Run, status, tags `cxv.kind`, `cxv.config_hash`, `cxv.git_sha`, `cxv.publish`, `cxv.status` | Model training, Runs table | `cxv.kind` is `data_build` for builds (train, eval, gate and serve runs will use their own kind) |
+| Params: resolved data config (`sources.*`, `score.*`, ...), flags `build.*`, `judge.model`, `judge.rubric_sha` | Run page, Overview and Parameters | the config is also the artifact `resolved.yaml` |
+| Live metrics: `stage.<name>.in/out/seconds`, `redact.progress` (step = conversations done), `redact.entities.*`, `demacro.*`, `clean.*`, `score.*`, `judge.*` | Run page, Model metrics; chart a metric across runs on the Runs page | `judge.latency_p50_s`, `judge.latency_p95_s`, `judge.calls`, `judge.thinking_tokens`, `judge.usage_pauses` |
+| System metrics `system/*` (CPU, memory, disk, network) | Run page, System metrics | sampled every 10 s |
+| Artifacts: `manifest.json`, `stage_summary.json`, `score_distribution.json` | Run page, Artifacts | |
+| Review table `review_sample.json`: 50 random scored turns (redacted text only) | Run page, Artifacts (table view) | look at it before `cxv data approve` |
+| Judge calls | GenAI, Traces (filter by run, or open the run and its Traces tab) | one trace `judge.score_turn` per sampled call: input = the redacted turn text, model, backend, rubric sha; output = the scores or the unscored reason; attributes `latency_s`, `input_tokens`, `output_tokens`, `thinking_tokens`, `attempts`; an unscored call has status ERROR |
+| Prompts | GenAI, Prompts; the run page lists the linked prompt versions | see Prompts below |
+
+Trace sampling: `CXV_TRACE_SAMPLE` (0 to 1). Default `1.0` with `--score-limit` (pilots), `0.02` otherwise; the sample is deterministic per `custom_id`. Aggregate `judge.*` metrics cover every call whatever the sample. Traces never hold raw (pre-redaction) text, environment values or credentials; a tracing error logs one warning and scoring continues.
+
+If MLflow is unreachable: a publishing build fails fast (exit 3); with `--no-publish` the build warns once and runs without a tracking run. If it goes away mid-build, logging stops after one warning, tracing is switched off, the trace flush is skipped (otherwise bounded to 15 s) and HTTP retries are short, so the build still ends. `--no-publish` does **create the `cx-voice` experiment if it is missing** (it never touches other experiments); a build run needs it.
+
+Signals: SIGTERM and SIGHUP stop a build like Ctrl-C at any stage and the run ends KILLED (`cxv.status=interrupted`).
+
+### Search filters and comparing runs
+
+Runs page, search box:
+
+```
+tags.cxv.kind = 'data_build'
+tags.cxv.kind = 'data_build' and tags.cxv.publish = 'true'
+tags.cxv.status = 'paused_usage_limit'
+tags.cxv.config_hash = '<hash>'
+params.judge.rubric_sha = '<sha>'
+metrics.judge.latency_p95_s > 30
+attributes.status = 'FAILED'
+```
+
+Select two or more runs and press Compare: parameters and metrics side by side (same `cxv.config_hash` with different `judge.rubric_sha` shows what a rubric change did to `score.*` and the histogram `score.hist.*`). Traces: GenAI, Traces, filter `status = 'ERROR'` for unscored calls, or `metadata.mlflow.sourceRun = '<run id>'` for one build.
+
+### Prompts
+
+`cxv prompts sync` mirrors the prompts the code uses into the MLflow Prompt Registry (GenAI, Prompts) and prints `name -> version`:
+
+| Prompt | Source |
+|---|---|
+| `cx-voice-student-system` | `resources/student_system.md` as `common/prompts.py` loads it (comments stripped) |
+| `cx-voice-judge-turn-score` | `resources/scorer_rubric.md` as `data/score.py` loads it (data scoring rubric) |
+| `cx-voice-teacher-persona` | `resources/persona.md` as `data/format.py` loads it |
+
+A new version is created only when the text's sha256 differs from the latest version. Version tags `sha256`, `git_sha`, `git_dirty`; commit message `sha256 <12 hex>`. The L2 pairwise rubric (`resources/judge_rubric.md`) is not registered until task 4.2 loads it.
+
+Rules (the registry mirrors what the code did, it never drives it):
+
+- `cxv data build` runs the same sync right after opening its run, tags the run `cxv.prompt.<name>=<version>` and links the versions to it (they show on the run page).
+- A **dirty-tree `--no-publish` build creates no versions** (a version should name a commit that exists); its run is tagged `cxv.prompt.<name>=unregistered` unless the latest version already has the same text.
+- The alias **`in-use`** (not `production`: alias names belong to the model lifecycle) moves only on a **published build from a clean tree**. `cxv prompts sync` registers versions on a clean tree and never moves the alias.
+- When publishing, a registry failure fails the build; otherwise it warns once.
+
+MLflow also tries to link a new prompt to the "active" experiment from a background thread; the sync waits for that thread and sets the `cx-voice` link itself, so there is no "Failed to tag prompt" warning and no link to the Default experiment.
+
+**The code is the source of truth.** Nothing loads prompt text from MLflow at runtime; the registry is for visibility and lineage (which prompt text produced which dataset, in a diff view across versions). To change a prompt, edit the file in `resources/`, review it in a PR, and the next build or `cxv prompts sync` registers it. Never edit a prompt in the UI: the next sync would not see it and the code would not use it.
+
+### Credentials and error text
+
+MLflow's background threads (system metrics, async trace export) read the login from the process env at request time, so during `cxv data build` `MLFLOW_TRACKING_*` are in the process env until the build ends (with short HTTP timeouts and retries). The `claude -p` child gets an allowlist only (`judge_cli.KEEP_VARS`: PATH, HOME, locale, TERM, TMPDIR, `XDG_*`, proxies, CA bundles, `CLAUDE_CONFIG_DIR`), so no `HF_TOKEN`, `MLFLOW_*` or API key; redaction workers drop `MLFLOW_*` and `HF_TOKEN` too.
+
+A failed run is tagged with the status and the exception class only (`cxv.status`, `cxv.error_type`). The full error message can contain row text, so it is printed on stdout and never sent to MLflow.

@@ -102,3 +102,14 @@ def test_uri_userinfo_rejected_without_echo(uri: str) -> None:
         load_settings(environ={**BASE, "MLFLOW_TRACKING_URI": uri})
     assert "MLFLOW_TRACKING_URI" in str(e.value)
     assert "host" not in str(e.value) and "u:p" not in str(e.value)
+
+
+def test_trace_sample_default_override_and_range() -> None:
+    from cx_voice.common.env import trace_sample
+
+    assert trace_sample(load_settings(environ=BASE), 200) == 1.0
+    assert trace_sample(load_settings(environ=BASE), None) == 0.02
+    s = load_settings(environ={**BASE, "CXV_TRACE_SAMPLE": "0.5"})
+    assert trace_sample(s, 200) == 0.5 and trace_sample(s, None) == 0.5
+    with pytest.raises(SettingsError, match="CXV_TRACE_SAMPLE"):
+        load_settings(environ={**BASE, "CXV_TRACE_SAMPLE": "1.5"})
