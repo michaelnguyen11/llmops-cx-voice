@@ -536,6 +536,21 @@ def make_client(api_key: str | None = None, *, max_retries: int = 4) -> anthropi
 Mode = Literal["sync", "batch"]
 
 
+class CallObserver(Protocol):
+    """Receives one record per real judge call (see ``common/judge_trace.py``); never raises."""
+
+    def record(
+        self,
+        item: JudgeItem,
+        verdict: Verdict,
+        *,
+        start_ns: int,
+        end_ns: int | None = None,
+        attempts: int = 1,
+        timed: bool = True,
+    ) -> None: ...
+
+
 class Scorer(Protocol):
     """What the data scorer needs from a judge backend: :class:`Judge` or ``ClaudeCliJudge``."""
 
@@ -563,6 +578,7 @@ class Judge:
         self._sleep = sleep
         self.max_batch_requests = max_batch_requests
         self.max_batch_bytes = max_batch_bytes
+        self.observer: CallObserver | None = None
 
     def run(self, items: Sequence[JudgeItem], *, mode: Mode = "batch") -> dict[str, Verdict]:
         """One verdict per item, keyed by ``custom_id``. Never raises for a bad item."""
@@ -585,8 +601,11 @@ class Judge:
             mode,
         )
         if pending:
+            started = time.time_ns()
             fresh = self._run_sync(pending) if mode == "sync" else self._run_batch(pending)
             results.update(fresh)
+            if mode != "sync":  # batch verdicts have no per-call latency
+                self._observe_batch(pending, fresh, started)
         return results
 
     # -- sync -------------------------------------------------------------------------------
@@ -598,6 +617,7 @@ class Judge:
         return out
 
     def _one_sync(self, item: JudgeItem) -> Verdict:
+        started = time.time_ns()
         try:
             msg = self.client.messages.create(**build_params(self.spec, item))
         except (
@@ -605,10 +625,23 @@ class Judge:
             anthropic.APIStatusError,
             anthropic.APIConnectionError,
         ) as e:
-            return _api_failure(item.custom_id, e)
-        v = verdict_from_message(item.custom_id, msg, self.spec.output_model, batch=False)
-        self._persist(item.content_sha, v)
+            v = _api_failure(item.custom_id, e)
+        else:
+            v = verdict_from_message(item.custom_id, msg, self.spec.output_model, batch=False)
+            self._persist(item.content_sha, v)
+        if self.observer is not None:
+            self.observer.record(item, v, start_ns=started)
         return v
+
+    def _observe_batch(
+        self, items: Sequence[JudgeItem], verdicts: Mapping[str, Verdict], started: int
+    ) -> None:
+        if self.observer is None:
+            return
+        for item in items:
+            v = verdicts.get(item.custom_id)
+            if v is not None:
+                self.observer.record(item, v, start_ns=started, timed=False)
 
     def _persist(self, sha: str, verdict: Verdict) -> None:
         if self.store is not None:

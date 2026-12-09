@@ -36,3 +36,11 @@ def settings(tmp_path: Path) -> Settings:
 @pytest.fixture
 def tracker(settings: Settings, tmp_path: Path) -> Tracker:
     return Tracker(settings, artifact_location=str(tmp_path / "artifacts"))
+
+
+@pytest.fixture(autouse=True)
+def _no_system_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The monitor thread writes to the sqlite test store concurrently: opt in per test."""
+    from cx_voice.data import build_tracking
+
+    monkeypatch.setattr(build_tracking, "SYSTEM_METRICS", False)

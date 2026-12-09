@@ -21,7 +21,7 @@ from typing import Any, Literal
 from cx_voice.common.config import DataConfig
 from cx_voice.common.hub import HubClient, check_tag
 from cx_voice.common.lineage import UNKNOWN, LineageRecord
-from cx_voice.common.tracking import Tracker
+from cx_voice.common.tracking import Tracker, default_http_retries
 from cx_voice.data.build import BuildResult
 from cx_voice.data.format import MANIFEST, data_config_hash, eval_path
 
@@ -309,8 +309,13 @@ def publish(
     git: tuple[str, bool],
     version: str | None = None,
     freeze_unscored_eval: bool = False,
+    run_id: str | None = None,
 ) -> Published:
     """Check, push one commit, tag, and log the MLflow run. Raises :class:`PublishRefused`.
+
+    ``run_id`` is the build's own run (opened when the build started, see ``build_tracking``):
+    it is renamed ``data-build-<version>`` and gets the lineage and ``dataset_version`` tag, and
+    the caller ends it. Without it a new run is created and ended here.
 
     An unscored build would freeze an eval set that a later scored build cannot reproduce (spec
     2.4), so it may only create a new ``eval-vE`` tag with ``freeze_unscored_eval``.
@@ -341,14 +346,23 @@ def publish(
     head = hub.resolve_revision(repo, "dataset", "main")  # the commit this build sits on
     card = render_card(cfg, result, version, git_commit=git[0], git_dirty=git[1])
     (result.out_dir / CARD).write_text(card, encoding="utf-8")
-    run_id = tracker.create_child_run(f"{RUN_NAME_PREFIX}-{version}")
+    name = f"{RUN_NAME_PREFIX}-{version}"
+    own_run = run_id is None
+    with default_http_retries():  # not the build's fast-fail: no lineage may be lost to a blip
+        if run_id is None:
+            run_id = tracker.create_child_run(name)
+        else:
+            tracker.rename_run(run_id, name)
     try:
         revision = _push(hub, repo, result, version, ev, eval_state, head)
-        _log_run(tracker, run_id, cfg, result, version, revision, git, eval_state, card)
+        with default_http_retries():
+            _log_run(tracker, run_id, cfg, result, version, revision, git, eval_state, card)
     except BaseException:
-        tracker.finish_run(run_id, ok=False)
+        if own_run:
+            tracker.finish_run(run_id, ok=False)
         raise
-    tracker.finish_run(run_id)
+    if own_run:
+        tracker.finish_run(run_id)
     return Published(version, repo, revision, run_id, eval_state, result.scored)
 
 
