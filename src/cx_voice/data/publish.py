@@ -21,7 +21,7 @@ from typing import Any, Literal
 from cx_voice.common.config import DataConfig
 from cx_voice.common.hub import HubClient, check_tag
 from cx_voice.common.lineage import UNKNOWN, LineageRecord
-from cx_voice.common.tracking import Tracker
+from cx_voice.common.tracking import Tracker, default_http_retries
 from cx_voice.data.build import BuildResult
 from cx_voice.data.format import MANIFEST, data_config_hash, eval_path
 
@@ -346,13 +346,15 @@ def publish(
     (result.out_dir / CARD).write_text(card, encoding="utf-8")
     name = f"{RUN_NAME_PREFIX}-{version}"
     own_run = run_id is None
-    if run_id is None:
-        run_id = tracker.create_child_run(name)
-    else:
-        tracker.rename_run(run_id, name)
+    with default_http_retries():  # not the build's fast-fail: no lineage may be lost to a blip
+        if run_id is None:
+            run_id = tracker.create_child_run(name)
+        else:
+            tracker.rename_run(run_id, name)
     try:
         revision = _push(hub, repo, result, version, ev, eval_state, head)
-        _log_run(tracker, run_id, cfg, result, version, revision, git, eval_state, card)
+        with default_http_retries():
+            _log_run(tracker, run_id, cfg, result, version, revision, git, eval_state, card)
     except BaseException:
         if own_run:
             tracker.finish_run(run_id, ok=False)

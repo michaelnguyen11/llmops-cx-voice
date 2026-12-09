@@ -354,7 +354,6 @@ def test_mix_error_ends_failed_with_only_the_class(
     settings: Settings, tracker: Tracker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from cx_voice.data import build as build_mod
-
     from cx_voice.data.format import MixError
 
     def boom(*a: Any, **k: Any) -> Any:
@@ -366,3 +365,30 @@ def test_mix_error_ends_failed_with_only_the_class(
     assert code == 1 and "row text" in out["error"]
     assert run.info.status == "FAILED" and run.data.tags["cxv.error_type"] == "MixError"
     assert "row text" not in json.dumps(run.data.tags)
+
+
+def test_publish_writes_lineage_with_default_http_retries(
+    settings: Settings, tracker: Tracker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from build_helpers import build_result, make_cfg
+
+    from cx_voice.common.tracking import FAST_FAIL_ENV
+
+    for k, v in FAST_FAIL_ENV.items():  # as inside a build
+        monkeypatch.setenv(k, v)
+    seen: dict[str, bool] = {}
+    real = Tracker.log_lineage
+
+    def spy(self: Tracker, run_id: str, lineage: Any) -> None:
+        seen["fast_fail_set"] = any(k in os.environ for k in FAST_FAIL_ENV)
+        real(self, run_id, lineage)
+
+    monkeypatch.setattr(Tracker, "log_lineage", spy)
+    res = build_result(tmp_path / "o", None)
+    pub.publish(  # type: ignore[arg-type]
+        FakeHub(), tracker, make_cfg(), res, git=GIT, freeze_unscored_eval=True
+    )
+    assert seen == {"fast_fail_set": False}
+    assert all(os.environ[k] == v for k, v in FAST_FAIL_ENV.items())  # restored after

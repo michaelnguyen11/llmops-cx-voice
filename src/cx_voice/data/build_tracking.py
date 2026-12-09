@@ -348,15 +348,21 @@ class BuildRecorder:
             self._bounded("system metrics stop", monitor.finish)
 
     def _flush_traces(self) -> None:
-        """Flush queued traces in a daemon thread, waiting at most ``FLUSH_SECONDS``. Skipped
-        when tracking is degraded (the server is gone: the flush would only wait for retries)."""
+        """Flush queued traces in a daemon thread, waiting at most ``FLUSH_SECONDS``.
+
+        When tracking is degraded (the server is gone) nothing is flushed; tracing is already
+        off, so only a small backlog remains. MLflow drains it in its exit hook, each request
+        ending by the fast-fail timeout (``FAST_FAIL_ENV`` stays set for the process).
+        """
         if self._degraded or self.observer is None or self.observer.traces == 0:
             return
         import mlflow
 
         self._bounded("trace flush", mlflow.flush_trace_async_logging)
 
-    def _bounded(self, what: str, fn: Callable[[], object]) -> None:
+    def _bounded(self, what: str, fn: Callable[[], object]) -> bool:
+        """Run ``fn`` in a daemon thread; False if it was still running after the timeout."""
+
         def run() -> None:
             try:
                 fn()
@@ -368,6 +374,8 @@ class BuildRecorder:
         t.join(FLUSH_SECONDS)
         if t.is_alive():
             log.warning("%s did not finish in %.0f s; continuing", what, FLUSH_SECONDS)
+            return False
+        return True
 
     def _teardown(self) -> None:
         if self._prev_uri is not None:

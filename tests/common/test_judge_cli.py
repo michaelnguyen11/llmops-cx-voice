@@ -606,7 +606,7 @@ def test_sigterm_stops_the_run_like_ctrl_c_and_restores_handlers() -> None:
 def test_ignored_sighup_stays_ignored_under_nohup() -> None:
     old = signal.signal(signal.SIGHUP, signal.SIG_IGN)
     try:
-        with judge_cli._signals_as_interrupt():
+        with judge_cli.signals_as_interrupt():
             assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
             assert signal.getsignal(signal.SIGTERM) is judge_cli._raise_interrupt
         assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN

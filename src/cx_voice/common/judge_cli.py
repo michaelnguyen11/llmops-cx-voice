@@ -597,7 +597,7 @@ class ClaudeCliJudge:
         )
         if not pending:
             return results
-        with _signals_as_interrupt():
+        with signals_as_interrupt():
             self.check_ready()
             self._stop.clear()
             self._stop_error = None
@@ -653,7 +653,7 @@ def _raise_interrupt(signum: int, frame: Any) -> None:
 
 
 @contextlib.contextmanager
-def _signals_as_interrupt() -> Iterator[None]:
+def signals_as_interrupt() -> Iterator[None]:
     """Turn SIGTERM and SIGHUP into ``KeyboardInterrupt`` for the duration of a run.
 
     So ``kill <pid>`` or a closed terminal stops the run the same way Ctrl-C does: no new calls,

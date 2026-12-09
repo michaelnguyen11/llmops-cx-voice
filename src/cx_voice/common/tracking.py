@@ -43,9 +43,9 @@ NOTE_TAG = "mlflow.note.content"
 PROMPT_ALIAS = "in-use"
 """Prompt alias: the version a published, clean-tree build used (not a model lifecycle stage)."""
 FAST_FAIL_ENV = {
-    "MLFLOW_HTTP_REQUEST_MAX_RETRIES": "1",
+    "MLFLOW_HTTP_REQUEST_MAX_RETRIES": "0",
     "MLFLOW_HTTP_REQUEST_BACKOFF_FACTOR": "1",
-    "MLFLOW_HTTP_REQUEST_TIMEOUT": "10",
+    "MLFLOW_HTTP_REQUEST_TIMEOUT": "5",
 }
 RUN_END_STATUSES = frozenset({"FINISHED", "FAILED", "KILLED"})
 MANIFEST_DIR = "manifest"
@@ -148,6 +148,21 @@ def _guard_errors(what: str) -> Iterator[None]:
 
 
 @contextmanager
+def default_http_retries() -> Iterator[None]:
+    """Run MLflow calls with MLflow's default HTTP retries and timeout (``FAST_FAIL_ENV`` unset).
+
+    For writes that must survive a network blip, such as the lineage after a Hub push.
+    """
+    saved = {k: os.environ.pop(k, None) for k in FAST_FAIL_ENV}
+    try:
+        yield
+    finally:
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+
+
+@contextmanager
 def _temp_env(values: Mapping[str, str]) -> Iterator[None]:
     saved = {k: os.environ.get(k) for k in values}
     os.environ.update(values)
@@ -192,12 +207,15 @@ class Tracker:
         """Credentials in ``os.environ`` for a whole scope (a data build), with fast-fail HTTP.
 
         Needed only by MLflow's background threads (system metrics, async trace export), which
-        read them at request time. ``judge_cli.child_env`` is an allowlist, so ``claude`` never
-        sees them, and redaction workers drop them. HTTP retries and timeout are cut so a server
-        that goes away mid-build costs seconds, not MLflow's default minutes of backoff. Other
-        callers keep using the per-call ``_auth``.
+        read them at request time. ``claude`` gets an allowlisted
+        env and redaction workers drop them. The login is restored on exit, but ``FAST_FAIL_ENV``
+        (no secrets) is **left set** for the rest of the process: MLflow drains its trace queue in
+        an ``atexit`` hook, and with default retries a dead server would hold the exit for minutes.
+        Names the caller already set are kept. Other callers use the per-call ``_auth``.
         """
-        with _temp_env({**self.credential_env(), **FAST_FAIL_ENV}):
+        for key, value in FAST_FAIL_ENV.items():
+            os.environ.setdefault(key, value)
+        with _temp_env(self.credential_env()):
             yield
 
     @contextmanager

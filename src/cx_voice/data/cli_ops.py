@@ -25,7 +25,7 @@ from cx_voice.common.judge_cli import (
     ClaudeCliJudge,
     JudgeAuthError,
     JudgeLimitReached,
-    _signals_as_interrupt,
+    signals_as_interrupt,
 )
 from cx_voice.common.prompt_registry import sync_prompts
 from cx_voice.common.tracking import Tracker, TrackingError, TrackingServerError
@@ -306,7 +306,7 @@ def run_build(
         return _fail(EXIT_REFUSED, bad)
     rec = BuildRecorder(log)
     try:
-        with _signals_as_interrupt():  # SIGTERM/SIGHUP stop the run like Ctrl-C, at any stage
+        with signals_as_interrupt():  # SIGTERM/SIGHUP stop the run like Ctrl-C, at any stage
             code, payload = _execute(settings, opts, log, rec, hub, tracker, scorer, analyzer)
             rec.finish(code, payload)
     except (KeyboardInterrupt, SystemExit):  # SystemExit: redaction turns SIGTERM into it
