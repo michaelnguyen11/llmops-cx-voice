@@ -171,9 +171,10 @@ def render_card(
         "",
         "## Tool turns",
         "",
-        "Tool turns (ABCD agent actions, xLAM tool calls and answers) are kept and **tool "
-        "responses are trained on**: they appear as `tool` messages in the SFT and OPSD rows. "
-        "The SFT loss is on the last assistant reply (`loss_scale: last_round`).",
+        "Tool turns (ABCD agent actions) are kept as `tool` messages in the context of the SFT "
+        "rows. They are not loss targets: the SFT loss is only on the last assistant reply "
+        "(`loss_scale: last_round`). xLAM tool calls appear in the OPSD base prompts and eval "
+        "items.",
         "",
         "## Scoring",
         "",
@@ -228,8 +229,13 @@ def publish(
     *,
     git: tuple[str, bool],
     version: str | None = None,
+    freeze_unscored_eval: bool = False,
 ) -> Published:
-    """Check, push one commit, tag, and log the MLflow run. Raises :class:`PublishRefused`."""
+    """Check, push one commit, tag, and log the MLflow run. Raises :class:`PublishRefused`.
+
+    An unscored build would freeze an eval set that a later scored build cannot reproduce (spec
+    2.4), so it may only create a new ``eval-vE`` tag with ``freeze_unscored_eval``.
+    """
     repo = cfg.output_repo
     if not hub.repo_exists(repo, "dataset"):
         raise PublishRefused(
@@ -241,11 +247,18 @@ def publish(
         raise PublishRefused(f"{version} is not a free vN tag in {repo}")
     ev = result.dataset.eval_version
     eval_state = check_eval_frozen(hub, repo, ev, result.manifest, tags)
+    if eval_state == "new" and not result.scored and not freeze_unscored_eval:
+        raise PublishRefused(
+            f"this build has no scores and would freeze eval-v{ev}; a later scored build changes "
+            "eval membership and would need a new eval version. Pass --freeze-unscored-eval to "
+            "accept that."
+        )
+    head = hub.resolve_revision(repo, "dataset", "main")  # the commit this build sits on
     card = render_card(cfg, result, version, git_commit=git[0], git_dirty=git[1])
     (result.out_dir / CARD).write_text(card, encoding="utf-8")
     run_id = tracker.create_child_run(f"{RUN_NAME_PREFIX}-{version}")
     try:
-        revision = _push(hub, repo, result, version, ev, eval_state)
+        revision = _push(hub, repo, result, version, ev, eval_state, head)
         _log_run(tracker, run_id, cfg, result, version, revision, git, eval_state, card)
     except BaseException:
         tracker.finish_run(run_id, ok=False)
@@ -255,15 +268,32 @@ def publish(
 
 
 def _push(
-    hub: HubClient, repo: str, result: BuildResult, version: str, ev: int, state: EvalState
+    hub: HubClient,
+    repo: str,
+    result: BuildResult,
+    version: str,
+    ev: int,
+    state: EvalState,
+    head: str,
 ) -> str:
-    skip = [eval_path(ev)] if state == "identical" else None  # frozen and already on the Hub
+    """One commit on top of ``head`` (a racing build fails instead of leaving an untagged commit).
+
+    Only the manifest's files plus ``manifest.json`` and ``README.md`` are uploaded. The eval file
+    is always part of the commit (identical bytes change nothing). ``eval-vE`` is tagged first, so
+    a failure between the tags never leaves a ``vN`` without its eval tag.
+    """
+    allow = [*result.manifest["files"], MANIFEST, CARD]
     revision = hub.upload_folder(
-        repo, "dataset", result.out_dir, f"cx-voice data {version}", ignore_patterns=skip
+        repo,
+        "dataset",
+        result.out_dir,
+        f"cx-voice data {version}",
+        allow_patterns=allow,
+        parent_commit=head,
     )
-    hub.create_tag(repo, "dataset", version, revision=revision)
     if state == "new":
         hub.create_tag(repo, "dataset", f"eval-v{ev}", revision=revision)
+    hub.create_tag(repo, "dataset", version, revision=revision)
     return revision
 
 

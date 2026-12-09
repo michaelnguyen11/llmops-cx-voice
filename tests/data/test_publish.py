@@ -35,6 +35,8 @@ class FakeHub:
         self.tags: dict[str, str] = {}
         self.files: dict[tuple[str, str], bytes] = {}  # (revision, path) -> bytes
         self.uploads: list[dict[str, Any]] = []
+        self.head = "0" * 40
+        self.events: list[str] = []
         self._n = 0
 
     def repo_exists(self, repo_id: str, repo_type: str) -> bool:
@@ -54,17 +56,24 @@ class FakeHub:
         message: str,
         path_in_repo: str | None = None,
         ignore_patterns: list[str] | None = None,
+        allow_patterns: list[str] | None = None,
+        parent_commit: str | None = None,
     ) -> str:
+        if parent_commit != self.head:
+            raise OSError("412: parent commit is not the head of main")
         self._n += 1
         sha = f"{self._n:040x}"
-        skip = set(ignore_patterns or [])
+        allow = set(allow_patterns or [])
         pushed = {
             p.relative_to(folder).as_posix(): p.read_bytes()
             for p in folder.rglob("*")
-            if p.is_file() and p.relative_to(folder).as_posix() not in skip
+            if p.is_file() and (not allow or p.relative_to(folder).as_posix() in allow)
         }
         self.files.update({(sha, k): v for k, v in pushed.items()})
-        self.uploads.append({"sha": sha, "files": sorted(pushed), "ignore": ignore_patterns})
+        self.uploads.append(
+            {"sha": sha, "files": sorted(pushed), "parent": parent_commit, "allow": allow_patterns}
+        )
+        self.head = sha
         return sha
 
     def create_tag(
@@ -72,9 +81,10 @@ class FakeHub:
     ) -> None:
         assert revision is not None
         self.tags[tag] = revision
+        self.events.append(tag)
 
     def resolve_revision(self, repo_id: str, repo_type: str, revision: str) -> str:
-        return self.tags[revision]
+        return self.head if revision == "main" else self.tags[revision]
 
 
 def seed_eval(hub: FakeHub, content: bytes, rev: str = "f" * 40) -> None:
@@ -98,9 +108,15 @@ def unscored(tmp_path: Path) -> BuildResult:
 
 
 def run_publish(
-    hub: FakeHub, tracker: Tracker, res: BuildResult, version: str | None = None
+    hub: FakeHub,
+    tracker: Tracker,
+    res: BuildResult,
+    version: str | None = None,
+    freeze: bool = True,
 ) -> pub.Published:
-    return pub.publish(hub, tracker, make_cfg(), res, git=GIT, version=version)  # type: ignore[arg-type]
+    return pub.publish(
+        hub, tracker, make_cfg(), res, git=GIT, version=version, freeze_unscored_eval=freeze
+    )  # type: ignore[arg-type]
 
 
 # --- publish ---------------------------------------------------------------------------------
@@ -152,15 +168,69 @@ def test_eval_frozen_refuses_different_file_before_any_push(
     assert tracker.find_run_by_tag("dataset_version", "v1") is None  # no run was opened
 
 
-def test_eval_identical_is_not_pushed_again(tracker: Tracker, built: BuildResult) -> None:
+def test_eval_identical_is_uploaded_but_not_retagged(tracker: Tracker, built: BuildResult) -> None:
     hub = FakeHub()
     seed_eval(hub, (built.out_dir / "eval" / "eval-v1.jsonl").read_bytes())
     done = run_publish(hub, tracker, built)
     assert done.eval_state == "identical"
-    assert hub.uploads[0]["ignore"] == ["eval/eval-v1.jsonl"]
-    assert "eval/eval-v1.jsonl" not in hub.uploads[0]["files"]
+    assert "eval/eval-v1.jsonl" in hub.uploads[0]["files"]  # identical bytes: no change
     assert hub.tags["eval-v1"] == "f" * 40  # the frozen tag was not moved
     assert hub.tags["v1"] == done.revision
+
+
+def test_tags_eval_before_version_and_uploads_only_manifest_files(
+    tracker: Tracker, built: BuildResult
+) -> None:
+    hub = FakeHub()
+    (built.out_dir / "stray.txt").write_text("not part of the dataset")
+    run_publish(hub, tracker, built)
+    assert hub.events == ["eval-v1", "v1"]
+    files = hub.uploads[0]["files"]
+    assert "stray.txt" not in files
+    assert set(files) == {*built.manifest["files"], "manifest.json", "README.md"}
+
+
+def test_push_is_pinned_to_the_checked_head(tracker: Tracker, built: BuildResult) -> None:
+    hub = FakeHub()
+    hub.head = "9" * 40
+    run_publish(hub, tracker, built)
+    assert hub.uploads[0]["parent"] == "9" * 40
+
+
+def test_racing_build_fails_without_tags(
+    tracker: Tracker, built: BuildResult, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hub = FakeHub()
+    real = hub.resolve_revision
+
+    def moved(repo: str, kind: str, rev: str) -> str:
+        sha = real(repo, kind, rev)
+        hub.head = "8" * 40  # another build pushed after our check
+        return sha
+
+    monkeypatch.setattr(hub, "resolve_revision", moved)
+    with pytest.raises(OSError, match="parent commit"):
+        run_publish(hub, tracker, built)
+    assert hub.tags == {} and hub.uploads == []
+
+
+def test_unscored_build_cannot_freeze_a_new_eval_by_default(
+    tracker: Tracker, unscored: BuildResult
+) -> None:
+    hub = FakeHub()
+    with pytest.raises(PublishRefused, match="--freeze-unscored-eval"):
+        run_publish(hub, tracker, unscored, freeze=False)
+    assert hub.uploads == [] and hub.tags == {}
+    done = run_publish(hub, tracker, unscored, freeze=True)
+    assert hub.tags["eval-v1"] == done.revision
+
+
+def test_unscored_build_on_an_existing_identical_eval_needs_no_flag(
+    tracker: Tracker, unscored: BuildResult
+) -> None:
+    hub = FakeHub()
+    seed_eval(hub, (unscored.out_dir / "eval" / "eval-v1.jsonl").read_bytes())
+    assert run_publish(hub, tracker, unscored, freeze=False).eval_state == "identical"
 
 
 def test_failed_push_marks_run_failed(
@@ -192,7 +262,8 @@ def test_card_contents(tracker: Tracker, built: BuildResult, unscored: BuildResu
         "CDLA-Sharing-1.0",
         "Presidio",
         "Ozzy",
-        "tool responses are trained on",
+        "kept as `tool` messages",
+        "not loss targets",
         "claude-test",
         sha,
         "(dirty tree)",
@@ -288,7 +359,7 @@ def test_no_score_local_run_warns_and_never_touches_hub(
     assert any("WITHOUT quality scores" in m for m in seen)
     assert hub.uploads == [] and hub.tags == {}
     assert (Path(out["out_dir"]) / "manifest.json").is_file()
-    assert out["out_dir"].endswith("-e1-unscored")
+    assert out["out_dir"].endswith("-e1-unscored-limit3")
 
 
 def test_missing_api_key_refuses_and_names_no_score(
@@ -307,7 +378,7 @@ def test_publish_through_cli_ops(
     monkeypatch.setattr(cli_ops, "git_state", lambda _repo: GIT)
     hub = FakeHub()
     cfg_path = write_config(tmp_path)
-    opts = cli_ops.BuildOptions(cfg_path, no_score=True)
+    opts = cli_ops.BuildOptions(cfg_path, no_score=True, freeze_unscored_eval=True)
     code, out = cli_ops.run_build(
         settings,
         opts,
@@ -359,3 +430,60 @@ def test_typer_command_prints_json_and_exit_code(
 def test_sha_of_manifest_eval_matches_file(built: BuildResult) -> None:
     blob = (built.out_dir / "eval" / "eval-v1.jsonl").read_bytes()
     assert built.eval_sha256 == hashlib.sha256(blob).hexdigest()
+
+
+def test_unscored_publish_refused_early_without_freeze_flag(
+    settings: Settings, tracker: Tracker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    patch_loaders(monkeypatch)
+    hub = FakeHub()
+    opts = cli_ops.BuildOptions(write_config(tmp_path), no_score=True)
+    code, out = cli_ops.run_build(
+        settings,
+        opts,
+        logs()[1],
+        hub=hub,
+        tracker=tracker,
+        analyzer=lambda t: [],  # type: ignore[arg-type]
+    )
+    assert code == 3 and "--freeze-unscored-eval" in out["error"]
+    assert "out_dir" not in out and hub.uploads == []  # refused before the pipeline ran
+
+
+def test_sample_run_then_full_run_both_succeed(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    patch_loaders(monkeypatch)
+    cfg = write_config(tmp_path)
+    kw: dict[str, Any] = {"analyzer": lambda t: []}
+    sample = cli_ops.BuildOptions(cfg, no_score=True, no_publish=True, limit=1)
+    full = cli_ops.BuildOptions(cfg, no_score=True, no_publish=True)
+    c1, p1 = cli_ops.run_build(settings, sample, logs()[1], **kw)
+    c2, p2 = cli_ops.run_build(settings, full, logs()[1], **kw)
+    assert (c1, c2) == (0, 0), (p1, p2)
+    assert p1["out_dir"] != p2["out_dir"]
+
+
+def test_approve_never_creates_the_experiment(settings: Settings, tmp_path: Path) -> None:
+    tracker = Tracker(settings, artifact_location=str(tmp_path / "artifacts"))
+    hub = FakeHub()
+    hub.tags["v1"] = "1" * 40
+    with pytest.raises(PublishRefused, match="no MLflow build run"):
+        pub.approve(hub, tracker, REPO, "v1")  # type: ignore[arg-type]
+    assert tracker.client.get_experiment_by_name(settings.mlflow_experiment_name) is None
+
+
+def test_token_is_not_in_card_manifest_or_mlflow(
+    settings: Settings, tracker: Tracker, built: BuildResult
+) -> None:
+    hub = FakeHub()
+    done = run_publish(hub, tracker, built)
+    secret = settings.hf_token.get_secret_value()
+    run = tracker.client.get_run(done.run_id)
+    blobs = [
+        (built.out_dir / "README.md").read_text(),
+        (built.out_dir / "manifest.json").read_text(),
+        json.dumps(run.data.params),
+        json.dumps(run.data.tags),
+    ]
+    assert not any(secret in b for b in blobs)

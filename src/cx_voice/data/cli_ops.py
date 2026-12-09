@@ -43,6 +43,7 @@ class BuildOptions:
     no_publish: bool = False
     limit: int | None = None
     out_dir: Path | None = None
+    freeze_unscored_eval: bool = False
 
 
 Result = tuple[int, dict[str, Any]]
@@ -81,7 +82,8 @@ def local_dir(settings: Settings, opts: BuildOptions, cfg_hash: str) -> Path:
     if opts.out_dir is not None:
         return opts.out_dir
     kind = "unscored" if opts.no_score else "scored"
-    return settings.cxv_cache_dir / "data" / f"{cfg_hash}-e{opts.eval_version}-{kind}"
+    sample = f"-limit{opts.limit}" if opts.limit is not None else ""
+    return settings.cxv_cache_dir / "data" / f"{cfg_hash}-e{opts.eval_version}-{kind}{sample}"
 
 
 def _check_options(opts: BuildOptions) -> str | None:
@@ -126,7 +128,7 @@ def run_build(
         hub = hub or HubClient(settings.hf_token.get_secret_value())
         tracker = tracker or Tracker(settings)
         if not opts.no_publish:
-            _preflight(hub, tracker, cfg)
+            _preflight(hub, tracker, cfg, opts)
         if opts.no_score:
             log(NO_SCORE_WARNING)
         elif scorer is None:
@@ -143,7 +145,15 @@ def run_build(
         payload = {"status": "built_local", **_summary(result)}
         if opts.no_publish:
             return 0, payload
-        pub = publish(hub, tracker, cfg, result, git=git_state(REPO_ROOT), version=opts.version)
+        pub = publish(
+            hub,
+            tracker,
+            cfg,
+            result,
+            git=git_state(REPO_ROOT),
+            version=opts.version,
+            freeze_unscored_eval=opts.freeze_unscored_eval,
+        )
     except (PublishRefused, FrozenEvalError, TrackingServerError) as exc:
         return _fail(EXIT_REFUSED, str(exc))
     except (JudgeError, LoaderError, TrackingError, ValueError, OSError) as exc:
@@ -159,11 +169,21 @@ def run_build(
     return 0, payload
 
 
-def _preflight(hub: HubClient, tracker: Tracker, cfg: DataConfig) -> None:
+def _preflight(hub: HubClient, tracker: Tracker, cfg: DataConfig, opts: BuildOptions) -> None:
     """Fail before the long pipeline: MLflow reachable and the (existing) repo present."""
     tracker.check_server()
     if not hub.repo_exists(cfg.output_repo, "dataset"):
         raise PublishRefused(f"dataset repo {cfg.output_repo} does not exist (it is not created)")
+    tag = f"eval-v{opts.eval_version}"
+    if (
+        opts.no_score
+        and not opts.freeze_unscored_eval
+        and tag not in hub.list_tags(cfg.output_repo, "dataset")
+    ):
+        raise PublishRefused(
+            f"an unscored build would freeze {tag}; pass --freeze-unscored-eval to accept that, "
+            "or build with scores"
+        )
 
 
 def run_approve(

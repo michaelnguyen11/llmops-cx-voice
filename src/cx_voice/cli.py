@@ -86,12 +86,20 @@ def data_build(
     ] = False,
     limit: Annotated[int | None, typer.Option(help="Rows per source (needs --no-publish)")] = None,
     out_dir: Annotated[Path | None, typer.Option(help="Local output directory")] = None,
+    freeze_unscored_eval: Annotated[
+        bool,
+        typer.Option(
+            "--freeze-unscored-eval", help="Let an unscored build freeze a new eval-vE tag"
+        ),
+    ] = False,
 ) -> None:
     """Load, clean, redact, de-macro, score, format, split, publish (Hub tag vN)."""
     from cx_voice.data import cli_ops
 
     settings = _settings()
-    opts = cli_ops.BuildOptions(config, eval_version, version, no_score, no_publish, limit, out_dir)
+    opts = cli_ops.BuildOptions(
+        config, eval_version, version, no_score, no_publish, limit, out_dir, freeze_unscored_eval
+    )
     code, payload = cli_ops.run_build(settings, opts, _err)
     _emit(payload, code)
 

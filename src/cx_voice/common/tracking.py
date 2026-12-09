@@ -186,6 +186,14 @@ class Tracker:
                 )
         return self._experiment_id
 
+    def lookup_experiment_id(self) -> str | None:
+        """The experiment's id, or ``None`` if it does not exist. Never creates it."""
+        if self._experiment_id is None:
+            with self._guard("experiment lookup"):
+                exp = self.client.get_experiment_by_name(self.settings.mlflow_experiment_name)
+            self._experiment_id = exp.experiment_id if exp else None
+        return self._experiment_id
+
     def create_child_run(self, name: str, parent_run_id: str | None = None) -> str:
         """Create a run, child of ``parent_run_id`` or ``$CXV_PARENT_RUN_ID`` if set."""
         parent = parent_run_id or os.environ.get(PARENT_RUN_ENV) or None
@@ -269,9 +277,12 @@ class Tracker:
     def find_run_by_tag(self, key: str, value: str) -> str | None:
         """Newest run of the experiment with tag ``key=value`` (``None`` if there is none)."""
         safe = value.replace("'", "''")
+        exp_id = self.lookup_experiment_id()  # lookup only: approve must not create anything
+        if exp_id is None:
+            return None
         with self._guard("find_run_by_tag"):
             runs = self.client.search_runs(
-                [self.experiment_id()],
+                [exp_id],
                 filter_string=f"tags.`{key}` = '{safe}'",
                 order_by=["attributes.start_time DESC"],
                 max_results=1,

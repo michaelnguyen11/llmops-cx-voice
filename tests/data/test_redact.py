@@ -690,3 +690,37 @@ def test_real_presidio_leaves_plain_support_text(real: R.Analyzer) -> None:
         conv(("customer", text)), CFG, report=RedactReport(), analyzer=real, seed=1
     )
     assert out.turns[0].text == text
+
+
+def test_xlam_gold_arguments_agree_with_the_redacted_query() -> None:
+    email, city = "john.smith@example.com", "Springfield"
+    conv = Conversation.model_validate(
+        {
+            "conversation_id": "xlam:1",
+            "source": "xlam",
+            "license": "CC-BY-4.0",
+            "language": "en",
+            "turns": [{"role": "customer", "text": f"Mail the invoice to {email} for {city}"}],
+            "meta": {
+                "tools": [{"name": "send_email", "parameters": {"to": {"type": "str"}}}],
+                "answers": [
+                    {
+                        "name": "send_email",
+                        "arguments": {"to": email, "cc": [email], "meta": {"where": city}, "n": 3},
+                    }
+                ],
+            },
+        }
+    )
+    an = fake_analyzer({email: "EMAIL_ADDRESS", city: "LOCATION"})
+    out = redact_conversation(conv, CFG, report=RedactReport(), seed=42, analyzer=an)
+    assert out.meta is not None
+    args = out.meta["answers"][0]["arguments"]
+    query = out.turns[0].text
+    assert email not in query and city not in query
+    assert args["to"] != email and args["to"] in query  # same surrogate as the query
+    assert args["cc"] == [args["to"]]  # recursion into lists
+    assert args["meta"]["where"] != city and args["meta"]["where"] in query  # and nested dicts
+    assert args["n"] == 3 and out.meta["answers"][0]["name"] == "send_email"
+    assert conv.meta is not None and out.meta["tools"] == conv.meta["tools"]  # schemas untouched
+    assert email not in str(out.meta) and city not in str(out.meta["answers"])

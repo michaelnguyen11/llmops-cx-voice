@@ -41,6 +41,8 @@ class HubClient:
         message: str,
         path_in_repo: str | None = None,
         ignore_patterns: list[str] | None = None,
+        allow_patterns: list[str] | None = None,
+        parent_commit: str | None = None,
     ) -> str:
         """Upload ``folder`` as one commit under ``path_in_repo``; returns the commit sha."""
         info = self.api.upload_folder(
@@ -50,6 +52,8 @@ class HubClient:
             path_in_repo=path_in_repo or None,
             commit_message=message,
             ignore_patterns=ignore_patterns,
+            allow_patterns=allow_patterns,
+            parent_commit=parent_commit,
         )
         return str(info.oid)
 

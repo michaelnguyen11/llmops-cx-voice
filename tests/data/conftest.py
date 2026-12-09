@@ -14,6 +14,9 @@ def _isolate_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     for var in ("CXV_ENV_FILE", "CXV_PARENT_RUN_ID", "MLFLOW_RUN_ID", "ANTHROPIC_API_KEY"):
         monkeypatch.delenv(var, raising=False)
+    # run_build exports HF_TOKEN for the loaders: let monkeypatch undo that after each test
+    monkeypatch.setenv("HF_TOKEN", "placeholder")
+    monkeypatch.delenv("HF_TOKEN")
 
 
 @pytest.fixture

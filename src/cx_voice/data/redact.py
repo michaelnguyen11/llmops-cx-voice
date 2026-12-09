@@ -991,7 +991,25 @@ def redact_conversation(
         report.entities[(conv.source, ent)] += n
     for ent, n in red.sweep.items():
         report.sweep[(conv.source, ent)] += n
-    return conv.model_copy(update={"turns": turns})
+    return conv.model_copy(update={"turns": turns, "meta": _redact_answers(conv.meta, red)})
+
+
+def _redact_answers(meta: dict[str, Any] | None, red: _Redactor) -> dict[str, Any] | None:
+    """xLAM gold calls (``meta.answers[*].arguments``) get the same surrogates as the query.
+
+    Without this the original PII reaches the eval reference and no longer matches the query.
+    ``meta.tools`` (schemas, no user data) is left alone.
+    """
+    answers = (meta or {}).get("answers")
+    if not isinstance(answers, list):
+        return meta
+    out: list[Any] = []
+    for call in answers:
+        if isinstance(call, dict) and "arguments" in call:
+            call = {**call, "arguments": _map_value(call["arguments"], red)}
+        out.append(call)
+    assert meta is not None
+    return {**meta, "answers": out}
 
 
 def redact_all(
