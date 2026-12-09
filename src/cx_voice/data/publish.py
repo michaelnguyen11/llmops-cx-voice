@@ -219,6 +219,15 @@ def _lineage(cfg: DataConfig, repo: str, revision: str, git: tuple[str, bool]) -
     )
 
 
+def _stage_params(result: BuildResult) -> dict[str, str]:
+    """``stage.<name>.key`` and ``stage.<name>.cached`` for the checkpointed stages."""
+    out: dict[str, str] = {}
+    for name, info in sorted(result.stage_info.items()):
+        out[f"stage.{name}.key"] = str(info["key"])
+        out[f"stage.{name}.cached"] = str(bool(info["cached"])).lower()
+    return out
+
+
 def _run_tags(result: BuildResult, version: str, eval_state: EvalState) -> dict[str, str]:
     return {
         VERSION_TAG: version,
@@ -336,6 +345,8 @@ def _log_run(
             "scored": str(result.scored).lower(),
             "score_backend": result.score_backend or "none",
             "score_cli_version": result.score_cli_version or "none",
+            "redact_workers": str(result.redact_workers or "cached"),
+            **_stage_params(result),
         },
     )
     tracker.log_metrics(run_id, result.metrics)

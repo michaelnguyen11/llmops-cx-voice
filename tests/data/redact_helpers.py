@@ -44,3 +44,12 @@ def slow_factory() -> R.Analyzer:
         return find_all(text, FOUND)
 
     return analyze
+
+
+def env_factory() -> R.Analyzer:
+    """Fails inside the worker unless the single-thread env vars were set before the build."""
+    import os
+
+    for var in R.THREAD_ENV:
+        assert os.environ.get(var) == "1", var
+    return fake_analyzer

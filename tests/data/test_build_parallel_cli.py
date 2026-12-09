@@ -75,7 +75,7 @@ def test_run_build_logs_cached_stages_and_no_stage_cache(
         opts = cli_ops.BuildOptions(
             cfg, no_publish=True, no_score=True, out_dir=out_dir, redact_workers=1, **kw
         )
-        # an injected analyzer has no id, so redact is not cached here: clean and demacro are
+        # an injected analyzer has no id, so redact (and with it clean) is not cached; demacro is
         code, payload = cli_ops.run_build(settings, opts, logs.append, analyzer=lambda t: [])
         assert code == 0, payload
         (out_dir / "eval" / "eval-v1.jsonl").unlink(missing_ok=True)
@@ -87,7 +87,7 @@ def test_run_build_logs_cached_stages_and_no_stage_cache(
         m.startswith("redact: ") and "/" in m and m.endswith(" conversations") for m in first
     )
     again = go()
-    assert "stage: clean (cached)" in again
+    assert "stage: clean (cached)" not in again  # redact is not cached: clean reruns in memory
     assert "stage: demacro (cached)" in again
     assert "stage: redact" in again and "stage: redact (cached)" not in again
     forced = go(no_stage_cache=True)

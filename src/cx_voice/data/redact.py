@@ -36,9 +36,11 @@ import hashlib
 import logging
 import math
 import multiprocessing
+import os
 import random
 import re
 import signal
+import sys
 import threading
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -1064,7 +1066,10 @@ def redact_all(
         )
     if workers > 1 and analyzer is not None:
         log.info("redact: injected analyzer instance, running serially")
-    an = analyzer if analyzer is not None else default_analyzer()
+    if analyzer is not None:
+        an = analyzer
+    else:
+        an = analyzer_factory() if analyzer_factory is not None else default_analyzer()
     fk = _new_faker()
     out: list[Conversation] = []
     for c in items:
@@ -1080,9 +1085,42 @@ _WORKER: tuple[Analyzer, Faker, RedactConfig, int] | None = None
 """Per-process state of a redaction worker (set by :func:`_init_worker`)."""
 
 
-def _init_worker(factory: AnalyzerFactory, cfg: RedactConfig, seed: int) -> None:
+THREAD_ENV = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+)
+"""One thread per worker: ``workers`` processes already use the cores."""
+
+_PR_SET_PDEATHSIG = 1
+
+
+def _die_with_parent(parent_pid: int) -> None:
+    """Exit when the parent dies (SIGKILL, OOM killer), so no worker is orphaned.
+
+    ``prctl(PR_SET_PDEATHSIG, SIGKILL)`` on Linux; the ``getppid`` check closes the race where the
+    parent died before the call (the signal is only sent for a later death).
+    """
+    if sys.platform.startswith("linux"):
+        try:
+            import ctypes
+
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.prctl(_PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0)
+        except (OSError, AttributeError):  # pragma: no cover - no libc prctl
+            pass
+    if os.getppid() != parent_pid:
+        os._exit(1)
+
+
+def _init_worker(factory: AnalyzerFactory, cfg: RedactConfig, seed: int, parent_pid: int) -> None:
     """Runs once per worker: build the (large) analyzer. Ctrl-C is handled by the parent."""
     global _WORKER
+    _die_with_parent(parent_pid)
+    for var in THREAD_ENV:
+        os.environ[var] = "1"
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     _WORKER = (factory(), _new_faker(), cfg, seed)
 
@@ -1119,7 +1157,9 @@ def _sigterm_as_exit() -> Iterator[None]:
 
 def _stop_workers(ex: ProcessPoolExecutor) -> None:
     """Cancel pending work and kill every worker process (no orphans after Ctrl-C or SIGTERM)."""
-    procs = list(getattr(ex, "_processes", {}).values())
+    # ``_processes`` is private (CPython 3.12: pid -> Process); the executor has no public way to
+    # kill its workers. Missing attribute: the PDEATHSIG fallback still ends them with the parent.
+    procs = list((getattr(ex, "_processes", None) or {}).values())
     ex.shutdown(wait=False, cancel_futures=True)
     for p in procs:
         if p.is_alive():
@@ -1160,16 +1200,19 @@ def _redact_parallel(
     n = min(workers, len(chunks))
     ctx = multiprocessing.get_context("spawn")  # no fork of a process that holds big models
     ex = ProcessPoolExecutor(
-        max_workers=n, mp_context=ctx, initializer=_init_worker, initargs=(factory, cfg, seed)
+        max_workers=n,
+        mp_context=ctx,
+        initializer=_init_worker,
+        initargs=(factory, cfg, seed, os.getpid()),
     )
     try:
         with _sigterm_as_exit():
             futures = [ex.submit(_redact_chunk, ch) for ch in chunks]
             out = _collect_chunks(futures, chunks, report, on_progress)
+            ex.shutdown(wait=True)
     except BaseException:
         _stop_workers(ex)
         raise
-    ex.shutdown(wait=True)
     return out
 
 

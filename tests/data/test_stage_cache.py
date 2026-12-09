@@ -5,13 +5,15 @@ from __future__ import annotations
 import copy
 import json
 import shutil
+import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
-from build_helpers import DATA, PERSONA, no_pii, patch_loaders
+from build_helpers import DATA, PERSONA, fixture_convs, no_pii, patch_loaders
 
 from cx_voice.common.config import DataConfig
+from cx_voice.data import build as build_mod
 from cx_voice.data import stage_cache as sc
 from cx_voice.data.build import BuildResult, build_dataset
 from cx_voice.data.clean import CleanReport
@@ -43,6 +45,10 @@ def run(out: Path, notes: list[str], cfg: DataConfig | None = None, **kw: Any) -
     )
 
 
+def no_pii_factory():
+    return no_pii
+
+
 def reset_outputs(out: Path) -> None:
     """Drop the written dataset (eval files are frozen) but keep the stage checkpoints."""
     for p in out.iterdir():
@@ -60,8 +66,10 @@ def test_second_run_reuses_every_stage_and_matches(tmp_path: Path) -> None:
     first = run(out, first_notes)
     assert cached(first_notes) == set()
     for stage in ("clean", "redact", "demacro"):
-        assert (out / ".stages" / f"{stage}.jsonl").is_file()
         assert (out / ".stages" / f"{stage}.meta.json").is_file()
+    for stage in ("redact", "demacro"):
+        assert (out / ".stages" / f"{stage}.jsonl").is_file()
+    assert not (out / ".stages" / "clean.jsonl").exists()  # unredacted text is never stored
     second_notes: list[str] = []
     second = run(out, second_notes)
     assert cached(second_notes) == {"clean", "redact", "demacro"}
@@ -85,8 +93,9 @@ def test_redact_config_change_misses_redact(tmp_path: Path) -> None:
     run(out, [])
     notes: list[str] = []
     run(out, notes, cfg_with(redact={"surrogates": False}))
-    # the no-PII analyzer leaves the text unchanged, so the demacro input hash is the same
-    assert cached(notes) == {"clean", "demacro"}
+    # clean reruns in memory (redact missed); the no-PII analyzer leaves the text unchanged, so
+    # the demacro input hash is the same
+    assert cached(notes) == {"demacro"}
 
 
 def test_demacro_config_change_only_misses_demacro(tmp_path: Path) -> None:
@@ -113,7 +122,7 @@ def test_seed_change_misses_redact(tmp_path: Path) -> None:
     reset_outputs(out)
     notes: list[str] = []
     run(out, notes, cfg_with(split={"dev": 0.3, "eval": 0.3, "seed": 7}))
-    assert "redact" not in cached(notes) and "clean" in cached(notes)
+    assert "redact" not in cached(notes) and "clean" not in cached(notes)
 
 
 def test_analyzer_id_change_misses_redact(tmp_path: Path) -> None:
@@ -121,7 +130,7 @@ def test_analyzer_id_change_misses_redact(tmp_path: Path) -> None:
     run(out, [])
     notes: list[str] = []
     run(out, notes, analyzer_id="other")
-    assert "redact" not in cached(notes) and "clean" in cached(notes)
+    assert "redact" not in cached(notes) and "clean" not in cached(notes)
 
 
 def test_no_stage_cache_recomputes_and_refreshes(tmp_path: Path) -> None:
@@ -140,7 +149,7 @@ def test_injected_analyzer_without_id_is_never_cached(tmp_path: Path) -> None:
     run(out, [], analyzer_id=None)
     notes: list[str] = []
     run(out, notes, analyzer_id=None)
-    assert "redact" not in cached(notes) and "clean" in cached(notes)
+    assert "redact" not in cached(notes) and "clean" not in cached(notes)
     assert not (out / ".stages" / "redact.jsonl").exists()
 
 
@@ -163,7 +172,7 @@ def test_no_tmp_files_left_behind(tmp_path: Path) -> None:
     run(out, [])
     names = sorted(p.name for p in (out / ".stages").iterdir())
     assert all(".tmp" not in n for n in names)
-    assert len(names) == 6
+    assert len(names) == 5
 
 
 def test_stage_files_use_default_output_permissions(tmp_path: Path) -> None:
@@ -197,3 +206,82 @@ def test_reports_round_trip() -> None:
     cl = CleanReport(seen=2, kept=1)
     cl.dropped["short"] += 1
     assert sc.report_from_json(CleanReport, json.loads(json.dumps(sc.report_to_json(cl)))) == cl
+
+
+def test_full_hit_never_runs_clean(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    out = tmp_path / "out"
+    run(out, [])
+
+    def boom(*_a: object, **_k: object) -> list[object]:
+        raise AssertionError("clean ran")
+
+    monkeypatch.setattr(build_mod, "clean_all", boom)
+    reset_outputs(out)
+    notes: list[str] = []
+    run(out, notes)
+    assert cached(notes) == {"clean", "redact", "demacro"}
+
+
+def test_clean_meta_holds_no_text(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    run(out, [])
+    meta = json.loads((out / ".stages" / "clean.meta.json").read_text())
+    assert set(meta) == {"key", "n", "by_source", "sha256", "report"}
+    raw = (out / ".stages" / "clean.meta.json").read_text()
+    for conv in fixture_convs():
+        for turn in conv.turns:
+            assert len(turn.text) < 20 or turn.text not in raw
+
+
+def test_injected_factory_without_id_is_never_cached(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    kw: dict[str, Any] = {"analyzer": None, "analyzer_factory": no_pii_factory, "analyzer_id": None}
+    run(out, [], **kw)
+    assert not (out / ".stages" / "redact.jsonl").exists()
+    notes: list[str] = []
+    run(out, notes, **kw)
+    assert "redact" not in cached(notes)
+
+
+def test_manifest_records_keys_cached_flags_and_workers(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    first = run(out, [])
+    info = first.manifest["build"]["stage_cache"]
+    assert set(info) == {"clean", "redact", "demacro"}
+    assert all(len(v["key"]) == 64 and v["cached"] is False for v in info.values())
+    assert first.manifest["build"]["redact_workers"] == 1
+    reset_outputs(out)
+    second = run(out, [])
+    again = second.manifest["build"]["stage_cache"]
+    assert all(v["cached"] for v in again.values())
+    assert {k: v["key"] for k, v in again.items()} == {k: v["key"] for k, v in info.items()}
+    assert second.manifest["build"]["redact_workers"] is None
+
+
+def test_workers_callable_is_not_called_on_a_cache_hit(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    calls: list[int] = []
+
+    def workers() -> int:
+        calls.append(1)
+        return 1
+
+    run(out, [], redact_workers=workers)
+    reset_outputs(out)
+    run(out, [], redact_workers=workers)
+    assert calls == [1]
+
+
+def test_runtime_libraries_walks_requirements_and_python_is_in_the_key() -> None:
+    libs = sc.runtime_libraries(("pydantic",), ("faker",))
+    assert "pydantic" in libs and "faker" in libs and "pydantic-core" in libs
+    assert not any("extra" in lib for lib in libs)
+    code = sc.code_version([], libs)
+    assert code["python"] == list(sys.version_info[:2])
+
+
+def test_code_hash_covers_schemas_and_stage_cache(tmp_path: Path) -> None:
+    from cx_voice.common import schemas
+
+    code = build_mod._code(build_mod.redact_mod)
+    assert {schemas.__name__, sc.__name__, build_mod.redact_mod.__name__} <= set(code["files"])

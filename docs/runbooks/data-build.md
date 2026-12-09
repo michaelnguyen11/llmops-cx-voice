@@ -31,13 +31,28 @@ output is byte-identical to `--redact-workers 1` because a surrogate depends onl
 only). Ctrl-C or SIGTERM kills the workers. A worker killed by the OOM killer aborts the stage
 with `BrokenProcessPool`; lower `CXV_REDACT_WORKERS` and re-run.
 
-`clean`, `redact` and `demacro` write `<build dir>/.stages/<stage>.jsonl` (+ `.meta.json`) after
-they finish. These files hold redacted (and for `clean`, unredacted) text: they stay in the build
-directory under `CXV_CACHE_DIR`, never in git, and delete with the build. A re-run with the same
-input, stage config and code version logs `stage: redact (cached)` and skips the work, so an
-interrupted build resumes at the first unfinished stage. A change to the data config of a stage,
-the stage's code, the seed or the Presidio/spaCy/Faker versions is a miss. `--no-stage-cache`
-forces a recompute. Redaction with an injected analyzer (tests) is not cached.
+`redact` and `demacro` write `<build dir>/.stages/<stage>.jsonl` (+ `.meta.json`) after they finish.
+These files hold redacted text: they stay in the gitignored build directory under `CXV_CACHE_DIR`,
+`publish` uploads only an explicit allow-list (never `.stages/`), and they are deleted with the
+build. `clean` output is unredacted text, so it is **never written**: `clean.meta.json` holds only
+the key, counts, the sha256 of the output and the report counts. `redact` is keyed on that sha256.
+A re-run with the same input, stage config and code logs `stage: clean (cached)` and
+`stage: redact (cached)`, and clean does not run; if redact misses, clean is recomputed in memory
+(`stage: clean (recompute: ...)`). An interrupted build therefore resumes at the first unfinished
+stage after redaction.
+
+The key covers the stage input, the stage's config (and the seed), the source of the stage module,
+`common/schemas.py` and `stage_cache.py`, the Python minor version and, for redact, the versions of
+presidio-analyzer, spaCy and their direct requirements plus en_core_web_lg, Faker, phonenumbers,
+regex, tldextract, thinc and numpy. tldextract's public-suffix list is **not versioned**: if it
+refreshes on your machine, run once with `--no-stage-cache`. `--no-stage-cache` forces a recompute.
+Redaction with an injected analyzer or factory (tests) is cached only when it is named.
+
+The manifest `build` section records `stage_cache` (key and cached flag per stage) and
+`redact_workers` (`null` when redaction came from the cache); the MLflow run has the params
+`stage.<name>.key`, `stage.<name>.cached` and `redact_workers`. The worker memory cap is computed
+just before redaction (not on a cache hit) and logs the available GB. Workers run one thread each
+(`OMP_NUM_THREADS=1` and the related variables) and exit if the parent dies, including on SIGKILL.
 
 ## Options
 

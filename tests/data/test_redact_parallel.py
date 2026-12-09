@@ -13,7 +13,7 @@ from pathlib import Path
 
 import psutil
 import pytest
-from redact_helpers import fake_analyzer, fake_factory
+from redact_helpers import env_factory, fake_analyzer, fake_factory
 
 from cx_voice.common.config import RedactConfig
 from cx_voice.common.env import default_redact_workers
@@ -149,7 +149,7 @@ def _workers_of(parent: psutil.Process) -> list[psutil.Process]:
     return [k for k in kids if "resource_tracker" not in " ".join(k.cmdline())]
 
 
-@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM, signal.SIGKILL])
 def test_signal_stops_workers(sig: signal.Signals, tmp_path: Path) -> None:
     script = tmp_path / "run.py"
     script.write_text(SCRIPT)
@@ -195,3 +195,49 @@ def test_progress_lines_are_counts_only() -> None:
     now[0] = 61.0
     q.advance(1)
     assert lines == ["clean: 2/1000 conversations"]
+
+
+def test_workers_run_single_threaded() -> None:
+    out = redact_all(
+        make_convs(6), CFG, report=RedactReport(), seed=1, workers=2, analyzer_factory=env_factory
+    )
+    assert len(out) == 6
+
+
+@pytest.fixture(scope="module")
+def real_ready() -> None:
+    pytest.importorskip("presidio_analyzer")
+    spacy = pytest.importorskip("spacy")
+    if not spacy.util.is_package("en_core_web_lg"):
+        pytest.skip("spaCy model en_core_web_lg is not installed")
+
+
+@pytest.mark.presidio
+@pytest.mark.usefixtures("real_ready")
+def test_real_presidio_parallel_equals_serial() -> None:
+    texts = [
+        "Hi, my name is Anna Lee and I live in Berlin. Email anna.lee@example.org",
+        "This is Sarah from support. Can I have your order number 123456?",
+        "Call me on 212-555-0187, my card is 4111 1111 1111 1111.",
+    ]
+    convs = [
+        Conversation.model_validate(
+            {
+                "conversation_id": f"abcd:{i}",
+                "source": "abcd",
+                "license": "MIT",
+                "language": "en",
+                "turns": [
+                    Turn(role=r, text=t)
+                    for r, t in zip(("customer", "agent", "customer"), texts, strict=True)
+                ],
+            }
+        )
+        for i in range(6)
+    ]
+    ser_rep, par_rep = RedactReport(), RedactReport()
+    serial = redact_all(convs, CFG, report=ser_rep, seed=42, analyzer=R.presidio_analyzer())
+    par = redact_all(convs, CFG, report=par_rep, seed=42, workers=2)
+    assert dump(par) == dump(serial)
+    assert par_rep.as_metrics() == ser_rep.as_metrics()
+    assert "Anna Lee" not in "".join(dump(par))

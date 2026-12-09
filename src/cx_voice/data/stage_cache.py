@@ -3,12 +3,18 @@
 After a stage finishes, its output is written to ``<build_dir>/.stages/<stage>.jsonl`` with a small
 ``<stage>.meta.json`` (key, row count, sha256, the stage report). A re-run whose key matches
 reuses it. The key is a hash of the stage input, the stage's resolved config and the code version
-(the stage modules' source and the pinned library versions), so a change of any of them is a miss.
+(the stage modules' source, the Python version and the versions of the libraries the stage uses),
+so a change of any of them is a miss.
 
-The files hold *redacted* conversations (or, for ``clean``, pre-redaction text): they live in the
-build directory only (never in git; the default location is under ``CXV_CACHE_DIR``) and are
-written with the same default permissions as the other build outputs. Writes are atomic: tmp file
-plus rename, meta last (the meta is the commit marker).
+``clean`` is the exception: its output is unredacted text, so it is never written to disk. Only
+``clean.meta.json`` is saved (key, row count, by-source counts, sha256 of the output, report
+counts). ``redact`` is keyed on that recorded sha256, so when the clean key and the redact key both
+match, clean does not run at all; on a redact miss, clean is recomputed in memory.
+
+The ``.jsonl`` files hold *redacted* conversations: they live in the build directory only (never
+in git, never uploaded: ``publish`` pushes an explicit allow-list; the default location is under
+``CXV_CACHE_DIR``) and are written with the same default permissions as the other build outputs.
+Writes are atomic: tmp file plus rename, meta last (the meta is the commit marker).
 """
 
 from __future__ import annotations
@@ -18,6 +24,8 @@ import hashlib
 import json
 import logging
 import os
+import re
+import sys
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -52,13 +60,39 @@ def _library_versions(names: Iterable[str]) -> dict[str, str]:
     return out
 
 
+_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]*")
+
+
+def runtime_libraries(roots: Iterable[str], extra: Iterable[str] = ()) -> tuple[str, ...]:
+    """``roots``, their direct non-extra requirements and ``extra``, sorted.
+
+    Redaction output depends on the whole analysis stack, not only on the top-level packages.
+    """
+    names = {*roots, *extra}
+    for root in roots:
+        try:
+            reqs = metadata.requires(root) or []
+        except metadata.PackageNotFoundError:
+            continue
+        for req in reqs:
+            m = _NAME.match(req)
+            if m and "extra ==" not in req:
+                names.add(m.group(0))
+    return tuple(sorted(names))
+
+
 def code_version(modules: Iterable[ModuleType], libraries: Iterable[str] = ()) -> dict[str, Any]:
-    """Hashes of the modules' source files plus library versions (uncommitted edits count)."""
+    """Hashes of the modules' source, library versions and Python (uncommitted edits count)."""
     files = {}
     for m in modules:
         path = getattr(m, "__file__", None)
         files[m.__name__] = sha256_hex(Path(path).read_bytes()) if path else "unknown"
-    return {"format": FORMAT_VERSION, "files": files, "libraries": _library_versions(libraries)}
+    return {
+        "format": FORMAT_VERSION,
+        "python": list(sys.version_info[:2]),
+        "files": files,
+        "libraries": _library_versions(libraries),
+    }
 
 
 def stage_key(input_sha: str, config: Any, code: Any) -> str:
@@ -155,6 +189,28 @@ class StageCache:
         except (OSError, ValueError):
             return None
         return Cached(convs, meta["sha256"], meta.get("report", {}))
+
+    def load_meta(self, stage: str, key: str) -> dict[str, Any] | None:
+        """Meta of a meta-only stage (``clean``) when its key matches; else ``None``."""
+        if not (self.enabled and self.reuse):
+            return None
+        try:
+            meta = json.loads(self._paths(stage)[1].read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return meta if isinstance(meta, dict) and meta.get("key") == key else None
+
+    def save_meta(self, stage: str, key: str, meta: dict[str, Any]) -> None:
+        """Write only ``<stage>.meta.json`` (no data file: used for ``clean``, unredacted)."""
+        if not self.enabled:
+            return
+        path = self._paths(stage)[1]
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            self._paths(stage)[0].unlink(missing_ok=True)  # never leave an old data file behind
+            _atomic_write(path, json.dumps({**meta, "key": key}, sort_keys=True).encode("utf-8"))
+        except OSError as exc:
+            log.warning("stage cache: could not save %s (%s)", stage, type(exc).__name__)
 
     def save(self, stage: str, key: str, blob: bytes, n: int, report: dict[str, Any]) -> None:
         """Write the stage output (``blob`` is :func:`jsonl_bytes`) then its meta, atomically.

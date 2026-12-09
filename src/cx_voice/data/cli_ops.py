@@ -133,6 +133,7 @@ def redact_workers(settings: Settings, opts: BuildOptions, log: Callable[[str], 
     want = opts.redact_workers or settings.cxv_redact_workers or default_redact_workers()
     avail_gb = psutil.virtual_memory().available / 1024**3
     fits = max(1, int((avail_gb - settings.cxv_mem_floor_gb) // GB_PER_REDACT_WORKER))
+    log(f"redact: {avail_gb:.1f} GB available, floor {settings.cxv_mem_floor_gb:g} GB")
     if want > fits:
         log(f"redact: {want} workers requested, {fits} fit above the memory floor")
     return min(want, fits)
@@ -222,7 +223,7 @@ def run_build(
             analyzer=analyzer,
             on_stage=lambda s: log(f"stage: {s}"),
             on_note=log,
-            redact_workers=redact_workers(settings, opts, log),
+            redact_workers=lambda: redact_workers(settings, opts, log),
             stage_cache=not opts.no_stage_cache,
         )
         payload = {"status": "built_local", **_summary(result)}

@@ -161,7 +161,10 @@ def load_settings(
         kw["cxv_judge_concurrency"] = int(_number("CXV_JUDGE_CONCURRENCY", raw, int))
     if merged.get("CXV_REDACT_WORKERS"):
         raw = merged["CXV_REDACT_WORKERS"]
-        kw["cxv_redact_workers"] = int(_number("CXV_REDACT_WORKERS", raw, int))
+        workers = int(_number("CXV_REDACT_WORKERS", raw, int))
+        if workers < 1:
+            raise SettingsError("CXV_REDACT_WORKERS must be >= 1")
+        kw["cxv_redact_workers"] = workers
     for var, field in _PATHS.items():
         if merged.get(var):
             kw[field] = Path(merged[var]).expanduser()
