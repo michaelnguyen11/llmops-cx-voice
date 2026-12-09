@@ -479,6 +479,7 @@ data = [
 ]
 dev = [
     { name = "anthropic" },
+    { name = "datasets" },
     { name = "faker" },
     { name = "lingua-language-detector" },
     { name = "mlflow" },
@@ -508,6 +509,7 @@ requires-dist = [
     { name = "anthropic", marker = "extra == 'dev'", specifier = ">=2.18,<3" },
     { name = "anthropic", marker = "extra == 'eval'", specifier = ">=2.18,<3" },
     { name = "datasets", marker = "extra == 'data'" },
+    { name = "datasets", marker = "extra == 'dev'" },
     { name = "datasketch", marker = "extra == 'data'" },
     { name = "en-core-web-lg", marker = "extra == 'data'", url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_lg-3.8.0/en_core_web_lg-3.8.0-py3-none-any.whl" },
     { name = "faker", marker = "extra == 'data'" },

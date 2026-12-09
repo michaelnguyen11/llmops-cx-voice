@@ -102,6 +102,7 @@ from cx_voice.common.schemas import (
     SFTRow,
     TeacherId,
     Turn,
+    jsonl_dict,
 )
 from cx_voice.data.clean import is_short_target
 from cx_voice.train.privileged import build_teacher_prompt
@@ -611,6 +612,8 @@ def format_dataset(
                 ds.eval_items += [item] if item else []
             else:
                 rep.excluded["base_dev"] += 1
+        elif role == "grounded":  # only the grounded build reads these (ADR-018)
+            rep.excluded["grounded_source"] += 1
         elif split == "eval":
             ds.eval_items += slop_eval_items(conv, rep)
         else:
@@ -681,9 +684,7 @@ def _files(ds: FormattedDataset) -> dict[str, Sequence[Row]]:
 
 
 def _jsonl(rows: Sequence[Row]) -> bytes:
-    lines = (
-        json.dumps(r.model_dump(mode="json", exclude_none=True), ensure_ascii=False) for r in rows
-    )
+    lines = (json.dumps(jsonl_dict(r), ensure_ascii=False) for r in rows)
     return "".join(f"{ln}\n" for ln in lines).encode("utf-8")
 
 

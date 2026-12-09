@@ -175,9 +175,14 @@ def _check_base_sources(
 
 
 def load_all(cfg: DataConfig, limit: int | None) -> list[Conversation]:
-    """Stage 1: every configured source, in config order (``limit`` per source)."""
+    """Stage 1: every configured source, in config order (``limit`` per source).
+
+    ``grounded``-role sources are skipped: only the grounded build reads them (ADR-018).
+    """
     out: list[Conversation] = []
     for name, src in cfg.sources.items():
+        if src.role == "grounded":
+            continue
         out.extend(load_source(name, src, limit=limit))
     return out
 

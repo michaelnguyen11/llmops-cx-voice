@@ -91,6 +91,8 @@ def _source_rows(cfg: DataConfig, result: BuildResult) -> list[str]:
     rows = ["| Source | Role | Location | Licence (config) | Licence (rows) | Revision |"]
     rows.append("|---|---|---|---|---|---|")
     for name, src in cfg.sources.items():
+        if src.role == "grounded":  # not in the plain files; the grounded card lists it (ADR-018)
+            continue
         loc = src.hf_id or src.url or ""
         revs = ", ".join(f"`{r[:12]}`" for r in result.source_revisions.get(name, [])) or "n/a"
         row_lic = ", ".join(lic.get(name, [])) or "n/a"

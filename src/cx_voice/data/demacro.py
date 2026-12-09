@@ -423,7 +423,7 @@ def demacro_all(
     base: list[tuple[int, Conversation]] = []
     for i, c in enumerate(all_convs):
         role = roles[c.source]
-        if role == "negative":
+        if role in ("negative", "grounded"):  # grounded: never reaches here via build (ADR-018)
             out[i] = c
         elif role == "base":
             base.append((i, c))

@@ -24,11 +24,23 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    ValidationInfo,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
-from cx_voice.common.schemas import TeacherId
+from cx_voice.common.schemas import TeacherId, Variant
 
-SourceRole = Literal["voice", "base", "negative"]
+SourceRole = Literal["voice", "base", "negative", "grounded"]
+"""``grounded``: a docs + dialogues corpus (MultiDoc2Dial) read only by the grounded build
+(``data.grounded``, ADR-018); never mixed into the plain voice, base or negative files."""
+RetrieverBackend = Literal["multidoc2dial", "oscar_rag"]
 StripTarget = Literal["handles", "signoffs", "urls"]
 JudgeBackend = Literal["anthropic", "openai_compatible", "claude_cli"]
 ServeStage = Literal["uat", "champion"]
@@ -173,6 +185,144 @@ class SplitConfig(ConfigModel):
         return self
 
 
+# --- grounded voice build (data.grounded, ADR-018) ------------------------------------------
+
+OSCAR_PUBLIC_SEARCH_PATH = "/api/v1/rag/search/mop"
+"""The only OSCAR endpoint ``oscar_rag`` may call (``/search/mop``): fixed public-only, global
+identity. ``retriever.url`` must be ``https`` and its path must end with exactly this."""
+
+DEFAULT_DENY_TAGS: tuple[str, ...] = (
+    "hr-private",
+    "finance-private",
+    "manager-private",
+    "leadership-only",
+    "intern",
+    "new-hire",
+    "status:Draft",
+    "status:Archived",
+)
+DEFAULT_DENY_TAG_PREFIXES: tuple[str, ...] = ("sensitivity:", "ownerscope:", "location:", "region:")
+DEFAULT_ALLOW_TAGS: tuple[str, ...] = ("sensitivity:public", "location:global", "region:global")
+DEFAULT_DENY_SOURCE_SYSTEMS: tuple[str, ...] = ("crm_catalog",)
+
+
+def _folded(values: list[str]) -> set[str]:
+    return {v.casefold() for v in values}
+
+
+class RetrieverConfig(ConfigModel):
+    """Where grounded rows get their chunks (spec 3.4). Access safety: training data never holds
+    a restricted chunk.
+
+    ``oscar_rag`` calls only ``/search/mop``, whose fixed public-only identity is the access
+    guarantee (recorded as ``RetrievalRecord.access_mode``); it never sends filters that widen
+    access. On top, a chunk is dropped when any tag is in ``deny_tags``, or starts with one of
+    ``deny_tag_prefixes`` and is not in ``allow_tags`` (so ``sensitivity:public`` and
+    ``location:global`` pass), or its ``source_system`` is in ``deny_source_systems``. Matching
+    is case-insensitive (``str.casefold`` on both sides), otherwise exact. The lists can only be
+    made stricter: the deny lists must contain their defaults and ``allow_tags`` must be a subset
+    of :data:`DEFAULT_ALLOW_TAGS`. With ``require_tags: true`` a chunk without tags is dropped
+    (fail closed) for endpoints that are supposed to return tags; ``/search/mop`` returns none
+    today, so it defaults to false. The API key is read from the env var named
+    ``api_key_env``; its value never appears in a config.
+    """
+
+    backend: RetrieverBackend
+    top_k: int = Field(default=3, ge=1, le=5)
+    """Chunks per query for training (production returns ~20: a train/serve gap, ADR-018)."""
+    url: str | None = Field(default=None, pattern=r"^https://\S+$")
+    api_key_env: str = Field(default="OSCAR_RAG_API_KEY", pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
+    timeout_s: float = Field(default=30.0, gt=0.0)
+    deny_tags: list[str] = Field(default_factory=lambda: list(DEFAULT_DENY_TAGS))
+    deny_tag_prefixes: list[str] = Field(default_factory=lambda: list(DEFAULT_DENY_TAG_PREFIXES))
+    allow_tags: list[str] = Field(default_factory=lambda: list(DEFAULT_ALLOW_TAGS))
+    """Exact tags exempt from ``deny_tag_prefixes`` (never from ``deny_tags``)."""
+    deny_source_systems: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_DENY_SOURCE_SYSTEMS)
+    )
+    require_tags: bool = False
+
+    @model_validator(mode="after")
+    def _not_widened(self) -> RetrieverConfig:
+        for name, default in (
+            ("deny_tags", DEFAULT_DENY_TAGS),
+            ("deny_tag_prefixes", DEFAULT_DENY_TAG_PREFIXES),
+            ("deny_source_systems", DEFAULT_DENY_SOURCE_SYSTEMS),
+        ):
+            missing = sorted(_folded(list(default)) - _folded(getattr(self, name)))
+            if missing:
+                raise ValueError(
+                    f"retriever.{name} may only add entries to the defaults; missing {missing}"
+                )
+        extra = sorted(_folded(self.allow_tags) - _folded(list(DEFAULT_ALLOW_TAGS)))
+        if extra:
+            raise ValueError(
+                f"retriever.allow_tags may only narrow {list(DEFAULT_ALLOW_TAGS)}; got {extra}"
+            )
+        return self
+
+    @field_validator("url")
+    @classmethod
+    def _no_userinfo(cls, v: str | None) -> str | None:
+        if v is not None and "@" in urlsplit(v).netloc:
+            raise ValueError("retriever.url must not embed credentials (user:pass@host)")
+        return v
+
+    @model_validator(mode="after")
+    def _url_iff_oscar(self) -> RetrieverConfig:
+        if self.backend == "oscar_rag":
+            if self.url is None:
+                raise ValueError("retriever.url is required for backend 'oscar_rag'")
+            parts = urlsplit(self.url)
+            if not parts.path.endswith(OSCAR_PUBLIC_SEARCH_PATH) or parts.query or parts.fragment:
+                raise ValueError(
+                    f"retriever.url for 'oscar_rag' must be the public-only endpoint ending in "
+                    f"'{OSCAR_PUBLIC_SEARCH_PATH}', with no query string, got {self.url!r}"
+                )
+        elif self.url is not None:
+            raise ValueError("retriever.url is only for backend 'oscar_rag'")
+        return self
+
+
+class DistractorsConfig(ConfigModel):
+    """Irrelevant chunks added to each grounded row (1 <= min <= max <= 5)."""
+
+    min: int = Field(default=1, ge=1, le=5)
+    max: int = Field(default=2, ge=1, le=5)
+
+    @model_validator(mode="after")
+    def _ordered(self) -> DistractorsConfig:
+        if self.min > self.max:
+            raise ValueError(f"distractors.min ({self.min}) must be <= max ({self.max})")
+        return self
+
+
+def _default_variants() -> dict[Variant, float]:
+    return {"grounded": 0.6, "not_covered": 0.2, "small_talk": 0.2}
+
+
+class GroundedConfig(ConfigModel):
+    """The grounded voice build (spec 3.4, ADR-018). Absent: no grounded rows are built."""
+
+    docs_source: str = Field(min_length=1)
+    """A ``sources`` key with role ``grounded``."""
+    retriever: RetrieverConfig
+    variants: dict[Variant, float] = Field(default_factory=_default_variants)
+    distractors: DistractorsConfig = Field(default_factory=DistractorsConfig)
+    min_grounded_share: float = Field(default=0.2, ge=0.0, le=1.0)
+    """A full build refuses (like ``MixError``) when ``grounded rows / eligible docs-corpus agent
+    turns`` is below this. Eligible: an agent turn of ``docs_source`` that a customer message
+    precedes and that is not small talk (spec 3.4)."""
+    filler_source: str = Field(min_length=1)
+    """A ``voice`` source whose real agent turns give ``small_talk`` and ``not_covered`` targets."""
+
+    @field_validator("variants")
+    @classmethod
+    def _sums_to_one(cls, v: dict[Variant, float]) -> dict[Variant, float]:
+        _check_mix(v, "data.grounded.variants")
+        return v
+
+
 class DataConfig(ConfigModel):
     output_repo: str = Field(pattern=r"^[^/\s]+/[^/\s]+$")
     """``<org>/<name>``; may hold ``${HF_ORG}``, which :func:`load_yaml` expands."""
@@ -183,6 +333,8 @@ class DataConfig(ConfigModel):
     score: ScoreConfig
     mix: MixConfig = Field(default_factory=MixConfig)
     split: SplitConfig = Field(default_factory=SplitConfig)
+    grounded: GroundedConfig | None = None
+    """The grounded voice build (ADR-018). ``None`` (absent): the build is unchanged."""
 
     @model_validator(mode="after")
     def _sample_needs_budget(self) -> DataConfig:
@@ -190,6 +342,42 @@ class DataConfig(ConfigModel):
         if sampled and self.score.max_turns is None:
             raise ValueError(f"sources {sampled} set sample: true but score.max_turns is not set")
         return self
+
+    @model_validator(mode="after")
+    def _grounded_sources(self) -> DataConfig:
+        roles = {name: src.role for name, src in self.sources.items()}
+        docs = sorted(name for name, role in roles.items() if role == "grounded")
+        g = self.grounded
+        if g is None:
+            if docs:
+                raise ValueError(
+                    f"sources {docs} have role 'grounded' but data.grounded is not set"
+                )
+            return self
+        if roles.get(g.docs_source) != "grounded":
+            raise ValueError(
+                f"data.grounded.docs_source '{g.docs_source}' must be a source with role 'grounded'"
+            )
+        if docs != [g.docs_source]:
+            raise ValueError(f"only data.grounded.docs_source may have role 'grounded', got {docs}")
+        if roles.get(g.filler_source) != "voice":
+            raise ValueError(
+                f"data.grounded.filler_source '{g.filler_source}' must be a source with "
+                "role 'voice'"
+            )
+        return self
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_grounded(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Leave ``grounded`` out of dumps when it is ``None``.
+
+        Keeps ``data_config_hash``, ``run_config_hash`` and the local build directory of every
+        config without a grounded block exactly as before this field existed (ADR-018).
+        """
+        out: dict[str, Any] = handler(self)
+        if self.grounded is None:
+            out.pop("grounded", None)
+        return out
 
 
 # --- gates (configs/gates/thresholds.yaml, top level) ---------------------------------------
