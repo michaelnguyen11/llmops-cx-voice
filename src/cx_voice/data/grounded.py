@@ -33,8 +33,10 @@ from cx_voice.common import schemas as schemas_mod
 from cx_voice.common.config import DataConfig
 from cx_voice.common.schemas import Conversation, RagChunk, RetrievalRecord
 from cx_voice.data import format as format_mod
+from cx_voice.data import label as label_mod
 from cx_voice.data import retrieve as retrieve_mod
 from cx_voice.data import stage_cache as sc
+from cx_voice.data import variants as variants_mod
 from cx_voice.data.format import split_of
 from cx_voice.data.label import LabelReport
 from cx_voice.data.loaders import load_source
@@ -379,4 +381,68 @@ def run_retrieve(
     return GroundedResult(out, chunks, rep, key, False)
 
 
-__all__ = ["GroundedResult", "RetrieveReport", "run_retrieve"]
+def sent_turns(
+    convs: Sequence[Conversation], label: LabelReport, seed: int
+) -> set[tuple[str, int]]:
+    """``(conversation_id, turn)`` the label stage sent to the judge (its stratified prefix)."""
+    pool = label_mod.ordered_pool(label_mod.eligible_targets(convs), seed)
+    sent = pool if label.label_limit is None else pool[: label.label_limit]
+    return {(convs[t.conv].conversation_id, t.turn) for t in sent}
+
+
+def run_variants(
+    cfg: DataConfig,
+    out_dir: Path,
+    grounded: GroundedResult,
+    filler_convs: Sequence[Conversation],
+    *,
+    persona: str,
+    eval_version: int,
+    pilot: bool,
+    retriever: Retriever | None = None,
+    cite: variants_mod.CiteHook = variants_mod.no_citations,
+    note: Callable[[str], None] | None = None,
+    clock: Callable[[], str] = _now,
+) -> dict[str, Any]:
+    """Variants stage (G.4): build and write the grounded files; returns their manifest.
+
+    ``filler_convs`` are the plain build's conversations after clean / redact / de-macro / score
+    (only ``filler_source`` ones are read). ``cite`` is the G.5 citation hook (identity until G.5
+    is wired). Refuses a full build under ``min_grounded_share`` (:class:`GroundedShareError`); a
+    pilot build only warns.
+    """
+    assert cfg.grounded is not None
+    say = note or (lambda _m: None)
+    say("variants")
+    chunks = label_mod.with_gold_chunks(grounded.chunks, grounded.convs)
+    sent = (
+        sent_turns(grounded.convs, grounded.label, cfg.split.seed)
+        if grounded.label is not None
+        else None
+    )
+    res = variants_mod.build_variants(
+        grounded.convs,
+        filler_convs,
+        chunks,
+        cfg,
+        persona=persona,
+        retriever=retriever or _default_retriever(cfg),
+        clock=clock,
+        sent=sent,
+        cite=cite,
+    )
+    rep = res.report
+    if not rep.share_ok:
+        msg = (
+            f"grounded rows are {rep.grounded_rows}/{rep.eligible_turns} = {rep.share:.3f} of the "
+            f"eligible {cfg.grounded.docs_source} agent turns (train + dev), under "
+            f"min_grounded_share {cfg.grounded.min_grounded_share}; label more turns "
+            "(--label-all) or check the label / variant drop counts in the manifest"
+        )
+        if not pilot:
+            raise variants_mod.GroundedShareError(msg)
+        say(f"WARNING: {msg}")
+    return variants_mod.write_variants(res, out_dir, eval_version)
+
+
+__all__ = ["GroundedResult", "RetrieveReport", "run_retrieve", "run_variants"]

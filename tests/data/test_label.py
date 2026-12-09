@@ -346,6 +346,20 @@ def test_build_dataset_hook_labels_grounded(
     )
     assert res.grounded is not None and res.grounded.label is not None
     assert res.grounded.label.sent <= 2 and res.metrics["label.sent"] == res.grounded.label.sent
+    # G.4: the variants stage runs after labelling and writes the grounded files
+    from cx_voice.common.rag_prompt import template_info
+    from cx_voice.data import variants as vm
+
+    v = res.manifest["build"]["grounded"]["variants"]
+    assert v["template"] == template_info() and v["top_k"] == 3
+    assert set(v["files"]) == {
+        vm.GROUNDED_SFT_TRAIN,
+        vm.GROUNDED_SFT_DEV,
+        vm.GROUNDED_OPSD_VOICE,
+        vm.grounded_eval_path(1),
+    }
+    assert (tmp_path / "out" / vm.GROUNDED_MANIFEST).exists()
+    assert "variants.grounded_share" in res.metrics
 
 
 def test_gold_chunks_outside_the_store_come_from_the_docs(monkeypatch: pytest.MonkeyPatch) -> None:

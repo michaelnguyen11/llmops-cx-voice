@@ -1,0 +1,593 @@
+"""Variants stage: grounded / not_covered / small_talk construction, mix, refusal, files [G.4]."""
+
+from __future__ import annotations
+
+import json
+from collections import Counter
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any
+
+import pytest
+from build_helpers import DATA
+from build_helpers import PERSONA as PERSONA_PATH
+
+from cx_voice.common.config import DataConfig
+from cx_voice.common.rag_prompt import render_documents, template_info
+from cx_voice.common.schemas import (
+    GROUNDED_JSONL_KEYS,
+    Conversation,
+    EvalItem,
+    OPSDRow,
+    RagChunk,
+    RetrievalRecord,
+    SFTRow,
+    Turn,
+)
+from cx_voice.data import variants as vm
+from cx_voice.data.format import MixError, load_persona, split_of
+from cx_voice.data.grounded import GroundedResult, RetrieveReport, run_variants
+from cx_voice.data.variants import (
+    CiteRequest,
+    VariantReport,
+    build_variants,
+    is_generic_hold,
+    is_small_talk_pair,
+    plan_counts,
+)
+
+PERSONA = load_persona(PERSONA_PATH)
+CLOCK: Callable[[], str] = lambda: "2026-12-09T10:00:00+00:00"  # noqa: E731
+LONG = " with enough words to be a usable filler chunk for another domain of the corpus."
+
+
+def make_cfg(
+    *, dev: float = 0.0, eval_: float = 0.0, seed: int = 42, **grounded: Any
+) -> DataConfig:
+    raw = json.loads(json.dumps(DATA))
+    raw["split"] = {"dev": dev, "eval": eval_, "seed": seed}
+    raw["sources"]["multidoc2dial"] = {
+        "role": "grounded",
+        "url": "https://example.com/md2d",
+        "license": "Apache-2.0",
+    }
+    raw["grounded"] = {
+        "docs_source": "multidoc2dial",
+        "retriever": {"backend": "multidoc2dial", "top_k": 3},
+        "filler_source": "abcd",
+        **grounded,
+    }
+    return DataConfig.model_validate(raw)
+
+
+def chunk(cid: str, domain: str = "ssa", text: str | None = None) -> RagChunk:
+    return RagChunk(
+        id=cid,
+        doc_id=cid.split("#")[0],
+        title=f"T {cid}",
+        content=text or f"content of {cid}{LONG}",
+        knowledge_domain=domain,
+    )
+
+
+def record(ids: Sequence[str]) -> dict[str, Any]:
+    return RetrievalRecord(
+        backend="multidoc2dial",
+        index_version="abc",
+        query="q",
+        top_k=3,
+        called_at=CLOCK(),
+        retrieved_ids=list(ids),
+    ).model_dump(mode="json", exclude_none=True)
+
+
+def md_conv(
+    cid: str,
+    labels: dict[str, str] | None,
+    *,
+    reply: str = "You can apply online within ten days.",
+    customer: str = "How do I apply for a new card?",
+    claims: bool = True,
+    all_supported: bool = True,
+    split: str = "train",
+    domain: str = "ssa",
+    retrieved: Sequence[str] | None = None,
+) -> Conversation:
+    """One customer question and one agent reply (turn 1) with G.2 retrieval and G.3 labels."""
+    ids = list(retrieved if retrieved is not None else (labels or {}))
+    meta: dict[str, Any] = {
+        "domain": domain,
+        "assigned_split": split,
+        "grounding": {"1": {"da": "respond_solution", "refs": [{"doc_id": f"{domain}doc"}]}},
+        "retrieval": {"1": {"chunk_ids": ids, "gold_sections": [], "record": record(ids)}},
+    }
+    if labels is not None:
+        meta["grounding_labels"] = {
+            "1": {
+                "chunks": labels,
+                "has_factual_claims": claims,
+                "all_claims_supported": all_supported,
+                "unsupported_claims": [] if all_supported else ["x"],
+            }
+        }
+    return Conversation(
+        conversation_id=f"multidoc2dial:{cid}",
+        source="multidoc2dial",
+        license="Apache-2.0",
+        language="en",
+        intent=domain,
+        turns=[Turn(role="customer", text=customer), Turn(role="agent", text=reply)],
+        meta=meta,
+    )
+
+
+def abcd_conv(cid: str, customer: str, agent: str) -> Conversation:
+    return Conversation(
+        conversation_id=f"abcd:{cid}",
+        source="abcd",
+        license="MIT",
+        language="en",
+        turns=[Turn(role="customer", text=customer), Turn(role="agent", text=agent)],
+        meta={},
+    )
+
+
+HOLDS = [
+    "Let me check on that for you, one moment.",
+    "Just a moment please while I look into this.",
+    "Okay, give me a second to check.",
+    "Sure, hold on a moment.",
+]
+
+
+CUSTOMER_BYE = ["thanks, that's all", "thank you", "ok thanks", "no, that's it", "great, thanks"]
+AGENT_BYE = [
+    "You're welcome. Have a great day!",
+    "No problem, anything else?",
+    "My pleasure!",
+    "Glad I could help. Take care.",
+    "Is there anything else I can help with?",
+]
+
+
+def abcd_pool(n_hold: int = 4, n_small: int = 4) -> list[Conversation]:
+    out = [
+        abcd_conv(f"h{i}", "I have a problem with this, can you help?", HOLDS[i % len(HOLDS)])
+        for i in range(n_hold)
+    ]
+    out += [
+        abcd_conv(f"s{i}", CUSTOMER_BYE[i % 5], AGENT_BYE[(i // 5) % 5]) for i in range(n_small)
+    ]
+    return out
+
+
+class FakeRetriever:
+    backend = "multidoc2dial"
+    index_version = "abc"
+    index_name: str | None = None
+    access_mode: str | None = None
+
+    def __init__(self, found: Sequence[RagChunk]) -> None:
+        self.found = list(found)
+        self.filled_fields: list[str] = []
+        self.drops: Counter[str] = Counter()
+        self.queries: list[str] = []
+
+    def search(
+        self, query: str, *, top_k: int, filters: dict[str, Any] | None = None
+    ) -> list[RagChunk]:
+        self.queries.append(query)
+        return self.found[:top_k]
+
+
+GOV = [chunk("dmv1#1", "dmv"), chunk("dmv2#1", "dmv"), chunk("dmv3#1", "dmv")]
+
+
+def chunks_for(
+    convs: Sequence[Conversation], extra: Sequence[RagChunk] = ()
+) -> dict[str, RagChunk]:
+    out = {c.id: c for c in extra}
+    for conv in convs:
+        meta = conv.meta or {}
+        dom = str(meta.get("domain"))
+        for cid in (meta.get("grounding_labels") or {}).get("1", {}).get("chunks", {}):
+            out.setdefault(cid, chunk(cid, dom))
+        for cid in meta["retrieval"]["1"]["chunk_ids"]:
+            out.setdefault(cid, chunk(cid, dom))
+    return out
+
+
+def build(
+    md: Sequence[Conversation],
+    abcd: Sequence[Conversation] = (),
+    cfg: DataConfig | None = None,
+    **kw: Any,
+) -> vm.VariantsResult:
+    cfg = cfg or make_cfg()
+    filler = md_conv("filler", None, domain="va", retrieved=["va1#1", "va2#1", "va3#1"])
+    allc = [*md, filler]
+    return build_variants(
+        allc,
+        abcd,
+        chunks_for(allc),
+        cfg,
+        persona=PERSONA,
+        retriever=kw.pop("retriever", FakeRetriever(GOV)),
+        clock=CLOCK,
+        **kw,
+    )
+
+
+def candidates(conv: Conversation, cfg: DataConfig | None = None) -> list[vm.Candidate]:
+    cfg = cfg or make_cfg()
+    filler = md_conv("filler", None, domain="va", retrieved=["va1#1", "va2#1"])
+    chunks = chunks_for([conv, filler])
+    fillers = vm._Fillers.build([conv, filler], chunks)
+    return vm._md2d_candidates(conv, cfg, chunks, fillers, VariantReport(), None)
+
+
+GOOD = {"s1": "supports", "p1": "partial", "i1": "irrelevant", "i2": "irrelevant"}
+
+
+# --- filters ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("text", HOLDS + ["I'll need to look into this further, one moment."])
+def test_generic_hold_accepts(text: str) -> None:
+    assert is_generic_hold(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Let me check your order status, one moment.",  # retail noun
+        "Thank you Cindy, one moment please.",  # a name
+        "One moment. May I have your full name?",  # a question asking for data
+        "Let me check, it costs $20.",  # price / digits
+        "Let me check example.com for you.",  # URL
+        "Ok.",  # no hold phrasing, too short
+        "Let me check that refund for you now please.",  # retail noun
+    ],
+)
+def test_generic_hold_rejects(text: str) -> None:
+    assert not is_generic_hold(text)
+
+
+def test_small_talk_pair_rules() -> None:
+    assert is_small_talk_pair("hi", "hi")
+    assert is_small_talk_pair("ok thank you", "You're welcome. Anything else?")
+    assert not is_small_talk_pair("yes", "Have a mortgage on the home?")
+    assert not is_small_talk_pair(
+        "Hey there", "No problem. Would you like to know about the retirement estimator?"
+    )
+    assert not is_small_talk_pair("How do I apply?", "Hi")  # the customer asks something
+    assert not is_small_talk_pair("That's all", "Hi there, how can I help today?")  # greeting
+    assert not is_small_talk_pair("thanks", "Thanks for shopping with us!")  # retail
+    assert not is_small_talk_pair(None, "hi")
+
+
+# --- grounded --------------------------------------------------------------------------------
+
+
+def test_grounded_shows_supports_and_irrelevant_only() -> None:
+    cands = candidates(md_conv("a", GOOD))
+    g = next(c for c in cands if c.variant == "grounded")
+    ids = [c.id for c in g.chunks]
+    assert "s1" in ids and "p1" not in ids  # never a partial chunk
+    assert set(ids) - {"s1"} <= {"i1", "i2"} and 1 <= len(ids) - 1 <= 2
+    assert g.target == "You can apply online within ten days."  # the real reply, unchanged
+    assert [ids[n - 1] for n in g.supports] == ["s1"]
+    assert g.labels == [GOOD[i] for i in ids]
+    assert g.record is not None and set(g.record.distractor_ids or []) == set(ids) - {"s1"}
+
+
+@pytest.mark.parametrize(
+    ("kw", "reason"),
+    [
+        ({"all_supported": False}, "unsupported_claims"),
+        ({"claims": False}, "no_factual_claims"),
+        ({"reply": "See ssa.gov for the form."}, "has_url"),
+        ({"reply": "Fill in the form [2] and send it."}, "preexisting_bracket"),
+        ({"reply": "x " * 600}, "too_long"),
+    ],
+)
+def test_grounded_drops_never_pair_unsupported_answers(kw: dict[str, Any], reason: str) -> None:
+    rep = VariantReport()
+    conv = md_conv("a", GOOD, **kw)
+    filler = md_conv("filler", None, domain="va", retrieved=["va1#1"])
+    chunks = chunks_for([conv, filler])
+    cands = vm._md2d_candidates(
+        conv, make_cfg(), chunks, vm._Fillers.build([conv, filler], chunks), rep, None
+    )
+    assert not any(c.variant == "grounded" for c in cands)
+    assert rep.drops[f"grounded.{reason}"] == 1
+
+
+def test_grounded_without_supports_is_dropped() -> None:
+    cands = candidates(md_conv("a", {"p1": "partial", "i1": "irrelevant"}))
+    assert not any(c.variant == "grounded" for c in cands)
+
+
+def test_grounded_tops_up_with_cross_domain_fillers() -> None:
+    cands = candidates(md_conv("a", {"s1": "supports", "p1": "partial"}))
+    g = next(c for c in cands if c.variant == "grounded")
+    others = [c for c in g.chunks if c.id != "s1"]
+    assert g.filler and others and all(c.knowledge_domain == "va" for c in others)
+
+
+def test_shuffle_is_seeded_and_deterministic() -> None:
+    labels = {"s1": "supports", "s2": "supports", "i1": "irrelevant", "i2": "irrelevant"}
+
+    def order(seed: int) -> list[list[str]]:
+        cfg = make_cfg(seed=seed)
+        return [
+            [c.id for c in x.chunks]
+            for k in range(8)
+            for x in candidates(md_conv(f"c{k}", labels), cfg)
+            if x.variant == "grounded"
+        ]
+
+    assert order(1) == order(1)
+    assert order(1) != order(2)
+
+
+# --- not_covered ----------------------------------------------------------------------------
+
+
+def test_not_covered_removes_supports_and_partial() -> None:
+    nc = next(c for c in candidates(md_conv("a", GOOD)) if c.variant == "not_covered")
+    ids = {c.id for c in nc.chunks}
+    assert ids <= {"i1", "i2"} and ids
+    assert nc.record is not None and nc.record.removed_ids == ["s1", "p1"]
+    assert nc.target is None  # a hold text is assigned after selection
+
+
+def test_not_covered_fallback_when_nothing_is_irrelevant() -> None:
+    nc = next(
+        c
+        for c in candidates(md_conv("a", {"s1": "supports", "p1": "partial"}))
+        if c.variant == "not_covered"
+    )
+    assert nc.filler and all(c.knowledge_domain == "va" for c in nc.chunks)
+    assert nc.record is not None
+    assert set(nc.record.distractor_ids or []) == {c.id for c in nc.chunks}
+
+
+def test_not_covered_target_is_a_real_abcd_hold_turn() -> None:
+    # unsupported claims: no grounded row, but a not_covered one (the docs are swapped out)
+    free = [
+        md_conv(f"n{k}", {"s1": "supports", "i1": "irrelevant"}, all_supported=False)
+        for k in range(3)
+    ]
+    res = build([*free, *(md_conv(f"g{k}", GOOD) for k in range(12))], abcd_pool())
+    nc = [r for r in res.sft_train if r.variant == "not_covered" and r.source == "multidoc2dial"]
+    assert {r.id for r in nc} >= {c.conversation_id + "#1" for c in free}  # free turns first
+    for r in nc:
+        assert r.messages[-1].content in HOLDS
+        assert {c.id for c in r.rag_context or []} <= {"i1", "i2"}
+        assert r.retrieval is not None and "s1" in (r.retrieval.removed_ids or [])
+        assert res.report.hold_sources[r.id].startswith("abcd:h")
+
+
+def test_hold_reuse_is_capped(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(vm, "MAX_HOLD_REUSE", 1)
+    pool = vm._HoldPool([("a", "abcd:1#1"), ("b", "abcd:2#1")])
+    got = [pool.assign(42, f"r{k}") for k in range(3)]
+    assert sorted(g[0] for g in got[:2] if g) == ["a", "b"] and got[2] is None
+
+
+def test_abcd_native_not_covered_uses_retrieved_gov_chunks() -> None:
+    md = [md_conv(f"g{k}", GOOD) for k in range(30)]
+    ret = FakeRetriever(GOV)
+    res = build(md, abcd_pool(n_hold=8, n_small=20), retriever=ret)
+    ab = [r for r in res.sft_train if r.variant == "not_covered" and r.source == "abcd"]
+    assert ab and ret.queries
+    for r in ab:
+        assert [c.id for c in r.rag_context or []] == [c.id for c in GOV]
+        assert r.retrieval is not None and r.retrieval.retrieved_ids == [c.id for c in GOV]
+        assert r.messages[-1].content in HOLDS
+
+
+def test_not_covered_domain_mix_is_mostly_md2d() -> None:
+    md = [md_conv(f"g{k}", GOOD) for k in range(30)]
+    res = build(md, abcd_pool(n_hold=20, n_small=20))
+    nc = Counter(r.source for r in res.sft_train if r.variant == "not_covered")
+    assert nc["abcd"] > 0
+    assert nc["multidoc2dial"] / sum(nc.values()) >= vm.NC_MD2D_MIN_SHARE
+
+
+# --- small talk ------------------------------------------------------------------------------
+
+
+def test_small_talk_rows_have_no_context() -> None:
+    md = [md_conv(f"g{k}", GOOD) for k in range(30)]
+    md.append(md_conv("st", None, customer="hi", reply="hi"))
+    res = build(md, abcd_pool(n_small=20))
+    st = [r for r in res.sft_train if r.variant == "small_talk"]
+    assert st and {r.source for r in st} == {"multidoc2dial", "abcd"}
+    for r in st:
+        assert r.rag_context == [] and r.retrieval is None
+        assert "<documents>" not in r.messages[-2].content
+
+
+# --- mix and refusal -------------------------------------------------------------------------
+
+
+def test_plan_counts_keeps_ratio_and_md2d_share() -> None:
+    w = {"grounded": 0.6, "not_covered": 0.2, "small_talk": 0.2}
+    p = plan_counts(grounded=100, nc_free=5, nc_abcd=100, small_talk=10, weights=w)
+    assert p.small_talk == 10 and p.grounded == 31  # small talk is the limit: N = 51
+    nc = p.nc_md2d_free + p.nc_md2d_moved + p.nc_abcd
+    assert nc == 10 and p.nc_md2d_free + p.nc_md2d_moved >= 7 and p.nc_md2d_free == 5
+    assert p.grounded + p.nc_md2d_moved <= 100
+    # no ABCD holds: not_covered is all MultiDoc2Dial
+    q = plan_counts(grounded=100, nc_free=0, nc_abcd=0, small_talk=100, weights=w)
+    assert q.nc_abcd == 0 and q.nc_md2d_moved == round(0.2 * (q.grounded / 0.6))
+    assert plan_counts(grounded=0, nc_free=9, nc_abcd=9, small_talk=9, weights=w).grounded == 0
+
+
+def test_ratio_trim_is_counted() -> None:
+    md = [md_conv(f"g{k}", GOOD) for k in range(6)]
+    res = build(md, abcd_pool(n_hold=4, n_small=30))
+    rows = Counter(r.variant for r in res.sft_train)
+    assert rows["small_talk"] <= round(0.2 * sum(rows.values()) + 1)
+    assert res.report.drops["small_talk.ratio_trim"] > 0
+
+
+def _grounded_result(md: Sequence[Conversation]) -> GroundedResult:
+    return GroundedResult(
+        list(md), chunks_for(md, [chunk("va1#1", "va")]), RetrieveReport(), "k", True
+    )
+
+
+def test_min_grounded_share_refuses_a_full_build(tmp_path: Path) -> None:
+    md = [md_conv(f"g{k}", GOOD) for k in range(3)]
+    md += [md_conv(f"u{k}", None) for k in range(40)]  # unlabelled: eligible, no rows
+    cfg = make_cfg(min_grounded_share=0.5)
+    kw = {"persona": PERSONA, "eval_version": 1, "retriever": FakeRetriever(GOV), "clock": CLOCK}
+    with pytest.raises(MixError, match="min_grounded_share"):
+        run_variants(cfg, tmp_path, _grounded_result(md), abcd_pool(), pilot=False, **kw)
+    notes: list[str] = []
+    m = run_variants(
+        cfg, tmp_path, _grounded_result(md), abcd_pool(), pilot=True, note=notes.append, **kw
+    )
+    assert any("WARNING" in n for n in notes) and not m["grounded_share"]["ok"]
+    assert m["grounded_share"]["eligible_turns"] == 43
+
+
+# --- rows and files --------------------------------------------------------------------------
+
+
+def test_opsd_teacher_prompt_contains_the_docs() -> None:
+    res = build([md_conv(f"g{k}", GOOD) for k in range(6)], abcd_pool())
+    g = [r for r in res.opsd_voice if r.variant == "grounded"]
+    assert g
+    for r in g:
+        docs = render_documents(r.rag_context or [])
+        assert docs in r.messages[-1].content and docs in (r.teacher_prompt or "")
+        assert PERSONA.strip().splitlines()[0] in (r.teacher_prompt or "")
+        assert r.teacher_id == "voice"
+
+
+def test_eval_items_map_expected_behavior() -> None:
+    cfg = make_cfg(eval_=0.999)  # every ABCD conversation lands in eval
+    abcd = [c for c in abcd_pool(n_hold=8, n_small=8) if split_of(c, cfg.split) == "eval"]
+    md = [md_conv(f"g{k}", GOOD, split="eval") for k in range(12)]
+    md.append(md_conv("st", None, split="eval", customer="hi", reply="hi"))
+    md.append(md_conv("u", None, split="eval"))  # unlabelled eval turn: skipped, counted
+    res = build(md, abcd, cfg)
+    assert not res.sft_train and res.eval_items
+    by = {i.expected_behavior for i in res.eval_items}
+    assert by == {"answer", "abstain", "small_talk"}
+    for i in res.eval_items:
+        assert i.kind == "voice" and i.context[-1].role == "user"
+        assert (i.expected_behavior == "small_talk") == (i.rag_context == [])
+    assert res.report.drops["md2d.no_label"] == 2  # "u" and the (train) filler conversation
+
+
+def test_label_failed_vs_no_label() -> None:
+    rep = VariantReport()
+    conv = md_conv("a", None)
+    chunks = chunks_for([conv])
+    sent = {(conv.conversation_id, 1)}
+    vm._md2d_candidates(conv, make_cfg(), chunks, vm._Fillers.build([conv], chunks), rep, sent)
+    assert rep.drops["md2d.label_failed"] == 1 and rep.drops["md2d.no_label"] == 0
+
+
+def test_cite_hook_gets_final_order_and_can_drop() -> None:
+    seen: list[CiteRequest] = []
+
+    def cite(items: Sequence[CiteRequest]) -> dict[str, str | None]:
+        seen.extend(items)
+        out: dict[str, str | None] = {}
+        for k, it in enumerate(items):
+            n = it.labels.index("supports") + 1
+            out[it.key] = None if k == 0 else f"{it.reply} [{n}]"
+        return out
+
+    res = build([md_conv(f"g{k}", GOOD) for k in range(6)], abcd_pool(), cite=cite)
+    g = [r for r in res.sft_train if r.variant == "grounded"]
+    assert seen and len(g) == len(seen) - 1
+    assert res.report.drops["grounded.cite_dropped"] == 1
+    for r in g:
+        req = next(s for s in seen if s.key == r.id)
+        assert [c.id for c in req.chunks] == [c.id for c in r.rag_context or []]
+        n = req.labels.index("supports") + 1
+        assert r.messages[-1].content.endswith(f"[{n}]")
+        assert (r.rag_context or [])[n - 1].id == "s1"
+
+
+def test_files_have_uniform_keys_and_are_deterministic(tmp_path: Path) -> None:
+    md = [md_conv(f"g{k}", GOOD) for k in range(12)]
+    md.append(md_conv("st", None, customer="hi", reply="hi"))
+    kw = {"persona": PERSONA, "eval_version": 1, "retriever": FakeRetriever(GOV), "clock": CLOCK}
+    cfg = make_cfg()
+    m1 = run_variants(cfg, tmp_path / "a", _grounded_result(md), abcd_pool(), pilot=True, **kw)
+    m2 = run_variants(cfg, tmp_path / "b", _grounded_result(md), abcd_pool(), pilot=True, **kw)
+    assert m1["files"] == m2["files"] and m1["template"] == template_info()
+    for name, model in (
+        (vm.GROUNDED_SFT_TRAIN, SFTRow),
+        (vm.GROUNDED_OPSD_VOICE, OPSDRow),
+    ):
+        lines = (tmp_path / "a" / name).read_text().splitlines()
+        assert lines
+        keys = {frozenset(json.loads(ln)) for ln in lines}
+        assert len(keys) == 1
+        assert set(GROUNDED_JSONL_KEYS[model]) <= next(iter(keys))
+        for ln in lines:
+            row = json.loads(ln)
+            assert isinstance(row["rag_context"], str) and isinstance(row["retrieval"], str)
+            model.model_validate_json(ln)
+    assert (tmp_path / "a" / vm.grounded_eval_path(1)).exists()
+    assert json.loads((tmp_path / "a" / vm.GROUNDED_MANIFEST).read_text())["rows"]["train"]
+    _ = EvalItem  # eval file shape is covered by test_eval_items_map_expected_behavior
+
+
+def test_chunk_text_with_brackets_is_accepted() -> None:
+    conv = md_conv("a", GOOD)
+    chunks = chunks_for([conv])
+    chunks["i1"] = chunk("i1", text="Contact your nearest office [1] to find out [10] more" + LONG)
+    filler = md_conv("filler", None, domain="va", retrieved=["va1#1"])
+    chunks.update(chunks_for([filler]))
+    res = build_variants(
+        [conv, filler],
+        [],
+        chunks,
+        make_cfg(),
+        persona=PERSONA,
+        retriever=FakeRetriever(GOV),
+        clock=CLOCK,
+    )
+    cands = vm._md2d_candidates(
+        conv, make_cfg(), chunks, vm._Fillers.build([conv, filler], chunks), VariantReport(), None
+    )
+    g = next(c for c in cands if c.variant == "grounded")
+    vm._sft(g, g.target or "")  # validates: chunk content may hold [n]
+    assert res.report is not None
+
+
+def test_report_renders_every_section(tmp_path: Path) -> None:
+    from cx_voice.data.grounded_report import write_report
+
+    md = [md_conv(f"g{k}", GOOD) for k in range(30)]
+    md.append(md_conv("st", None, customer="hi", reply="hi"))
+    kw = {"persona": PERSONA, "eval_version": 1, "retriever": FakeRetriever(GOV), "clock": CLOCK}
+    run_variants(make_cfg(), tmp_path, _grounded_result(md), abcd_pool(8, 20), pilot=True, **kw)
+    text = write_report(tmp_path, tmp_path / "r.md", notes=["sample"]).read_text()
+    for head in (
+        "PROVISIONAL",
+        "## Rows by split and variant",
+        "## Domain x variant",
+        "## Drops by reason",
+        "## Domain-shortcut checks",
+        "## Hold-text reuse",
+        "## min_grounded_share",
+        "### grounded",
+        "### not_covered",
+        "### small_talk",
+        "## Train/serve gap",
+        "doc_id overlap",
+        "/search/mop",
+    ):
+        assert head in text
+    assert "<documents>" in text

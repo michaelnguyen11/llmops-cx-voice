@@ -35,6 +35,7 @@ from cx_voice.data import redact as redact_mod
 from cx_voice.data import sample as sample_mod
 from cx_voice.data import score as score_mod
 from cx_voice.data import stage_cache as sc
+from cx_voice.data import variants as variants_mod
 from cx_voice.data.clean import CleanReport, clean_all, roles_by_source
 from cx_voice.data.demacro import DemacroReport, demacro_all
 from cx_voice.data.format import (
@@ -47,7 +48,7 @@ from cx_voice.data.format import (
     mix_error_message,
     write_dataset,
 )
-from cx_voice.data.grounded import GroundedResult, run_retrieve
+from cx_voice.data.grounded import GroundedResult, run_retrieve, run_variants
 from cx_voice.data.label import label_conversations
 from cx_voice.data.loaders import load_source
 from cx_voice.data.loaders.base import drop_counts, reset_drops
@@ -595,6 +596,7 @@ def build_dataset(
     stage_done("format", len(scored_convs), sum(by_source.values()), fmt_rep.as_metrics())
 
     grounded: GroundedResult | None = None
+    grounded_manifest: dict[str, Any] | None = None
     if cfg.grounded is not None:  # after the split: eval rows get their own retrieval (ADR-018)
         grounded = run_retrieve(cfg, out_dir, limit=limit, stage_cache=stage_cache, note=note)
         stages.append(_count("retrieve", None, grounded.convs))
@@ -612,6 +614,18 @@ def build_dataset(
                 on_plan=emit,
             )
             grounded = replace(grounded, convs=labelled, label=lrep)
+            # G.4: variants need labels; ABCD fillers are the plain build's own conversations
+            filler = [c for c in scored_convs if c.source == cfg.grounded.filler_source]
+            grounded_manifest = run_variants(
+                cfg,
+                out_dir,
+                grounded,
+                filler,
+                persona=load_persona(persona_path),
+                eval_version=eval_version,
+                pilot=pilot,
+                note=note,
+            )
 
     note("write")
     manifest = write_dataset(ds, out_dir)
@@ -632,6 +646,8 @@ def build_dataset(
         metrics.update(grounded.report.as_metrics())
         if grounded.label is not None:
             metrics.update(grounded.label.as_metrics())
+        if grounded_manifest is not None:
+            metrics.update(variants_mod.manifest_metrics(grounded_manifest))
     for st in stages:
         metrics[f"stage.{st.stage}.out"] = float(st.n_out)
     manifest["build"] = {
@@ -656,6 +672,11 @@ def build_dataset(
         manifest["build"]["grounded"] = grounded.report.as_dict()
         if grounded.label is not None:
             manifest["build"]["grounded"]["label"] = grounded.label.as_dict()
+        if grounded_manifest is not None:  # full detail in grounded/manifest.json
+            manifest["build"]["grounded"]["variants"] = {
+                k: grounded_manifest[k]
+                for k in ("template", "top_k", "rows", "drops", "grounded_share", "files")
+            }
     (out_dir / MANIFEST).write_text(
         json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8"
     )
