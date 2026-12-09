@@ -132,6 +132,14 @@ def eval_path(eval_version: int) -> str:
     return f"eval/eval-v{eval_version}.jsonl"
 
 
+class MixError(ValueError):
+    """An OPD source with weight > 0 has no rows while another has some (spec 3.4).
+
+    ``mix_counts`` would cap every source at 0, so the build fails instead of writing an empty
+    ``opsd/*.jsonl`` that looks fine until training.
+    """
+
+
 class FrozenEvalError(RuntimeError):
     """An eval file for this version already exists with different content (spec 2.4, 4: frozen).
 
@@ -594,11 +602,22 @@ def format_dataset(
     return ds
 
 
+def _check_mix(available: Mapping[str, int], weights: Mapping[str, float]) -> None:
+    empty = sorted(k for k, w in weights.items() if w > 0 and available.get(k, 0) == 0)
+    if empty and any(available.get(k, 0) > 0 for k in weights):
+        have = {k: available.get(k, 0) for k in sorted(weights)}
+        raise MixError(
+            f"opsd mix: source(s) {empty} have weight > 0 but no rows (available {have}); "
+            "fix the source (a clean/load drop?) or set its weight to 0"
+        )
+
+
 def _apply_mix(
     ds: FormattedDataset, cfg: DataConfig, voice: list[OPSDRow], base: list[OPSDRow]
 ) -> None:
     weights: dict[str, float] = {k: float(v) for k, v in cfg.mix.opd_prompts.items()}
     available = {"voice": len(voice), "base": len(base)}
+    _check_mix(available, weights)
     target = mix_counts(available, weights)
     ds.opsd_voice = _sample(voice, target.get("voice", 0), cfg.split.seed, "voice")
     ds.opsd_base = _sample(base, target.get("base", 0), cfg.split.seed, "base")

@@ -107,6 +107,6 @@ def test_without_scores_keeps_all_targets_and_is_marked(tmp_path: Path) -> None:
 
 
 def test_limit_is_recorded(tmp_path: Path) -> None:
-    res = run(tmp_path, limit=1)
-    assert res.manifest["build"]["limit"] == 1
-    assert max(res.stages[0].by_source.values()) == 1
+    res = run(tmp_path, limit=8)
+    assert res.manifest["build"]["limit"] == 8
+    assert max(res.stages[0].by_source.values()) == 8

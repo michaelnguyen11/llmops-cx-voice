@@ -94,3 +94,27 @@ def test_run_build_logs_cached_stages_and_no_stage_cache(
     assert not any("(cached)" in m for m in forced)
     manifest = json.loads((out_dir / "manifest.json").read_text())
     assert manifest["build"]["stages"]
+
+
+def test_empty_base_source_fails_with_exit_1(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cx_voice.common.schemas import Conversation
+    from cx_voice.data import build as build_mod
+
+    patch_loaders(monkeypatch)
+    real = build_mod.load_source
+
+    def no_xlam(name: str, src: Any, limit: int | None = None) -> list[Conversation]:
+        return [] if name == "xlam" else real(name, src, limit)
+
+    monkeypatch.setattr(build_mod, "load_source", no_xlam)
+    opts = cli_ops.BuildOptions(
+        write_config(tmp_path),
+        no_publish=True,
+        no_score=True,
+        out_dir=tmp_path / "b",
+        redact_workers=1,
+    )
+    code, payload = cli_ops.run_build(settings, opts, lambda m: None, analyzer=lambda t: [])
+    assert code == 1 and "base" in payload["error"] and "no rows" in payload["error"]

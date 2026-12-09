@@ -16,6 +16,7 @@ from cx_voice.data.format import (
     FormatReport,
     FormattedDataset,
     FrozenEvalError,
+    MixError,
     format_dataset,
     history_messages,
     load_persona,
@@ -370,6 +371,18 @@ def test_mix_counts() -> None:
         "voice": 5,
         "base": 0,
     }
+
+
+def test_empty_weighted_source_fails_the_build() -> None:
+    no_base = [c for c in load_convs() if c.source != "xlam"]
+    with pytest.raises(MixError, match=r"\['base'\]"):
+        run(no_base)
+    only_base = [c for c in load_convs() if c.source == "xlam"]
+    with pytest.raises(MixError, match=r"\['voice'\]"):
+        run(only_base)
+    ds = format_dataset([], make_cfg(), eval_version=1, persona=PERSONA, report=FormatReport())
+    # nothing at all: empty files, no error
+    assert ds.opsd_voice == [] and ds.opsd_base == []
 
 
 def test_mix_applied_and_recorded() -> None:
