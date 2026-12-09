@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import signal
 import subprocess
 import threading
@@ -538,3 +539,87 @@ def test_real_child_process_group_is_killed_on_interrupt() -> None:
     t.join(5)
     assert not t.is_alive() and time.monotonic() - t0 < 5
     assert box[0].returncode != 0 and not judge._children
+
+
+class _ReapedChild:
+    pid = 424242
+
+    def poll(self) -> int:
+        return 0
+
+
+def test_kill_group_skips_a_reaped_child(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A reaped child's PID may already belong to another process: never signal it."""
+    calls: list[int] = []
+    monkeypatch.setattr(judge_cli.os, "killpg", lambda pid, sig: calls.append(pid))
+    judge_cli._kill_group(_ReapedChild())  # type: ignore[arg-type]
+    assert calls == []
+
+
+def test_sigterm_stops_the_run_like_ctrl_c_and_restores_handlers() -> None:
+    starts: list[float] = []
+    lock = threading.Lock()
+
+    def slow(
+        argv: Sequence[str], *, input: str, env: Mapping[str, str], cwd: str, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        if argv[1] == "--version":
+            return proc("2.1.337")
+        if argv[1] == "auth":
+            return proc(json.dumps({"loggedIn": True, "authMethod": "claude.ai"}))
+        with lock:
+            starts.append(time.monotonic())
+        time.sleep(0.2)
+        return proc(envelope())
+
+    judge = ClaudeCliJudge(spec(), runner=slow, concurrency=4, environ={})
+    before = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP))
+    sent: list[float] = []
+
+    def send() -> None:
+        sent.append(time.monotonic())
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    timer = threading.Timer(0.5, send)
+    timer.start()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            judge.run([JudgeItem(f"i{n}", f"t{n}") for n in range(80)])
+    finally:
+        timer.cancel()
+    assert time.monotonic() - sent[0] < 1.0
+    assert sum(1 for t in starts if t > sent[0] + 0.05) == 0
+    assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP)) == before
+
+
+def test_ignored_sighup_stays_ignored_under_nohup() -> None:
+    old = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        with judge_cli._signals_as_interrupt():
+            assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+            assert signal.getsignal(signal.SIGTERM) is judge_cli._raise_interrupt
+        assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGHUP, old)
+
+
+def test_interrupt_while_waiting_on_a_child_kills_it() -> None:
+    """Covers the preflight calls too: they go through the same tracked runner."""
+    judge = ClaudeCliJudge(spec(), environ={})
+    marker = "sleep 31.4159"
+
+    def boom(*_: Any) -> None:
+        raise KeyboardInterrupt
+
+    old = signal.signal(signal.SIGALRM, boom)
+    signal.setitimer(signal.ITIMER_REAL, 0.3)
+    t0 = time.monotonic()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            judge._run_tracked(["sh", "-c", marker], input="", env={}, cwd="/tmp", timeout=60)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+    assert time.monotonic() - t0 < 5 and not judge._children
+    left = subprocess.run(["pgrep", "-f", marker], capture_output=True, text=True, check=False)
+    assert left.returncode == 1, left.stdout
