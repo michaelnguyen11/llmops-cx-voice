@@ -341,3 +341,29 @@ def test_system_metrics_are_logged_when_enabled(
     build(settings, tracker, opts(tmp_path), Slow())
     (run,) = runs(tracker)
     assert any(k.startswith("system/") for k in run.data.metrics)
+
+
+def test_stage_step_survives_a_stage_not_in_stages() -> None:
+    from cx_voice.data.build import STAGES, stage_step
+
+    assert stage_step("load") == 1 and stage_step(STAGES[-1]) == len(STAGES)
+    assert stage_step("sample") == len(STAGES) + 1
+
+
+def test_mix_error_ends_failed_with_only_the_class(
+    settings: Settings, tracker: Tracker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cx_voice.data import build as build_mod
+
+    class MixError(ValueError):
+        pass
+
+    def boom(*a: Any, **k: Any) -> Any:
+        raise MixError("source 'abcd' has 3 rows, below the minimum; row text lives here")
+
+    monkeypatch.setattr(build_mod, "load_all", boom)
+    code, out, _ = build(settings, tracker, opts(tmp_path, no_score=True), None)
+    (run,) = runs(tracker)
+    assert code == 1 and "row text" in out["error"]
+    assert run.info.status == "FAILED" and run.data.tags["cxv.error_type"] == "MixError"
+    assert "row text" not in json.dumps(run.data.tags)

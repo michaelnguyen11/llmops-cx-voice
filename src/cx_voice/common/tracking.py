@@ -411,6 +411,7 @@ class Tracker:
                     },
                 )
             assert latest is not None
+            _join_link_threads()  # MLflow's own link must finish before ours (same tag)
             moved = False
             if move_alias and self._alias_version(name, alias) != latest.version:
                 self.client.set_prompt_alias(name, alias, latest.version)
@@ -444,15 +445,20 @@ class Tracker:
     def _link_prompt_experiment(self, name: str, exp_id: str) -> None:
         """Show the prompt in the experiment's Prompts tab (what MLflow does asynchronously
         when an experiment is active; done here so it needs no global state or later thread)."""
-        info = self.client.get_prompt(name)
-        have = [
-            e
-            for e in (info.tags.get(PROMPT_EXPERIMENT_IDS_TAG_KEY, "") if info else "").split(",")
-            if e
-        ]
-        if exp_id not in have:
-            value = "," + ",".join([*have, exp_id]) + ","
+        if exp_id in self._prompt_experiments(name):
+            return
+        have = self._prompt_experiments(name)
+        value = "," + ",".join([*have, exp_id]) + ","
+        try:
             self.client.set_prompt_tag(name, PROMPT_EXPERIMENT_IDS_TAG_KEY, value)
+        except MlflowException:
+            if exp_id not in self._prompt_experiments(name):  # lost a race with MLflow's own link
+                raise
+
+    def _prompt_experiments(self, name: str) -> list[str]:
+        info = self.client.get_prompt(name)
+        raw = info.tags.get(PROMPT_EXPERIMENT_IDS_TAG_KEY, "") if info else ""
+        return [e for e in raw.split(",") if e]
 
     def _latest_prompt_version(self, name: str) -> Any:
         if self.client.get_prompt(name) is None:

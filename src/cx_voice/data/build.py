@@ -338,6 +338,12 @@ def _clean_stage(
     return _Clean(cleaned, rep, len(cleaned), by_source, sha, key, False)
 
 
+def stage_step(name: str) -> int:
+    """MLflow step of a stage: its place in ``STAGES``; a stage not listed there (for example a
+    ``sample`` stage added later) gets the step after the last one, never an error."""
+    return STAGES.index(name) + 1 if name in STAGES else len(STAGES) + 1
+
+
 class _Lap:
     """Seconds since the previous call (stages run one after the other)."""
 
@@ -423,9 +429,7 @@ def build_dataset(
         name: str, n_in: int | None, n_out: int, extra: Mapping[str, float] | None = None
     ) -> None:
         if on_metrics is not None:
-            on_metrics(
-                _stage_metrics(name, n_in, n_out, lap(), extra or {}), STAGES.index(name) + 1
-            )
+            on_metrics(_stage_metrics(name, n_in, n_out, lap(), extra or {}), stage_step(name))
 
     emit = on_note or (lambda m: log.info("%s", m))
     cache = StageCache(out_dir, reuse=stage_cache)
