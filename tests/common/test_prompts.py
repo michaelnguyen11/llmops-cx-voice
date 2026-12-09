@@ -118,3 +118,10 @@ def test_loader_imports_no_gpu_or_judge_stack() -> None:
         "assert not bad, bad\n"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_comment_match_stops_at_first_close(tmp_path: Path) -> None:
+    """An inline comment before text must not join a later comment line and swallow the text."""
+    f = tmp_path / "p.md"
+    f.write_text("<!-- a --> keep me\n<!-- b -->\nHello\n", encoding="utf-8")
+    assert load_prompt(f) == "keep me\nHello"

@@ -22,9 +22,14 @@ class PromptMismatchError(ValueError):
     """A prompt's hash differs from the one recorded where it was built (dataset, model)."""
 
 
-_COMMENT_LINES = re.compile(r"^[ \t]*<!--.*?-->[ \t]*(?:\r?\n|\Z)", re.MULTILINE | re.DOTALL)
-"""A comment that fills whole lines (one or several): removed with its line break."""
-_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
+_COMMENT_LINES = re.compile(
+    r"^[ \t]*<!--(?:(?!-->).)*-->[ \t]*(?:\r?\n|\Z)", re.MULTILINE | re.DOTALL
+)
+"""A comment that fills whole lines (one or several): removed with its line break.
+
+The body never crosses a ``-->``, so a match cannot run on to a later comment and eat text.
+"""
+_COMMENT = re.compile(r"<!--(?:(?!-->).)*-->", re.DOTALL)
 """Any remaining (inline) comment."""
 
 
