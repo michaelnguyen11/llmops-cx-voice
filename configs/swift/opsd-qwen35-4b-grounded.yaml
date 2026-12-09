@@ -26,28 +26,41 @@ lmbda: 1.0                                  # swift/arguments/rlhf_args.py:263 (
 beta: 1.0                                   # swift/arguments/rlhf_args.py:240 (reverse KL)
 temperature: 1.0                            # swift/arguments/rlhf_args.py:258
 sft_alpha: 0                                # swift/arguments/rlhf_args.py:262
-# G.6: 4096 -> 3072. Measured (Qwen3.5-4B tokenizer, chat template, thinking off): student prompts
-# p99 680-714, teacher views (persona + docs + customer) p99 771-805, max 1630 over the whole
-# MultiDoc2Dial train pool. The TEACHER view + completion must fit too: it is encoded with
-# truncation 'raise' and no resample (swift/rlhf_trainers/gkd_helpers.py:46; template_args.py:182-184),
-# so an over-long teacher view stops the run. 1630 + 128 leaves ~1.3k margin. Student prompts over
-# max_length are resampled (swift/rlhf_trainers/gkd_trainer.py:306-307).
-max_length: 3072                            # swift/arguments/base_args/template_args.py:131
+# G.6: kept at 4096 (owner decision after review). The binding view is the TEACHER view, not the
+# student prompt: it is encoded with truncation 'raise' and no resample
+# (swift/rlhf_trainers/gkd_helpers.py:46; template_args.py:182-184), so one over-long teacher view
+# stops the run, while over-long student prompts are resampled (swift/rlhf_trainers/gkd_trainer.py:306-307).
+# Measured (Qwen3.5-4B tokenizer, chat template, thinking off): teacher views (persona + docs +
+# customer) p99 771-805, max 1630 over the whole MultiDoc2Dial train pool; + 128 completion = 1758.
+# With G.4's docs cap the theoretical bound is ~3.1k, so 3072 had no margin. Invariant (tested):
+# measured teacher-view max + max_completion_length <= max_length. A pre-flight token-length check in
+# `cxv train run` (2.1) is an open M2 item.
+max_length: 4096                            # swift/arguments/base_args/template_args.py:131
 # G.6: 256 -> 128. Grounded targets with [n] markers: p99 73-78 tokens (incl. <|im_end|>), 0.07%
 # over 128. Rollouts stop at EOS, so this only cuts runaway replies.
 max_completion_length: 128                  # swift/arguments/rlhf_args.py:242
 use_vllm: true                              # swift/rlhf_trainers/args_mixin.py:169
 vllm_mode: colocate                         # swift/rlhf_trainers/args_mixin.py:170
-# G.6: 0.5 -> 0.25. vLLM reserves util x device total (~121.6 GiB on the GB10) and refuses to start
-# unless that much is FREE (vllm/v1/worker/utils.py:516-533 in the image): 0.25 = 30.4 GiB =
-# weights 8.7 + profile/graphs ~4 + KV ~17.7 GiB, ~8x the need of one rollout (16 sequences,
-# rollout_mixin.py:466-468; 8 full-attention layers x 32 KiB/token + Gated DeltaNet state ~52 MB
-# per sequence). Rollout-phase job peak ~44 GiB instead of ~74 GiB at 0.5 (gb10-notes.md).
+# G.6: 0.5 -> 0.25. vLLM reserves util x total (~121.6 GiB) and takes KV = reserved - weights -
+# profile peak - CUDA graphs (vllm/v1/worker/gpu_worker.py:606-610). On the GB10 (integrated GPU,
+# vllm/platforms/cuda.py:684) "free" is psutil `available` (vllm/utils/mem_utils.py:148-155), so
+# page cache counts as free but must actually be reclaimed when vLLM allocates; R.8's
+# CUBLAS_STATUS_INTERNAL_ERROR in determine_available_memory was that. Drop the page cache before
+# the job (grounded-training.md). 0.25 = 30.4 GiB: weights 8.7 + profile/graphs ~4 + KV ~17.7 GiB,
+# several times one rollout (16 sequences, rollout_mixin.py:466-468). Rollout-phase peak ~44-53 GiB
+# vs ~74-83 GiB at 0.5 (gb10-notes.md).
 vllm_gpu_memory_utilization: 0.25           # swift/rlhf_trainers/args_mixin.py:37
 # G.6: new. Default None makes vLLM use the model's 262,144 tokens (config.json) and size the KV
-# cache for one such request. = max_length, so a rollout never yields a sequence the trainer
+# cache for one such request. = max_length, so a rollout never yields a student sequence the trainer
 # cannot encode: max_tokens is capped at max_model_len - prompt (swift/infer_engine/infer_engine.py:245-256).
-vllm_max_model_len: 3072                    # swift/rlhf_trainers/args_mixin.py:42 (passed at rollout_mixin.py:520)
+vllm_max_model_len: 4096                    # swift/rlhf_trainers/args_mixin.py:42 (passed at rollout_mixin.py:520)
+# G.6: new. Text-only rollouts: no image or video slots, so vLLM builds no vision tower and does not
+# profile it at start-up (vllm/model_executor/models/interfaces.py:374 in the image). Parsed for rlhf
+# at swift/rlhf_trainers/args_mixin.py:45, :59-60 (VllmArguments.__post_init__, reached through
+# args_mixin.py:488-489), passed to the colocate engine at rollout_mixin.py:518 and to vLLM at
+# swift/infer_engine/vllm_engine.py:328-329. Open: the per-step weight sync also sends visual.* weights
+# (rollout_mixin.py:619-640); confirm on the first run that language-only vLLM skips them.
+vllm_limit_mm_per_prompt: '{"image": 0, "video": 0}'   # swift/rlhf_trainers/args_mixin.py:45
 sleep_level: 1                              # swift/rlhf_trainers/args_mixin.py:188
 per_device_train_batch_size: 4              # swift/trainers/arguments.py:130
 gradient_accumulation_steps: 4              # swift/trainers/arguments.py:132

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -133,10 +134,10 @@ def test_opsd_dynamic_self_teacher(path: Path) -> None:
 GROUNDED_CHANGES = {
     "sft-qwen35-4b": {"max_length"},
     "opsd-qwen35-4b": {
-        "max_length",
         "max_completion_length",
         "vllm_gpu_memory_utilization",
         "vllm_max_model_len",
+        "vllm_limit_mm_per_prompt",
     },
 }
 
@@ -151,11 +152,29 @@ def test_grounded_config_differs_only_where_measured(stem: str) -> None:
     assert changed == GROUNDED_CHANGES[stem]
 
 
-def test_grounded_opsd_lengths_are_consistent() -> None:
+# Measured 2026-12-09 (docs/runbooks/grounded-training.md): Qwen3.5-4B tokenizer, chat template,
+# thinking off, whole MultiDoc2Dial train pool. Re-measure when the data or the RAG layout changes.
+MEASURED_TEACHER_VIEW_MAX = 1630
+"""Longest OPSD teacher view (persona + docs + customer message), in tokens."""
+MEASURED_GROUNDED_SFT_ROW_MAX = 1541
+"""Longest grounded SFT row (prompt + target with citation markers), in tokens."""
+
+
+def test_grounded_opsd_teacher_view_fits() -> None:
+    """The binding OPSD length is the TEACHER view: ms-swift encodes it with truncation 'raise'
+    and no resample (swift/rlhf_trainers/gkd_helpers.py:46), so an overflow stops the run."""
     cfg = _load(CONFIG_DIR / "opsd-qwen35-4b-grounded.yaml")
-    # vLLM never yields a sequence the trainer cannot encode (max_tokens <= max_model_len - prompt)
+    assert MEASURED_TEACHER_VIEW_MAX + cfg["max_completion_length"] <= cfg["max_length"]
+    # vLLM never yields a student sequence the trainer cannot encode
     assert cfg["vllm_max_model_len"] == cfg["max_length"]
-    assert cfg["max_completion_length"] < cfg["max_length"]
-    assert 0 < cfg["vllm_gpu_memory_utilization"] < 0.5  # GB10 unified memory (gb10-notes.md)
+
+
+def test_grounded_opsd_vllm_memory() -> None:
+    cfg = _load(CONFIG_DIR / "opsd-qwen35-4b-grounded.yaml")
+    assert 0 < cfg["vllm_gpu_memory_utilization"] <= 0.25  # GB10 memory plan (gb10-notes.md)
+    assert json.loads(cfg["vllm_limit_mm_per_prompt"]) == {"image": 0, "video": 0}
+
+
+def test_grounded_sft_rows_fit() -> None:
     sft = _load(CONFIG_DIR / "sft-qwen35-4b-grounded.yaml")
-    assert sft["max_length"] == cfg["max_length"]
+    assert sft["max_length"] >= MEASURED_GROUNDED_SFT_ROW_MAX

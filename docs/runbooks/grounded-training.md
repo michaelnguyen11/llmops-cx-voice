@@ -7,7 +7,7 @@ ms-swift line it relies on (commit `93e0f54`).
 | Config | Command | Data (dataset `vN`) | Changes from the plain config |
 |---|---|---|---|
 | `configs/swift/sft-qwen35-4b-grounded.yaml` | `swift sft` | `grounded/sft/train.jsonl`, `grounded/sft/dev.jsonl` | `max_length` 4096 → 3072 |
-| `configs/swift/opsd-qwen35-4b-grounded.yaml` | `swift rlhf --rlhf_type gkd` | `grounded/opsd/voice.jsonl`; `--adapter` = the grounded SFT LoRA | `max_length` 4096 → 3072, `max_completion_length` 256 → 128, `vllm_gpu_memory_utilization` 0.5 → 0.25, new `vllm_max_model_len: 3072` |
+| `configs/swift/opsd-qwen35-4b-grounded.yaml` | `swift rlhf --rlhf_type gkd` | `grounded/opsd/voice.jsonl`; `--adapter` = the grounded SFT LoRA | `max_completion_length` 256 → 128, `vllm_gpu_memory_utilization` 0.5 → 0.25, new `vllm_max_model_len: 4096`, new `vllm_limit_mm_per_prompt: '{"image": 0, "video": 0}'` (`max_length` stays 4096) |
 
 Everything else is unchanged and fixed by the owner: LoRA r64/α128 on all linear layers,
 `loss_scale: last_round` (SFT), `use_hf: true`, `enable_thinking: false`, the GB10 Conv3d plugin,
@@ -36,25 +36,53 @@ inject the `grounded/...` files for these two configs, and must leave `val_datas
 until dev turns are labelled).
 
 **Until then**, by hand through the queue (as in `ms-swift-spike.md`). `swift <cmd> <file.yaml>`
-expands the YAML into flags placed before the ones that follow, so later flags win (`swift/cli/main.py:38-71`). Copy the dataset files
-under `$CXV_RUNS_DIR` (mounted at the same path in the job container):
+expands the YAML into flags placed before the ones that follow, so later flags win
+(`swift/cli/main.py:38-71`). Note the flag names: `cxv train run --adapter <Hub ref>` (spec §1)
+but `swift rlhf --adapters <local dir>` (ms-swift).
 
-```bash
-RUN=grounded-sft-$(date -u +%Y%m%dT%H%M%SZ); OUT=$CXV_RUNS_DIR/$RUN; D=$OUT/inputs/data
-uv run cxv queue submit --image swift -- \
-  swift sft configs/swift/sft-qwen35-4b-grounded.yaml \
-  --dataset $D/grounded/sft/train.jsonl --val_dataset $D/grounded/sft/dev.jsonl \
-  --output_dir $OUT --add_version false --run_name $RUN
+1. **Copy the dataset files** of the approved tag under `$CXV_RUNS_DIR` (mounted at the same path in
+   the job container). `HF_TOKEN` must be in the environment (from the repo `.env`; never print it):
 
-RUN=grounded-opsd-$(date -u +%Y%m%dT%H%M%SZ); OUT=$CXV_RUNS_DIR/$RUN
-uv run cxv queue submit --image swift -- \
-  swift rlhf configs/swift/opsd-qwen35-4b-grounded.yaml \
-  --dataset $D/grounded/opsd/voice.jsonl --adapters <grounded SFT checkpoint dir> \
-  --output_dir $OUT --add_version false --run_name $RUN
-```
+   ```bash
+   DATA=$CXV_RUNS_DIR/inputs/grounded-vN      # one fixed path per dataset tag
+   uv run hf download "$HF_ORG/cx-voice-data" --repo-type dataset --revision vN \
+     --include "grounded/*" --local-dir "$DATA"
+   ls "$DATA/grounded/sft" "$DATA/grounded/opsd"
+   ```
 
-Drop `--val_dataset` when the dev file is empty. Record the queue's `host.mem_peak_delta_gb`
-and the per-step time of the first run in `gb10-notes.md`, and replace the estimates below.
+2. **Drop the page cache before each job.** On the GB10, vLLM counts page cache as free memory
+   (psutil `available`, see `gb10-notes.md`), but it must actually be reclaimed when vLLM allocates;
+   R.8 failed at start-up that way. `sync && echo 3 | sudo tee /proc/sys/vm/drop_caches` (needs
+   sudo; a sudoers entry for this one command is an owner decision, `gb10-notes.md`).
+
+3. **SFT** (each block sets its own variables, so it works in a fresh shell):
+
+   ```bash
+   DATA=$CXV_RUNS_DIR/inputs/grounded-vN
+   RUN=grounded-sft-$(date -u +%Y%m%dT%H%M%SZ); OUT=$CXV_RUNS_DIR/$RUN
+   uv run cxv queue submit --image swift -- \
+     swift sft configs/swift/sft-qwen35-4b-grounded.yaml \
+     --dataset "$DATA/grounded/sft/train.jsonl" --val_dataset "$DATA/grounded/sft/dev.jsonl" \
+     --output_dir "$OUT" --add_version false --run_name "$RUN"
+   ```
+
+   Drop `--val_dataset` when `grounded/sft/dev.jsonl` is empty (today it is: only train turns are
+   labelled), and then there is no eval during SFT.
+
+4. **OPSD**, from the SFT checkpoint directory:
+
+   ```bash
+   DATA=$CXV_RUNS_DIR/inputs/grounded-vN
+   SFT_CKPT=$CXV_RUNS_DIR/<grounded SFT run>/checkpoint-<step>
+   RUN=grounded-opsd-$(date -u +%Y%m%dT%H%M%SZ); OUT=$CXV_RUNS_DIR/$RUN
+   uv run cxv queue submit --image swift -- \
+     swift rlhf configs/swift/opsd-qwen35-4b-grounded.yaml \
+     --dataset "$DATA/grounded/opsd/voice.jsonl" --adapters "$SFT_CKPT" \
+     --output_dir "$OUT" --add_version false --run_name "$RUN"
+   ```
+
+Record the queue's `host.mem_peak_delta_gb` and the per-step time of the first run in
+`gb10-notes.md`, and replace the estimates below.
 
 ## Token lengths (measured 2026-12-09)
 
@@ -107,24 +135,38 @@ max 2,266 (teacher view 2,357).
 
 **Chosen.**
 
-- `max_length: 3072` (both configs). The teacher view plus the completion must fit, because the
-  teacher view is encoded with truncation `raise` and is not resampled
-  (`swift/rlhf_trainers/gkd_helpers.py:46`); an over-long one stops the run. Whole-pool max
-  1,630 + 128 = 1,758. ABCD-native `not_covered` rows put MultiDoc2Dial chunks on ABCD histories
-  (max 860), estimated up to ~2k. 3072 covers that with ~1k margin; 2048 would not. 8192 is not
-  needed. Batches pad to their longest row, so the value is a ceiling, not a per-step cost.
+- **The binding length is the OPSD teacher view, not the student prompt.** ms-swift resamples a
+  student prompt that is over `max_length` (`swift/rlhf_trainers/gkd_trainer.py:306-307`), but
+  encodes the teacher view (+ the rollout) with truncation `raise` and no resample
+  (`swift/rlhf_trainers/gkd_helpers.py:46`): one over-long teacher view stops the run. Invariant,
+  pinned in `tests/test_swift_configs.py`: measured teacher-view max (1,630) +
+  `max_completion_length` ≤ `max_length`.
+- OPSD `max_length: 4096` (unchanged from the plain config; owner decision). Measured need is
+  1,630 + 128 = 1,758, and ABCD-native `not_covered` rows (MultiDoc2Dial chunks on ABCD histories,
+  max 860) are estimated up to ~2k. With G.4's docs cap (being lowered) the theoretical bound is
+  ~3.1k, so 3072 had no margin left.
+- SFT `max_length: 3072`. An SFT row over it is skipped, not fatal; the longest measured row is
+  1,541. Batches pad to their longest row, so either value is a ceiling, not a per-step cost.
+- **Open item for M2:** a pre-flight token-length check in `cxv train run` (2.1) that tokenizes every
+  row (and every OPSD teacher view + `max_completion_length`) and refuses a dataset that does not fit.
 - `max_completion_length: 128` (OPSD): p99 of grounded targets with markers is 73–78; 128 covers
   all but 0.07%. Rollouts stop at EOS, so this only cuts runaway replies and halves the worst-case
   rollout and KL tensors against 256.
-- `vllm_max_model_len: 3072`: the default (None) lets vLLM use the model's 262,144 tokens.
+- `vllm_max_model_len: 4096`: the default (None) lets vLLM use the model's 262,144 tokens.
   Equal to `max_length`, ms-swift caps each rollout at `max_model_len - prompt` tokens
   (`swift/infer_engine/infer_engine.py:245-256`), so the student sequence always fits the trainer.
+- `vllm_limit_mm_per_prompt: '{"image": 0, "video": 0}'`: rollouts are text only, so vLLM builds
+  no vision tower and does not profile it at start-up. Supported for rlhf colocate at ms-swift
+  `93e0f54` (`swift/rlhf_trainers/args_mixin.py:45`, parsed at `:59-60`, passed at
+  `rollout_mixin.py:518` and `swift/infer_engine/vllm_engine.py:328-329`). To confirm on the first
+  run: the per-step weight sync still sends the `visual.*` weights (`rollout_mixin.py:619-640`).
 
 ## Memory (OPSD colocate on the GB10)
 
 Arithmetic in `gb10-notes.md` ("Grounded OPSD memory plan"). Summary: `vllm_gpu_memory_utilization:
-0.25` reserves 30.4 GiB for vLLM, about 8 times what one rollout needs. Expected job peak is
-~44 GiB in the rollout phase and ~31 GiB in the training phase, against ~74 GiB at 0.5.
+0.25` reserves 30.4 GiB for vLLM, several times what one rollout needs. Expected job peak is
+~44 GiB in the rollout phase (up to ~53 GiB if the pinned-host weight backup of vLLM's sleep mode
+stays allocated, unmeasured) and ~32 GiB in the training phase, against ~74–83 GiB at 0.5.
 `per_device_train_batch_size: 4` and `gradient_accumulation_steps: 4` are unchanged (effective
 batch 16). Grounded SFT at worst-case length (4 × 3072) is ~48 GiB, realistic ~25 GiB.
 
@@ -151,25 +193,31 @@ use. So these are derived, not measured:
 - Compute per token: 4.2B matrix parameters (LM layers 3.57B + tied `lm_head` 0.64B) × 6 FLOPs for
   LoRA with gradient checkpointing (forward 2, recompute 2, activation gradients 2; no gradients for
   the frozen weights). Teacher: forward only, × 2.
-- Peak bf16 213 TFLOPS: a third-party `mmapeak` run on a DGX Spark (same GB10 chip; NVIDIA
-  developer forum, topic 351993), not an NVIDIA spec and not measured here. MFU 15–35%
-  (32–75 TFLOPS), plus 0.10–0.25 s fixed cost per micro-batch and 3–6 min start-up.
+- Peak bf16: **unverified**. 213 TFLOPS is a third-party `mmapeak` run on a DGX Spark (same GB10
+  chip; NVIDIA developer forum, topic 351993), not an NVIDIA spec and not measured here. ~125 TFLOPS
+  is the dense BF16 figure implied by NVIDIA's 1 PFLOP sparse FP4 (÷2 sparsity, ÷4 FP4 → BF16).
+  Both at MFU 15–35%, plus 0.10–0.25 s fixed cost per micro-batch and 3–6 min start-up. The low
+  ends of the ranges (35% MFU) may be optimistic on a 273 GB/s memory system with ~2k-token
+  micro-batches.
 - Padding: batches of 4 padded to their longest row, simulated from the measured lengths.
 - SFT eval: every 200 optimizer steps on dev (`eval_steps` = `save_steps`,
-  `swift/arguments/sft_args.py:419-428`), dev = 5% of the rows.
+  `swift/arguments/sft_args.py:419-428`): plain dev ≈ 2.1k rows. Grounded SFT has no eval while
+  `grounded/sft/dev.jsonl` is empty, so none is counted.
 - OPSD per optimizer step: one rollout of 16 prompts (`steps_per_generation` defaults to
   `gradient_accumulation_steps`, `swift/rlhf_trainers/args_mixin.py:205-207`). Generation 3–5 s
   (decode is bandwidth-bound: 9.3 GB of weights / 273 GB/s ≈ 34 ms per token step for the whole
   batch, up to 128 steps, plus prefill); weight sync and vLLM wake/sleep 3–8 s (assumed); then
   4 micro-batches of student forward/backward and teacher forward.
 
-| Run | Work | Tokens per micro-batch (padded) | Estimate |
-|---|---|---|---|
-| Plain SFT | 38k rows × 2 epochs = 19,000 micro-batches (4,750 steps) | 1,182 | 3.3–7.7 h |
-| Grounded SFT, as G.4 stands | 3.6k rows × 2 epochs = 1,800 micro-batches (450 steps) | 2,029 | 0.5–1.0 h |
-| Grounded SFT, if small talk does not bind | 25k rows × 2 epochs = 12,500 micro-batches (3,125 steps) | 2,021 | 3.1–7.4 h |
-| Plain OPSD | 500 steps × 16 prompts | student 1,545–1,662, teacher 1,923–2,019 | 1.3–3.1 h (rollout + sync 0.8–1.8 h) |
-| Grounded OPSD | 500 steps × 16 prompts | student 2,325–2,438, teacher 2,686–2,799 | 1.5–3.5 h (rollout + sync 0.8–1.8 h) |
+| Run | Work | Tokens per micro-batch (padded) | at 213 TFLOPS | at 125 TFLOPS |
+|---|---|---|---|---|
+| Plain SFT | 38k rows × 2 epochs = 19,000 micro-batches (4,750 steps), with eval | 1,182 | 3.3–7.7 h | 5.1–12.0 h |
+| Grounded SFT, as G.4 stands | 3.6k rows × 2 epochs = 1,800 micro-batches (450 steps), no eval | 2,029 | 0.4–1.0 h | 0.7–1.6 h |
+| Grounded SFT, if small talk does not bind | 25k rows × 2 epochs = 12,500 micro-batches (3,125 steps), no eval | 2,021 | 2.8–6.5 h | 4.4–10.4 h |
+| Plain OPSD | 500 steps × 16 prompts | student 1,545–1,662, teacher 1,923–2,019 | 1.3–3.1 h | 1.6–3.8 h |
+| Grounded OPSD | 500 steps × 16 prompts | student 2,325–2,438, teacher 2,686–2,799 | 1.5–3.5 h | 2.0–4.6 h |
+
+OPSD includes 0.8–1.8 h of rollout and weight sync (not FLOP-bound, the same at either peak).
 
 Grounded rows are about twice as long as plain rows (docs), so per row they cost ~1.7× (padded).
 In OPSD, rollout and weight sync weigh about as much as the training, so the gap there is smaller.
@@ -179,7 +227,7 @@ In OPSD, rollout and weight sync weigh about as much as the training, so the gap
 - **k.** Training shows at most `top_k: 3` retrieved chunks plus 1–2 distractors (2–5 chunks,
   docs p99 ~400 tokens). Production rag returns the top 20 chunks of up to 1,024 tokens each
   (~20k tokens), and the agentic mode merges sub-agents, so what the answering model sees is
-  unknown (ADR-018 open item). A 20-chunk prompt would not fit `max_length: 3072`; if production
+  unknown (ADR-018 open item). A 20-chunk prompt would not fit `max_length` (3072 SFT, 4096 OPSD); if production
   k is confirmed, it needs a new data build, a new `max_length` and a new memory plan.
 - **Layout.** `provisional-last-user-v0` is a placeholder; a model is only valid with the template
   sha256 it was trained on (spec §2.7).
