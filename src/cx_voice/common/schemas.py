@@ -9,13 +9,17 @@ format (``messages`` plus extra columns) and are written to JSONL with
 
 from __future__ import annotations
 
+import hashlib
 import re
+from collections.abc import Sequence
+from datetime import date, datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-Source = Literal["abcd", "twitter", "ubuntu", "xlam", "bitext", "feedback", "cx"]
-"""Data sources (spec 2.1). ``cx`` is real CX data, added after Phase -1."""
+Source = Literal["abcd", "twitter", "ubuntu", "xlam", "bitext", "multidoc2dial", "feedback", "cx"]
+"""Data sources (spec 2.1). ``cx`` is real CX data, added after Phase -1. ``multidoc2dial`` is the
+grounded (docs + dialogues) pilot corpus (ADR-018)."""
 
 TurnRole = Literal["customer", "agent", "tool"]
 MessageRole = Literal["system", "user", "assistant", "tool"]
@@ -24,6 +28,11 @@ TeacherId = Literal["voice", "base"]
 """OPSD row routing (spec 2.3); also the ``mix.opd_prompts`` keys in the data config."""
 
 EvalKind = Literal["voice", "tool", "policy", "slop_negative"]
+Variant = Literal["grounded", "not_covered", "small_talk"]
+"""Grounded-row kind (spec 2.2, ADR-018): answer from the docs with ``[n]`` citations; the docs do
+not cover it (abstain / "let me check"); small talk with no docs."""
+ExpectedBehavior = Literal["answer", "abstain", "small_talk"]
+"""What a grounded eval item expects (spec 2.4)."""
 FeedbackMode = Literal["blind_review", "draft_edit"]
 FeedbackDecision = Literal["prefer_model", "prefer_human", "tie", "send", "edit", "reject"]
 
@@ -33,6 +42,31 @@ DECISIONS_BY_MODE: dict[str, frozenset[str]] = {
 }
 
 _EMAIL = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
+
+CITATION_RE = re.compile(r"\[(\d+)\]")
+"""A citation marker ``[n]`` (spec 2.2): ``n`` is the 1-based position of a chunk in
+``rag_context``."""
+URL_RE = re.compile(r"https?://|www\.", re.IGNORECASE)
+"""Anything that starts a URL. Grounded targets never contain one: the app renders links."""
+_MARKER_RE = re.compile(r" ?\[\d+\]")
+"""What :func:`strip_citations` removes: ``[n]`` and at most one space right before it."""
+
+
+def citation_numbers(text: str) -> list[int]:
+    """The ``n`` of every ``[n]`` marker in ``text``, in order of appearance (repeats kept)."""
+    return [int(m) for m in CITATION_RE.findall(text)]
+
+
+def strip_citations(text: str) -> str:
+    """``text`` with every citation marker removed, and nothing else changed.
+
+    A marker is ``[n]`` (``n`` one or more ASCII digits) together with at most one space
+    immediately before it: ``"refund [1]."`` -> ``"refund."``, ``"see [1][2]"`` -> ``"see"``,
+    ``"[1] Yes"`` -> ``" Yes"``. Other whitespace, punctuation and text are left as they are, so
+    stripping the markers inserted into a real agent reply (one space + ``[n]``) gives back that
+    reply exactly.
+    """
+    return _MARKER_RE.sub("", text)
 
 
 class RowModel(BaseModel):
@@ -54,7 +88,7 @@ class Turn(RowModel):
 class Conversation(RowModel):
     """Output of every loader (spec 2.1)."""
 
-    conversation_id: str = Field(pattern=r"^[a-z_]+:.+$")
+    conversation_id: str = Field(pattern=r"^[a-z0-9_]+:.+$")
     """``<source>:<original id>``."""
     source: Source
     license: str = Field(min_length=1)
@@ -110,6 +144,179 @@ class LineageRow(RowModel):
     license: str = Field(min_length=1)
 
 
+# --- retrieved documents (spec 2.2-2.4, 2.7) -----------------------------------------------
+
+
+def _check_iso_date(v: str | None) -> str | None:
+    if v is None:
+        return v
+    try:
+        if len(v) == 10:
+            date.fromisoformat(v)
+        elif "T" in v:
+            datetime.fromisoformat(v)
+        else:
+            raise ValueError
+    except ValueError:
+        raise ValueError(
+            f"last_updated must be an ISO date (YYYY-MM-DD) or ISO datetime, got {v!r}"
+        ) from None
+    return v
+
+
+def chunk_id_fallback(url: str | None, title: str, content: str) -> str:
+    """``RagChunk.id`` when the backend returns no chunk key (spec 2.2).
+
+    First 16 hex chars of ``sha256(url + "\n" + title + "\n" + content)`` (UTF-8; a missing url
+    counts as ``""``). Rows dedupe chunks on ``id``, so the same text at the same url is one chunk.
+    """
+    blob = f"{url or ''}\n{title}\n{content}"
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+class RagChunk(RowModel):
+    """One retrieved document chunk, stored raw on the row so the prompt can be re-rendered.
+
+    Field names follow the OSCAR data-service contract v3 (spec 2.2). Only ``title`` and
+    ``content`` are shown to the model (spec 2.7); the app renders a link for an ``[n]``
+    citation from ``url`` when there is one, and citations work without it.
+    """
+
+    id: str = Field(min_length=1)
+    """The index chunk key (OSCAR ``documentId``, e.g. ``confluence-5559780208_chunk-12_3f9a1c2e``);
+    :func:`chunk_id_fallback` when the backend returns none (``/search/mop`` today)."""
+    doc_id: str | None = Field(default=None, min_length=1)
+    """The article the chunk belongs to (OSCAR ``docId``)."""
+    chunk_index: int | None = Field(default=None, ge=0)
+    """Reading order inside the article (OSCAR ``chunkId``); ``None`` means 0."""
+    title: str
+    url: str | None = Field(default=None, pattern=r"^https?://\S+$")
+    """Optional: production has null and empty urls; an empty string is stored as ``None``."""
+    content: str = Field(min_length=1)
+    source_system: str | None = Field(default=None, min_length=1)
+    knowledge_domain: str | None = Field(default=None, min_length=1)
+    """For DevHub, the product (e.g. ``MetaDefender-Core``)."""
+    tags: list[str] | None = None
+    last_updated: str | None = None
+    """Last *exported* (OSCAR ``updatedAt`` is the Blob export time, not the source edit time).
+    ``YYYY-MM-DD`` or a full ISO 8601 datetime (``YYYY-MM-DDTHH:MM[:SS][...]``)."""
+    ingested_at: str | None = None
+    """When the chunk was indexed; same formats as ``last_updated``."""
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def _empty_url_is_none(cls, v: Any) -> Any:
+        return None if isinstance(v, str) and not v.strip() else v
+
+    @field_validator("content")
+    @classmethod
+    def _content_not_blank(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("chunk content must not be blank")
+        return v
+
+    @field_validator("last_updated", "ingested_at")
+    @classmethod
+    def _iso(cls, v: str | None) -> str | None:
+        return _check_iso_date(v)
+
+
+class RetrievalRecord(RowModel):
+    """How ``rag_context`` was retrieved (lineage): backend, index, query, k and filters."""
+
+    backend: str = Field(min_length=1)
+    """e.g. ``multidoc2dial``, ``oscar_rag``."""
+    index_name: str | None = Field(default=None, min_length=1)
+    index_version: str = Field(min_length=1)
+    """Index build date or data commit."""
+    query: str
+    top_k: int = Field(ge=1)
+    """The k actually used for this call."""
+    called_at: str
+    """ISO 8601 datetime of the retrieval call."""
+    filters: dict[str, Any] | None = None
+    """Filters sent with the query (e.g. a ``knowledgeDomain`` product filter)."""
+    access_mode: str | None = Field(default=None, min_length=1)
+    """What guarantees no restricted chunk was returned, e.g. ``mop_public_only`` (the fixed
+    public-only identity of ``/search/mop``)."""
+    filled_fields: list[str] | None = None
+    """The :class:`RagChunk` fields the backend actually filled (e.g. ``title``, ``url``,
+    ``content``); the rest were left empty or derived (``id`` from :func:`chunk_id_fallback`)."""
+
+    @field_validator("filled_fields")
+    @classmethod
+    def _known_fields(cls, v: list[str] | None) -> list[str] | None:
+        if v is not None:
+            unknown = sorted(set(v) - set(RagChunk.model_fields))
+            if unknown:
+                raise ValueError(f"filled_fields names unknown RagChunk fields {unknown}")
+            if len(set(v)) != len(v):
+                raise ValueError("filled_fields must not repeat a field")
+        return v
+
+    @field_validator("called_at")
+    @classmethod
+    def _iso_datetime(cls, v: str) -> str:
+        try:
+            if "T" not in v:
+                raise ValueError
+            datetime.fromisoformat(v)
+        except ValueError:
+            raise ValueError(f"called_at must be an ISO datetime, got {v!r}") from None
+        return v
+
+
+def _check_rag(
+    variant: str | None,
+    rag_context: list[RagChunk] | None,
+    retrieval: RetrievalRecord | None,
+    prompt: Sequence[Message],
+    *,
+    what: str,
+    no_docs: str = "small_talk",
+    variant_key: str = "variant",
+) -> None:
+    """Shared grounded rules (spec 2.2): pairing, docs vs variant, unique ids, docs in the prompt.
+
+    ``prompt`` are the messages the model sees; every chunk's content must appear verbatim in
+    one of them (layout-agnostic: it holds for any rendering of spec 2.7).
+    """
+    if (variant is None) != (rag_context is None):
+        raise ValueError(f"{what}: {variant_key} and rag_context are both present or both absent")
+    if variant is None or rag_context is None:
+        if retrieval is not None:
+            raise ValueError(f"{what}: retrieval needs rag_context")
+        return
+    if variant == no_docs:
+        if rag_context:
+            raise ValueError(f"{what}: {variant_key} '{variant}' must have an empty rag_context")
+        if retrieval is not None:
+            raise ValueError(f"{what}: {variant_key} '{variant}' must not have a retrieval record")
+        return
+    if not rag_context:
+        raise ValueError(f"{what}: {variant_key} '{variant}' needs a non-empty rag_context")
+    if retrieval is None:
+        raise ValueError(f"{what}: {variant_key} '{variant}' needs a retrieval record")
+    ids = [c.id for c in rag_context]
+    if len(set(ids)) != len(ids):
+        raise ValueError(f"{what}: rag_context chunk ids must be unique, got {ids}")
+    for i, c in enumerate(rag_context):
+        if not any(c.content in m.content for m in prompt):
+            raise ValueError(f"{what}: rag_context[{i}] content does not appear in the prompt")
+
+
+def _check_grounded_target(variant: str, n_chunks: int, target: str) -> None:
+    """SFT target rules (spec 2.2): no URL; citations in range; none without grounding."""
+    if URL_RE.search(target):
+        raise ValueError("grounded target must not contain a URL (cite [n] instead)")
+    nums = citation_numbers(target)
+    if variant != "grounded" and nums:
+        raise ValueError(f"variant '{variant}' target must not contain [n] citations")
+    bad = sorted({n for n in nums if not 1 <= n <= n_chunks})
+    if bad:
+        raise ValueError(f"citation(s) {bad} out of range 1..{n_chunks} of rag_context")
+
+
 # --- 2.2 SFT row ----------------------------------------------------------------------------
 
 
@@ -121,10 +328,18 @@ class SFTRow(LineageRow):
 
     messages: list[Message] = Field(min_length=2)
     score: float | None = Field(default=None, ge=0.0, le=1.0)
+    rag_context: list[RagChunk] | None = None
+    variant: Variant | None = None
+    retrieval: RetrievalRecord | None = None
 
     @model_validator(mode="after")
     def _shape(self) -> SFTRow:
         _check_messages(self.messages, last="assistant", what="SFT row messages")
+        _check_rag(
+            self.variant, self.rag_context, self.retrieval, self.messages[:-1], what="SFT row"
+        )
+        if self.variant is not None and self.rag_context is not None:
+            _check_grounded_target(self.variant, len(self.rag_context), self.messages[-1].content)
         return self
 
 
@@ -144,10 +359,16 @@ class OPSDRow(LineageRow):
     teacher_prompt: str | None = Field(default=None, min_length=1)
     teacher_id: TeacherId
     tools: list[dict[str, Any]] | None = Field(default=None, min_length=1)
+    rag_context: list[RagChunk] | None = None
+    variant: Variant | None = None
+    retrieval: RetrievalRecord | None = None
 
     @model_validator(mode="after")
     def _shape(self) -> OPSDRow:
         _check_messages(self.messages, last="user", what="OPSD row messages")
+        _check_rag(self.variant, self.rag_context, self.retrieval, self.messages, what="OPSD row")
+        if self.variant is not None and self.teacher_id != "voice":
+            raise ValueError("grounded OPSD rows (variant set) must have teacher_id 'voice'")
         if self.teacher_id == "voice":
             if self.teacher_prompt is None:
                 raise ValueError("voice rows need a teacher_prompt (privileged OPSD view)")
@@ -210,9 +431,25 @@ class EvalItem(LineageRow):
     kind: EvalKind
     expected_tool_call: dict[str, Any] | None = None
     tools: list[dict[str, Any]] | None = Field(default=None, min_length=1)
+    rag_context: list[RagChunk] | None = None
+    retrieval: RetrievalRecord | None = None
+    expected_behavior: ExpectedBehavior | None = None
 
     @model_validator(mode="after")
     def _shape(self) -> EvalItem:
+        grounded = self.rag_context is not None or self.expected_behavior is not None
+        if (grounded or self.retrieval is not None) and self.kind != "voice":
+            raise ValueError(
+                "rag_context, retrieval and expected_behavior are for voice items only"
+            )
+        _check_rag(
+            self.expected_behavior,
+            self.rag_context,
+            self.retrieval,
+            self.context,
+            what="eval item",
+            variant_key="expected_behavior",
+        )
         if self.context[-1].role == "assistant":
             raise ValueError("eval context must end before the agent turn (not with 'assistant')")
         if not self.id.startswith(f"{self.source}:"):

@@ -337,3 +337,146 @@ def test_resolve_and_write(tmp_path: Path) -> None:
         resolve_config(config_hash=swift)
     with pytest.raises(ValueError, match=r"\.yaml"):
         write_resolved(tmp_path / "r.txt", swift=swift)
+
+
+# --- grounded build (data.grounded, ADR-018) [G.1] ------------------------------------------
+
+
+def _grounded_data(**grounded: Any) -> dict[str, Any]:
+    block: dict[str, Any] = {
+        "docs_source": "multidoc2dial",
+        "retriever": {"backend": "multidoc2dial"},
+        **grounded,
+    }
+    return {
+        "output_repo": "acme/data",
+        "sources": {
+            "abcd": {"role": "voice", "url": "https://example.com/abcd"},
+            "xlam": {"role": "base", "hf_id": "x/xlam"},
+            "multidoc2dial": {"role": "grounded", "url": "https://example.com/md2d"},
+        },
+        "score": {"judge": {"backend": "anthropic", "model": "m"}},
+        "grounded": block,
+    }
+
+
+def test_grounded_pilot_config_loads() -> None:
+    data = load_data_config(ROOT / "configs/data/grounded-pilot.yaml", env=ENV)
+    plain = load_data_config(ROOT / "configs/data/phase-minus-1.yaml", env=ENV)
+    g = data.grounded
+    assert g is not None and plain.grounded is None
+    assert data.sources["multidoc2dial"].role == "grounded"
+    assert data.sources["multidoc2dial"].license == "Apache-2.0"
+    assert (g.docs_source, g.filler_source, g.retriever.backend) == (
+        "multidoc2dial",
+        "abcd",
+        "multidoc2dial",
+    )
+    assert g.retriever.top_k == 3 and g.retriever.url is None
+    assert g.variants == {"grounded": 0.6, "not_covered": 0.2, "small_talk": 0.2}
+    assert (g.distractors.min, g.distractors.max, g.min_grounded_share) == (1, 2, 0.2)
+    # everything else is phase-minus-1 unchanged
+    rest = {k: v for k, v in data.sources.items() if k != "multidoc2dial"}
+    assert rest == plain.sources
+    assert data.model_dump(exclude={"sources", "grounded"}) == plain.model_dump(exclude={"sources"})
+
+
+def test_grounded_defaults() -> None:
+    cfg = DataConfig.model_validate(_grounded_data())
+    g = cfg.grounded
+    assert g is not None
+    r = g.retriever
+    assert (r.top_k, r.api_key_env, r.timeout_s, r.require_tags) == (
+        3,
+        "OSCAR_RAG_API_KEY",
+        30.0,
+        False,
+    )
+    assert "hr-private" in r.deny_tags and "status:Draft" in r.deny_tags
+    assert {"sensitivity:", "ownerscope:", "location:", "region:"} <= set(r.deny_tag_prefixes)
+    assert "sensitivity:public" in r.allow_tags and r.deny_source_systems == ["crm_catalog"]
+    assert g.filler_source == "abcd" and g.min_grounded_share == 0.2
+
+
+def test_absent_grounded_block_keeps_the_dump_and_hash() -> None:
+    """No grounded block: the dump has no 'grounded' key, so existing hashes do not move."""
+    _, data, _ = _golden_parts()
+    assert data.grounded is None
+    assert "grounded" not in data.model_dump(mode="json")
+    with_block = DataConfig.model_validate(_grounded_data())
+    assert with_block.model_dump(mode="json")["grounded"]["docs_source"] == "multidoc2dial"
+    assert config_hash(with_block) != config_hash(
+        DataConfig.model_validate(
+            {
+                **_grounded_data(),
+                "grounded": None,
+                "sources": {"abcd": {"role": "voice", "url": "https://example.com/abcd"}},
+            }
+        )
+    )
+
+
+def test_oscar_rag_retriever() -> None:
+    url = "https://rag.example.com/search/mop"
+    cfg = DataConfig.model_validate(
+        _grounded_data(retriever={"backend": "oscar_rag", "url": url, "top_k": 5})
+    )
+    assert cfg.grounded is not None and cfg.grounded.retriever.url == url
+
+
+@pytest.mark.parametrize(
+    ("grounded", "msg"),
+    [
+        ({"variants": {"grounded": 0.7, "not_covered": 0.2, "small_talk": 0.2}}, "sum to 1"),
+        ({"variants": {"grounded": 1.2, "small_talk": -0.2}}, ">= 0"),
+        ({"variants": {}}, "must not be empty"),
+        ({"variants": {"grounded": 0.5, "chit_chat": 0.5}}, "variants"),
+        ({"retriever": {"backend": "oscar_rag"}}, "url is required"),
+        (
+            {"retriever": {"backend": "multidoc2dial", "url": "https://x/search/mop"}},
+            "only for backend 'oscar_rag'",
+        ),
+        ({"retriever": {"backend": "oscar_rag", "url": "https://x/search"}}, "/search/mop"),
+        (
+            {"retriever": {"backend": "oscar_rag", "url": "https://x/search/mop?scope=all"}},
+            "/search/mop",
+        ),
+        (
+            {"retriever": {"backend": "oscar_rag", "url": "https://u:p@x/search/mop"}},
+            "credentials",
+        ),
+        ({"retriever": {"backend": "multidoc2dial", "top_k": 0}}, "top_k"),
+        ({"retriever": {"backend": "multidoc2dial", "top_k": 6}}, "top_k"),
+        ({"retriever": {"backend": "elastic"}}, "backend"),
+        ({"retriever": {"backend": "multidoc2dial", "api_key_env": "sk-123"}}, "api_key_env"),
+        ({"retriever": {"backend": "multidoc2dial", "timeout_s": 0}}, "timeout_s"),
+        ({"retriever": {"backend": "multidoc2dial", "allow_missing_tags": True}}, "Extra"),
+        ({"distractors": {"min": 3, "max": 2}}, "must be <= max"),
+        ({"distractors": {"min": 0, "max": 6}}, "max"),
+        ({"min_grounded_share": 1.5}, "min_grounded_share"),
+        ({"docs_source": "abcd"}, "role 'grounded'"),
+        ({"docs_source": "nope"}, "role 'grounded'"),
+        ({"filler_source": "xlam"}, "role 'voice'"),
+        ({"filler_source": "multidoc2dial"}, "role 'voice'"),
+        ({"extra": 1}, "Extra"),
+    ],
+)
+def test_grounded_rejects(grounded: dict[str, Any], msg: str) -> None:
+    with pytest.raises(ValidationError, match=msg):
+        DataConfig.model_validate(_grounded_data(**grounded))
+
+
+def test_grounded_source_needs_the_block_and_only_one() -> None:
+    data = _grounded_data()
+    with pytest.raises(ValidationError, match="data.grounded is not set"):
+        DataConfig.model_validate({**data, "grounded": None})
+    data["sources"]["other"] = {"role": "grounded", "hf_id": "x/other"}
+    with pytest.raises(ValidationError, match="only data.grounded.docs_source"):
+        DataConfig.model_validate(data)
+
+
+def test_grounded_source_cannot_be_sampled() -> None:
+    data = _grounded_data()
+    data["sources"]["multidoc2dial"]["sample"] = True
+    with pytest.raises(ValidationError, match="only for voice sources"):
+        DataConfig.model_validate(data)

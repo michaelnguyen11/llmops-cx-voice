@@ -597,6 +597,8 @@ def format_dataset(
                 ds.eval_items += [item] if item else []
             else:
                 rep.excluded["base_dev"] += 1
+        elif role == "grounded":  # only the grounded build reads these (ADR-018)
+            rep.excluded["grounded_source"] += 1
         elif split == "eval":
             ds.eval_items += slop_eval_items(conv, rep)
         else:

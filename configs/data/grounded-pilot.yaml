@@ -1,0 +1,57 @@
+# Phase -1 grounded voice pilot (ADR-018, tasks G.1-G.7). Typed: DataConfig (spec 3.4).
+# A copy of phase-minus-1.yaml plus the multidoc2dial source and the `grounded:` block. The RAG
+# prompt layout is PROVISIONAL (cx_voice.common.rag_prompt, spec 2.7), not OSCAR's production one.
+data:
+  output_repo: "${HF_ORG}/cx-voice-data"
+  sources:
+    # Scoring budget (ADR-017): abcd is kept whole (not sampled); twitter and ubuntu are sampled by
+    # whole conversation (sample: true) to fit score.max_turns, split by weight. Unsampled
+    # conversations reach no output file (sft, opsd or eval).
+    abcd:    {role: voice, url: "https://github.com/asappresearch/abcd", weight: 1.0, license: "MIT"}
+    twitter: {role: voice, hf_id: "TNE-AI/customer-support-on-twitter-conversation", weight: 0.5, license: "CC-BY-NC-SA-4.0", sample: true}
+    # The canonical id "ubuntu_dialogs_corpus" is a loading script that `datasets` no longer runs, so
+    # this is the CSV mirror. The original corpus is tagged license:unknown and the mirror's MIT tag
+    # cannot relicense it, so the licence stays "unknown" until it is cleared.
+    ubuntu:  {role: voice, hf_id: "rojagtap/ubuntu_dialogs_corpus", weight: 0.2, license: "unknown", sample: true}
+    xlam:    {role: base,  hf_id: "Salesforce/xlam-function-calling-60k", weight: 1.0, license: "CC-BY-4.0"}
+    # Grounded docs + real human agent replies (gov-services domain). Read only by the grounded
+    # build, never mixed into the plain files. Licence is CARD-ONLY: Apache-2.0 from the HF card
+    # IBM/multidoc2dial (rev 1108a96); the data zip has no licence file. Re-check before any
+    # non-internal use (ADR-018).
+    multidoc2dial: {role: grounded, url: "https://doc2dial.github.io/multidoc2dial/", weight: 1.0, license: "Apache-2.0"}
+    bitext:  {role: negative, hf_id: "bitext/Bitext-customer-support-llm-chatbot-training-dataset", license: "CDLA-Sharing-1.0"}
+  clean:
+    min_agent_turns: 2
+    strip: [handles, signoffs, urls]
+    drop_promo: true
+  redact:
+    engine: presidio
+    surrogates: true
+  demacro:
+    minhash_threshold: 0.85
+  score:
+    # claude_cli = `claude -p` on the Claude subscription (no API key); anthropic = Batches API.
+    # The model is the same as l2.judge; the L2 gate keeps backend: anthropic.
+    judge: {backend: claude_cli, model: "${CXV_JUDGE_MODEL}"}
+    min_score: 0.6      # fixed; not lowered to grow the set
+    # Owner decision 2026-12-09: 75k = agent turns SENT to scoring (subscription budget), across
+    # voice sources: abcd whole (55,471) + twitter and ubuntu sampled into the rest. The final
+    # SFT size is whatever survives min_score (expected ~38k, ~74% abcd); twitter and ubuntu are
+    # not topped up to reach a final count.
+    max_turns: 75000
+  mix:
+    opd_prompts: {voice: 0.7, base: 0.3}
+  split:
+    by: conversation
+    dev: 0.05
+    eval: 0.05
+    seed: 42
+  grounded:
+    docs_source: multidoc2dial
+    retriever:
+      backend: multidoc2dial   # local retrieval over the MultiDoc2Dial docs; no url, no key
+      top_k: 3                 # capped for training (max 5); production returns ~20 (ADR-018 gap)
+    variants: {grounded: 0.6, not_covered: 0.2, small_talk: 0.2}
+    distractors: {min: 1, max: 2}
+    min_grounded_share: 0.2
+    filler_source: abcd        # real ABCD agent turns for small_talk and not_covered targets

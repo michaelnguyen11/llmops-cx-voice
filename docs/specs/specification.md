@@ -39,8 +39,8 @@ JSONL rows pushed to the dataset repo. Training files use **ms-swift's dataset f
 
 | Field | Type | Notes |
 |---|---|---|
-| `conversation_id`* | string | `<source>:<original id>`; the prefix must equal `source` |
-| `source`* | enum | `abcd`, `twitter`, `ubuntu`, `xlam`, `bitext`, `feedback`, later `cx` |
+| `conversation_id`* | string | `<source>:<original id>` (`^[a-z0-9_]+:.+$`); the prefix must equal `source` |
+| `source`* | enum | `abcd`, `twitter`, `ubuntu`, `xlam`, `bitext`, `multidoc2dial` (grounded docs + dialogues, ADR-018), `feedback`, later `cx` |
 | `license`* | string | SPDX-style id or `unknown` |
 | `turns`* | list | At least one; `{role: customer\|agent\|tool, text, ts?, action?}` |
 | `intent` | string | Optional |
@@ -54,6 +54,30 @@ JSONL rows pushed to the dataset repo. Training files use **ms-swift's dataset f
 | `messages`* | list | At least 2 `{role: system\|user\|assistant\|tool, content}`; ends with the target agent turn (`assistant`), which must not be empty |
 | `id`*, `source`*, `license`* | string | Lineage columns. With the default `remove_unused_columns: true`, ms-swift's loader drops them on load (keeps only its `standard_keys`: `swift/dataset/loader.py:68`, `swift/dataset/preprocessor/core.py:295-301`), so they cost nothing in training |
 | `score` | float | Scorer result, 0–1 |
+| `rag_context` | list | Grounded rows only (ADR-018): the retrieved chunks shown in the prompt, raw, as `RagChunk` (below), in the order they are numbered `[1]`, `[2]`, … The name is `rag_context`, not `context`, because `EvalItem.context` (§2.4) already means the conversation; it is the same name on every row type |
+| `variant` | enum | Grounded rows only: `grounded` (answer from the docs, with `[n]` citations), `not_covered` (the docs do not cover it: abstain / "let me check"), `small_talk` (no docs) |
+| `retrieval` | object | Grounded rows with docs: `RetrievalRecord` (below), the lineage of the retrieval call |
+
+**`RagChunk`** (field names follow the OSCAR data-service contract v3; only `id`, `title` and `content` are required, because `/search/mop` today returns only `{title, url, content}`):
+
+| Field | Type | Notes |
+|---|---|---|
+| `id`* | string | Non-empty. The index chunk key (OSCAR `documentId`, e.g. `confluence-5559780208_chunk-12_3f9a1c2e`). When the backend returns none: `chunk_id_fallback(url, title, content)` = first 16 hex chars of `sha256(url + "\n" + title + "\n" + content)` (a missing url counts as `""`). Chunks are deduplicated on `id` |
+| `title`* | string | May be empty |
+| `content`* | string | Non-empty, not blank. Shown to the model verbatim (§2.7) |
+| `url` | string | `http(s)://…` when present; an empty string is stored as `null` (production has null and empty urls). Never shown to the model |
+| `doc_id` | string | The article (OSCAR `docId`) |
+| `chunk_index` | int | Reading order in the article (OSCAR `chunkId`), >= 0; `null` means 0 |
+| `source_system`, `knowledge_domain` | string | e.g. `confluence`; for DevHub the domain is the product (`MetaDefender-Core`) |
+| `tags` | list | Index tags; the access-safety deny list applies to them (§3.4) |
+| `last_updated` | string | **Last exported**, not last edited: OSCAR `updatedAt` is the Blob export time. `YYYY-MM-DD` or a full ISO 8601 datetime (`YYYY-MM-DDTHH:MM…`) |
+| `ingested_at` | string | When the chunk was indexed; same formats |
+
+**`RetrievalRecord`**: `backend`* (non-empty: `multidoc2dial`, `oscar_rag`), `index_version`* (non-empty: index build date or data commit), `query`* (the query sent), `top_k`* (>= 1, the k actually used), `called_at`* (ISO 8601 datetime of the call), and optional `index_name`, `filters` (object sent with the query, e.g. a `knowledgeDomain` product filter), `access_mode` (what guarantees no restricted chunk came back, e.g. `mop_public_only`, §3.4) and `filled_fields` (the `RagChunk` field names the backend actually filled; unknown or repeated names are rejected).
+
+**Grounded row rules** (`SFTRow`, shared helper with §2.3 and §2.4): `variant` and `rag_context` are both present or both absent (plain voice rows are unchanged); `retrieval` needs `rag_context`. `small_talk` ⇒ `rag_context: []` and no `retrieval`; `grounded` / `not_covered` ⇒ non-empty `rag_context` and `retrieval`. Chunk ids are unique within a row. Every chunk's `content` appears verbatim in some prompt message (all messages except the target), a layout-agnostic check that the prompt really shows the docs. On the target (last assistant message): no URL (`URL_RE`: `http://`, `https://`, `www.`, case-insensitive); every citation `[n]` (`CITATION_RE` = `\[(\d+)\]`) has `1 <= n <= len(rag_context)`; `not_covered` and `small_talk` targets have no `[n]`. The target is always real human agent text; `[n]` markers are the only insertion.
+
+Citation helpers in `cx_voice.common.schemas` (reused by the grounded builder and the L1 citation checks): `citation_numbers(text)` returns every `n` in order (repeats kept); `strip_citations(text)` removes every **marker**, defined as `[n]` (`n` one or more ASCII digits) together with at most one space (U+0020) immediately before it, and changes nothing else: `"refund [1]."` → `"refund."`, `"see [1][2]"` → `"see"`, `"[1] Yes"` → `" Yes"`. So stripping the markers inserted into a real reply (one space + `[n]`) gives that reply back exactly.
 
 Message rules (all training and eval rows): a `system` message may only be the first message; at least one `user` message; the last message is non-empty. Unknown columns are rejected (all §2 models use `extra="forbid"`).
 
@@ -68,8 +92,9 @@ Loss is on the last assistant turn only: `loss_scale: last_round` in the SFT con
 | `teacher_id`* | enum | `voice` (file `voice.jsonl`) or `base` (tools, policy; file `base.jsonl`). Not a standard ms-swift column: it reaches the trainer only with `remove_unused_columns: false` (§3.4) |
 | `tools` | list | Tool schemas, `base` rows only (xLAM), in ms-swift's `tools` format |
 | `id`*, `source`*, `license`* | string | |
+| `rag_context`, `variant`, `retrieval` | | Grounded rows, as in §2.2. The chunks are in the student prompt (the last user message, §2.7), so the teacher sees them too; only the persona is hidden |
 
-Row rules (`OPSDRow`): the message rules of §2.2 apply, but `messages` end with a non-empty `user` turn; `teacher_prompt` is required iff `teacher_id: voice` and must contain the last user turn's content; `tools` only on `base` rows.
+Row rules (`OPSDRow`): the message rules of §2.2 apply, but `messages` end with a non-empty `user` turn; `teacher_prompt` is required iff `teacher_id: voice` and must contain the last user turn's content; `tools` only on `base` rows. Grounded rows follow the §2.2 grounded rules except the target rules (there is no target), must have `teacher_id: voice`, and since the docs are in the last user message and `teacher_prompt` must contain that message, the teacher prompt contains the docs automatically.
 
 Base rows in **dynamic self-teacher** mode (no `teacher_model`, no `teacher_model_server`): they have no `teacher_prompt`, so the teacher is the student itself on the same view and they add no distillation signal; they count only through `sft_alpha` (`swift/rlhf_trainers/rollout_mixin.py:211-218`). `sft_alpha` adds the SFT loss only on dataset-sourced batches (`data_source != STUDENT`, `gkd_trainer.py:191-192`), which occur with probability `1 - lmbda` (`gkd_trainer.py:301-304`) and need a reference reply in the row; with `lmbda: 1` and prompt-only rows it never applies. How base rows are trained (fixed self-teacher pass, `--teacher_model_server` routing with `teacher_tag_key`, or `sft_alpha`) is an **open question for M3**, decided from measured tool and policy drift.
 
@@ -82,8 +107,10 @@ Base rows in **dynamic self-teacher** mode (no `teacher_model`, no `teacher_mode
 | `kind`* | enum | `voice`, `tool`, `policy`, `slop_negative` |
 | `expected_tool_call` | object | Required for `tool` items and absent for all other kinds. Exactly `{"calls": [{"name": str, "arguments": object}, ...]}` (non-empty; no other keys at either level), every call naming a tool in `tools`. `reference` is the same calls as JSON |
 | `tools` | list | OpenAI function specs available in that context (`{"type": "function", "function": {"name", ...}}`, the ms-swift `tools` column, as on §2.3 base rows). Required (non-empty) for `tool` items and absent for all other kinds |
+| `rag_context`, `retrieval` | | Grounded `voice` items only, as in §2.2 |
+| `expected_behavior` | enum | Grounded `voice` items only: `answer` (non-empty `rag_context` that covers it), `abstain` (non-empty `rag_context` of irrelevant chunks), `small_talk` (`rag_context: []`, no `retrieval`). Present iff `rag_context` is present |
 
-Item rules (`EvalItem`, which shares the lineage columns with §2.2/§2.3 rows): the context must not end with `assistant`; `id` must start with `<source>:`; `expected_tool_call` and `tools` are present iff `kind: tool`; each tool has `type: function` and a non-empty `function.name`; `expected_tool_call` has the shape above. Unknown columns are rejected. The formatter skips an xLAM row whose gold answers fail these rules (counted `bad_answers`) instead of failing the build.
+Item rules (`EvalItem`, which shares the lineage columns with §2.2/§2.3 rows): the context must not end with `assistant`; `id` must start with `<source>:`; `expected_tool_call` and `tools` are present iff `kind: tool`; each tool has `type: function` and a non-empty `function.name`; `expected_tool_call` has the shape above. Grounded items: only `kind: voice` may carry `rag_context`, `retrieval` or `expected_behavior`; the §2.2 pairing, retrieval, unique-id and docs-in-prompt rules apply with `expected_behavior` in place of `variant` (`small_talk` has no docs) and `context` as the prompt. Unknown columns are rejected. The formatter skips an xLAM row whose gold answers fail these rules (counted `bad_answers`) instead of failing the build.
 
 **Reading the file with ms-swift.** ms-swift does not read the `context` column. `AutoPreprocessor` renames columns per `--columns` first (`swift/dataset/preprocessor/core.py:762`). It then picks the messages preprocessor only when a `messages`, `conversation` or `conversations` column exists, and otherwise falls back to the query/response preprocessor (`core.py:745-751`). So eval (4.x) runs `swift infer` on this file with `--columns '{"context": "messages"}'`. `tools` is a standard ms-swift column and is read as is.
 
@@ -115,6 +142,25 @@ Tool eval items carry it too, because generation and serving always send it, and
 | Mismatch | `check_student_system(expected_sha256)` raises `PromptMismatchError`. Eval and serve call it with the hash from the model's training dataset manifest before generating; a mismatch is a refusal (exit 3), not a warning |
 
 Changing the text is a `contract:` change: it changes every row, so it needs a new dataset `vN`, a retrain and a new eval version `E`.
+
+### 2.7 RAG prompt template (PROVISIONAL) → `cx_voice.common.rag_prompt`
+
+> **Provisional.** The production OSCAR prompt layout is not known yet (owner decision: decide later). This layout, `provisional-last-user-v0`, is a placeholder for the Phase −1 grounded pilot and is **not** the production layout. Changing it is one module plus a new dataset `vN` and a retrain (and a new `eval-vE` for grounded items); because rows keep the raw `rag_context` (§2.2), the rows are rendered again, never relabelled. ADR-018.
+
+| | |
+|---|---|
+| Module | `cx_voice.common.rag_prompt` (standard library plus `cx_voice.common.schemas`; no `swift`, `vllm`, `trl`, `anthropic`). The only place chunks are rendered: data, eval, serving and UAT all call it |
+| Identity | `TEMPLATE_ID = "provisional-last-user-v0"`, `PROVISIONAL = True`; `template_sha256()` = SHA-256 of a canonical JSON description (id, every format string, placement, numbering, empty rule); `template_info()` = `{"id", "sha256", "provisional"}`, recorded in the dataset manifest and the MLflow run (G.4+) |
+| Placement | Documents go in the **last user message**, before the customer text. The student system message (§2.6) is unchanged |
+| Chunk | `[n] <title>\n<content>`, `n` = 1-based position in `rag_context` (an empty title renders `[n]` alone). Chunks separated by one blank line |
+| Wrapper | `<documents>\n<chunks>\n</documents>\n\n<customer message>` |
+| Not shown | `url`, `last_updated` and every other metadata field |
+| Empty | `rag_context: []` leaves the customer message unchanged (small talk) |
+| API | `render_documents(chunks)`, `render_last_user(customer_text, chunks)`, `render_messages(messages, chunks)` (a copy with the last message rendered; raises if `messages` do not end with a `user` message) |
+
+**Citations and links.** The model cites `[n]` and never writes a URL (§2.2 target rules). The app renders a link for `[n]` from `rag_context[n-1].url` **only when a url exists**; a citation without a url is still valid and is shown without a link.
+
+**Train/serve gap (open item).** Production rag returns the top 20 chunks of up to 1,024 tokens each (about 20k tokens), and its agentic mode merges per-source sub-agents, so what the answering model actually sees is not known. The pilot trains with a capped k (`data.grounded.retriever.top_k`, default 3, max 5) plus distractors, and records the k used per row (`retrieval.top_k`). Measuring production k is an open item (ADR-018).
 
 ## 3. Configuration
 
@@ -284,7 +330,35 @@ Numbers in YAML: write floats with a dot (`1.0e-4`, not `1e-4`); PyYAML follows 
 
 **Scorer backends (`score.judge.backend`, task 1.5).** `claude_cli` (default for the data scorer) runs `claude -p --output-format json --json-schema <score schema> --model <model> --system-prompt-file <rubric file in the temp dir> --effort low --tools "" --strict-mcp-config --setting-sources "" --disable-slash-commands --no-session-persistence`, prompt on stdin, list argv, in a neutral temp directory, with a bounded thread pool. Never `--bare` (OAuth is not read under it). The child env drops `ANTHROPIC_*` and every `CLAUDE*` variable except `CLAUDE_CONFIG_DIR`, so the subscription login is used and no API key is billed; thinking is turned off with `CLAUDE_CODE_DISABLE_THINKING=1`, `MAX_THINKING_TOKENS=0` and `--effort low`, and the thinking tokens the envelope reports are recorded. Usage or rate limits stop the run cleanly (exit 1, `status: paused_usage_limit`, reset time when known); the same command resumes. Preflight runs `claude auth status` with the same env and cwd and requires `authMethod == claude.ai` (and `apiProvider == firstParty` when reported); `api_key`, `api_key_helper`, `oauth_token`, `third_party` and `none` are refused, because they would bill an API account. Not logged in, a wrong login or `claude` missing: exit 3, run `claude` then `/login` with your Claude subscription. Ctrl-C starts no new call and kills the running ones. Rationale: `docs/adr/016-claude-cli-judge.md`. Malformed output is retried once, then left unscored. Both backends share the schema, the hard-flag rules, the content-hash resume store (`$CXV_RUNS_DIR/score/judge-<JudgeSpec digest>`, §3.4 scoring budget; each verdict records its backend; a truncated last line of `verdicts.jsonl`, e.g. after a kill during an append, is skipped, cut and logged as a warning, and that turn is scored again, while a bad line elsewhere is an error) and the `turn_scores` / `hard_flag_turns` contract of §2.1. `claude_cli` reports no API cost (`score.cli.*` metrics: calls, tokens, thinking tokens). The L2 gate keeps `backend: anthropic`; `L2Thresholds` rejects `claude_cli`.
 
-Validation rules carried over from ADR-010: unknown keys fail; `thinking: true` or `enable_thinking: true` is rejected wherever it appears in a loaded file; `judge.base_url` is required iff `backend: openai_compatible` (forbidden for `anthropic` and `claude_cli`); API keys never appear in configs; mixes sum to 1; `l1.pii_leaks_max` and `l1.claims_human_max` must be 0; `${VAR}` names containing `TOKEN`, `KEY`, `SECRET`, `PASS` (incl. `PASSWORD`) or `CREDENTIAL` are refused; `judge.base_url` must not embed credentials (`user:pass@host`); `sources.<name>.sample: true` is allowed only on `voice` sources, only with `weight > 0` and only with `score.max_turns` set (>= 1).
+**Grounded build** (`data.grounded`, ADR-018, tasks G.1–G.7). Optional; absent means no grounded rows and an unchanged build (the key is left out of the config dump, so `data_config_hash`, `run_config_hash` and the local build directory of a config without it are unchanged). Repository config: `configs/data/grounded-pilot.yaml` (`phase-minus-1.yaml` plus the `multidoc2dial` source and this block):
+
+```yaml
+#   sources:
+#     multidoc2dial: {role: grounded, url: "https://doc2dial.github.io/multidoc2dial/", weight: 1.0, license: "Apache-2.0"}  # card-only licence
+#   grounded:
+#     docs_source: multidoc2dial      # a source with role grounded (the only one)
+#     retriever:
+#       backend: multidoc2dial        # or oscar_rag
+#       top_k: 3                      # 1..5 for training
+#       url: null                     # required iff oscar_rag: must be the .../search/mop endpoint, no query string, no user:pass@
+#       api_key_env: OSCAR_RAG_API_KEY  # the NAME of the env var; the key itself never appears in a config
+#       timeout_s: 30
+#       deny_tags: [hr-private, finance-private, manager-private, leadership-only, intern, new-hire, "status:Draft", "status:Archived"]
+#       deny_tag_prefixes: ["sensitivity:", "ownerscope:", "location:", "region:"]
+#       allow_tags: ["sensitivity:public", "location:global", "region:global"]   # exempt from the prefixes only
+#       deny_source_systems: [crm_catalog]
+#       require_tags: false           # true: a chunk without tags is dropped (fail closed)
+#     variants: {grounded: 0.6, not_covered: 0.2, small_talk: 0.2}   # each >= 0, sum 1
+#     distractors: {min: 1, max: 2}   # irrelevant chunks added to grounded rows; 0 <= min <= max <= 5
+#     min_grounded_share: 0.2         # a full build refuses if grounded rows < this share of available turns
+#     filler_source: abcd             # a voice source: real agent turns for small_talk / not_covered targets
+```
+
+Source role `grounded`: a docs + dialogues corpus read only by the grounded build. `cxv data build` does not load it for the plain files (`load_all` skips it; format and de-macro pass it through without rows if it ever reaches them). A `grounded` source requires `data.grounded`, and it must be `docs_source` (at most one); `sample: true` is refused (voice only).
+
+**Access safety (hard rule).** Training data never contains a restricted chunk. The `oscar_rag` backend (implemented in G.2) calls only `/search/mop` (fixed public-only, global identity; the config refuses any other path) and never sends `metadata_filters` that widen access. On `/search/mop` the guarantee is the endpoint's identity, recorded per row as `retrieval.access_mode: mop_public_only`; today the endpoint returns no tags, ids, domain or dates. On top, whenever a chunk has tags, it is dropped if any tag is in `deny_tags`, or starts with a `deny_tag_prefixes` entry and is not in `allow_tags` (so `sensitivity:*` other than `public`, any `ownerscope:*`, and non-global `location:`/`region:` are dropped); matching is exact and case-sensitive. A chunk whose `source_system` is in `deny_source_systems` is dropped. With `require_tags: true` (for a future endpoint that is supposed to return tags) a chunk without tags is dropped. Chunks are deduplicated by `doc_id` when present (newest `ingested_at` wins), then by `id`. **Open item for Phase 0:** a richer `/search/mop` response (tags, `docId`, `updatedAt`) or a different endpoint; an owner and rag-team decision.
+
+Validation rules carried over from ADR-010: unknown keys fail; `thinking: true` or `enable_thinking: true` is rejected wherever it appears in a loaded file; `judge.base_url` is required iff `backend: openai_compatible` (forbidden for `anthropic` and `claude_cli`); API keys never appear in configs; mixes sum to 1; `l1.pii_leaks_max` and `l1.claims_human_max` must be 0; `${VAR}` names containing `TOKEN`, `KEY`, `SECRET`, `PASS` (incl. `PASSWORD`) or `CREDENTIAL` are refused; `judge.base_url` must not embed credentials (`user:pass@host`); `sources.<name>.sample: true` is allowed only on `voice` sources, only with `weight > 0` and only with `score.max_turns` set (>= 1). Grounded: `grounded.variants` each >= 0 and sum to 1; `distractors` `0 <= min <= max <= 5`; `retriever.url` required iff `backend: oscar_rag` and then the `/search/mop` path; `docs_source` must have role `grounded` and `filler_source` role `voice`.
 
 ## 4. Naming and versioning
 
