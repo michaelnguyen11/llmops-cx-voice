@@ -63,12 +63,13 @@ Eval items
 ``voice`` items from eval-split voice conversations (context up to an agent turn, real reply as
 reference); ``tool`` items from eval-split xLAM rows (reference = the gold calls as JSON,
 ``expected_tool_call = {"calls": ...}``, the OpenAI function specs in ``tools``, the column
-ms-swift reads); ``slop_negative`` items from eval-split Bitext rows (templated reply as
-reference). Bitext never reaches ``sft/`` or ``opsd/``. Every item carries the conversation's
-``source`` and ``license``. Voice and slop items use the same target rules as SFT without the
-score threshold: macro, empty, hard-flagged and (in scored conversations) unscored turns are not
-items, so a re-score can change eval membership. That is why ``eval-vE`` is frozen once published
-(spec 2.4): a rebuild that changes it needs a new ``E``.
+ms-swift reads; context = student system message + query, like every eval context, while
+``opsd/base`` rows keep no system message); ``slop_negative`` items from eval-split Bitext rows
+(templated reply as reference). Bitext never reaches ``sft/`` or ``opsd/``. Every item carries
+the conversation's ``source`` and ``license``. Voice and slop items use the same target rules as
+SFT without the score threshold: macro, empty, hard-flagged and (in scored conversations)
+unscored turns are not items, so a re-score can change eval membership. That is why ``eval-vE``
+is frozen once published (spec 2.4): a rebuild that changes it needs a new ``E``.
 
 Extra columns (``teacher_prompt``, ``teacher_id``, lineage): ``teacher_prompt`` is an ms-swift
 standard key and survives; the rest survive only with ``remove_unused_columns: false``
@@ -85,6 +86,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
+
+from pydantic import ValidationError
 
 from cx_voice.common.config import DataConfig, SourceRole, SplitConfig
 from cx_voice.common.prompts import load_prompt, student_system, student_system_sha256
@@ -445,21 +448,35 @@ def opsd_base_row(conv: Conversation, report: FormatReport) -> OPSDRow | None:
 
 
 def tool_eval_item(conv: Conversation, report: FormatReport) -> EvalItem | None:
+    """A ``tool`` item: student system message + the xLAM query, gold calls as the expectation.
+
+    The context starts with the student system message like every eval context, because eval
+    generation and serving always send it (spec 2.6). ``opsd/base`` rows stay without one.
+    Malformed gold answers (not ``[{name, arguments}]``, or a call to a tool that is not offered)
+    are skipped as ``bad_answers`` rather than failing the build.
+    """
     parts = _xlam_parts(conv)
     if parts is None or not parts[2]:
         report.skipped["bad_tools"] += 1
         return None
     query, tools, answers = parts
-    return EvalItem(
-        id=conv.conversation_id,
-        source=conv.source,
-        license=conv.license,
-        context=[Message(role="user", content=query)],
-        reference=json.dumps(answers, sort_keys=True, ensure_ascii=False),
-        kind="tool",
-        expected_tool_call={"calls": answers},
-        tools=tools,
-    )
+    try:
+        return EvalItem(
+            id=conv.conversation_id,
+            source=conv.source,
+            license=conv.license,
+            context=[
+                Message(role="system", content=student_system()),
+                Message(role="user", content=query),
+            ],
+            reference=json.dumps(answers, sort_keys=True, ensure_ascii=False),
+            kind="tool",
+            expected_tool_call={"calls": answers},
+            tools=tools,
+        )
+    except ValidationError:
+        report.skipped["bad_answers"] += 1
+        return None
 
 
 # --- bitext (negative) -----------------------------------------------------------------------

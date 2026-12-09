@@ -10,6 +10,7 @@ was built with. Standard library only: no ``swift``, ``vllm``, ``trl`` or ``anth
 from __future__ import annotations
 
 import hashlib
+import re
 from functools import lru_cache
 from pathlib import Path
 
@@ -21,10 +22,24 @@ class PromptMismatchError(ValueError):
     """A prompt's hash differs from the one recorded where it was built (dataset, model)."""
 
 
+_COMMENT_LINES = re.compile(r"^[ \t]*<!--.*?-->[ \t]*(?:\r?\n|\Z)", re.MULTILINE | re.DOTALL)
+"""A comment that fills whole lines (one or several): removed with its line break."""
+_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
+"""Any remaining (inline) comment."""
+
+
 def load_prompt(path: Path) -> str:
-    """Prompt text of a ``resources/*.md`` file: ``<!--`` comment lines dropped, stripped."""
-    lines = path.read_text(encoding="utf-8").splitlines()
-    text = "\n".join(ln for ln in lines if not ln.lstrip().startswith("<!--")).strip()
+    """Prompt text of a ``resources/*.md`` file: HTML comments removed, then stripped.
+
+    A leading UTF-8 BOM is dropped. Comments may span lines; a comment filling whole lines is
+    removed with its line break, so it leaves no blank line. An unterminated ``<!--`` or a stray
+    ``-->`` is an error rather than prompt text.
+    """
+    raw = path.read_text(encoding="utf-8-sig")
+    text = _COMMENT.sub("", _COMMENT_LINES.sub("", raw))
+    if "<!--" in text or "-->" in text:
+        raise ValueError(f"{path}: unbalanced HTML comment ('<!--' without '-->' or vice versa)")
+    text = text.strip()
     if not text:
         raise ValueError(f"{path} holds no prompt text")
     return text

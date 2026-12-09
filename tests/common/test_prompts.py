@@ -55,6 +55,46 @@ def test_comment_lines_do_not_change_the_hash(tmp_path: Path) -> None:
     assert student_system_sha256(c) != student_system_sha256(a)
 
 
+def _old_line_rule(path: Path) -> str:
+    """The loader before review: drop lines starting with ``<!--``, then strip."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return "\n".join(ln for ln in lines if not ln.lstrip().startswith("<!--")).strip()
+
+
+@pytest.mark.parametrize("name", ["student_system.md", "persona.md"])
+def test_repo_prompts_load_as_before(name: str) -> None:
+    path = REPO / "resources" / name
+    assert load_prompt(path) == _old_line_rule(path)
+
+
+def test_multiline_comment_is_fully_removed(tmp_path: Path) -> None:
+    p = tmp_path / "p.md"
+    p.write_text("<!-- note\n   second line of the note\n-->\nBe brief.\n<!-- tail\nnote -->\n")
+    assert load_prompt(p) == "Be brief."
+
+
+def test_comment_lines_leave_no_blank_line_and_inline_comments_go(tmp_path: Path) -> None:
+    p = tmp_path / "p.md"
+    p.write_text("Line one.\n<!-- between -->\nLine two <!-- aside --> ends.\n")
+    assert load_prompt(p) == "Line one.\nLine two  ends."
+
+
+def test_leading_bom_is_stripped_and_hash_unchanged(tmp_path: Path) -> None:
+    plain, bom = tmp_path / "plain.md", tmp_path / "bom.md"
+    plain.write_text("<!-- c -->\nBe brief.\n", encoding="utf-8")
+    bom.write_bytes(b"\xef\xbb\xbf" + plain.read_bytes())
+    assert load_prompt(bom) == "Be brief."
+    assert student_system_sha256(bom) == student_system_sha256(plain)
+
+
+@pytest.mark.parametrize("text", ["<!-- never closed\nBe brief.\n", "Be brief. -->\n"])
+def test_unbalanced_comment_is_an_error(tmp_path: Path, text: str) -> None:
+    p = tmp_path / "p.md"
+    p.write_text(text)
+    with pytest.raises(ValueError, match="unbalanced HTML comment"):
+        load_prompt(p)
+
+
 def test_empty_prompt_is_an_error(tmp_path: Path) -> None:
     p = tmp_path / "empty.md"
     p.write_text("<!-- only a comment -->\n\n")

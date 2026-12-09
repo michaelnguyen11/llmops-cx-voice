@@ -174,6 +174,26 @@ def _check_tool_specs(tools: list[dict[str, Any]]) -> None:
             raise ValueError(f"tools[{i}].function.name must be a non-empty string")
 
 
+def _check_expected_tool_call(expected: dict[str, Any], tool_names: set[str]) -> None:
+    """``{"calls": [{"name": str, "arguments": dict}, ...]}``, every call to an offered tool."""
+    if set(expected) != {"calls"}:
+        raise ValueError(
+            f"expected_tool_call must have exactly the key 'calls', got {sorted(expected)}"
+        )
+    calls = expected["calls"]
+    if not isinstance(calls, list) or not calls:
+        raise ValueError("expected_tool_call.calls must be a non-empty list")
+    for i, c in enumerate(calls):
+        if not isinstance(c, dict) or set(c) != {"name", "arguments"}:
+            raise ValueError(f"expected_tool_call.calls[{i}] must be {{'name', 'arguments'}}")
+        if not isinstance(c["name"], str) or not c["name"]:
+            raise ValueError(f"expected_tool_call.calls[{i}].name must be a non-empty string")
+        if not isinstance(c["arguments"], dict):
+            raise ValueError(f"expected_tool_call.calls[{i}].arguments must be an object")
+        if c["name"] not in tool_names:
+            raise ValueError(f"expected_tool_call.calls[{i}] calls '{c['name']}', not in tools")
+
+
 class EvalItem(LineageRow):
     """``eval/eval-vE.jsonl`` (spec 2.4), frozen per eval version.
 
@@ -181,7 +201,8 @@ class EvalItem(LineageRow):
     reply. ``source`` and ``license`` are the lineage columns of the conversation the item came
     from (``id`` starts with ``<source>:``), so a frozen set can be filtered by source or licence.
     ``tools`` is the list of OpenAI function specs available in that context (ms-swift's ``tools``
-    column), required for ``tool`` items and absent otherwise, like ``expected_tool_call``.
+    column), required for ``tool`` items and absent otherwise, like ``expected_tool_call``, which
+    is ``{"calls": [{"name", "arguments"}, ...]}`` and may only call tools listed in ``tools``.
     """
 
     context: list[Message] = Field(min_length=1)
@@ -201,8 +222,10 @@ class EvalItem(LineageRow):
             raise ValueError("expected_tool_call is required for tool items and only for them")
         if is_tool != (self.tools is not None):
             raise ValueError("tools is required for tool items and only for them")
-        if self.tools is not None:
+        if self.tools is not None and self.expected_tool_call is not None:
             _check_tool_specs(self.tools)
+            names = {t["function"]["name"] for t in self.tools}
+            _check_expected_tool_call(self.expected_tool_call, names)
         return self
 
 

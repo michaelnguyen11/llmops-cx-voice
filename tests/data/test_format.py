@@ -25,6 +25,7 @@ from cx_voice.data.format import (
     slop_eval_items,
     split_of,
     to_swift_tool,
+    tool_eval_item,
     voice_eval_items,
     write_dataset,
 )
@@ -422,6 +423,37 @@ def test_eval_items_carry_source_license_and_tools() -> None:
             assert i.tools is None
     by_kind = {i.kind: i.license for i in ds.eval_items}
     assert by_kind["tool"] == "CC-BY-4.0" and by_kind["slop_negative"] == "CDLA-Sharing-1.0"
+
+
+def test_every_eval_context_starts_with_the_student_system_message() -> None:
+    ds, _ = run()
+    for i in ds.eval_items:
+        assert (i.context[0].role, i.context[0].content) == ("system", student_system()), i.id
+    tool = next(i for i in ds.eval_items if i.kind == "tool")
+    assert [m.role for m in tool.context] == ["system", "user"]
+    # opsd/base rows stay without a system message (spec 2.6)
+    assert all([m.role for m in r.messages] == ["user"] for r in ds.opsd_base)
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        [{"name": "weather"}],  # no arguments
+        [{"name": "refund", "arguments": {}}],  # tool not offered
+        [{"name": "weather", "arguments": "{}"}],  # arguments not an object
+    ],
+)
+def test_tool_item_with_malformed_answers_is_skipped(answers: list[Any]) -> None:
+    conv = mk("q", ("customer", "Weather in Paris?"), source="xlam")
+    tool = {"name": "weather", "description": "d", "parameters": {"city": {"type": "str"}}}
+    conv = conv.model_copy(update={"meta": {"tools": [tool], "answers": answers}})
+    rep = FormatReport()
+    assert tool_eval_item(conv, rep) is None
+    assert rep.skipped["bad_answers"] == 1
+    ok = conv.model_copy(
+        update={"meta": {"tools": [tool], "answers": [{"name": "weather", "arguments": {}}]}}
+    )
+    assert tool_eval_item(ok, FormatReport()) is not None
 
 
 def test_eval_items_skip_hard_flagged_and_unscored_turns() -> None:

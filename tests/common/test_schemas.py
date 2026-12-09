@@ -169,6 +169,8 @@ def test_eval_items() -> None:
     dumped = tool.model_dump(mode="json", exclude_none=True)
     assert list(dumped)[:3] == ["id", "source", "license"] and "tools" in dumped
     assert "tools" not in EvalItem.model_validate(EVAL).model_dump(exclude_none=True)
+    two = [{"name": "track", "arguments": {"id": 1}}, {"name": "track", "arguments": {}}]
+    EvalItem.model_validate({**TOOL_ITEM, "expected_tool_call": {"calls": two}})
 
 
 @pytest.mark.parametrize(
@@ -208,6 +210,28 @@ def test_eval_lineage_is_required(key: str) -> None:
         ({"tools": [{"name": "track"}]}, r"tools\[0\] must be"),
         ({"tools": [{"type": "function", "function": {}}]}, "name must be a non-empty"),
         ({"tools": [TOOL, {"type": "function", "function": {"name": ""}}]}, r"tools\[1\]"),
+        ({"expected_tool_call": {}}, "exactly the key 'calls'"),
+        ({"expected_tool_call": {"calls": [], "tools": [TOOL]}}, "exactly the key 'calls'"),
+        (  # the pre-review shape, with the tools inside
+            {
+                "expected_tool_call": {
+                    "calls": [{"name": "track", "arguments": {}}],
+                    "tools": [TOOL],
+                }
+            },
+            "exactly the key 'calls'",
+        ),
+        ({"expected_tool_call": {"calls": []}}, "non-empty list"),
+        ({"expected_tool_call": {"calls": {"name": "track"}}}, "non-empty list"),
+        ({"expected_tool_call": {"calls": ["track"]}}, r"calls\[0\] must be"),
+        ({"expected_tool_call": {"calls": [{"name": "track"}]}}, r"calls\[0\] must be"),
+        (
+            {"expected_tool_call": {"calls": [{"name": "track", "arguments": {}, "id": "1"}]}},
+            r"calls\[0\] must be",
+        ),
+        ({"expected_tool_call": {"calls": [{"name": "", "arguments": {}}]}}, "non-empty string"),
+        ({"expected_tool_call": {"calls": [{"name": "track", "arguments": "{}"}]}}, "an object"),
+        ({"expected_tool_call": {"calls": [{"name": "refund", "arguments": {}}]}}, "not in tools"),
     ],
 )
 def test_tool_eval_rejects(patch: dict[str, Any], msg: str) -> None:

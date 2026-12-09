@@ -75,13 +75,15 @@ Base rows in **dynamic self-teacher** mode (no `teacher_model`, no `teacher_mode
 
 | Field | Type | Notes |
 |---|---|---|
-| `id`*, `context`*, `reference`* | | Conversation up to an agent turn (must not end with `assistant`); the real agent reply (non-empty). `id` is `<conversation_id>#<turn index>` (xLAM: the `conversation_id`), so it starts with `<source>:` |
+| `id`*, `context`*, `reference`* | | Conversation up to an agent turn (must not end with `assistant`), starting with the §2.6 student system message for every kind; the real agent reply (non-empty). `id` is `<conversation_id>#<turn index>` (xLAM: the `conversation_id`), so it starts with `<source>:` |
 | `source`*, `license`* | string | Lineage of the conversation the item came from, as in §2.2: `source` is a §2.1 source name (the `sources` keys of the data config), `license` that conversation's licence string. Lets a frozen set be traced and filtered by source or licence |
 | `kind`* | enum | `voice`, `tool`, `policy`, `slop_negative` |
-| `expected_tool_call` | object | Required for `tool` items and absent for all other kinds. xLAM: `{"calls": [{name, arguments}, ...]}` |
+| `expected_tool_call` | object | Required for `tool` items and absent for all other kinds. Exactly `{"calls": [{"name": str, "arguments": object}, ...]}` (non-empty; no other keys at either level), every call naming a tool in `tools`. `reference` is the same calls as JSON |
 | `tools` | list | OpenAI function specs available in that context (`{"type": "function", "function": {"name", ...}}`, the ms-swift `tools` column, as on §2.3 base rows). Required (non-empty) for `tool` items and absent for all other kinds |
 
-Item rules (`EvalItem`, which shares the lineage columns with §2.2/§2.3 rows): the context must not end with `assistant`; `id` must start with `<source>:`; `expected_tool_call` and `tools` are present iff `kind: tool`; each tool has `type: function` and a non-empty `function.name`. Unknown columns are rejected.
+Item rules (`EvalItem`, which shares the lineage columns with §2.2/§2.3 rows): the context must not end with `assistant`; `id` must start with `<source>:`; `expected_tool_call` and `tools` are present iff `kind: tool`; each tool has `type: function` and a non-empty `function.name`; `expected_tool_call` has the shape above. Unknown columns are rejected. The formatter skips an xLAM row whose gold answers fail these rules (counted `bad_answers`) instead of failing the build.
+
+**Reading the file with ms-swift.** ms-swift does not read the `context` column. `AutoPreprocessor` renames columns per `--columns` first (`swift/dataset/preprocessor/core.py:762`). It then picks the messages preprocessor only when a `messages`, `conversation` or `conversations` column exists, and otherwise falls back to the query/response preprocessor (`core.py:745-751`). So eval (4.x) runs `swift infer` on this file with `--columns '{"context": "messages"}'`. `tools` is a standard ms-swift column and is read as is.
 
 **How items are chosen.** Voice and `slop_negative` items use the SFT target rules of §2.1 without the `score.min_score` threshold: macro turns, empty turns, `hard_flag_turns` and, in a conversation that has score meta, turns absent from `turn_scores` (judge refusal, `max_tokens`, API failure) are not items. Tool items come from eval-split xLAM rows that have tools and gold answers. So eval membership depends on the scorer's outcome, and a re-score can add or drop items.
 
@@ -99,12 +101,14 @@ Item rules (`EvalItem`, which shares the lineage columns with §2.2/§2.3 rows):
 
 ### 2.6 Student system prompt → `resources/student_system.md`
 
-The system message of the student view: the first message of every SFT row, OPSD `voice` row and voice/slop eval context, and the system message of every eval generation and serving request. A short neutral prompt, never `resources/persona.md` (the teacher-only hidden prompt, ADR-012). Text: `You are a customer support agent chatting with a customer.`
+The system message of the student view: the first message of every SFT row, OPSD `voice` row and eval context of every kind (`voice`, `tool`, `slop_negative`), and the system message of every eval generation and serving request. A short neutral prompt, never `resources/persona.md` (the teacher-only hidden prompt, ADR-012). Text: `You are a customer support agent chatting with a customer.`
+
+Tool eval items carry it too, because generation and serving always send it, and an item scored without it would not match what is served. `opsd/base` rows stay **without** a system message. In ms-swift the system message is optional, and in dynamic self-teacher mode those rows give no distillation signal anyway (§2.3). Revisit this if M3 trains base rows with a real teacher or `sft_alpha`.
 
 | | |
 |---|---|
-| Loader | `cx_voice.common.prompts.student_system()`: the file without `<!--` comment lines, stripped. Standard library only (no `swift`, `vllm`, `trl`, `anthropic`), so data, eval, serve and UAT code can all use it |
-| Hash | `student_system_sha256()`: hex SHA-256 of the UTF-8 prompt text (comment lines excluded, so editing the comment does not change it). Current value `e8e8ea4132f25e02d64446874f79ecdf7f395b5682d2c4dc33276f421f17b1d9` |
+| Loader | `cx_voice.common.prompts.student_system()`: the file with a leading UTF-8 BOM and all `<!-- ... -->` comments removed (single- or multi-line; a comment filling whole lines goes with its line break), then stripped. An unbalanced `<!--`/`-->` is an error. Standard library only (no `swift`, `vllm`, `trl`, `anthropic`), so data, eval, serve and UAT code can all use it |
+| Hash | `student_system_sha256()`: hex SHA-256 of the UTF-8 prompt text (comments and BOM excluded, so editing the comment does not change it). Current value `e8e8ea4132f25e02d64446874f79ecdf7f395b5682d2c4dc33276f421f17b1d9` |
 | Recorded | `manifest.json` key `student_system_sha256` (format, 1.6). Eval (4.x) and serve (5.x) log the hash they use with their MLflow run |
 | Mismatch | `check_student_system(expected_sha256)` raises `PromptMismatchError`. Eval and serve call it with the hash from the model's training dataset manifest before generating; a mismatch is a refusal (exit 3), not a warning |
 
