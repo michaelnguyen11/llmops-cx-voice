@@ -388,7 +388,7 @@ def sent_turns(
     convs: Sequence[Conversation], label: LabelReport, seed: int
 ) -> set[tuple[str, int]]:
     """``(conversation_id, turn)`` the label stage sent to the judge (its stratified prefix)."""
-    pool = label_mod.ordered_pool(label_mod.eligible_targets(convs), seed)
+    pool = label_mod.ordered_pool(label_mod.eligible_targets(convs, label.splits), seed)
     sent = pool if label.label_limit is None else pool[: label.label_limit]
     return {(convs[t.conv].conversation_id, t.turn) for t in sent}
 
@@ -476,19 +476,29 @@ def run_variants(
     cite_limit: int | None = None,
     cite_all: bool = False,
     note: Callable[[str], None] | None = None,
-    clock: Callable[[], str] = _now,
 ) -> dict[str, Any]:
     """Variants stage (G.4): build and write the grounded files; returns their manifest.
 
     ``filler_convs`` are the plain build's conversations after clean / redact / de-macro / score
     (only ``filler_source`` ones are read). Grounded train/dev targets are cited by
     :class:`CiteStage` when ``cite_judge`` is given (``cite_limit`` / ``cite_all``), else they
-    stay plain (``cite`` overrides the hook, for tests). Refuses a full build under
-    ``min_grounded_share`` (:class:`GroundedShareError`); a pilot build only warns.
+    stay plain (``cite`` overrides the hook, for tests); the manifest records
+    ``cite.mode`` = ``none`` / ``limit`` / ``all``. Uncited output is a pilot (the caller sets
+    ``pilot``). Refuses a full build under ``min_grounded_share`` (:class:`GroundedShareError`,
+    measured on supply over the labelled train/dev splits); a pilot build only warns.
     """
     assert cfg.grounded is not None
     say = note or (lambda _m: None)
     say("variants")
+    mode = (
+        "none"
+        if cite_judge is None and (cite is None or cite is variants_mod.no_citations)
+        else "limit"
+        if cite_limit is not None
+        else "all"
+        if cite_all
+        else "hook"
+    )
     if cite is None:
         cite = (
             CiteStage(cfg, cite_judge, limit=cite_limit, cite_all=cite_all, note=say)
@@ -501,6 +511,7 @@ def run_variants(
         if grounded.label is not None
         else None
     )
+    splits = grounded.label.splits if grounded.label is not None else [label_mod.TRAIN_SPLIT]
     res = variants_mod.build_variants(
         grounded.convs,
         filler_convs,
@@ -508,22 +519,25 @@ def run_variants(
         cfg,
         persona=persona,
         retriever=retriever or _default_retriever(cfg),
-        clock=clock,
         sent=sent,
         cite=cite,
+        label_splits=splits,
     )
     rep = res.report
+    rep.cite = {"mode": mode, **(rep.cite or {})}
     if not rep.share_ok:
+        projected = "n/a" if rep.projected_share is None else f"{rep.projected_share:.3f}"
         msg = (
-            f"grounded rows are {rep.grounded_rows}/{rep.eligible_turns} = {rep.share:.3f} of the "
-            f"eligible {cfg.grounded.docs_source} agent turns (train + dev), under "
-            f"min_grounded_share {cfg.grounded.min_grounded_share}; label more turns "
-            "(--label-all) or check the label / variant drop counts in the manifest"
+            f"grounded candidates are {rep.grounded_supply}/{rep.eligible_turns} = "
+            f"{rep.share:.3f} of the eligible {cfg.grounded.docs_source} agent turns "
+            f"({' + '.join(rep.share_splits)}), under min_grounded_share "
+            f"{cfg.grounded.min_grounded_share} (projected for a full label run: {projected}); "
+            "label more turns (--label-all) or check the label / variant drop counts"
         )
         if not pilot:
             raise variants_mod.GroundedShareError(msg)
         say(f"WARNING: {msg}")
-    return variants_mod.write_variants(res, out_dir, eval_version)
+    return variants_mod.write_variants(res, out_dir, eval_version, pilot=pilot, note=say)
 
 
 __all__ = ["CiteStage", "GroundedResult", "RetrieveReport", "run_retrieve", "run_variants"]

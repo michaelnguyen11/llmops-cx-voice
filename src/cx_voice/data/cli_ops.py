@@ -33,7 +33,7 @@ from cx_voice.data.build import BuildResult, build_dataset
 from cx_voice.data.build_tracking import BuildRecorder
 from cx_voice.data.cite import cite_run_name, make_cite_judge
 from cx_voice.data.format import FrozenEvalError, data_config_hash
-from cx_voice.data.label import label_run_name, make_label_judge
+from cx_voice.data.label import LABEL_SPLITS, label_run_name, make_label_judge
 from cx_voice.data.loaders import LoaderError
 from cx_voice.data.publish import PublishRefused, approve, publish
 from cx_voice.data.redact import Analyzer
@@ -81,7 +81,9 @@ class BuildOptions:
     cite_all: bool = False
     """Grounded: cite every grounded train/dev row (full run: a Claude run, owner approval)."""
     no_cite: bool = False
-    """Grounded: keep grounded targets without ``[n]`` markers (no citation stage)."""
+    """Grounded pilot: keep grounded targets without ``[n]`` markers (needs ``--no-publish``)."""
+    label_splits: tuple[str, ...] = ("train",)
+    """Grounded: splits the label stage labels (``--label-splits``; dev / eval: owner decision)."""
 
 
 Result = tuple[int, dict[str, Any]]
@@ -231,12 +233,17 @@ def label_guard(cfg: DataConfig, opts: BuildOptions) -> str | None:
     wants = opts.label_limit is not None or opts.label_all or opts.no_label
     if cfg.grounded is None:
         return (
-            "--label-limit, --label-all and --no-label need a config with a grounded block"
-            if wants
+            "--label-limit, --label-all, --no-label and --label-splits need a config with a "
+            "grounded block"
+            if wants or opts.label_splits != ("train",)
             else None
         )
     if opts.no_label:
-        return None
+        return (
+            "--label-splits needs labelling (drop --no-label)"
+            if opts.label_splits != ("train",)
+            else None
+        )
     if cfg.score.judge.model == "none":
         return "labelling needs a real judge model: set CXV_JUDGE_MODEL"
     if opts.label_limit is None and not opts.label_all:
@@ -354,6 +361,9 @@ def local_dir(settings: Settings, opts: BuildOptions, cfg_hash: str) -> Path:
     sample += f"-score{opts.score_limit}" if opts.score_limit is not None else ""
     sample += f"-label{opts.label_limit}" if opts.label_limit is not None else ""
     sample += f"-cite{opts.cite_limit}" if opts.cite_limit is not None else ""
+    sample += "-citeall" if opts.cite_all else ""
+    sample += "-nocite" if opts.no_cite else ""
+    sample += f"-ls{'+'.join(opts.label_splits)}" if opts.label_splits != ("train",) else ""
     return settings.cxv_cache_dir / "data" / f"{cfg_hash}-e{opts.eval_version}-{kind}{sample}"
 
 
@@ -378,6 +388,11 @@ def _check_options(opts: BuildOptions) -> str | None:
         return "--cite-limit must be >= 1"
     if sum([opts.cite_limit is not None, opts.cite_all, opts.no_cite]) > 1:
         return "use only one of --cite-limit, --cite-all, --no-cite"
+    if opts.no_cite and not opts.no_publish:
+        return "--no-cite builds a pilot (uncited grounded targets): use it with --no-publish"
+    bad = [s for s in opts.label_splits if s not in LABEL_SPLITS]
+    if not opts.label_splits or bad or len(set(opts.label_splits)) != len(opts.label_splits):
+        return f"--label-splits takes distinct values of {','.join(LABEL_SPLITS)}"
     if opts.judge_concurrency is not None and opts.judge_concurrency < 1:
         return "--judge-concurrency must be >= 1"
     if opts.redact_workers is not None and opts.redact_workers < 1:
@@ -412,6 +427,7 @@ def run_params(cfg: DataConfig, opts: BuildOptions, workers: int | None) -> dict
         "build.cite_limit": opts.cite_limit,
         "build.cite_all": opts.cite_all,
         "build.no_cite": opts.no_cite,
+        "build.label_splits": ",".join(opts.label_splits),
         "build.no_score": opts.no_score,
         "build.no_publish": opts.no_publish,
         "build.judge_backend": None if opts.no_score else cfg.score.judge.backend,
@@ -526,6 +542,7 @@ def _execute(
             label_judge=labeller,
             label_limit=opts.label_limit,
             label_all=opts.label_all,
+            label_splits=opts.label_splits,
             cite_judge=citer,
             cite_limit=opts.cite_limit,
             cite_all=opts.cite_all,

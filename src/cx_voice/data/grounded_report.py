@@ -146,6 +146,10 @@ def render_report(
             ["max uses of one hold text per split (module constant)", c["max_hold_reuse"]],
             ["identical small-talk exchanges kept per split", c.get("max_small_talk_dup", "")],
             ["filler min chars / max target chars / max docs chars", _limits(c)],
+            [
+                "max OPSD row chars (teacher_prompt + other message contents; OPSD only)",
+                c.get("max_opsd_chars", "n/a"),
+            ],
             ["student system sha256", f"`{m['student_system_sha256'][:16]}...`"],
             ["eval version", ev],
         ],
@@ -172,6 +176,10 @@ def render_report(
             for k, f in sorted(m["files"].items())
         ],
     )
+    if m.get("skipped_files"):
+        out += ["", f"Not written (full build, empty): {m['skipped_files']}."]
+    out += _planned_section(m)
+    out += _supply_section(m)
     out += _domain_section(m)
     out += _drops_section(m)
     out += _mix_section(m)
@@ -238,11 +246,100 @@ def _drops_section(m: Mapping[str, Any]) -> list[str]:
         "`grounded.*` / `not_covered.*`: why a labelled turn is no candidate of that variant "
         "(one turn can count in both). `abcd.*`: ABCD hold / small-talk turns that are no "
         "target under the plain rules (macro, short, hard flag, unscored, low score). "
-        "`*.ratio_trim`: candidates left out to keep `grounded.variants`; "
-        "`small_talk.duplicate`: identical exchanges over the cap.",
+        "`*.ratio_trim`: surplus not_covered / small-talk candidates over their target "
+        "(grounded is never trimmed); `small_talk.duplicate`: identical exchanges over the cap; "
+        "`*.opsd_too_long`: OPSD prompt rows over the OPSD length guard (the SFT row stays).",
         "",
     ]
     out += _table(["reason", "turns"], sorted(m["drops"].items()))
+    cf = m.get("chunk_filters") or {}
+    if cf:
+        out += [
+            "",
+            "Chunks taken out of rows that are still built (not drops): irrelevant chunks of an "
+            "article that holds a gold / supports / partial section.",
+            "",
+        ]
+        out += _table(["filter", "count"], sorted(cf.items()))
+    return out
+
+
+def _planned_section(m: Mapping[str, Any]) -> list[str]:
+    out = ["", "## Planned vs realised", ""]
+    out += [
+        "ADR-018 amendment 1: `grounded.variants` are targets relative to grounded. Every "
+        "grounded candidate is kept; target(v) = round(w_v / w_grounded x grounded); each other "
+        "variant gets min(target, available). `planned` = selected by the mix; `realised` = rows "
+        "written (after hold-text, ABCD retrieval and citation drops). A shortfall is a scarce "
+        "variant, not a trimmed grounded set.",
+        "",
+    ]
+    rows = []
+    for split, per in sorted((m.get("mix") or {}).items()):
+        for v in VARIANTS:
+            r = per[v]
+            rows.append(
+                [
+                    split,
+                    v,
+                    r["available"],
+                    r["target"],
+                    r["planned"],
+                    r["realised"],
+                    _share(r["planned_share"]),
+                    _share(r["realised_share"]),
+                    r["shortfall"],
+                ]
+            )
+    out += _table(
+        [
+            "split",
+            "variant",
+            "available",
+            "target",
+            "planned",
+            "realised",
+            "planned share",
+            "realised share",
+            "shortfall",
+        ],
+        rows,
+    )
+    return out
+
+
+def _supply_section(m: Mapping[str, Any]) -> list[str]:
+    sup = m.get("small_talk_supply") or {}
+    out = ["", "## Small-talk supply", ""]
+    out += [
+        "Small-talk candidates (customer greeting / thanks / closing answered by an agent "
+        "greeting / thanks / closing), all MultiDoc2Dial and ABCD conversations (no labels "
+        "needed), by duplicate cap (identical exchanges kept per split), with and without the "
+        "ABCD agent turns that de-macro flags as macros. Macro-flagged greetings and thanks are "
+        "allowed as small-talk targets only (ADR-018 amendment 1). Chosen cap: "
+        f"**{sup.get('chosen_cap', m['constants'].get('max_small_talk_dup'))}**.",
+        "",
+    ]
+    by = sup.get("by_split") or {}
+    caps = sorted(
+        {int(k[3:]) for per in by.values() for k in per if k.startswith("cap") and k[3:].isdigit()}
+    )
+    head = ["split", "raw", "raw, no macro"]
+    for k in caps:
+        head += [f"cap {k}", f"cap {k}, no macro"]
+    body = []
+    for split, per in sorted(by.items()):
+        row = [split, per.get("raw", 0), per.get("raw_no_macro", 0)]
+        for k in caps:
+            row += [per.get(f"cap{k}", 0), per.get(f"cap{k}_no_macro", 0)]
+        body.append(row)
+    out += _table(head, body)
+    mc = sup.get("macro_candidates") or {}
+    out += [
+        "",
+        f"ABCD small-talk candidates whose target is macro-flagged (lost to `abcd.macro_target` "
+        f"before amendment 1), by split and origin: {mc or 'none'}.",
+    ]
     return out
 
 
@@ -370,21 +467,26 @@ def _cite_section(m: Mapping[str, Any]) -> list[str]:
 def _share_section(m: Mapping[str, Any]) -> list[str]:
     s = m["grounded_share"]
     status = "ok" if s["ok"] else "UNDER the threshold (a full build refuses; a pilot warns)"
+    splits = " + ".join(s.get("splits") or ["train"])
+    proj = s.get("projected_share")
     return [
         "",
         "## min_grounded_share",
         "",
-        f"Grounded SFT rows (train + dev) {s['grounded_rows']} / eligible MultiDoc2Dial agent "
-        f"turns (train + dev; customer message right before; not small talk) "
-        f"{s['eligible_turns']} = **{s['share']:.4f}** vs `min_grounded_share` "
-        f"{s['min_grounded_share']}: {status}. Of the eligible turns, "
-        f"{s['labelled_eligible_turns']} "
-        f"are labelled: grounded rows / labelled eligible turns = "
-        f"{_pct(s['grounded_rows'], s['labelled_eligible_turns'])}.",
+        f"Measured on supply (ADR-018 amendment 1, spec 3.4) over the labelled splits among "
+        f"train and dev ({splits}; label splits {s.get('label_splits')}): grounded candidates "
+        f"{s['grounded_supply']} / eligible MultiDoc2Dial agent turns {s['eligible_turns']} = "
+        f"**{s['share']:.4f}** vs `min_grounded_share` {s['min_grounded_share']}: {status}.",
         "",
-        "Reading of spec 3.4 used here (owner decision, no contract change for now): 'a customer "
-        "message precedes' means the message directly before the agent turn (only those turns "
-        "can become rows), and the share counts train + dev (eval items are not training rows).",
+        f"Projected for a full label run (grounded candidates / LABELLED eligible turns "
+        f"{s['labelled_eligible_turns']}): **{'n/a' if proj is None else f'{proj:.4f}'}**. "
+        f"Grounded rows written: {s['grounded_rows']} (supply minus citation drops). Eligible "
+        f"turns by split: {s.get('eligible_by_split')}; labelled: "
+        f"{s.get('labelled_eligible_by_split')}.",
+        "",
+        "Reading of spec 3.4 (owner decision): 'a customer message precedes' means the message "
+        "directly before the agent turn (only those turns can become rows); eval items are not "
+        "training rows; dev counts only once it is labelled (`--label-splits`).",
     ]
 
 
@@ -427,10 +529,10 @@ def _open_items(m: Mapping[str, Any]) -> list[str]:
         "no tags, `docId`, domain or dates, so the doc_id dedupe, the access-safety tag rules "
         "and per-domain reporting cannot run on production chunks (Phase 0 decision, owner + "
         "rag team).",
-        "- **Labels for dev and eval** (waiting on the owner): G.3 labels train turns only; "
-        "MultiDoc2Dial dev/eval turns are skipped (`no_label`), and the per-split mix then "
-        "trims dev and eval to the variants that have candidates. The full labelling run "
-        "should include dev + eval turns.",
+        "- **Labels for dev and eval** (waiting on the owner): `--label-splits` (default "
+        "`train`) is the code path; this sample labels train only, so MultiDoc2Dial dev/eval "
+        "turns are skipped (`no_label`) and a full build without eval labels skips (never "
+        "freezes) an empty grounded eval file.",
         "- **not_covered chunks** (owner decision): an abstain row shows only chunks labelled "
         "`irrelevant` from an article (doc_id) other than every gold section's and every "
         "supports / partial chunk's (G.3 labels are about the reply, so a same-article chunk "

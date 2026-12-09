@@ -14,10 +14,12 @@ retrieval rank; the ``n -> chunk id`` mapping is kept here. Result per turn in `
 "has_factual_claims", "all_claims_supported", "unsupported_claims"}``
 
 A turn whose verdict is missing, malformed, labels a candidate not exactly once or contradicts
-itself is a counted failure and gets no entry (fail closed: not usable). Turns outside the train
-split are never labelled. The sample (:func:`ordered_pool`) is stratified by domain and dialogue
-act with ``split.seed``; any prefix of it is proportional, so ``--label-limit N`` labels a
-stratified sample. The full run needs ``--label-all`` (owner decision).
+itself is a counted failure and gets no entry (fail closed: not usable). Only turns of the
+``--label-splits`` splits are labelled (default ``train``; ``dev`` and ``eval`` calls are an owner
+decision). The sample (:func:`ordered_pool`) is stratified by split, domain and dialogue act with
+``split.seed``; any prefix of it is proportional, so ``--label-limit N`` labels a stratified
+sample (train-only order is unchanged by the split stratum). The full run needs
+``--label-all`` (owner decision).
 
 The labels live in memory (``GroundedResult.convs``) and in the judge store; nothing is written to
 a stage file. G.4 runs in the same build and reads ``meta["grounding_labels"]``. Chunk text can
@@ -78,6 +80,8 @@ LABEL_MAX_TOKENS: Final = 1024
 MAX_CLAIM_CHARS: Final = 150
 """Also stated in ``resources/grounding_rubric.md`` (a test keeps them equal)."""
 TRAIN_SPLIT: Final = "train"
+LABEL_SPLITS: Final = ("train", "dev", "eval")
+"""Values ``--label-splits`` accepts (default: train only)."""
 Label = Literal["supports", "partial", "irrelevant"]
 LABELS: Final[tuple[str, ...]] = ("supports", "partial", "irrelevant")
 ACTS: Final = ("respond_solution", "query_condition", "other")
@@ -213,6 +217,7 @@ class LabelTarget:
     turn: int
     domain: str
     act: str
+    split: str = TRAIN_SPLIT
 
 
 def act_group(da: str | None) -> str:
@@ -245,36 +250,46 @@ def with_gold_chunks(
     return {**chunks, **{i: by_id[i] for i in missing}}
 
 
-def eligible_targets(convs: Sequence[Conversation]) -> list[LabelTarget]:
-    """Train-split agent turns that were retrieved for and have at least one candidate."""
+def eligible_targets(
+    convs: Sequence[Conversation], splits: Sequence[str] = (TRAIN_SPLIT,)
+) -> list[LabelTarget]:
+    """Agent turns of ``splits`` that were retrieved for and have at least one candidate."""
+    bad = set(splits) - set(LABEL_SPLITS)
+    if bad:
+        raise ValueError(f"unknown label split(s): {sorted(bad)}")
     out: list[LabelTarget] = []
     for ci, conv in enumerate(convs):
         meta = conv.meta or {}
-        if meta.get("assigned_split") != TRAIN_SPLIT:
+        split = str(meta.get("assigned_split"))
+        if split not in splits:
             continue
         domain = str(meta.get("domain") or conv.intent or "unknown")
         for key in sorted(meta.get("retrieval") or {}, key=int):
             ti = int(key)
             if candidates(conv, ti) and conv.turns[ti].role == "agent":
                 da = ((meta.get("grounding") or {}).get(key) or {}).get("da")
-                out.append(LabelTarget(ci, ti, domain, act_group(da)))
+                out.append(LabelTarget(ci, ti, domain, act_group(da), split))
     return out
 
 
 def ordered_pool(targets: Sequence[LabelTarget], seed: int) -> list[LabelTarget]:
-    """Seeded order in which every prefix is proportional over (domain, act) strata.
+    """Seeded order in which every prefix is proportional over (split, domain, act) strata.
 
     Each stratum is shuffled with the seed; item ``r`` of a stratum of size ``s`` gets the key
     ``(r + 0.5) / s`` and all items are sorted by key (ties by stratum name). The first ``N``
-    therefore hold each stratum in proportion to its size, within one item.
+    therefore hold each stratum in proportion to its size, within one item. Train strata keep
+    the shuffle seed of the train-only order, so adding dev / eval never reorders train turns
+    among themselves (their cached verdicts stay valid).
     """
-    strata: dict[tuple[str, str], list[LabelTarget]] = {}
+    strata: dict[tuple[str, str, str], list[LabelTarget]] = {}
     for t in targets:
-        strata.setdefault((t.domain, t.act), []).append(t)
-    keyed: list[tuple[float, tuple[str, str], int, LabelTarget]] = []
+        strata.setdefault((t.split, t.domain, t.act), []).append(t)
+    keyed: list[tuple[float, tuple[str, str, str], int, LabelTarget]] = []
     for name in sorted(strata):
         items = sorted(strata[name], key=lambda t: (t.conv, t.turn))
-        random.Random(f"{seed}|{name[0]}|{name[1]}").shuffle(items)
+        split, domain, act = name
+        prefix = "" if split == TRAIN_SPLIT else f"{split}|"
+        random.Random(f"{seed}|{prefix}{domain}|{act}").shuffle(items)
         keyed.extend(((r + 0.5) / len(items), name, r, t) for r, t in enumerate(items))
     keyed.sort(key=lambda k: k[:3])
     return [k[3] for k in keyed]
@@ -290,8 +305,10 @@ class LabelReport:
     cli_version: str = ""
     judge_digest: str = ""
     label_limit: int | None = None
+    splits: list[str] = field(default_factory=lambda: [TRAIN_SPLIT])
+    """Splits labelled (``--label-splits``)."""
     pool: int = 0
-    """Eligible train-split turns before the limit."""
+    """Eligible turns of :attr:`splits` before the limit."""
     sent: int = 0
     labelled: int = 0
     failures: Counter[str] = field(default_factory=Counter)
@@ -336,6 +353,7 @@ class LabelReport:
             "cli_version": self.cli_version,
             "judge_digest": self.judge_digest,
             "label_limit": self.label_limit,
+            "label_splits": self.splits,
             "pool": self.pool,
             "sent": self.sent,
             "labelled": self.labelled,
@@ -431,20 +449,23 @@ def label_conversations(
     seed: int,
     limit: int | None = None,
     label_all: bool = False,
+    splits: Sequence[str] = (TRAIN_SPLIT,),
     report: LabelReport | None = None,
     on_plan: Callable[[str], None] | None = None,
 ) -> tuple[list[Conversation], LabelReport]:
     """Label the sampled turns and add ``meta["grounding_labels"]`` (see the module docstring).
 
     ``limit`` labels the first N turns of the stratified order; without it ``label_all`` must be
-    set (the full run is an explicit owner decision). Conversations are returned whole, in order.
+    set (the full run is an explicit owner decision). ``splits``: the splits to label (default
+    train; dev / eval are an owner decision). Conversations are returned whole, in order.
     """
     if limit is None and not label_all:
         raise JudgeError("the full label run needs label_all=True (--label-all)")
     rep = report if report is not None else LabelReport()
+    rep.splits = [s for s in LABEL_SPLITS if s in splits]
     all_convs = list(convs)
     chunks = with_gold_chunks(chunks, all_convs)
-    pool = ordered_pool(eligible_targets(all_convs), seed)
+    pool = ordered_pool(eligible_targets(all_convs, rep.splits), seed)
     sent = pool if limit is None else pool[:limit]
     rep.model, rep.label_limit, rep.pool, rep.sent = cfg.judge.model, limit, len(pool), len(sent)
     rep.backend = str(getattr(judge, "backend", "anthropic"))

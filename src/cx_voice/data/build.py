@@ -414,6 +414,7 @@ def build_dataset(
     label_judge: Scorer | None = None,
     label_limit: int | None = None,
     label_all: bool = False,
+    label_splits: Sequence[str] = ("train",),
     cite_judge: Scorer | None = None,
     cite_limit: int | None = None,
     cite_all: bool = False,
@@ -456,12 +457,14 @@ def build_dataset(
     stages: list[StageCount] = []
 
     note("load")
-    # a pilot build (--limit or --score-limit) is never published: publish() refuses it
+    # a pilot build (--limit, --score-limit, --label-limit, --cite-limit, or a grounded build
+    # that labels but does not cite: --no-cite) is never published: publish() refuses it
     pilot = (
         limit is not None
         or score_limit is not None
         or label_limit is not None
         or cite_limit is not None
+        or (cfg.grounded is not None and label_judge is not None and cite_judge is None)
     )
     loaded = load_all(cfg, limit)
     stages.append(_count("load", None, loaded))
@@ -619,6 +622,7 @@ def build_dataset(
                 seed=cfg.split.seed,
                 limit=label_limit,
                 label_all=label_all,
+                splits=label_splits,
                 on_plan=emit,
             )
             grounded = replace(grounded, convs=labelled, label=lrep)
@@ -686,7 +690,17 @@ def build_dataset(
         if grounded_manifest is not None:  # full detail in grounded/manifest.json
             manifest["build"]["grounded"]["variants"] = {
                 k: grounded_manifest[k]
-                for k in ("template", "top_k", "rows", "drops", "grounded_share", "files")
+                for k in (
+                    "template",
+                    "top_k",
+                    "rows",
+                    "mix",
+                    "drops",
+                    "grounded_share",
+                    "files",
+                    "skipped_files",
+                    "cite",
+                )
             }
     (out_dir / MANIFEST).write_text(
         json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8"

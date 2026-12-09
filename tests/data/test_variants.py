@@ -218,7 +218,6 @@ def build(
         cfg,
         persona=PERSONA,
         retriever=kw.pop("retriever", FakeRetriever(GOV)),
-        clock=CLOCK,
         **kw,
     )
 
@@ -232,6 +231,11 @@ def candidates(conv: Conversation, cfg: DataConfig | None = None) -> list[vm.Can
 
 
 GOOD = {"s1": "supports", "p1": "partial", "i1": "irrelevant", "i2": "irrelevant"}
+
+
+def free_nc(n: int, split: str = "train") -> list[Conversation]:
+    """Turns that can only be not_covered rows (a claim the docs do not back)."""
+    return [md_conv(f"n{k}", GOOD, all_supported=False, split=split) for k in range(n)]
 
 
 # --- filters ---------------------------------------------------------------------------------
@@ -382,7 +386,7 @@ def test_hold_reuse_is_capped(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_abcd_native_not_covered_uses_retrieved_gov_chunks() -> None:
-    md = [md_conv(f"g{k}", GOOD) for k in range(30)]
+    md = [*(md_conv(f"g{k}", GOOD) for k in range(30)), *free_nc(7)]
     ret = FakeRetriever(GOV)
     res = build(md, abcd_pool(n_hold=8, n_small=20), retriever=ret)
     ab = [r for r in res.sft_train if r.variant == "not_covered" and r.source == "abcd"]
@@ -390,11 +394,12 @@ def test_abcd_native_not_covered_uses_retrieved_gov_chunks() -> None:
     for r in ab:
         assert [c.id for c in r.rag_context or []] == [c.id for c in GOV]
         assert r.retrieval is not None and r.retrieval.retrieved_ids == [c.id for c in GOV]
+        assert r.retrieval.called_at == CLOCK()  # the retrieve stage's time, not the wall clock
         assert r.messages[-1].content in HOLDS
 
 
 def test_not_covered_domain_mix_is_mostly_md2d() -> None:
-    md = [md_conv(f"g{k}", GOOD) for k in range(30)]
+    md = [*(md_conv(f"g{k}", GOOD) for k in range(30)), *free_nc(7)]
     res = build(md, abcd_pool(n_hold=20, n_small=20))
     nc = Counter(r.source for r in res.sft_train if r.variant == "not_covered")
     assert nc["abcd"] > 0
@@ -418,17 +423,35 @@ def test_small_talk_rows_have_no_context() -> None:
 # --- mix and refusal -------------------------------------------------------------------------
 
 
-def test_plan_counts_keeps_ratio_and_md2d_share() -> None:
+def test_plan_counts_never_trims_grounded() -> None:
     w = {"grounded": 0.6, "not_covered": 0.2, "small_talk": 0.2}
-    p = plan_counts(grounded=100, nc_free=5, nc_abcd=100, small_talk=10, weights=w)
-    assert p.small_talk == 10 and p.grounded == 31  # small talk is the limit: N = 51
-    nc = p.nc_md2d_free + p.nc_md2d_moved + p.nc_abcd
-    assert nc == 10 and p.nc_md2d_free + p.nc_md2d_moved >= 7 and p.nc_md2d_free == 5
-    assert p.grounded + p.nc_md2d_moved <= 100
-    # no ABCD holds: not_covered is all MultiDoc2Dial
-    q = plan_counts(grounded=100, nc_free=0, nc_abcd=0, small_talk=100, weights=w)
-    assert q.nc_abcd == 0 and q.nc_md2d_moved == round(0.2 * (q.grounded / 0.6))
-    assert plan_counts(grounded=0, nc_free=9, nc_abcd=9, small_talk=9, weights=w).grounded == 0
+    # small talk is scarce: grounded stays whole, small talk is short of its target
+    p = plan_counts(grounded=100, nc_md2d=5, nc_abcd=100, small_talk=10, weights=w)
+    assert p.grounded == 100 and p.target_small_talk == 33 and p.small_talk == 10
+    # not_covered target 33: 5 MultiDoc2Dial rows allow 2 ABCD rows (5 / 7 >= 0.7)
+    assert p.target_not_covered == 33 and (p.nc_md2d, p.nc_abcd) == (5, 2)
+    q = plan_counts(grounded=100, nc_md2d=50, nc_abcd=100, small_talk=100, weights=w)
+    assert (q.grounded, q.nc_md2d, q.nc_abcd, q.small_talk) == (100, 33, 0, 33)
+    r = plan_counts(grounded=100, nc_md2d=20, nc_abcd=100, small_talk=100, weights=w)
+    assert (r.nc_md2d, r.nc_abcd) == (20, 8) and r.nc_md2d / (r.nc_md2d + r.nc_abcd) >= 0.7
+    assert plan_counts(grounded=0, nc_md2d=9, nc_abcd=9, small_talk=9, weights=w) == vm.Plan(
+        0, 0, 0, 0, 0, 0
+    )
+    with pytest.raises(ValueError, match="grounded"):
+        plan_counts(grounded=1, nc_md2d=1, nc_abcd=1, small_talk=1, weights={"small_talk": 1})
+
+
+def test_manifest_shows_planned_vs_realised(tmp_path: Path) -> None:
+    md = [*(md_conv(f"g{k}", GOOD) for k in range(30)), *free_nc(7)]
+    kw = {"persona": PERSONA, "eval_version": 1, "retriever": FakeRetriever(GOV)}
+    m = run_variants(make_cfg(), tmp_path, _grounded_result(md), abcd_pool(8, 4), pilot=True, **kw)
+    train = m["mix"]["train"]
+    assert train["grounded"]["planned"] == train["grounded"]["realised"] == 30
+    assert train["not_covered"]["target"] == 10 and train["not_covered"]["planned"] == 10
+    st = train["small_talk"]
+    assert st["target"] == 10 and st["available"] == 4 and st["planned"] == 4
+    assert st["shortfall"] == 6 and st["realised_share"] == pytest.approx(4 / 44)
+    assert m["drops"].get("grounded.ratio_trim", 0) == 0
 
 
 def test_ratio_trim_is_counted() -> None:
@@ -448,16 +471,30 @@ def _grounded_result(md: Sequence[Conversation]) -> GroundedResult:
 def test_min_grounded_share_refuses_a_full_build(tmp_path: Path) -> None:
     md = [md_conv(f"g{k}", GOOD) for k in range(3)]
     md += [md_conv(f"u{k}", None) for k in range(40)]  # unlabelled: eligible, no rows
+    md += [md_conv(f"d{k}", None, split="dev") for k in range(40)]  # dev: not labelled
     cfg = make_cfg(min_grounded_share=0.5)
-    kw = {"persona": PERSONA, "eval_version": 1, "retriever": FakeRetriever(GOV), "clock": CLOCK}
+    kw = {"persona": PERSONA, "eval_version": 1, "retriever": FakeRetriever(GOV)}
     with pytest.raises(MixError, match="min_grounded_share"):
         run_variants(cfg, tmp_path, _grounded_result(md), abcd_pool(), pilot=False, **kw)
     notes: list[str] = []
     m = run_variants(
         cfg, tmp_path, _grounded_result(md), abcd_pool(), pilot=True, note=notes.append, **kw
     )
-    assert any("WARNING" in n for n in notes) and not m["grounded_share"]["ok"]
-    assert m["grounded_share"]["eligible_turns"] == 43
+    gs = m["grounded_share"]
+    assert any("WARNING" in n for n in notes) and not gs["ok"]
+    # supply over TRAIN only (dev is not labelled): 3 candidates / 43 eligible train turns
+    assert gs["splits"] == ["train"] and gs["eligible_turns"] == 43
+    assert gs["grounded_supply"] == 3 and gs["share"] == pytest.approx(3 / 43)
+    assert gs["eligible_by_split"]["dev"] == 40
+    assert gs["projected_share"] == pytest.approx(1.0)  # 3 / 3 labelled eligible turns
+
+
+def test_share_counts_supply_not_rows() -> None:
+    """Cite drops lower the rows, not the measured supply."""
+    res = build([md_conv(f"g{k}", GOOD) for k in range(6)], abcd_pool(), cite=RecordingCite())
+    rep = res.report
+    assert rep.grounded_supply == 6 and rep.grounded_rows == 5
+    assert rep.share == pytest.approx(6 / 7)  # + the unlabelled filler conversation
 
 
 # --- rows and files --------------------------------------------------------------------------
@@ -478,6 +515,7 @@ def test_eval_items_map_expected_behavior() -> None:
     cfg = make_cfg(eval_=0.999)  # every ABCD conversation lands in eval
     abcd = [c for c in abcd_pool(n_hold=8, n_small=8) if split_of(c, cfg.split) == "eval"]
     md = [md_conv(f"g{k}", GOOD, split="eval") for k in range(12)]
+    md += free_nc(3, split="eval")
     md.append(md_conv("st", None, split="eval", customer="hi", reply="hi"))
     md.append(md_conv("u", None, split="eval"))  # unlabelled eval turn: skipped, counted
     res = build(md, abcd, cfg)
@@ -536,13 +574,31 @@ def test_cite_hook_gets_final_order_and_can_drop() -> None:
 
 
 def test_files_have_uniform_keys_and_are_deterministic(tmp_path: Path) -> None:
-    md = [md_conv(f"g{k}", GOOD) for k in range(12)]
+    """A rebuild is byte-identical with no injected clock (ABCD retrieval included)."""
+    md = [*(md_conv(f"g{k}", GOOD) for k in range(12)), *free_nc(3)]
     md.append(md_conv("st", None, customer="hi", reply="hi"))
-    kw = {"persona": PERSONA, "eval_version": 1, "retriever": FakeRetriever(GOV), "clock": CLOCK}
     cfg = make_cfg()
-    m1 = run_variants(cfg, tmp_path / "a", _grounded_result(md), abcd_pool(), pilot=True, **kw)
-    m2 = run_variants(cfg, tmp_path / "b", _grounded_result(md), abcd_pool(), pilot=True, **kw)
+
+    def run(out: Path) -> dict[str, Any]:
+        return run_variants(
+            cfg,
+            out,
+            _grounded_result(md),
+            abcd_pool(),
+            persona=PERSONA,
+            eval_version=1,
+            retriever=FakeRetriever(GOV),
+            pilot=True,
+        )
+
+    m1, m2 = run(tmp_path / "a"), run(tmp_path / "b")
     assert m1["files"] == m2["files"] and m1["template"] == template_info()
+    assert m1["origin_variant"]["train"]["abcd"]["not_covered"] >= 1
+    for name in m1["files"]:
+        assert (tmp_path / "a" / name).read_bytes() == (tmp_path / "b" / name).read_bytes()
+    assert (tmp_path / "a" / vm.GROUNDED_MANIFEST).read_bytes() == (
+        tmp_path / "b" / vm.GROUNDED_MANIFEST
+    ).read_bytes()
     for name, model in (
         (vm.GROUNDED_SFT_TRAIN, SFTRow),
         (vm.GROUNDED_OPSD_VOICE, OPSDRow),
@@ -574,7 +630,6 @@ def test_chunk_text_with_brackets_is_accepted() -> None:
         make_cfg(),
         persona=PERSONA,
         retriever=FakeRetriever(GOV),
-        clock=CLOCK,
     )
     cands = vm._md2d_candidates(
         conv, make_cfg(), chunks, vm._Fillers.build([conv, filler], chunks), VariantReport(), None
@@ -587,9 +642,9 @@ def test_chunk_text_with_brackets_is_accepted() -> None:
 def test_report_renders_every_section(tmp_path: Path) -> None:
     from cx_voice.data.grounded_report import write_report
 
-    md = [md_conv(f"g{k}", GOOD) for k in range(30)]
+    md = [*(md_conv(f"g{k}", GOOD) for k in range(30)), *free_nc(7)]
     md.append(md_conv("st", None, customer="hi", reply="hi"))
-    kw = {"persona": PERSONA, "eval_version": 1, "retriever": FakeRetriever(GOV), "clock": CLOCK}
+    kw = {"persona": PERSONA, "eval_version": 1, "retriever": FakeRetriever(GOV)}
     run_variants(make_cfg(), tmp_path, _grounded_result(md), abcd_pool(8, 20), pilot=True, **kw)
     text = write_report(tmp_path, tmp_path / "r.md", notes=["sample"]).read_text()
     for head in (
@@ -600,6 +655,8 @@ def test_report_renders_every_section(tmp_path: Path) -> None:
         "## Domain-shortcut checks",
         "## Hold-text reuse",
         "## min_grounded_share",
+        "## Planned vs realised",
+        "## Small-talk supply",
         "### grounded",
         "### not_covered",
         "### small_talk",
@@ -629,7 +686,9 @@ def test_not_covered_skips_irrelevant_chunks_of_an_answering_article() -> None:
     conv = md_conv("a", {"docA#1": "supports", "docA#2": "irrelevant", "docB#1": "irrelevant"})
     nc, rep = _nc(conv)
     assert nc is not None and [c.id for c in nc.chunks] == ["docB#1"]  # docA holds the answer
-    assert rep.drops["not_covered.irrelevant_same_doc_removed"] == 1
+    assert rep.chunk_filters["not_covered.irrelevant_same_doc.turns"] == 1
+    assert rep.chunk_filters["not_covered.irrelevant_same_doc.chunks"] == 1
+    assert not any("same_doc" in k for k in rep.drops)  # the row is still built: not a drop
 
 
 def test_not_covered_skips_gold_articles_and_falls_back() -> None:
@@ -662,7 +721,8 @@ def test_not_covered_needs_a_request() -> None:
 
 
 def test_not_covered_md2d_rows_carry_both_licences() -> None:
-    res = build([md_conv(f"g{k}", GOOD) for k in range(30)], abcd_pool(n_hold=8, n_small=20))
+    md = [*(md_conv(f"g{k}", GOOD) for k in range(30)), *free_nc(7)]
+    res = build(md, abcd_pool(n_hold=8, n_small=20))
     by = {(r.variant, r.source, r.license) for r in res.sft_train}
     assert ("not_covered", "multidoc2dial", "Apache-2.0 AND MIT") in by
     assert ("grounded", "multidoc2dial", "Apache-2.0") in by
@@ -711,7 +771,6 @@ def _cite_run(tmp_path: Path, judge: FakeCiteJudge, **kw: Any) -> dict[str, Any]
         persona=PERSONA,
         eval_version=1,
         retriever=FakeRetriever(GOV),
-        clock=CLOCK,
         pilot=True,
         cite_judge=judge,  # type: ignore[arg-type]
         **kw,
@@ -785,12 +844,152 @@ def test_cite_flags_guard() -> None:
     assert "only one" in (check(opts(cfg_path, no_publish=True, cite_limit=1, cite_all=True)) or "")
 
 
-def test_grounded_turns_without_a_not_covered_twin_are_not_moved() -> None:
-    w = {"grounded": 0.6, "not_covered": 0.2, "small_talk": 0.2}
-    p = plan_counts(grounded=30, nc_free=0, nc_abcd=0, small_talk=100, weights=w, movable=2)
-    assert p.nc_md2d_moved <= 2 and p.grounded + p.nc_md2d_moved <= 30
+def test_grounded_eligible_turns_are_never_moved() -> None:
     md = [md_conv(f"g{k}", GOOD, customer="Yes, everything is updated.") for k in range(20)]
     md += [md_conv(f"q{k}", GOOD) for k in range(3)]
     res = build(md, abcd_pool(n_hold=8, n_small=20))  # used to raise KeyError
-    nc = [r for r in res.sft_train if r.variant == "not_covered" and r.source == "multidoc2dial"]
-    assert all(r.id.startswith("multidoc2dial:q") for r in nc)
+    rows = Counter((r.variant, r.source) for r in res.sft_train)
+    assert rows[("grounded", "multidoc2dial")] == 23  # every grounded candidate is a row
+    assert rows[("not_covered", "multidoc2dial")] == 0
+    assert res.report.targets[("train", "not_covered")] == 8  # short: shown in the mix table
+
+
+# --- architect review fixes (B1, B2, S1-S3, nits) ---------------------------------------------
+
+
+def test_macro_greetings_are_small_talk_targets_only() -> None:
+    conv = abcd_conv("m1", "thank you", "You're welcome. Have a great day!")
+    hold = abcd_conv("m2", "Can you help me with this?", HOLDS[0])
+    conv, hold = (c.model_copy(update={"meta": {"macro_turns": [1]}}) for c in (conv, hold))
+    rep = VariantReport()
+    st, holds = vm._abcd_candidates(conv, make_cfg(), rep)
+    assert [c.variant for c in st] == ["small_talk"] and st[0].macro and not holds
+    nc, holds2 = vm._abcd_candidates(hold, make_cfg(), rep)
+    assert not nc and not holds2 and rep.drops["abcd.macro_target"] == 1
+    assert sum(rep.macro_small_talk.values()) == 1
+
+
+def test_small_talk_supply_table() -> None:
+    st = [
+        vm._cand("small_talk", abcd_conv(f"x{k}", "thanks", "My pleasure!"), 1, "train", [], "t")
+        for k in range(30)
+    ]
+    for c in st:
+        c.prompt = [vm.Message(role="user", content="thanks")]
+    st[0].macro = True
+    sup = vm.small_talk_supply(st, 42)
+    assert sup["raw"] == 30 and sup["raw_no_macro"] == 29
+    assert (sup["cap3"], sup["cap10"], sup["cap25"]) == (3, 10, 25)
+
+
+def test_abcd_not_covered_needs_a_request() -> None:
+    rep = VariantReport()
+    conv = abcd_conv("r", "Yes, everything is updated.", HOLDS[0])
+    cands, holds = vm._abcd_candidates(conv, make_cfg(), rep)
+    assert not cands and holds  # still a hold text for MultiDoc2Dial rows
+    assert rep.drops["not_covered.abcd_not_a_request"] == 1
+
+
+def test_missing_supports_chunk_drops_the_grounded_row_and_bans_its_article() -> None:
+    conv = md_conv("a", {"docS#1": "supports", "docS#2": "irrelevant", "docB#1": "irrelevant"})
+    chunks = chunks_for([conv])
+    del chunks["docS#1"]
+    rep = VariantReport()
+    filler = md_conv("filler", None, domain="va", retrieved=["va1#1"])
+    allc = {**chunks_for([filler]), **chunks}
+    cands = vm._md2d_candidates(conv, make_cfg(), allc, vm._Fillers.build([conv], allc), rep, None)
+    assert not any(c.variant == "grounded" for c in cands)
+    assert rep.drops["grounded.supports_missing"] == 1
+    nc = next(c for c in cands if c.variant == "not_covered")
+    assert [c.id for c in nc.chunks] == ["docB#1"]  # docS banned by its id prefix
+
+
+def test_full_build_skips_an_empty_eval_file(tmp_path: Path) -> None:
+    md = [md_conv(f"g{k}", GOOD) for k in range(6)]
+    notes: list[str] = []
+    m = run_variants(
+        make_cfg(),
+        tmp_path,
+        _grounded_result(md),
+        abcd_pool(),
+        persona=PERSONA,
+        eval_version=1,
+        retriever=FakeRetriever(GOV),
+        pilot=False,
+        note=notes.append,
+    )
+    name = vm.grounded_eval_path(1)
+    assert not (tmp_path / name).exists() and name not in m["files"]
+    assert m["skipped_files"] == {name: vm.SKIP_EMPTY_EVAL}
+    assert any("not written or frozen" in n for n in notes)
+    assert vm.manifest_metrics(m)["variants.skipped_files"] == 1.0
+
+
+def test_hold_pool_texts_never_cross_splits() -> None:
+    cfg = make_cfg(dev=0.3, eval_=0.3)
+    convs = [
+        abcd_conv(f"h{k}", "Can you help?", f"Let me check that, one moment {'.' * k}")
+        for k in range(40)
+    ]
+    holds: dict[str, list[tuple[str, str]]] = {}
+    for c in convs:
+        _, hs = vm._abcd_candidates(c, cfg, VariantReport())
+        holds.setdefault(split_of(c, cfg.split), []).extend(hs)
+    pools = vm._hold_pools(holds)
+    assert len(pools) == 3
+    by_id = {c.conversation_id: split_of(c, cfg.split) for c in convs}
+    texts = {s: {t for t, _ in p.texts} for s, p in pools.items()}
+    for split, pool in pools.items():
+        assert all(by_id[src.rsplit("#", 1)[0]] == split for _, src in pool.texts)
+        for other, t in texts.items():
+            assert other == split or not (t & texts[split])
+
+
+def test_cite_mode_is_recorded(tmp_path: Path) -> None:
+    m = _cite_run(tmp_path / "a", FakeCiteJudge(), cite_limit=2)
+    assert m["cite"]["mode"] == "limit"
+    assert _cite_run(tmp_path / "b", FakeCiteJudge(), cite_all=True)["cite"]["mode"] == "all"
+    md = [md_conv(f"g{k}", GOOD) for k in range(6)]
+    kw = {"persona": PERSONA, "eval_version": 1, "retriever": FakeRetriever(GOV)}
+    m3 = run_variants(
+        make_cfg(), tmp_path / "c", _grounded_result(md), abcd_pool(), pilot=True, **kw
+    )
+    assert m3["cite"] == {"mode": "none"}
+
+
+def test_no_cite_is_a_pilot_and_label_splits_are_checked() -> None:
+    from cx_voice.data import cli_ops
+
+    opts = cli_ops.BuildOptions
+    p = Path("x.yaml")
+    check = cli_ops._check_options
+    assert "--no-publish" in (check(opts(p, label_limit=5, no_cite=True)) or "")
+    assert check(opts(p, no_publish=True, label_limit=5, no_cite=True)) is None
+    assert "--label-splits" in (check(opts(p, no_publish=True, label_splits=("test",))) or "")
+    assert check(opts(p, no_publish=True, label_splits=("train", "train"))) is not None
+    assert check(opts(p, no_publish=True, label_splits=("train", "dev", "eval"))) is None
+    g = make_cfg()
+    assert "--no-label" in (
+        cli_ops.label_guard(g, opts(p, no_label=True, label_splits=("dev",))) or ""
+    )
+    from cx_voice.common.env import Settings
+
+    s = Settings.model_construct(cxv_cache_dir=Path("/c"))
+    name = lambda **kw: cli_ops.local_dir(s, opts(p, **kw), "h").name  # noqa: E731
+    assert name(cite_all=True).endswith("-citeall") and name(no_cite=True).endswith("-nocite")
+    assert name(cite_limit=3).endswith("-cite3")
+    assert name(label_splits=("train", "dev")).endswith("-lstrain+dev")
+
+
+def test_opsd_rows_over_the_length_guard_are_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
+    md = [md_conv(f"g{k}", GOOD) for k in range(6)]
+    full = build(md, abcd_pool())
+    longest = max(vm.opsd_chars(r) for r in full.opsd_voice if r.variant == "grounded")
+    assert longest <= vm.MAX_OPSD_CHARS
+    monkeypatch.setattr(vm, "MAX_OPSD_CHARS", longest - 1)
+    res = build(md, abcd_pool())
+    assert res.report.drops["grounded.opsd_too_long"] >= 1
+    assert len(res.opsd_voice) < len(full.opsd_voice)
+    assert len(res.sft_train) == len(full.sft_train)  # SFT rows are not guarded
+    assert all(vm.opsd_chars(r) <= longest - 1 for r in res.opsd_voice)
+    assert vm.MAX_DOCS_CHARS == 8000

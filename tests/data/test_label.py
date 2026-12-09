@@ -413,3 +413,19 @@ def test_cli_label_flag_rules(settings: Any, tmp_path: Path) -> None:
     code, out = cli_ops.run_build(none, opts, print)
     assert code == cli_ops.EXIT_REFUSED and "CXV_JUDGE_MODEL" in out["error"]
     assert cli_ops._check_options(opts) is None  # --no-score with labelling is allowed
+
+
+def test_label_splits_widen_the_pool_without_reordering_train() -> None:
+    convs = pool_convs()
+    convs.append(conv("dv", split="dev", domain="ssa"))
+    train = lb.ordered_pool(lb.eligible_targets(convs), 42)
+    both = lb.ordered_pool(lb.eligible_targets(convs, ("train", "dev", "eval")), 42)
+    assert {t.split for t in both} == {"train", "dev", "eval"}
+    assert [t for t in both if t.split == "train"] == train  # cached train verdicts stay valid
+    with pytest.raises(ValueError, match="label split"):
+        lb.eligible_targets(convs, ("test",))
+    _, rep = lb.label_conversations(
+        convs, CHUNKS, SCORE, FakeJudge(), seed=42, limit=60, splits=("dev", "train")
+    )
+    assert rep.splits == ["train", "dev"] and rep.as_dict()["label_splits"] == ["train", "dev"]
+    assert rep.pool == 48 + 1

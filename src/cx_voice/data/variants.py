@@ -26,12 +26,15 @@ per row. The target is the real reply; a reply with a URL or a literal ``[n]`` i
   chunks labelled ``irrelevant`` are kept; with none, cross-domain fillers are used
   (``retrieval.distractor_ids``). The target is a real, generic ABCD hold turn from the same split
   (:func:`is_generic_hold`), picked by a seeded hash of the row id, each text used at most
-  :data:`MAX_HOLD_REUSE` times per split. Turns that cannot be grounded rows (unsupported claims,
-  no irrelevant chunk, URL, ...) are used first; grounded-eligible turns are moved over only as
-  needed to reach the ratio.
-- ABCD-native (the rest): an ABCD conversation at a real generic hold turn, with the chunks the
-  grounded retriever returns for the ABCD customer message (government docs for a retail
-  question: irrelevant by construction, *assumed*, not labelled).
+  :data:`MAX_HOLD_REUSE` times per split. Only turns that cannot be grounded rows (unsupported
+  claims, no irrelevant chunk, URL, ...) are used; a grounded-eligible turn stays grounded.
+  A supports id that is in no chunk store bans its article by the id prefix
+  (``<doc_id>#...``).
+- ABCD-native (the rest): an ABCD conversation at a real generic hold turn after a customer
+  question or request (:func:`is_request`), with the chunks the grounded retriever returns for
+  the ABCD customer message (government docs for a retail question: irrelevant by construction,
+  *assumed*, not labelled). Its ``called_at`` is the retrieve stage's last call time, not the
+  wall clock, so a rebuild is byte-identical.
 
 ``small_talk`` (both corpora): a customer greeting / thanks / closing answered by an agent
 greeting / thanks / closing / "anything else?" (:func:`is_small_talk_pair`); no context.
@@ -40,19 +43,32 @@ Cross-domain fillers: chunks retrieved for conversations of the same split in a 
 MultiDoc2Dial domain (content of at least :data:`FILLER_MIN_CHARS` characters), picked by a seeded
 RNG per row.
 
-Mix and refusal
----------------
-Per split, the counts follow ``grounded.variants``: the largest total N such that
-``round(w * N)`` fits each variant's pool, with the not_covered MultiDoc2Dial share at least
-:data:`NC_MD2D_MIN_SHARE` (see :func:`plan_counts`); the rest is dropped as ``ratio_trim``.
-``min_grounded_share`` = grounded SFT rows (train + dev) / eligible MultiDoc2Dial agent turns of
-train + dev (spec 3.4: a customer message precedes it, read as the message right before it, the
-only case that can become a row; and it is not small talk). A full build below the threshold
-raises :class:`GroundedShareError` (a :class:`~cx_voice.data.format.MixError`, exit 1); a pilot
-build records a warning. Rows of a conversation stay in its split: train -> SFT train and
-OPSD prompts, dev -> SFT dev, eval -> eval items (``expected_behavior`` answer / abstain /
-small_talk). Turns of a split that the label stage did not cover are skipped (``no_label``; G.3
-labels train turns only, so dev and eval need the owner-approved full run).
+Mix and refusal (ADR-018 amendment 1, spec 3.4)
+------------------------------------------------
+Per split, ``grounded.variants`` are targets relative to grounded (:func:`plan_counts`): every
+grounded candidate becomes a row (grounded is never trimmed because another variant is scarce),
+and each other variant gets ``min(round(w_v / w_grounded * n_grounded), available)``; the
+not_covered rows stay at least :data:`NC_MD2D_MIN_SHARE` MultiDoc2Dial. A grounded-eligible
+turn is never moved to not_covered (that would trim grounded). Surplus candidates are dropped as
+``ratio_trim``; the manifest shows available, target, planned and realised counts and shares
+side by side, so a shortfall is visible.
+
+``min_grounded_share`` is measured on supply: grounded candidates (labelled, at least one
+``supports`` chunk, all claims supported, passing the target rules) / eligible MultiDoc2Dial
+agent turns (spec 3.4: a customer message right before it, the only case that can become a row,
+and not small talk), both over the labelled splits among train and dev (``--label-splits``; the
+default labels train only, so dev is not counted until it is labelled). The manifest also holds
+the projected share (supply / LABELLED eligible turns: the value a full label run would
+measure). A full build below the threshold raises :class:`GroundedShareError` (a
+:class:`~cx_voice.data.format.MixError`, exit 1); a pilot build records a warning. Rows of a
+conversation stay in its split: train -> SFT train and OPSD prompts, dev -> SFT dev, eval ->
+eval items (``expected_behavior`` answer / abstain / small_talk). Turns of a split that the
+label stage did not cover are skipped (``no_label``). A non-pilot build never writes (or
+freezes) an empty grounded eval file: it is skipped, warned about and counted.
+
+Small talk may use de-macro-flagged agent turns as targets (ADR-018 amendment 1): greetings and
+thanks are real agent text and template-like by nature; :data:`MAX_SMALL_TALK_DUP` caps
+identical exchanges. Every other variant still skips macro targets.
 
 Host code: no swift, vllm, trl or anthropic imports.
 """
@@ -92,6 +108,8 @@ from cx_voice.data.format import (
     FrozenEvalError,
     MixError,
     Split,
+    _hard_flag_turns,
+    _macro_turns,
     _skip_reason,
     history_messages,
     split_of,
@@ -109,8 +127,13 @@ FILLER_MIN_CHARS: Final = 80
 """Cross-domain filler chunks shorter than this are not used (title-only sections)."""
 MAX_TARGET_CHARS: Final = 1000
 """Longer real replies are dropped (``too_long``); MultiDoc2Dial p99 is ~330 characters."""
-MAX_DOCS_CHARS: Final = 12000
-"""Rows whose rendered documents block is longer are dropped (``too_long``)."""
+MAX_DOCS_CHARS: Final = 8000
+"""Rows whose rendered documents block is longer are dropped (``too_long``): about 2k tokens."""
+MAX_OPSD_CHARS: Final = 12000
+"""An OPSD row whose ``teacher_prompt`` plus all other message contents is longer is not
+written (``<variant>.opsd_too_long``; its SFT row stays): about 3k tokens at 4 characters per
+token, under the OPSD ``max_length`` 4096 (G.6). ms-swift skips over-long SFT rows, but an
+over-long OPSD teacher view stops the run (reported by the G.6 review)."""
 HOLD_MIN_WORDS: Final = 3
 HOLD_MAX_WORDS: Final = 20
 HOLD_MAX_CHARS: Final = 160
@@ -119,6 +142,8 @@ SMALL_TALK_CUSTOMER_MAX_WORDS: Final = 15
 SMALL_TALK_SENTENCE_WORDS: Final = 9
 MAX_SMALL_TALK_DUP: Final = 3
 """Identical small-talk exchanges (e.g. MultiDoc2Dial's many "hi" / "hi") kept per split."""
+SMALL_TALK_SUPPLY_CAPS: Final = (3, 10, 25)
+"""Duplicate caps the manifest reports small-talk supply for (to choose the cap above)."""
 MD2D: Final = "multidoc2dial"
 ABCD_DOMAIN: Final = "abcd"
 
@@ -388,9 +413,9 @@ class Candidate:
     chunks: list[RagChunk] = field(default_factory=list)
     record: RetrievalRecord | None = None
     supports: list[int] = field(default_factory=list)
+    """1-based positions of the supports chunks in ``chunks`` (grounded rows; for G.5)."""
     labels: list[str] = field(default_factory=list)
     """G.3 label of each shown chunk, in ``chunks`` order (grounded rows; for G.5)."""
-    """1-based positions of the supports chunks in ``chunks`` (grounded rows; for G.5)."""
     filler: bool = False
     """Cross-domain fillers were used."""
     gold_injected: bool = False
@@ -399,6 +424,8 @@ class Candidate:
     """A MultiDoc2Dial not_covered candidate that could also be a grounded row."""
     hold_id: str | None = None
     """``<abcd conversation id>#<turn>`` of the hold target (MultiDoc2Dial not_covered)."""
+    macro: bool = False
+    """The target is a de-macro-flagged agent turn (allowed for small talk only)."""
     conv: Conversation | None = None
     turn: int = -1
 
@@ -430,18 +457,45 @@ class VariantReport:
     hold_pool: Counter[str] = field(default_factory=Counter)
     """Split -> distinct generic hold texts available."""
     hold_sources: dict[str, str] = field(default_factory=dict)
+    eligible: Counter[str] = field(default_factory=Counter)
+    """Split -> eligible MultiDoc2Dial agent turns (a customer message right before; not small
+    talk)."""
+    labelled_eligible: Counter[str] = field(default_factory=Counter)
+    """Split -> eligible turns with a G.3 label."""
+    available: Counter[tuple[str, str]] = field(default_factory=Counter)
+    """``(split, variant)`` -> candidates the mix can use (small talk after the duplicate cap;
+    not_covered without the grounded-eligible twins)."""
+    targets: Counter[tuple[str, str]] = field(default_factory=Counter)
+    """``(split, variant)`` -> ``round(w_v / w_grounded * n_grounded)``."""
+    planned: Counter[tuple[str, str]] = field(default_factory=Counter)
+    """``(split, variant)`` -> rows the mix selected (before hold / retrieval / cite drops)."""
+    chunk_filters: Counter[str] = field(default_factory=Counter)
+    """Chunks taken out of a row that is still built (not drops): turns and chunks."""
+    small_talk_supply: dict[str, dict[str, int]] = field(default_factory=dict)
+    """Split -> ``{"cap<k>", "cap<k>_no_macro", "raw", "raw_no_macro"}`` small-talk candidates."""
+    macro_small_talk: Counter[tuple[str, str]] = field(default_factory=Counter)
+    """``(split, origin)`` -> small-talk candidates whose target is a de-macro-flagged turn."""
+    label_splits: list[str] = field(default_factory=lambda: ["train"])
+    share_splits: list[str] = field(default_factory=lambda: ["train"])
+    """Splits counted in ``min_grounded_share`` (the labelled ones among train and dev)."""
+    grounded_rows: int = 0
+    grounded_supply: int = 0
     eligible_turns: int = 0
     labelled_eligible_turns: int = 0
-    grounded_rows: int = 0
     share: float = 0.0
+    """``grounded_supply / eligible_turns`` over :attr:`share_splits` (the gated value)."""
+    projected_share: float | None = None
+    """``grounded_supply / labelled_eligible_turns``: the share a full label run would measure."""
     min_share: float = 0.0
     share_ok: bool = True
+    skipped_files: dict[str, str] = field(default_factory=dict)
+    """Grounded files not written, with the reason (an empty eval file in a full build)."""
     doc_overlap: dict[str, Any] = field(default_factory=dict)
     top_k: int = 0
     chunks_with_numbers: int = 0
+    """Shown chunks whose content holds a literal ``[n]`` (clash with citation numbering)."""
     cite: dict[str, Any] | None = None
     """The citation stage summary (``None``: targets not cited)."""
-    """Shown chunks whose content holds a literal ``[n]`` (clash with citation numbering)."""
 
     def as_dict(self) -> dict[str, Any]:
         def nest2(c: Counter[tuple[str, str]]) -> dict[str, dict[str, int]]:
@@ -467,6 +521,7 @@ class VariantReport:
                 "filler_min_chars": FILLER_MIN_CHARS,
                 "max_target_chars": MAX_TARGET_CHARS,
                 "max_docs_chars": MAX_DOCS_CHARS,
+                "max_opsd_chars": MAX_OPSD_CHARS,
             },
             "rows": nest2(self.rows),
             "domain_variant": nest3(self.domain_variant),
@@ -487,18 +542,57 @@ class VariantReport:
                 "top": [[t, n] for t, n in self.hold_use.most_common(15)],
             },
             "hold_sources": dict(sorted(self.hold_sources.items())),
+            "mix": self.mix(),
+            "chunk_filters": dict(sorted(self.chunk_filters.items())),
+            "small_talk_supply": {
+                "chosen_cap": MAX_SMALL_TALK_DUP,
+                "by_split": dict(sorted(self.small_talk_supply.items())),
+                "macro_candidates": nest2(self.macro_small_talk),
+            },
             "grounded_share": {
+                "measure": "supply",
+                "label_splits": self.label_splits,
+                "splits": self.share_splits,
+                "grounded_supply": self.grounded_supply,
                 "grounded_rows": self.grounded_rows,
                 "eligible_turns": self.eligible_turns,
+                "eligible_by_split": dict(sorted(self.eligible.items())),
                 "labelled_eligible_turns": self.labelled_eligible_turns,
+                "labelled_eligible_by_split": dict(sorted(self.labelled_eligible.items())),
                 "share": self.share,
+                "projected_share": self.projected_share,
                 "min_grounded_share": self.min_share,
                 "ok": self.share_ok,
             },
+            "skipped_files": dict(sorted(self.skipped_files.items())),
             "doc_overlap": self.doc_overlap,
             "chunks_with_bracket_numbers": self.chunks_with_numbers,
             "cite": self.cite,
         }
+
+    def mix(self) -> dict[str, dict[str, Any]]:
+        """Per split: available, target, planned and realised rows and shares, side by side."""
+        out: dict[str, dict[str, Any]] = {}
+        splits = sorted({s for s, _ in [*self.planned, *self.rows, *self.available]})
+        for split in splits:
+            planned = {v: self.planned[(split, v)] for v in EXPECTED}
+            realised = {v: self.rows[(split, v)] for v in EXPECTED}
+            p_total, r_total = sum(planned.values()), sum(realised.values())
+            out[split] = {
+                v: {
+                    "available": self.available[(split, v)],
+                    "target": self.targets[(split, v)] if v != "grounded" else planned[v],
+                    "planned": planned[v],
+                    "realised": realised[v],
+                    "planned_share": planned[v] / p_total if p_total else None,
+                    "realised_share": realised[v] / r_total if r_total else None,
+                    "shortfall": max(0, self.targets[(split, v)] - planned[v])
+                    if v != "grounded"
+                    else 0,
+                }
+                for v in EXPECTED
+            }
+        return out
 
 
 @dataclass
@@ -588,8 +682,8 @@ def _md2d_candidates(
         if prompt is None:  # another agent turn comes right before: never a row
             rep.drops["md2d.history_not_user"] += 1
             continue
-        if not small and split != "eval":
-            rep.eligible_turns += 1
+        if not small:
+            rep.eligible[split] += 1
         if small:
             if not reply:
                 continue
@@ -600,8 +694,7 @@ def _md2d_candidates(
             failed = sent is not None and (conv.conversation_id, i) in sent
             rep.drops["md2d.label_failed" if failed else "md2d.no_label"] += 1
             continue
-        if split != "eval":
-            rep.labelled_eligible_turns += 1
+        rep.labelled_eligible[split] += 1
         by_label: dict[str, list[str]] = {"supports": [], "partial": [], "irrelevant": []}
         for cid, lab in labels["chunks"].items():
             by_label.setdefault(str(lab), []).append(cid)
@@ -621,15 +714,15 @@ def _md2d_candidates(
             # an abstain row never shows a doc that could answer: no chunk of a gold article or
             # of an article that holds a supports / partial chunk (labels are about the reply)
             banned = _gold_docs(conv, i, chunks) | {
-                _doc_of(chunks[c]) for c in [*supports, *by_label["partial"]] if c in chunks
+                _doc_of(chunks[c]) if c in chunks else c.split("#", 1)[0]
+                for c in [*supports, *by_label["partial"]]
             }
-            keep = [
-                cid
-                for cid in by_label["irrelevant"]
-                if cid in chunks and _doc_of(chunks[cid]) not in banned
-            ]
-            if len(keep) < len([c for c in by_label["irrelevant"] if c in chunks]):
-                rep.drops["not_covered.irrelevant_same_doc_removed"] += 1
+            known = [c for c in by_label["irrelevant"] if c in chunks]
+            keep = [cid for cid in known if _doc_of(chunks[cid]) not in banned]
+            if len(keep) < len(known):  # the row is still built: not a drop
+                rep.chunk_filters["not_covered.irrelevant_same_doc.turns"] += 1
+                removed_n = len(known) - len(keep)
+                rep.chunk_filters["not_covered.irrelevant_same_doc.chunks"] += removed_n
             n_show = rng.randint(dmin, dmax) + 1
             filler = False
             if not keep:
@@ -671,8 +764,10 @@ def _md2d_candidates(
                 irr += fillers.pick(split, domain, dmin - len(irr), rng, avoid)
                 filler = True
             sup = [chunks[c] for c in supports if c in chunks]
-            if len(irr) < dmin or not sup:
-                reason = "no_irrelevant" if sup else "no_supports"
+            if len(sup) < len(supports):  # a backing chunk the model would not see
+                reason = "supports_missing"
+            elif len(irr) < dmin:
+                reason = "no_irrelevant"
             else:
                 shown = [*sup, *(chunks[c] for c in irr)]
                 rng.shuffle(shown)
@@ -764,8 +859,13 @@ def _grounded_reason(reply: str, labels: Mapping[str, Any], supports: Sequence[s
 def _abcd_candidates(
     conv: Conversation, cfg: DataConfig, rep: VariantReport
 ) -> tuple[list[Candidate], list[tuple[str, str]]]:
-    """Small-talk and hold candidates of one ABCD conversation, and its hold texts (with ids)."""
+    """Small-talk and hold candidates of one ABCD conversation, and its hold texts (with ids).
+
+    A de-macro-flagged turn may be a small-talk target (only empty or hard-flagged ones are
+    skipped; the scorer never scores macro turns, so no score gate applies); it is never a hold.
+    """
     split = split_of(conv, cfg.split)
+    macros = _macro_turns(conv)
     out: list[Candidate] = []
     holds: list[tuple[str, str]] = []
     for i, turn in enumerate(conv.turns):
@@ -778,7 +878,18 @@ def _abcd_candidates(
         hold = is_generic_hold(text)
         if not (small or hold):
             continue
-        reason = _skip_reason(conv, i, cfg.score.min_score, allow_short=small)
+        macro = small and i in macros
+        if macro:
+            hold = False  # a macro is never a hold target
+            reason = (
+                "empty_target"
+                if not text
+                else "hard_flag_target"
+                if i in _hard_flag_turns(conv)
+                else None
+            )
+        else:
+            reason = _skip_reason(conv, i, cfg.score.min_score, allow_short=small)
         if reason is not None:
             rep.drops[f"abcd.{reason}"] += 1
             continue
@@ -789,7 +900,14 @@ def _abcd_candidates(
         variant: Variant = "small_talk" if small else "not_covered"
         if variant == "not_covered" and is_small_talk_customer(shown):
             continue  # a hold after "thanks" is not an answer to an uncovered question
-        out.append(_cand(variant, conv, i, split, prompt, text))
+        if variant == "not_covered" and not is_request(shown):
+            rep.drops["not_covered.abcd_not_a_request"] += 1
+            continue
+        c = _cand(variant, conv, i, split, prompt, text)
+        c.macro = macro
+        if macro:
+            rep.macro_small_talk[(split, "abcd")] += 1
+        out.append(c)
     return out, holds
 
 
@@ -799,60 +917,71 @@ def _abcd_candidates(
 @dataclass(frozen=True)
 class Plan:
     grounded: int
-    nc_md2d_free: int
-    """MultiDoc2Dial not_covered rows from turns that are not grounded-eligible."""
-    nc_md2d_moved: int
-    """MultiDoc2Dial not_covered rows taken from grounded-eligible turns."""
+    nc_md2d: int
+    """MultiDoc2Dial not_covered rows (turns that are not grounded-eligible)."""
     nc_abcd: int
     small_talk: int
+    target_not_covered: int
+    target_small_talk: int
+
+
+def _round_half_up(x: float) -> int:
+    return math.floor(x + 0.5 + 1e-9)
 
 
 def plan_counts(
     *,
     grounded: int,
-    nc_free: int,
+    nc_md2d: int,
     nc_abcd: int,
     small_talk: int,
     weights: Mapping[str, float],
     md2d_share: float = NC_MD2D_MIN_SHARE,
-    movable: int | None = None,
 ) -> Plan:
-    """Largest total N with ``round(w_v * N)`` rows per variant that the pools can fill.
+    """Rows per variant: weights are targets relative to grounded (ADR-018 amendment 1).
 
-    ``grounded`` turns can also be MultiDoc2Dial not_covered rows (moved), ``nc_free`` only the
-    latter. not_covered rows are at least ``md2d_share`` MultiDoc2Dial (more when ABCD runs out).
-    ``movable`` (default all of ``grounded``) is how many grounded turns also have a not_covered
-    candidate (a customer turn that is no request has none).
+    Every grounded candidate is kept. ``target(v) = round(w_v / w_grounded * grounded)``; each
+    other variant gets ``min(target, available)``. not_covered takes MultiDoc2Dial rows first and
+    ABCD rows only while the MultiDoc2Dial share stays at least ``md2d_share``.
     """
-    movable = grounded if movable is None else min(movable, grounded)
-    wg, wn, ws = (float(weights.get(v, 0.0)) for v in ("grounded", "not_covered", "small_talk"))
-    for n in range(grounded + nc_free + nc_abcd + small_talk, 0, -1):
-        g, nc, st = round(wg * n), round(wn * n), round(ws * n)
-        if g > grounded or st > small_talk:
-            continue
-        md = max(math.ceil(md2d_share * nc - 1e-9), nc - nc_abcd)
-        if md > nc_free + min(movable, grounded - g):
-            continue
-        free = min(nc_free, md)
-        return Plan(g, free, md - free, nc - md, st)
-    return Plan(0, 0, 0, 0, 0)
+    wg = float(weights.get("grounded", 0.0))
+    if wg <= 0:
+        raise ValueError("grounded.variants.grounded must be > 0")
+    wn, ws = (float(weights.get(v, 0.0)) for v in ("not_covered", "small_talk"))
+    t_nc, t_st = _round_half_up(wn / wg * grounded), _round_half_up(ws / wg * grounded)
+    md = min(nc_md2d, t_nc)
+    ab = min(nc_abcd, t_nc - md)
+    while ab > 0 and md < math.ceil(md2d_share * (md + ab) - 1e-9):
+        ab -= 1
+    return Plan(grounded, md, ab, min(t_st, small_talk), t_nc, t_st)
 
 
 def _norm(text: str) -> str:
     return " ".join(_WORD_RE.findall(text.lower()))
 
 
-def _cap_duplicates(st: Sequence[Candidate], seed: int, rep: VariantReport) -> list[Candidate]:
-    """At most :data:`MAX_SMALL_TALK_DUP` small-talk rows per identical exchange (per split)."""
+def _cap_duplicates(
+    st: Sequence[Candidate], seed: int, cap: int = MAX_SMALL_TALK_DUP
+) -> list[Candidate]:
+    """At most ``cap`` small-talk rows per identical exchange (per split), in seeded order."""
     seen: Counter[tuple[str, str]] = Counter()
     out: list[Candidate] = []
     for c in sorted(st, key=lambda c: c.key(seed)):
         k = (_norm(c.prompt[-1].content), _norm(c.target or ""))
         seen[k] += 1
-        if seen[k] > MAX_SMALL_TALK_DUP:
-            rep.drops["small_talk.duplicate"] += 1
-        else:
+        if seen[k] <= cap:
             out.append(c)
+    return out
+
+
+def small_talk_supply(st: Sequence[Candidate], seed: int) -> dict[str, int]:
+    """Small-talk candidates of one split at each cap of :data:`SMALL_TALK_SUPPLY_CAPS`, with
+    and without the de-macro-flagged targets (``raw``: no cap)."""
+    plain = [c for c in st if not c.macro]
+    out = {"raw": len(st), "raw_no_macro": len(plain)}
+    for cap in SMALL_TALK_SUPPLY_CAPS:
+        out[f"cap{cap}"] = len(_cap_duplicates(st, seed, cap))
+        out[f"cap{cap}_no_macro"] = len(_cap_duplicates(plain, seed, cap))
     return out
 
 
@@ -861,36 +990,57 @@ def _top(cands: Iterable[Candidate], n: int, seed: int) -> list[Candidate]:
 
 
 def _select(
-    cands: Sequence[Candidate], weights: Mapping[str, float], seed: int, rep: VariantReport
+    split: str,
+    cands: Sequence[Candidate],
+    weights: Mapping[str, float],
+    seed: int,
+    rep: VariantReport,
 ) -> list[Candidate]:
     """One split: apply :func:`plan_counts`; every turn ends up in at most one variant."""
     g_all = [c for c in cands if c.variant == "grounded"]
-    nc_md = [c for c in cands if c.variant == "not_covered" and c.origin == "md2d"]
-    nc_free = [c for c in nc_md if not c.grounded_eligible]
-    nc_shared = {c.row_id: c for c in nc_md if c.grounded_eligible}
+    # a grounded-eligible turn stays grounded: its not_covered twin is never used
+    nc_md = [
+        c
+        for c in cands
+        if c.variant == "not_covered" and c.origin == "md2d" and not c.grounded_eligible
+    ]
     nc_ab = [c for c in cands if c.variant == "not_covered" and c.origin == "abcd"]
-    st = _cap_duplicates([c for c in cands if c.variant == "small_talk"], seed, rep)
+    st_raw = [c for c in cands if c.variant == "small_talk"]
+    rep.small_talk_supply[split] = small_talk_supply(st_raw, seed)
+    st = _cap_duplicates(st_raw, seed)
+    if len(st) < len(st_raw):
+        rep.drops["small_talk.duplicate"] += len(st_raw) - len(st)
     plan = plan_counts(
         grounded=len(g_all),
-        nc_free=len(nc_free),
+        nc_md2d=len(nc_md),
         nc_abcd=len(nc_ab),
         small_talk=len(st),
         weights=weights,
-        movable=len(nc_shared),
     )
-    moved = _top(nc_shared.values(), plan.nc_md2d_moved, seed)
-    moved_ids = {c.row_id for c in moved}
-    g_keep = _top((c for c in g_all if c.row_id not in moved_ids), plan.grounded, seed)
+    rep.available.update(
+        {
+            (split, "grounded"): len(g_all),
+            (split, "not_covered"): len(nc_md) + len(nc_ab),
+            (split, "small_talk"): len(st),
+        }
+    )
+    rep.targets.update(
+        {
+            (split, "grounded"): plan.grounded,
+            (split, "not_covered"): plan.target_not_covered,
+            (split, "small_talk"): plan.target_small_talk,
+        }
+    )
     # small talk: the scarce MultiDoc2Dial turns first (domain mix), then ABCD
     st_md = sorted((c for c in st if c.origin == "md2d"), key=lambda c: c.key(seed))
     st_ab = sorted((c for c in st if c.origin == "abcd"), key=lambda c: c.key(seed))
     picked = [
-        *g_keep,
-        *_top(nc_free, plan.nc_md2d_free, seed),
-        *moved,
+        *_top(g_all, plan.grounded, seed),
+        *_top(nc_md, plan.nc_md2d, seed),
         *_top(nc_ab, plan.nc_abcd, seed),
         *(st_md + st_ab)[: plan.small_talk],
     ]
+    rep.planned.update(Counter((split, c.variant) for c in picked))
     picked_ids = {c.row_id for c in picked}
     st_kept = {c.row_id for c in st}
     primary: dict[str, str] = {}
@@ -936,11 +1086,15 @@ def _hold_pools(holds: Mapping[str, list[tuple[str, str]]]) -> dict[str, _HoldPo
     return out
 
 
-def _retrieve_abcd(
-    c: Candidate, retriever: Retriever, top_k: int, clock: Callable[[], str]
-) -> bool:
-    """Chunks of the grounded retriever for an ABCD customer message (assumed irrelevant)."""
+def _retrieve_abcd(c: Candidate, retriever: Retriever, top_k: int, called_at: str | None) -> bool:
+    """Chunks of the grounded retriever for an ABCD customer message (assumed irrelevant).
+
+    ``called_at`` is the retrieve stage's last call time (:func:`retrieved_at`), not the wall
+    clock: the same index and query give the same chunks, so a rebuild is byte-identical.
+    """
     assert c.conv is not None
+    if called_at is None:
+        return False
     query = build_query(c.conv, c.turn)
     if query is None:
         return False
@@ -960,7 +1114,7 @@ def _retrieve_abcd(
         index_version=retriever.index_version,
         query=query,
         top_k=top_k,
-        called_at=clock(),
+        called_at=called_at,
         access_mode=retriever.access_mode,
         filled_fields=list(retriever.filled_fields),
         retrieved_ids=[x.id for x in found],
@@ -1000,6 +1154,11 @@ def _opsd(c: Candidate, persona: str) -> OPSDRow:
     )
 
 
+def opsd_chars(row: OPSDRow) -> int:
+    """``len(teacher_prompt)`` plus the length of every message content (the guard's measure)."""
+    return len(row.teacher_prompt or "") + sum(len(m.content) for m in row.messages)
+
+
 def _eval(c: Candidate, target: str) -> EvalItem:
     return EvalItem(
         id=c.row_id,
@@ -1031,6 +1190,17 @@ def _doc_overlap(convs: Sequence[Conversation]) -> dict[str, Any]:
     return out
 
 
+def retrieved_at(convs: Sequence[Conversation]) -> str | None:
+    """The retrieve stage's timestamp: the latest ``called_at`` of its records (``None``: none)."""
+    stamps = [
+        str(r["record"]["called_at"])
+        for conv in convs
+        for r in ((conv.meta or {}).get("retrieval") or {}).values()
+        if (r.get("record") or {}).get("called_at")
+    ]
+    return max(stamps) if stamps else None
+
+
 def build_variants(
     md2d_convs: Sequence[Conversation],
     filler_convs: Sequence[Conversation],
@@ -1039,12 +1209,13 @@ def build_variants(
     *,
     persona: str,
     retriever: Retriever,
-    clock: Callable[[], str],
     sent: set[tuple[str, int]] | None = None,
     cite: CiteHook = no_citations,
+    label_splits: Sequence[str] = ("train",),
 ) -> VariantsResult:
     """Build every grounded row (module docstring). ``sent``: turns the label stage sent to the
-    judge, so a missing label is ``label_failed`` rather than ``no_label``.
+    judge, so a missing label is ``label_failed`` rather than ``no_label``. ``label_splits``:
+    the splits the label stage covered (``min_grounded_share`` counts those among train, dev).
 
     ``chunks`` must hold every candidate id (retrieved and gold); see
     :func:`cx_voice.data.label.with_gold_chunks`.
@@ -1054,7 +1225,10 @@ def build_variants(
         raise ValueError("build_variants needs data.grounded")
     seed = cfg.split.seed
     rep = VariantReport(top_k=g.retriever.top_k, min_share=g.min_grounded_share)
+    rep.label_splits = [s for s in ("train", "dev", "eval") if s in label_splits]
+    rep.share_splits = [s for s in ("train", "dev") if s in label_splits]
     md2d = sorted(md2d_convs, key=lambda c: c.conversation_id)
+    stamp = retrieved_at(md2d)
     fillers = _Fillers.build(md2d, chunks)
     cands: list[Candidate] = []
     for conv in md2d:
@@ -1078,9 +1252,9 @@ def build_variants(
         for c in split_cands:
             pool = "grounded_eligible_nc" if c.grounded_eligible else f"{c.origin}.{c.variant}"
             rep.pools[(split, pool)] += 1
-        for c in _select(split_cands, weights, seed, rep):
+        for c in _select(split, split_cands, weights, seed, rep):
             target = _finalise(
-                c, pools.get(split), seed, retriever, g.retriever.top_k, clock, rep, licenses
+                c, pools.get(split), seed, retriever, g.retriever.top_k, stamp, rep, licenses
             )
             if target is not None:
                 ready.append((c, target))
@@ -1107,11 +1281,23 @@ def build_variants(
         if isinstance(row, SFTRow) and row.variant == "grounded":
             cite.verify(row.id, row.rag_context or [])
     rep.cite = cite.summary()
-    rep.grounded_rows = rep.rows[("train", "grounded")] + rep.rows[("dev", "grounded")]
-    rep.share = rep.grounded_rows / rep.eligible_turns if rep.eligible_turns else 0.0
-    rep.share_ok = rep.share >= g.min_grounded_share
+    _share(rep, g.min_grounded_share)
     rep.doc_overlap = _doc_overlap(md2d)
     return out
+
+
+def _share(rep: VariantReport, min_share: float) -> None:
+    """``min_grounded_share`` on supply over :attr:`VariantReport.share_splits` (spec 3.4)."""
+    sp = rep.share_splits
+    rep.grounded_rows = sum(rep.rows[(s, "grounded")] for s in sp)
+    rep.grounded_supply = sum(rep.available[(s, "grounded")] for s in sp)
+    rep.eligible_turns = sum(rep.eligible[s] for s in sp)
+    rep.labelled_eligible_turns = sum(rep.labelled_eligible[s] for s in sp)
+    rep.share = rep.grounded_supply / rep.eligible_turns if rep.eligible_turns else 0.0
+    rep.projected_share = (
+        rep.grounded_supply / rep.labelled_eligible_turns if rep.labelled_eligible_turns else None
+    )
+    rep.share_ok = rep.share >= min_share
 
 
 def _finalise(
@@ -1120,7 +1306,7 @@ def _finalise(
     seed: int,
     retriever: Retriever,
     top_k: int,
-    clock: Callable[[], str],
+    called_at: str | None,
     rep: VariantReport,
     hold_licenses: Mapping[str, str],
 ) -> str | None:
@@ -1140,7 +1326,7 @@ def _finalise(
         hold_license = hold_licenses.get(got[1].rsplit("#", 1)[0], "unknown")
         if hold_license != c.license:
             c.license = f"{c.license} AND {hold_license}"
-    elif c.variant == "not_covered" and not _retrieve_abcd(c, retriever, top_k, clock):
+    elif c.variant == "not_covered" and not _retrieve_abcd(c, retriever, top_k, called_at):
         rep.drops["not_covered.abcd_no_retrieval"] += 1
         return None
     return c.target
@@ -1153,7 +1339,11 @@ def _emit(
     if split == "train":
         row = _sft(c, target)
         out.sft_train.append(row)
-        out.opsd_voice.append(_opsd(c, persona))  # the prompt only: no target, no markers
+        opsd = _opsd(c, persona)  # the prompt only: no target, no markers
+        if opsd_chars(opsd) > MAX_OPSD_CHARS:
+            rep.drops[f"{c.variant}.opsd_too_long"] += 1
+        else:
+            out.opsd_voice.append(opsd)
     elif split == "dev":
         row = _sft(c, target)
         out.sft_dev.append(row)
@@ -1172,7 +1362,18 @@ def _emit(
 
 def manifest_metrics(m: Mapping[str, Any]) -> dict[str, float]:
     """Flat ``variants.*`` MLflow metrics from a grounded manifest."""
-    out = {"variants.grounded_share": float(m["grounded_share"]["share"])}
+    gs = m["grounded_share"]
+    out = {
+        "variants.grounded_share": float(gs["share"]),
+        "variants.grounded_supply": float(gs["grounded_supply"]),
+        "variants.skipped_files": float(len(m.get("skipped_files") or {})),
+    }
+    if gs.get("projected_share") is not None:
+        out["variants.grounded_share_projected"] = float(gs["projected_share"])
+    for split, per in (m.get("mix") or {}).items():
+        for v, row in per.items():
+            for k in ("target", "planned", "shortfall"):
+                out[f"variants.mix.{split}.{v}.{k}"] = float(row[k])
     for split, per in m["rows"].items():
         out.update({f"variants.rows.{split}.{v}": float(n) for v, n in per.items()})
     out.update({f"variants.drop.{k}": float(n) for k, n in m["drops"].items()})
@@ -1192,11 +1393,23 @@ def _jsonl(rows: Sequence[SFTRow | OPSDRow | EvalItem]) -> bytes:
     return "".join(f"{ln}\n" for ln in lines).encode("utf-8")
 
 
-def write_variants(res: VariantsResult, out_dir: Path, eval_version: int) -> dict[str, Any]:
+SKIP_EMPTY_EVAL: Final = "empty_eval_full_build"
+
+
+def write_variants(
+    res: VariantsResult,
+    out_dir: Path,
+    eval_version: int,
+    *,
+    pilot: bool,
+    note: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
     """Write the grounded files and ``grounded/manifest.json``; returns the manifest.
 
     The grounded eval file is frozen like the plain one: an existing file of this version with
-    different bytes raises :class:`~cx_voice.data.format.FrozenEvalError`.
+    different bytes raises :class:`~cx_voice.data.format.FrozenEvalError`. A full (non-pilot)
+    build never writes or freezes an EMPTY eval file (eval turns not labelled): it is skipped,
+    warned about and counted (``skipped_files``, metric ``variants.skipped_files``).
     """
     eval_name = grounded_eval_path(eval_version)
     files: dict[str, Sequence[SFTRow | OPSDRow | EvalItem]] = {
@@ -1205,9 +1418,17 @@ def write_variants(res: VariantsResult, out_dir: Path, eval_version: int) -> dic
         GROUNDED_OPSD_VOICE: res.opsd_voice,
         eval_name: res.eval_items,
     }
+    if not pilot and not res.eval_items:
+        del files[eval_name]
+        res.report.skipped_files[eval_name] = SKIP_EMPTY_EVAL
+        if note is not None:
+            note(
+                f"WARNING: {eval_name} would be empty (eval turns are not labelled: "
+                "--label-splits); not written or frozen"
+            )
     blobs = {name: _jsonl(rows) for name, rows in files.items()}
     frozen = out_dir / eval_name
-    if frozen.exists() and frozen.read_bytes() != blobs[eval_name]:
+    if eval_name in blobs and frozen.exists() and frozen.read_bytes() != blobs[eval_name]:
         raise FrozenEvalError(f"{frozen} exists with different content; bump the eval version")
     entries: dict[str, Any] = {}
     for name, rows in files.items():
@@ -1243,6 +1464,9 @@ __all__ = [
     "GROUNDED_SFT_TRAIN",
     "MAX_HOLD_REUSE",
     "NC_MD2D_MIN_SHARE",
+    "MAX_DOCS_CHARS",
+    "MAX_OPSD_CHARS",
+    "opsd_chars",
     "Candidate",
     "CiteHook",
     "GroundedShareError",
@@ -1250,6 +1474,8 @@ __all__ = [
     "VariantReport",
     "VariantsResult",
     "build_variants",
+    "retrieved_at",
+    "small_talk_supply",
     "manifest_metrics",
     "write_variants",
     "grounded_eval_path",

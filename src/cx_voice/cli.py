@@ -137,8 +137,13 @@ def data_build(
         bool, typer.Option(help="Grounded: cite every grounded train/dev row (owner approval)")
     ] = False,
     no_cite: Annotated[
-        bool, typer.Option(help="Grounded: keep grounded targets without [n] markers")
+        bool,
+        typer.Option(help="Grounded pilot: keep targets without [n] markers (needs --no-publish)"),
     ] = False,
+    label_splits: Annotated[
+        str,
+        typer.Option(help="Grounded: splits to label, comma-separated of train,dev,eval"),
+    ] = "train",
 ) -> None:
     """Load, clean, redact, de-macro, score, format, split, publish (Hub tag vN)."""
     from cx_voice.data import cli_ops
@@ -164,6 +169,7 @@ def data_build(
         cite_limit,
         cite_all,
         no_cite,
+        tuple(s.strip() for s in label_splits.split(",") if s.strip()),
     )
     code, payload = cli_ops.run_build(settings, opts, _err)
     _emit(payload, code)

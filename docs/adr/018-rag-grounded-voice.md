@@ -70,3 +70,18 @@ If every grounded row is gov-services (MultiDoc2Dial) and every `not_covered` or
 - **Train/serve gap:** production rag returns the top 20 chunks of up to 1,024 tokens each (about 20k tokens), and the agentic mode merges per-source sub-agents, so what the answering model sees is unknown. The pilot trains with a capped k (`retriever.top_k`, default 3, max 5) and records k per row. Measuring the real production k is open.
 - **Phase 0 retrieval:** either a richer `/search/mop` response (tags, `docId`, `updatedAt`) or a different endpoint. An owner and rag-team decision.
 - **Licence:** re-check MultiDoc2Dial's licence (card-only) before any non-internal use.
+
+## Amendment 1 (2026-12-09): mix planner, supply share, small-talk pool (G.4 review B1/B2)
+
+Context: the first mix planner chose the largest total N that fit every variant's pool, so scarce small talk capped the whole build (G.6 saw about 3.6k rows and a grounded share of about 0.07), and `min_grounded_share` was measured on rows written, so a cap elsewhere could fail the gate.
+
+Decision:
+
+- **Weights are targets relative to grounded.** Every grounded candidate becomes a row. `target(v) = round(w_v / w_grounded × n_grounded)`; each other variant gets `min(target, available)`. A grounded-eligible turn is never moved to `not_covered` (that would trim grounded). `not_covered` stays at least 70% MultiDoc2Dial (ABCD-native rows only while that holds). The grounded manifest and report show available, target, planned and realised counts and shares side by side.
+- **`min_grounded_share` is measured on supply**: grounded candidates (labelled, at least one `supports` chunk, all claims supported, passing the other target rules) / eligible turns, over the labelled splits among train and dev (train only until dev is labelled with `--label-splits`). The manifest also records the projected share (candidates / labelled eligible turns).
+- **Small-talk pool.** De-macro-flagged agent greetings and thanks may be `small_talk` targets (only there): they are real agent text and template-like by nature. Identical exchanges stay capped at 3 per split. On the pilot sample (all conversations; small talk needs no labels), train small-talk supply is 3,113 at cap 3, 3,657 at cap 10 and 3,924 at cap 25 with macros, and 636 / 644 / 659 without. With the projected grounded supply (~0.74 of 24.6k eligible train turns, ~18k rows) and about 1k `not_covered` rows, cap 3 already puts small talk at about 14% of rows (target: at least 10%), so the cap stays 3 (least template repetition).
+- **Empty grounded eval.** A full build never writes or freezes an empty grounded eval file (eval turns not labelled): skipped, warned and counted.
+
+`GroundedConfig` is unchanged: the knobs are module constants in `cx_voice.data.variants`.
+
+Consequence: with only non-grounded-eligible MultiDoc2Dial turns and the 70% rule, `not_covered` falls short of its target (about 4% of rows on the sample instead of 20%). Shown as a shortfall in the mix table; the remedy (move grounded-eligible turns up to the target, or relax the 70% rule) is an owner decision.

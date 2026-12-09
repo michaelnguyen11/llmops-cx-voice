@@ -48,7 +48,7 @@ After `retrieve`, `cxv data build` on a grounded config asks the judge (same bac
 
 ## Citation markers (task G.5, ADR-018)
 
-`cx_voice.data.cite` puts `[n]` markers on grounded SFT targets (real human replies). Not wired into `cxv data build` yet: G.4's variant builder calls it.
+`cx_voice.data.cite` puts `[n]` markers on grounded SFT targets (real human replies). `cxv data build` runs it from the G.4 variants stage (below).
 
 - Claude never returns reply text. Code splits the reply into sentences (`split_sentences`, exact offsets; no split inside `2.0`, after `U.S.`, `e.g.`, `Dr.`, single initials or a leading list number; `!`, `?` and line breaks always split), Claude returns `{"citations": [{"sentence": i, "chunks": [n, ...]}]}`, code inserts the markers (`insert_markers`).
 - Marker form: one space then `[n]` per chunk before the sentence's closing punctuation: `"... online [1][2]."`. `strip_citations` removes exactly that, so the reply comes back byte for byte (checked on every row).
@@ -57,3 +57,21 @@ After `retrieve`, `cxv data build` on a grounded config asks the judge (same bac
 - Call from G.4: build `CiteItem(key, reply, rag_context, labels_by_chunk_id, context)` per grounded target, built AFTER the final shuffle of supports and distractors (`key` unique, batch-safe, e.g. `score.custom_id_for`), `judge = make_cite_judge(cfg.score, runs_dir / "cite" / cite_run_name(cfg.score), ...)`, `results, report = run_cite_stage(items, cfg.score, judge, on_plan=log)`; keep rows whose `result.cited` is not `None` and call `assert_matches(result, row.rag_context)` on each (it raises if the chunk order differs from the one Claude saw, which would make `[n]` point at the wrong chunk); log `report.as_metrics()` (`cite.*`).
 - Judge store `$CXV_RUNS_DIR/cite/judge-<digest>` (digest covers model, `resources/citation_rubric.md`, schema); re-runs reuse finished verdicts. Same backend as the scorer (`claude_cli`, thinking off).
 - Pilot numbers: `reports/data/grounded-cite-sample.md`.
+
+## Variants stage and flags (task G.4, ADR-018 amendment 1)
+
+```bash
+# pilot: 300 labelled turns, cite every resulting grounded train row (sample-sized Claude run)
+uv run cxv data build --config configs/data/grounded-pilot.yaml --no-publish \
+  --label-limit 300 --cite-limit 300
+# uncited pilot (no cite calls): also needs --no-publish
+uv run cxv data build --config configs/data/grounded-pilot.yaml --no-publish --label-limit 300 --no-cite
+uv run python -m cx_voice.data.grounded_report <build dir> reports/data/grounded-pilot-sample.md
+```
+
+- Flags, exactly one of each pair is required on a labelling grounded build (exit 3 otherwise): label `--label-limit N` / `--label-all` / `--no-label`; cite `--cite-limit N` / `--cite-all` / `--no-cite`. `--label-limit`, `--cite-limit` and `--no-cite` need `--no-publish` (exit 3). The cite flags are refused with `--no-label` or without a `grounded` block. `--label-all` and `--cite-all` are Claude runs: owner approval first.
+- `--label-splits train,dev,eval` (default `train`): splits the label stage labels. Dev/eval calls are an owner decision. Train order and cached train verdicts are unchanged when dev/eval are added.
+- Output under the build dir: `grounded/sft/{train,dev}.jsonl`, `grounded/opsd/voice.jsonl`, `grounded/eval/eval-grounded-vE.jsonl` (frozen per E; a full build skips it while empty) and `grounded/manifest.json`.
+- Read in the manifest: `mix` (available / target / planned / realised per split and variant; a `shortfall` means a scarce variant, grounded is never trimmed), `grounded_share` (`share` on supply over the labelled train/dev splits, `projected_share` for a full label run), `small_talk_supply` (caps 3 / 10 / 25, with and without macro targets), `drops`, `chunk_filters`, `cite.mode` (`none` / `limit` / `all`), `skipped_files`.
+- Length guards: documents block at most 8,000 characters (`too_long`); OPSD rows with `teacher_prompt` + other message contents over 12,000 characters are not written (`<variant>.opsd_too_long`; the SFT row stays), under the G.6 OPSD `max_length` 4096.
+- A usage-limit pause in the cite stage exits like scoring (`paused_usage_limit`); finished verdicts are in `$CXV_RUNS_DIR/cite/judge-<digest>`, so re-running the same command resumes.
