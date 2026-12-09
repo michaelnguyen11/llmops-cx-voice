@@ -168,3 +168,25 @@ PY
 ```
 
 Then check: an unauthenticated request is rejected (401), a user with only default `READ` cannot log a run, `make mlflow-backup` completes, and `make mlflow-down && make mlflow-up` brings the run back.
+
+## GPU jobs in MLflow
+
+Every `cxv queue` job is recorded in MLflow by the worker (best effort: a tracking error is warned in the job note and never fails or stalls the job). A job submitted by `cxv train run` logs into its child run (`MLFLOW_RUN_ID`); any other job gets a lightweight run `queue-<job_id>` with tag `cxv.kind=gpu_job`.
+
+| Where | Name | Meaning |
+|---|---|---|
+| params | `queue.job_id`, `queue.submitted_at`, `queue.image_digest`, `queue.cmd_kind` | which job, when queued, image id at launch, `swift sft` / `swift infer` / program name |
+| metrics | `queue.wait_s`, `queue.run_s`, `queue.exit_code` | queue wait, run time, exit code (137 after a kill) |
+| metrics | `mem.peak_used_gb`, `mem.min_available_gb` | host peak use and lowest `MemAvailable` (unified memory: this is GPU memory too) |
+| series | `mem.used_gb` (step = elapsed seconds, one point per 5 s) | from the watchdog's own polling, no second poller |
+| series | `gpu.util_pct` (same steps) | `nvidia-smi` utilisation; omitted when the GPU reports `N/A` |
+| tags | `cxv.queue.status` (`done`, `failed`, `cancelled`), `cxv.watchdog=killed` | the tag exists only if the watchdog killed the job |
+
+Search filters (UI search box or `search_runs`):
+
+```text
+tags.`cxv.kind` = 'gpu_job'
+tags.`cxv.watchdog` = 'killed'
+metrics.`mem.peak_used_gb` > 100
+params.`queue.cmd_kind` = 'swift sft' and metrics.`queue.run_s` > 3600
+```

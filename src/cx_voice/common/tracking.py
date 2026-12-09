@@ -26,7 +26,7 @@ from typing import Any
 
 import yaml
 from mlflow import MlflowClient
-from mlflow.entities import Dataset, DatasetInput, InputTag, RunStatus
+from mlflow.entities import Dataset, DatasetInput, InputTag, RunStatus, RunTag
 from mlflow.entities.metric import Metric
 from mlflow.entities.param import Param
 from mlflow.exceptions import MlflowException
@@ -48,6 +48,7 @@ ALIASES = frozenset().union(*CALLER_ALIASES.values())
 _HUB_TAG = re.compile(r"^v\d+$")
 _MAX_PARAM = 5000
 _BATCH = 100
+_METRIC_BATCH = 1000  # MLflow log_batch limit per request
 
 
 class TrackingError(RuntimeError):
@@ -255,6 +256,40 @@ class Tracker:
         with self._guard("log_metrics"):
             for i in range(0, len(items), _BATCH):
                 self.client.log_batch(run_id, metrics=items[i : i + _BATCH])
+
+    def create_gpu_job_run(self, job_id: str) -> str:
+        """Lightweight run ``queue-<job_id>`` for a queue job that has no MLflow run of its own."""
+        tags = {RUN_NAME_TAG: f"queue-{job_id}", "cxv.kind": "gpu_job"}
+        with self._guard("create_run"):
+            run = self.client.create_run(self.experiment_id(), tags=tags)
+        return str(run.info.run_id)
+
+    def log_job_record(
+        self,
+        run_id: str,
+        params: Mapping[str, str],
+        tags: Mapping[str, str],
+        metrics: Mapping[str, float],
+        series: list[tuple[str, int, float]],
+    ) -> None:
+        """Queue record of a GPU job: params, tags, final metrics and a stepped time series.
+
+        Short HTTP timeout and one retry: the worker must not stall on a sick server.
+        Series points are ``(key, step, value)``; step is elapsed seconds.
+        """
+        now = int(time.time() * 1000)
+        points = [Metric(k, float(v), now, 0) for k, v in metrics.items()]
+        points += [Metric(k, float(v), now, step) for k, step, v in series]
+        fast = {"MLFLOW_HTTP_REQUEST_MAX_RETRIES": "1", "MLFLOW_HTTP_REQUEST_TIMEOUT": "10"}
+        rtags = [RunTag(k, v) for k, v in tags.items()]
+        with self._guard("log_job_record"), _temp_env(fast):
+            self.client.log_batch(
+                run_id,
+                params=[Param(k, v[:_MAX_PARAM]) for k, v in params.items()],
+                tags=rtags,
+            )
+            for i in range(0, len(points), _METRIC_BATCH):
+                self.client.log_batch(run_id, metrics=points[i : i + _METRIC_BATCH])
 
     def log_text(self, run_id: str, text: str, artifact_file: str) -> None:
         with self._guard("log_text"):

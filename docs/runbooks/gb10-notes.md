@@ -134,3 +134,7 @@ mark it FAILED.
 
 **Thinking.** The vLLM raw-prompt generation in the smoke started with `<think>`. Training and
 serving set `enable_thinking` to false.
+
+## nvidia-smi on unified memory (checked 2026-12-09)
+
+`nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits` prints `0, [N/A], [N/A]`: utilisation works, GPU memory fields are `[N/A]` because the GPU shares host memory. The queue therefore logs `gpu.util_pct` only; GPU memory is covered by `mem.used_gb` from `/proc/meminfo`. If utilisation is `[N/A]` too, the sampler stops asking after the first miss.

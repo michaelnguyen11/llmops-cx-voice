@@ -27,9 +27,17 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field, fields
+from datetime import UTC, datetime
 from pathlib import Path
 
 from cx_voice.common.env import Settings
+from cx_voice.ops.jobtrack import (
+    SAMPLE_INTERVAL_S,
+    GpuProbe,
+    JobSampler,
+    JobTracker,
+    cmd_kind,
+)
 from cx_voice.ops.launcher import (
     IMAGES,
     JOB_LABEL,
@@ -90,6 +98,37 @@ class Job:
         return cls(**{k: v for k, v in data.items() if k in known})
 
 
+def job_params(job: Job) -> dict[str, str]:
+    return {
+        "queue.job_id": job.job_id,
+        "queue.submitted_at": datetime.fromtimestamp(job.submitted_at, UTC).isoformat(),
+        "queue.image_digest": job.image_id or "",
+        "queue.cmd_kind": cmd_kind(job.command),
+    }
+
+
+def job_metrics(job: Job) -> dict[str, float]:
+    out: dict[str, float] = {}
+    if job.started_at is not None:
+        out["queue.wait_s"] = round(job.started_at - job.submitted_at, 3)
+        if job.finished_at is not None:
+            out["queue.run_s"] = round(job.finished_at - job.started_at, 3)
+    if job.exit_code is not None:
+        out["queue.exit_code"] = float(job.exit_code)
+    if job.peak_used_gb is not None:
+        out["mem.peak_used_gb"] = job.peak_used_gb
+    if job.min_available_gb is not None:
+        out["mem.min_available_gb"] = round(job.min_available_gb, 2)
+    return out
+
+
+def job_tags(job: Job) -> dict[str, str]:
+    tags = {"cxv.queue.status": job.status}
+    if job.killed_by_watchdog:
+        tags["cxv.watchdog"] = "killed"
+    return tags
+
+
 def kill_job_containers(prefix: list[str], job_id: str, run: Runner = subprocess.run) -> list[str]:
     """``docker kill`` every container labelled ``cxv.job=<job_id>``; best effort, never raises.
 
@@ -133,6 +172,11 @@ class WorkerDeps:
     grace_s: float = GRACE_S
     # Tracker.fail_run_if_running: ends the job's MLflow child run when the job did not succeed.
     fail_run: Callable[[str], object] | None = None
+    # Logs queue wait, run time, memory timeline and watchdog outcome to the job's MLflow run
+    # (or a lightweight ``queue-<job_id>`` run). Best effort: errors are warned, never raised.
+    tracker: JobTracker | None = None
+    gpu_probe: GpuProbe | None = None  # nvidia-smi utilisation; None disables the GPU series
+    sample_interval_s: float = SAMPLE_INTERVAL_S
 
 
 class JobQueue:
@@ -143,6 +187,7 @@ class JobQueue:
         self._shutdown = threading.Event()
         self._term_sent = False  # we SIGTERMed the job for cancel or shutdown
         self.unreadable: builtins.list[str] = []
+        self._series: builtins.list[tuple[str, int, float]] = []
 
     # --- spool ---
     def _job_dir(self, job_id: str) -> Path:
@@ -280,6 +325,7 @@ class JobQueue:
         claimed = self._claim_next()
         if claimed is None:
             return None
+        self._series = []
         try:
             deps.serve.stop()
         except Exception as exc:  # noqa: BLE001 - refuse rather than overlap with serve
@@ -290,6 +336,7 @@ class JobQueue:
             )
         try:
             self._execute(claimed, deps)
+            self._record(claimed, deps)
             self._fail_run(claimed, deps)
         finally:
             self._restore_serve(claimed, deps)
@@ -299,8 +346,32 @@ class JobQueue:
         job.exit_code = EXIT_REFUSED
         self._finish(job, FAILED, f"{REFUSED_PREFIX} {why}")
         if deps is not None:
+            self._record(job, deps)
             self._fail_run(job, deps)
         return job
+
+    def _record(self, job: Job, deps: WorkerDeps) -> None:
+        """Log the job's queue record to MLflow. Never raises, never fails the job."""
+        if deps.tracker is None:
+            return
+        try:
+            self._record_unsafe(self.status(job.job_id), deps.tracker, deps)
+        except Exception as exc:  # noqa: BLE001 - tracking must not touch the job outcome
+            log.warning("mlflow job record for %s skipped (%s)", job.job_id, type(exc).__name__)
+            self._add_note(job, f"mlflow job record skipped ({type(exc).__name__})")
+
+    def _record_unsafe(self, job: Job, tracker: JobTracker, deps: WorkerDeps) -> None:
+        run_id = job.env.get("MLFLOW_RUN_ID")
+        own_run = run_id is None
+        if run_id is None:
+            run_id = tracker.create_gpu_job_run(job.job_id)
+        try:
+            tracker.log_job_record(
+                run_id, job_params(job), job_tags(job), job_metrics(job), self._series
+            )
+        finally:
+            if own_run:
+                tracker.finish_run(run_id, ok=job.status == DONE)
 
     def _fail_run(self, job: Job, deps: WorkerDeps) -> None:
         """Failed, killed or cancelled job with an MLflow child run: end the run FAILED.
@@ -371,6 +442,11 @@ class JobQueue:
             poll_ms=deps.poll_ms,
             meminfo=deps.meminfo,
             on_kill=lambda: kill_job_containers(prefix, job.job_id, deps.runner),
+            on_sample=JobSampler(
+                interval_s=deps.sample_interval_s,
+                gpu_probe=deps.gpu_probe,
+                series=self._series,
+            ),
         )
         dog.start()
         try:

@@ -20,6 +20,7 @@ import typer
 from cx_voice import __version__
 from cx_voice.common.config import load_serve_config
 from cx_voice.common.env import Settings, SettingsError, load_settings
+from cx_voice.ops.jobtrack import nvidia_smi_util
 from cx_voice.ops.launcher import capture_job_vars
 from cx_voice.ops.queue import Job, JobQueue, WorkerBusy, WorkerDeps
 from cx_voice.ops.serve import ComposeServe
@@ -258,6 +259,8 @@ def _worker_deps(settings: Settings) -> WorkerDeps:
         uat_exists=lambda: tracker.alias_exists(base, "uat"),
         repo=repo,
         fail_run=tracker.fail_run_if_running,
+        tracker=tracker,
+        gpu_probe=nvidia_smi_util,
     )
 
 
