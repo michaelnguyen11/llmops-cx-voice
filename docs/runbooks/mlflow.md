@@ -176,7 +176,7 @@ Every `cxv queue` job is recorded in MLflow by the worker (best effort: a tracki
 | Where | Name | Meaning |
 |---|---|---|
 | params | `queue.job_id`, `queue.submitted_at`, `queue.image_digest`, `queue.cmd_kind` | which job, when queued, image id at launch, `swift sft` / `swift infer` / program name |
-| metrics | `queue.wait_s`, `queue.run_s`, `queue.exit_code` | queue wait, run time, exit code (137 after a kill) |
+| metrics | `queue.wait_s`, `queue.run_s`, `queue.exit_code` | queue wait, run time, exit code (-9 when the process group was SIGKILLed) |
 | metrics | `mem.peak_used_gb`, `mem.min_available_gb` | host peak use and lowest `MemAvailable` (unified memory: this is GPU memory too) |
 | series | `mem.used_gb` (step = elapsed seconds, one point per 5 s) | from the watchdog's own polling, no second poller |
 | series | `gpu.util_pct` (same steps) | `nvidia-smi` utilisation; omitted when the GPU reports `N/A` |
