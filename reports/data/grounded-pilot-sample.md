@@ -6,12 +6,12 @@ Rows built by the variants stage (ADR-018, spec 2.2-2.4, 2.7). Every target is r
 
 ## Run notes
 
-- Indicative only: 300 labelled MultiDoc2Dial train turns (the G.3 stratified sample, seed 42) out of ~26k eligible; ratios and drop counts on this sample do not predict the full run. The full report (reports/data/grounded-pilot.md) follows the owner-approved full labelling run.
-- No Claude call: the G.3 cached verdicts (judge spec 10de3b3964a1f4a7, the pre-fix G.3 sample) were read from the G.3 scratch output. G.3 PR #36 is changing candidate order and verdict checks, so this report will be regenerated on the new sample.
+- Indicative only: 300 labelled MultiDoc2Dial train turns (the merged G.3 stratified sample, seed 42) out of ~26k eligible; ratios and drop counts on this sample do not predict the full run. The full report (reports/data/grounded-pilot.md) follows the owner-approved full labelling run.
+- No Claude call: labels were read from the judge store judge-e16652f726ba8e14 (the merged G.3 label spec) through a cache-only judge that fails on any miss; all 300 turns were in the store, 0 failures. Retrieval (local MultiDoc2Dial BM25) was re-run with main's code.
 - ABCD (filler_source) conversations: the abcd rows of a cached full plain build's de-macro stage (clean, redact, de-macro done; no scores, because the score stage is not cached), read in a scratch script instead of re-running the plain build. In a real build they are the plain build's in-memory list after scoring, so min_score applies there.
 - Only train turns are labelled (G.3), so dev and eval have no MultiDoc2Dial grounded or not_covered candidates and the per-split 60/20/20 mix trims them to zero rows. The grounded eval file is therefore empty here.
-- min_grounded_share is far below 0.2 only because 300 of ~26k turns are labelled; the pilot build warns instead of refusing. Over the labelled eligible turns the share is shown below.
-- Run: 8 s wall, 0.76 GB peak RSS (CPU only, no GPU).
+- min_grounded_share is far below 0.2 only because 300 of ~26k turns are labelled; the pilot build warns instead of refusing. The share over the labelled eligible turns is shown below.
+- Run: variants stage 1.8 s; whole scratch run (retrieve + cached labels + variants) 61 s wall, 0.60 GB peak RSS, CPU only (no GPU).
 
 ## Settings
 
@@ -30,21 +30,21 @@ Rows built by the variants stage (ADR-018, spec 2.2-2.4, 2.7). Every target is r
 
 | split | grounded | not_covered | small_talk |
 |---|---|---|---|
-| train | 171 | 54 | 57 |
+| train | 170 | 54 | 57 |
 | dev | 0 | 0 | 0 |
 | eval | 0 | 0 | 0 |
-| **all** | 171 | 54 | 57 |
+| **all** | 170 | 54 | 57 |
 
-Shares over all splits: grounded 60.6%, not_covered 19.1%, small_talk 20.2%.
+Shares over all splits: grounded 60.5%, not_covered 19.2%, small_talk 20.3%.
 
 Files:
 
 | file | rows | by variant | sha256 |
 |---|---|---|---|
 | `grounded/eval/eval-grounded-v1.jsonl` | 0 | {} | `e3b0c44298fc` |
-| `grounded/opsd/voice.jsonl` | 282 | {'grounded': 171, 'not_covered': 54, 'small_talk': 57} | `70c078bd1157` |
+| `grounded/opsd/voice.jsonl` | 281 | {'grounded': 170, 'not_covered': 54, 'small_talk': 57} | `4d76eaf08416` |
 | `grounded/sft/dev.jsonl` | 0 | {} | `e3b0c44298fc` |
-| `grounded/sft/train.jsonl` | 282 | {'grounded': 171, 'not_covered': 54, 'small_talk': 57} | `36e2b5f62f1d` |
+| `grounded/sft/train.jsonl` | 281 | {'grounded': 170, 'not_covered': 54, 'small_talk': 57} | `c5adbd394520` |
 
 ## Domain x variant
 
@@ -53,20 +53,20 @@ Domain = MultiDoc2Dial domain of the conversation (`dmv`, `ssa`, `studentaid`, `
 | domain (all splits) | grounded | not_covered | small_talk |
 |---|---|---|---|
 | abcd | 0 | 14 | 52 |
-| dmv | 48 | 10 | 2 |
-| ssa | 41 | 11 | 0 |
+| dmv | 47 | 10 | 2 |
+| ssa | 41 | 10 | 0 |
 | studentaid | 32 | 10 | 3 |
-| va | 50 | 9 | 0 |
+| va | 50 | 10 | 0 |
 
 train:
 
 | domain | grounded | not_covered | small_talk |
 |---|---|---|---|
 | abcd | 0 | 14 | 52 |
-| dmv | 48 | 10 | 2 |
-| ssa | 41 | 11 | 0 |
+| dmv | 47 | 10 | 2 |
+| ssa | 41 | 10 | 0 |
 | studentaid | 32 | 10 | 3 |
-| va | 50 | 9 | 0 |
+| va | 50 | 10 | 0 |
 
 ## Drops by reason
 
@@ -76,14 +76,14 @@ Per turn, first failing rule. `md2d.*`: MultiDoc2Dial turns that are no candidat
 |---|---|
 | abcd.macro_target | 4010 |
 | grounded.has_url | 1 |
-| grounded.no_factual_claims | 55 |
-| grounded.no_supports | 6 |
-| grounded.unsupported_claims | 7 |
+| grounded.no_factual_claims | 57 |
+| grounded.no_supports | 5 |
+| grounded.unsupported_claims | 8 |
 | md2d.history_not_user | 2069 |
 | md2d.no_label | 26928 |
 | not_covered.abcd_no_retrieval | 3 |
-| not_covered.no_factual_claims | 55 |
-| not_covered.no_supports | 6 |
+| not_covered.no_factual_claims | 57 |
+| not_covered.no_supports | 5 |
 | not_covered.ratio_trim | 1670 |
 | small_talk.duplicate | 26 |
 | small_talk.ratio_trim | 658 |
@@ -94,18 +94,18 @@ Per turn, first failing rule. `md2d.*`: MultiDoc2Dial turns that are no candidat
 |---|---|
 | not_covered from MultiDoc2Dial (supports + partial removed) | 40 (74.1%) |
 | not_covered ABCD-native (assumed-irrelevant MultiDoc2Dial chunks) | 14 (25.9%) |
-| MultiDoc2Dial not_covered using the cross-domain filler fallback (no chunk labelled irrelevant) | 15 (37.5%) |
-| grounded rows topped up with cross-domain fillers (< distractors.min labelled irrelevant) | 65 (38.0%) |
-| grounded rows whose supports chunk is a gold section the retriever did NOT return | 132 (77.2%) |
+| MultiDoc2Dial not_covered using the cross-domain filler fallback (no chunk labelled irrelevant) | 14 (35.0%) |
+| grounded rows topped up with cross-domain fillers (< distractors.min labelled irrelevant) | 61 (35.9%) |
+| grounded rows whose supports chunk is a gold section the retriever did NOT return | 131 (77.1%) |
 | small_talk from MultiDoc2Dial / ABCD | 5 / 52 |
-| shown chunks containing a literal `[n]` in their content | 33 |
+| shown chunks containing a literal `[n]` in their content | 30 |
 
 Chunks per row (a count that differs by variant would be a shortcut):
 
 | variant | 0 | 1 | 2 | 3 | 4 | 5 |
 |---|---|---|---|---|---|---|
-| grounded | 0 | 0 | 117 | 44 | 7 | 3 |
-| not_covered | 0 | 6 | 18 | 30 | 0 | 0 |
+| grounded | 0 | 0 | 122 | 39 | 6 | 3 |
+| not_covered | 0 | 4 | 20 | 30 | 0 | 0 |
 | small_talk | 57 | 0 | 0 | 0 | 0 | 0 |
 
 ## Hold-text reuse (MultiDoc2Dial not_covered targets)
@@ -125,6 +125,7 @@ Most used:
 | `'Okay, let me see here.'` | 1 |
 | `'Sure! Let me pull up that information for you. One moment.'` | 1 |
 | `'Just a moment I will get that for you'` | 1 |
+| `'Sure thing. Let me find that information for you.'` | 1 |
 | `'I am sorry about that, let me check it for you, just a second.'` | 1 |
 | `'I will check the system to see if this is an issue on our end'` | 1 |
 | `'Sure thing, just a minute.'` | 1 |
@@ -136,11 +137,10 @@ Most used:
 | `'I am checking with the system to see what is going on.'` | 1 |
 | `'Okay, one moment.'` | 1 |
 | `'Oh no let me look into our system.'` | 1 |
-| `"Ok, let's look into this for you"` | 1 |
 
 ## min_grounded_share
 
-Grounded SFT rows (train + dev) 171 / eligible MultiDoc2Dial agent turns (train + dev; customer message right before; not small talk) 25915 = **0.0066** vs `min_grounded_share` 0.2: UNDER the threshold (a full build refuses; a pilot warns). Of the eligible turns, 272 are labelled: grounded rows / labelled eligible turns = 62.9%.
+Grounded SFT rows (train + dev) 170 / eligible MultiDoc2Dial agent turns (train + dev; customer message right before; not small talk) 25915 = **0.0066** vs `min_grounded_share` 0.2: UNDER the threshold (a full build refuses; a pilot warns). Of the eligible turns, 272 are labelled: grounded rows / labelled eligible turns = 62.5%.
 
 ## Examples
 
@@ -148,233 +148,48 @@ Up to 20 seeded picks per variant (seed 1) from the train SFT rows (dev and eval
 
 ### grounded (20)
 
-**`multidoc2dial:814857d03c1f818e72de11046d6cee0a#11`** (grounded; 3 chunks; 10 earlier turns not shown; k 3; distractor ids 2; removed ids 0)
+**`multidoc2dial:87ede072b74cc25d47d964ce03e23aa7#13`** (grounded; 2 chunks; 12 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
 
 Last user message:
 
 ```text
 <documents>
-[1] Department of Veterans Affairs (VA) Education Benefits
-Department of Veterans Affairs (VA) Education Benefits
+[1] Still have questions?
+If you have questions or need help understanding how to change your address and telephone number online , call our toll - free number a 1 - 800 - 772 - 1213 or visit your Social Security office. If you are deaf or hard of hearing , call our toll - free TTY number , 1 - 800 - 325 - 0778, between7 a.m. and 7 p.m. Monday through Friday.
 
-[2] Family member benefits
-Learn about the benefits you may qualify for as a spouse, dependent, or survivor. And find out what you're eligible for as a family member caring for a Veteran with disabilities.
-
-[3] Follow us
-Veterans Affairs Facebook Veterans Affairs Instagram Veterans Affairs Twitter Veterans Affairs YouTube
+[2] Social Security Credits
+You must earn at least 40 Social Security credits to qualify for Social Security benefits. You earn Social Security credits when you work and pay Social Security taxes.
 </documents>
 
-what about other benefits for family?
+yes
 ```
 
 Target:
 
 ```text
-You can learn about the benefits you may qualify for as a spouse , dependent , or survivor . Also, find out what you are eligible for as a family member caring for a Veteran with disabilities .
+call our toll - free number a 1 - 800 - 772 - 1213 or visit your Social Security office
 ```
 
-**`multidoc2dial:eea7bb535383bb0fe04af453e4d59004#4`** (grounded; 3 chunks; 2 earlier turns not shown; k 3; distractor ids 2; removed ids 0)
+**`multidoc2dial:eedfdf848bc86c30ba8d75b70374df0c#7`** (grounded; 2 chunks; 6 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
 
 Last user message:
 
 ```text
 <documents>
-[1] How to renew
-Your application for renewal of a Driving School License must be submitted between 30 and 60 days before the license expires the expiration date is printed on your license. As part of the renewal process , you must provide updated information about your driving school including : Driving School Renewal Application [1] form MV-522 Proof of Worker s Compensation form C-105.2 or U-26.3 and Disability Benefits Insurance Coverage form DB-120.1, OR a Certificate of Attestation of Exemption of Worker s Compensation and Disability Benefits Insurance Coverage form CE-200. Payment of the license fee. You must include a check or money order for the renewal fee as identified on the application, payable to Commissioner of Motor Vehicles. Starter Checks cannot be accepted.
+[1] Getting Benefits While Working
+You can work while you receive Social Security retirement or survivors benefits. When you do , it could mean a higher benefit for you in the future.
 
-[2] Important reminders
-If you fail to maintain current, updated information with the DMV , you will lose your commercial driving privileges.
-
-[3] Will the DMV accept copies or faxes of my Insurance Identification Card?
-Yes. However , the DMV will not accept a card if the DMV barcode reader cannot read scan the barcode.
+[2] Do I receive point and insurance reduction if I take an I-PIRP course?
+Yes. When you complete an I - PIRP course , you receive the same benefits as when you complete a classroom PIRP course. You can reduce your driver violation point total by a maximum of four points , and you can save ten percent on your auto liability and collision insurance premiums.
 </documents>
 
-Yes, everything is updated.
+Do I get the same benefits completing an I-PIRP course as I would a classroom PIRP course?
 ```
 
 Target:
 
 ```text
-Then you need your Driving School Renewal Application, Proof of Workers Compensation form, and Disability Benefits Coverage form.
-```
-
-**`multidoc2dial:f83693b3940f24e924cad51a76fa8f2a#3`** (grounded; 2 chunks; 2 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
-
-Last user message:
-
-```text
-<documents>
-[1] What is the procedure for course cancellation and/or refunds?
-If the sponsor cannot conduct the course or any part of the course , they must give you the option to receive a full refund of all course fees. The sponsor can also offer you the option to reschedule the course, if and when the course is available.
-
-[2] DMV Point System Summary
-Your course sponsor : _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
-</documents>
-
-Yes, my sponsor did not finish teaching the course.
-```
-
-Target:
-
-```text
-They will have to give you the option to receive a full refund of all course fees or reschedule the course.
-```
-
-**`multidoc2dial:be3d0426d273b85f076149d3d89530a2#14`** (grounded; 2 chunks; 12 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
-
-Last user message:
-
-```text
-<documents>
-[1] Category III
-And one of these is true. You: Were on active duty on September 30 , 1990 , and involuntarily separated not by your choice after February 2 , 1991, or Involuntarily separated on or after November 30 , 1993 , or Chose to voluntarily separate under either the Voluntary Separation Incentive VSI program or the Special Separation Benefit SSB program
-
-[2] If your federal student loan payments are high compared to your income, you may want to repay your loans under an income-driven repayment plan.
-If you're seeking Public Service Loan Forgiveness , you should repay your federal student loans under an income - driven repayment plan.
-</documents>
-
-Ok, I was told that I qualify for Montgomery Bill under Category III. What does that category mean anyway?
-```
-
-Target:
-
-```text
-That category is for veterans who were on active duty on September 30, 1990. Does that apply to you?
-```
-
-**`multidoc2dial:e05cf7943455b5ec9898265ab1ef34d3#1`** (grounded; 2 chunks; 0 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
-
-Last user message:
-
-```text
-<documents>
-[1] Drivers from other states
-Drivers from other states
-
-[2] Online Manual Orders
-Most DMV manuals are available online through the DMV Publications [11] page. This includes the Online Driver's Manual and Study Guide with quizzes [12].
-</documents>
-
-We need drivers manuals
-```
-
-Target:
-
-```text
-Okay, most DMV manuals are available online through the DMV Publications page. You can get the Online Driver's Manual and Study Guide with quizzes.
-```
-
-**`multidoc2dial:72ef79b4285cf21e472d7ea32067f21d#11`** (grounded; 2 chunks; 10 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
-
-Last user message:
-
-```text
-<documents>
-[1] What does an accredited representative or a VSO do?
-What does an accredited representative or a VSO do?
-
-[2] What does it cost to use an accredited representative or a VSO?
-In general , no individual or organization may charge you a fee to help you file your initial application for benefits. But they may charge you for unusual expenses. It s only after we ve made a decision about your original claim that VA - accredited claims agents and attorneys may charge for their services. Make sure you ask up front what, if any, fees you ll be charged. If you believe a claims agent or attorney charged a fee that s too high , you can challenge it. Find out more in the How to Challenge a Fee guide
-</documents>
-
-Does it cost alot to use an accredited representative or a VSO?
-```
-
-Target:
-
-```text
-Actually, you are not charged a fee to help file your initial application for benefit; but can for unusual expenses.
-```
-
-**`multidoc2dial:eabfbbed80c4e1c9d1a1f4814e334249#3`** (grounded; 2 chunks; 2 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
-
-Last user message:
-
-```text
-<documents>
-[1] Will the DMV accept copies or faxes of my Insurance Identification Card?
-Yes. However , the DMV will not accept a card if the DMV barcode reader cannot read scan the barcode.
-
-[2] Drivers from other states
-If you have a driver license issued in another state, and you meet the other requirements , you can receive a conditional driving privilege or a restricted driving privilege to drive in NY State. The conditions or the restrictions are the same as the conditions or restrictions for a driver with a NY State driver license.
-</documents>
-
-Yes, I do.
-```
-
-Target:
-
-```text
-Yes, you can obtain a restricted driving privilege to drive in NY. The restrictions on your license will be the same as those for a driver with a NY driver's license.
-```
-
-**`multidoc2dial:f2c5c2583438a272b73c259c5e83a2eb#8`** (grounded; 3 chunks; 6 earlier turns not shown; k 3; distractor ids 2; removed ids 0)
-
-Last user message:
-
-```text
-<documents>
-[1] What happens if my NY State registration expires while I am on active duty?
-What happens if my NY State registration expires while I am on active duty?
-
-[2] Am I eligible for VA DIC as a surviving spouse or dependent?
-The service member died from an injury or illness while on active duty or in the line of duty while on active duty for training , or
-
-[3] How do I prepare before starting my application?
-If you re an active - duty Servicemember , you ll need : A statement of service signed by your commander, adjutant, or personnel officer showing this information : Your full name Your Social Security number Your date of birth you entered duty The date The duration of any lost time The name of the command providing the information
-</documents>
-
-If I am an active duty member, do I need to have the benefit?
-```
-
-Target:
-
-```text
-A statement of service signed by your commander , adjutant , or personnel officer showing this information
-```
-
-**`multidoc2dial:f0158e752639edce6923418a00d16799#7`** (grounded; 2 chunks; 6 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
-
-Last user message:
-
-```text
-<documents>
-[1] An adult with a disability
-You can now file for Supplemental Security Income SSI online but only if you meet certain requirements. You are eligible to file online for SSI if you : Are between the ages of 18 and 65 ; Have never been married ; Aren t blind ; Are a U.S. citizen residing in one of the fifty states, District of Columbia, or the Northern Mariana Islands ; Haven t applied for or received SSI benefits in the past ; and Are applying for Social Security Disability Insurance at the same time as your SSI claim. Find out if you are eligible to receive Social Security Disability Benefits.
-
-[2] Contact Information for Loans Not Owned by ED
-If you have Federal Perkins Loans that are not owned by ED , contact the school where you received your Federal Perkins Loan for details about repaying your loan. Your school may be the servicer for your loan.
-</documents>
-
-if the person we're helping is disabled is there a way to do all of the application online?
-```
-
-Target:
-
-```text
-You can file for SSI online but only if you meet certain requirements.
-```
-
-**`multidoc2dial:6d0f387013c2b03fbd842b592d36f2e9#8`** (grounded; 2 chunks; 6 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
-
-Last user message:
-
-```text
-<documents>
-[1] You, or Your Family Members, May Be Eligible for Increased Benefits
-If you are at least age 65 , you may be eligible for cash benefits on your own record. If you are full retirement age or older , you can work and receive your monthly Social Security benefits, no matter how much you earn. Please review this publication for more information.
-
-[2] Are other family members eligible?
-Under certain circumstances , the following family members may be eligible : A stepchild, grandchild, step grandchild, or adopted child ; and Parents , age 62 or older , who were dependent on the deceased for at least half of their support.
-</documents>
-
-One more concern about the family members eligibility. Could you please inform me what family members would may be eligible?
-```
-
-Target:
-
-```text
-Do you have a stepchild, grandchild, step grandchild, or adopted child could be eligible.
+Yes, you would receive the same benefits. This includes being able to reduce your driver violation point total by a maximum for 4 points and entitles you to save 10% on your auto liability and collision insurance premiums.
 ```
 
 **`multidoc2dial:fa8639448ad94d09d951d98b8e3c4353#6`** (grounded; 2 chunks; 4 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
@@ -400,51 +215,227 @@ Target:
 Veterans who served on a Blue Water Navy vessel offshore of the Republic of Vietnam , or on another U.S. Navy or Coast Guard ship operating in the coastal waterways of Vietnam between January 9 , 1962 , and May 7 , 1975 , are now entitled to a presumption of service connection for illnesses related to Agent Orange exposure . This is a result of Public Law 116 - 23 , also known as the Blue Water Navy Vietnam Veterans Act of 2019 .
 ```
 
-**`multidoc2dial:ddbb9eb2d635b2827deb31c28df9173b#15`** (grounded; 3 chunks; 14 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
+**`multidoc2dial:bef362e34e344b4f0dc496ee710b7f55#5`** (grounded; 2 chunks; 4 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
 
 Last user message:
 
 ```text
 <documents>
-[1] Information for Advocates, Attorneys, and Third Parties
-If you are an Advocate, Attorney, or Third Party Representative and you are helping someone prepare an online Social Security benefit application , there are some things you should know.
+[1] What other ways can I apply?
+You can also apply : By phone - Call us at 1 - 800 - 772 - 1213 from 7 a.m. to 7 p.m. Monday through Friday. If you are deaf or hard of hearing , you can call us at TTY 1 - 800 - 325 - 0778. In person - Visit your local Social Security office. Call first to make an appointment.
 
-[2] Information for Advocates, Attorneys, and Third Parties
-If you are an Advocate, Attorney, or Third Party Representative and you are helping someone prepare an online Social Security benefit application , there are some things you should know.
-
-[3] What else should I know about the exam?
-What else should I know about the exam?
+[2] A child with a disability
+Social Security does not yet have an online application for Children s benefits. Visit Apply For Disability Benefits Child Under Age 18 to apply for your child.
 </documents>
 
-Is there anything else I should know as an advocate?
+It's okay. Now, I am having problems with the internet in my house. Are there other ways besides online to apply for disability benefits?
 ```
 
 Target:
 
 ```text
-Yes, there are more things you should know.
+Yes, you can apply by calling us at 1-800-772-1213 from 7am to 7pm Monday through Friday.
 ```
 
-**`multidoc2dial:3146c63e5c3854d85615c00e565872c5#12`** (grounded; 2 chunks; 10 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
+**`multidoc2dial:e4f1a6baf7a2c4ea1aa6d27f44e6b54a#5`** (grounded; 2 chunks; 4 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
 
 Last user message:
 
 ```text
 <documents>
-[1] Registering the vehicle if you have a title
-Read more about registering a vehicle if you have a title [9]. Your insurance company will: 1) give you 2 barcoded original NY State Insurance ID cards (see a sample [10]) or provide you with access to your digital electronic NY State Insurance ID Card 2) send an electronic notice of insurance coverage to the DMV (your insurance agent or broker cannot file this notice) Your NY State Insurance ID cards and the electronic notice together verify your coverage. We need both. You must register your vehicle within 180 days of the effective date on your Insurance ID Card. Bring one copy or form of your Insurance ID Card with you. The DMV office will keep the paper card. Keep the other paper card with the vehicle as your proof of insurance. Anyone operating your vehicle must be able to provide proof of insurance. Learn more about NY State Insurance Requirements [11].
+[1] Am I a highly qualified teacher?
+Am I a highly qualified teacher?
 
-[2] Next Steps
-Even if you do not qualify for benefits on someone else's record , some members of your family may qualify for benefits on your record. If you: never married or had children , go to " How You Apply For Retirement Benefits Or Medicare. "
+[2] My name changed
+You cannot renew registrations online for vehicles that are exempt registration fees - you must bring documentation that proves the vehicle is eligible for exempt status to a DMV office [9 ] that require proof of insurance, a tax certificate, or another document for each renewal vehicles vehicles that weigh 55,000 lbs. or more for - hire vehicles this includes taxis, livery vehicles, and buses semi - trailers with 6-year registrations vehicles with an apportioned registration issued under the International Registration Plan IRP vehicles with an ambulance, New York Press NYP, government or official registration rental vehicles If you are eligible for a' no fee' registration , you will need to renew at an office. You will need to bring documentation to prove you are eligible for exempt status. Only use the temporary if your registration is expired or about to expire , while you wait for your new registration documents to arrive in the mail.
 </documents>
 
-Even if I don't qualify for benefits on someone else's record, can a family member still qualify for benefits on my record?
+I'd like to ask another question about the name update. If I am qualified for a 'no charge' registration, how do I go about registering?
 ```
 
 Target:
 
 ```text
-Yes, they may still be eligible to receive benefits from your record.
+You will need to renew at a DMV office and you will need to bring documentation to prove you are eligible for exempt status.
+```
+
+**`multidoc2dial:72f623274ac0b1c5a88a9e1b6ecb652b#11`** (grounded; 2 chunks; 10 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
+
+Last user message:
+
+```text
+<documents>
+[1] Sign in to your mySocial Security account and update your information
+Creating a free my Social Security account takes less than 10 minutes, lets you change and update your information and gives you access to many other online services.
+
+[2] Social Security Should Be Just One Part Of Your Retirement Plan
+Social Security Should Be Just One Part Of Your Retirement Plan
+</documents>
+
+I know you just said something about it, but specifically what can i do there?
+```
+
+Target:
+
+```text
+You can change and update your information, besides giving you access to many other online services.
+```
+
+**`multidoc2dial:eae39edd57fe4ebfa20edb08e60d8e40#11`** (grounded; 2 chunks; 10 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
+
+Last user message:
+
+```text
+<documents>
+[1] College Preparation YouTube Playlist
+What is the Most Surprising Thing About College?
+
+[2] Choosing a School
+You have a variety of college options, from two - year community and junior colleges, to four - year colleges and universities, to technical, vocational, and trade schools. Get tips on things to consider when you re choosing a school, and use our free college search tool to find a school that matches your interests, career goals, and financial situation.
+</documents>
+
+the safest thing is that it meets the required standards since I read most of these but what are the terms that I can choose when deciding for a college school?
+```
+
+Target:
+
+```text
+You can choose between a two-year community and junior colleges or a four-year college and university.
+```
+
+**`multidoc2dial:f3a3d012a38ef06e3b4800c4b12890b7#7`** (grounded; 2 chunks; 6 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
+
+Last user message:
+
+```text
+<documents>
+[1] If I have been granted Deferred Action for Childhood Arrivals (DACA), am I eligible for federal student aid?
+If I have been granted Deferred Action for Childhood Arrivals (DACA), am I eligible for federal student aid?
+
+[2] What is a Direct PLUS Loan Application for Graduate/Professional Students?
+BEFORE YOU CONTINUE: If you have placed a security freeze on your credit file , you must lift or remove the freeze at each credit bureau before you continue. Your application will not be processed if you have a security freeze.
+</documents>
+
+My application process has been stalled, why is this?
+```
+
+Target:
+
+```text
+It might be because of the following: If you have placed a security freeze on your credit file, you must lift or remove the freeze at each credit bureau before you continue. Your application will not be processed if you have a security freeze. .
+```
+
+**`multidoc2dial:f22ac5097725304bb81e22c645d43dd6#9`** (grounded; 2 chunks; 8 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
+
+Last user message:
+
+```text
+<documents>
+[1] Estimate trailer and boat registration fees
+Trailer and boat registration fees are calculated differently. You can t use the online service to estimate them. See register a trailer [6], or register a boat [7] for how to estimate these registration fees. Metropolitan Commuter Transportation District You don t need to pay sales tax when you register if you show DMV acceptable proof that you paid the sales tax when you bought the vehicle, or if the registration is tax exempt. See sales tax information [2].
+
+[2] Number Of Credits Needed For Disability Benefits
+The following table shows how many years of work credits you need to meet the duration of work test based on your age when your disability began. For the duration of work test , your work does not have to fall within a certain period. The table only provides an estimate of how many work credits you need. It does not cover all situations. If you are statutorily blind , you must only meet the duration of work test. When statutory blindness is involved , there is not a recent work test requirement.
+</documents>
+
+Is there a way to estimate boat registration fees online?
+```
+
+Target:
+
+```text
+At this time, you are not able to estimate fees online for boats or trailers.
+```
+
+**`multidoc2dial:6de8ba95f233318161bb0a9870870b30#13`** (grounded; 2 chunks; 12 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
+
+Last user message:
+
+```text
+<documents>
+[1] I have a personalized picture plate, and want to replace it with a different picture plate. Can I keep my current personalized combination and use it on my new picture plate?
+If the category of plate you want allows personalized combinations containing the number of characters on your current plates , you may have the combination on your new custom plates. Most picture plates require a $31.25 annual personalized fee in addition to the $31.25 custom plate fee. You must also pay a plate fee for the new plates , but you will get credit for the custom plate fees you already paid on your current registration.
+
+[2] New picture plate developed for a group or organization
+New picture plate developed for a group or organization
+</documents>
+
+How much is a picture plate per year?
+```
+
+Target:
+
+```text
+Most picture plates have a $ 31.25 annual personalized fee in addition to the $ 31.25 custom plate fee.
+```
+
+**`multidoc2dial:fd38b3f007153f2fe6659beaf07102ce#1`** (grounded; 2 chunks; 0 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
+
+Last user message:
+
+```text
+<documents>
+[1] More questions about adding a dependent to your VA disability compensation
+Department of Veterans Affairs Evidence Intake Center PO Box 4444 Janesville , WI 53547 - 4444
+
+[2] VA disability compensation for PTSD
+Posttraumatic stress can happen after someone goes through a traumatic event such as combat, an assault, or a disaster. Most people have some stress reactions following trauma. But if the reactions don t go away over time or they disrupt your life , you may have posttraumatic stress disorder PTSD. Find out if you can get disability compensation or benefits if you have symptoms of PTSD.
+</documents>
+
+Hi, i need information about VA disability compensation for PTSD
+```
+
+Target:
+
+```text
+Posttraumatic stress can happen after someone goes through a traumatic event such as combat , an assault , or a disaster .
+```
+
+**`multidoc2dial:df25a76cb76dfe6be2f9d1bef705b0ae#10`** (grounded; 3 chunks; 6 earlier turns not shown; k 3; distractor ids 2; removed ids 0)
+
+Last user message:
+
+```text
+<documents>
+[1] Department of Veterans Affairs (VA) Education Benefits
+Department of Veterans Affairs (VA) Education Benefits
+
+[2] Follow us
+Veterans Affairs Facebook Veterans Affairs Instagram Veterans Affairs Twitter Veterans Affairs YouTube
+
+[3] Manage your health and benefits
+Pay your VA copay billPay your VA copay securely online, by phone or mail, or in person and find out what to do if you're struggling to make payments.
+</documents>
+
+How has this appointment worked?
+```
+
+Target:
+
+```text
+there is the program Manage your health and benefits
+```
+
+**`multidoc2dial:32ae0a8871ed16a516fd7930d55e0305#3`** (grounded; 2 chunks; 2 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
+
+Last user message:
+
+```text
+<documents>
+[1] Student loan deferment allows you to temporarily stop making payments.
+With deferment , you won t have to make a payment. However , you probably won t be making any progress toward forgiveness or paying back your loan. As an alternative , consider income - driven repayment.
+
+[2] Have you been told you can t get federal student aid any longer?
+Have you been told you can t get federal student aid any longer?
+</documents>
+
+Are there any other alternatives to consider?
+```
+
+Target:
+
+```text
+Actually yes, there is an income-driven repayment plan that you should consider.
 ```
 
 **`multidoc2dial:03a78ea0b85872e6ab803a60c3105a01#9`** (grounded; 2 chunks; 8 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
@@ -456,8 +447,8 @@ Last user message:
 [1] For family members of service members and Veterans with service-connected disabilities
 Dependent family membersFind out if you're eligible for certain counseling services, training, and education benefits.
 
-[2] Divorced or Separated Parents Who Live Together
-If your divorced parents live together, you ll indicate their marital status as Unmarried and both legal parents living together , " and you will answer questions about both of them on the FAFSA form.
+[2] What if my parents are divorced or separated?
+Keep the following in mind as you read this section : For FAFSA purposes , your married parents are separated if they are considered legally separated by a state, or if they are legally married but have chosen to live separate lives, including living in separate households, as though they were not married. When two married persons live as a married couple but are separated by physical distance or have separate households , they are considered married for FAFSA purposes.
 </documents>
 
 One more thing to add to the VR&E facilities. Are these services available to family members of service members and veterans?
@@ -469,164 +460,163 @@ Target:
 Yes, dependent family members can get counseling services, training, and education benefits.
 ```
 
-**`multidoc2dial:774999a5a66b872c52bb8b314f29bd4d#3`** (grounded; 2 chunks; 2 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
+**`multidoc2dial:799b012f91059b59930d2dcb11597c4c#4`** (grounded; 3 chunks; 2 earlier turns not shown; k 3; distractor ids 2; removed ids 0)
 
 Last user message:
 
 ```text
 <documents>
-[1] What if I need help understanding my benefits or accessing services?
-What if I need help understanding my benefits or accessing services?
+[1] Order at a DMV office
+Yes , but you can save yourself trip. It s faster and easier to do it online.
 
-[2] 1. Why do I have to self-certify?
-New federal regulations require all commercial drivers to certify to the Department of Motor Vehicles DMV the type of driving they perform or expect to perform. Drivers that self - certify to a non - excepted driving type NA or NI are also required to submit a copy of their USDOT Medical Examiner s Certificate.
+[2] If I remove a vehicle from the road, can I keep my personalized plates?
+Yes. You can store your personalized plates at most DMV offices.
+
+[3] If You Have a Repair Problem
+First , attempt to resolve the issue with the management of the business. Keep a written record of all contacts with management in addition to details about the repair. Copies of work orders and invoices are proof of your attempts to resolve the problem . If a satisfactory resolution is not reached and you wish to file a complaint, you must submit a Vehicle Safety Complaint Report PDF [1] [1] along with any supporting documents to the DMV Consumer & Facilities Services Complaint Unit. To submit electronically , download the complaint report available at the link above to your personal device. Attach and then email the completed report as well as any supporting documents to [email protected] [2]. Please note that DMV staff will communicate with you through email.
 </documents>
 
-Yes i need help understanding self-certification
+yes i tried
 ```
 
 Target:
 
 ```text
-To be in compliance with federal regulations, all commercial drivers are required to certify to the DMV the type of driving they perform or expect to perform. If you self-certify to a non-excepted driving type NA or NI are also requited to submit a copy of their USDOT Medical Examiners Certificate.
+To submit electronically, download the available complaint report at the link above to your personal device. Attach and then email the full report as well as any supporting documents to protected email. Email the entire report, as well as any supporting documents to protected email. Please note that DMV staff will contact you by email.
 ```
 
-**`multidoc2dial:806a31ad3c6f037115a5b4880e353b9b#10`** (grounded; 3 chunks; 8 earlier turns not shown; k 3; distractor ids 2; removed ids 0)
+**`multidoc2dial:84387752232c671121ec78bf74d4651d#11`** (grounded; 3 chunks; 10 earlier turns not shown; k 3; distractor ids 2; removed ids 0)
 
 Last user message:
 
 ```text
 <documents>
-[1] How can I lower the cost of college?
-If you live off - campus , consider sharing a house or apartment with multiple housemates to cut down the cost of rent, and carpool to save on gas and parking. Most colleges and universities sponsor resident advisor programs that offer reduced tuition or reduced room and board costs if you work in a residence hall. You may be eligible for health care benefits including the following : Most young adults can stay on their parents family plan until they turn 26, even if they are married or still living with their parents. If you have been uninsured because of a pre - existing condition , you may be eligible to join the Pre - Existing Condition Insurance Plan. If you are in a new insurance plan , insurance companies cannot charge you a deductible or copays for recommended or preventive services such as flu shots or other immunizations. You can work part - time to pay part of your costs. Be sure your work and school schedules don t conflict and that you have enough time for studying. Here are a couple of options : The Federal Work - Study Program provides an opportunity to earn money while going to school. Ask schools if they participate in the program. Cooperative education programs allow students to alternate between working full - time and studying full - time. Most schools have placement offices that help students find employment and personnel offices that hire students to work on campus.
+[1] More questions about adding a dependent to your VA disability compensation
+If it s been more than one year since you got married or had or adopted a child , we may not pay you back to the date of the marriage, birth, or adoption. Instead , we may pay you back only to the date we received your claim for additional disability for the dependent or, in some cases, up to a year before before this date.
 
-[2] Have you been told you can t get federal student aid any longer?
-Have you been told you can t get federal student aid any longer?
+[2] Follow us
+Veterans Affairs Facebook Veterans Affairs Instagram Veterans Affairs Twitter Veterans Affairs YouTube
 
-[3] Get Temporary Relief
-Because of the impact on interest and potential loan forgiveness , it might be worth exploring another repayment plan before you consider deferment or forbearance. For example , your payments could be more affordable if you change to an income - driven repayment plan.
+[3] In person
+Or get help through your state s Department of Veterans Affairs. Find your state s Department of Veterans Affairs
 </documents>
 
-Is there a good insurance plan that I could consider if I have been uninsured before because of a condition that I had?
+If it s been more than one year since you got married or had or adopted a child
 ```
 
 Target:
 
 ```text
-Then you may be eligible to join the Pre-Existing Condition Insurance Plan.
+we may pay you back only to the date we received your claim for additional disability for the dependent or , in some cases , up to a year before before this date .
 ```
 
-**`multidoc2dial:8fa707b828b18248d69a49d8e05a2553#10`** (grounded; 4 chunks; 8 earlier turns not shown; k 3; distractor ids 2; removed ids 0)
+**`multidoc2dial:93500e1148c9612e092d4e6348b37442#5`** (grounded; 2 chunks; 4 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
 
 Last user message:
 
 ```text
 <documents>
-[1] Social Security Should Be Just One Part Of Your Retirement Plan
-Social Security Should Be Just One Part Of Your Retirement Plan
+[1] How can I submit a complaint about how my college or career school is administering my financial aid?
+IF: your school violated its own policy or federal regulations in its administration of the federal student aid programs for instance, if You believe your school calculated your eligibility for federal student grants, loans, or work - study incorrectly ;
 
-[2] What original documents do I need?
-Anyone age 12 or older requesting an original Social Security number must appear in person for an interview. We will ask for evidence to show you do not have a Social Security number. Here are examples of documents you can use to prove a Social Security number was never assigned : If you lived outside the United States for an extended period , a current or previous passport , school and/or employment records , and any other record that would show long - term residence outside the United States could be used to show you do not have a Social Security number. If you have lived in the United States and you are applying for an original Social Security number , we may ask you for information about the schools you attended or we may ask you to provide copies of tax records that would show you were never assigned a Social Security number.
-
-[3] What original documents do I need?
-Anyone age 12 or older requesting an original Social Security number must appear in person for an interview. We will ask for evidence to show you do not have a Social Security number. Here are examples of documents you can use to prove a Social Security number was never assigned : If you lived outside the United States for an extended period , a current or previous passport , school and/or employment records , and any other record that would show long - term residence outside the United States could be used to show you do not have a Social Security number. If you have lived in the United States and you are applying for an original Social Security number , we may ask you for information about the schools you attended or we may ask you to provide copies of tax records that would show you were never assigned a Social Security number.
-
-[4] Get more information
-Note: Please be ready to give us your name, email address, telephone number, and VA file number or Social Security number.
+[2] Refund Policies
+Find out the school s tuition refund policy. If you enroll but never begin classes , you should get most of your money back. If you begin attending classes but leave before completing your course work , you might be able to get some of your money back. Also find out the school s return - of - aid policy. If you receive federal student aid except for Federal Work - Study and you withdraw from school , some of that money might have to be given back to the source by you or by your school. Even if you don t finish your course work , you ll have to repay the loan funds you received, minus any student loan funds your school has returned to the U.S. Department of Education. Learn more about repaying federal student loans.
 </documents>
 
-I do not have one. I have lived in the US, and I am just now trying to get a social security number.
+What is the refund policy if I stop attending classes before completing my course work?
 ```
 
 Target:
 
 ```text
-Okay, we may need to ask for background on the schools you attended.
+If you begin attending classes but leave before completing your course work, you might be able to get some of your money back.
 ```
 
-**`multidoc2dial:ad900c9c5316e07e8d4a410d23fdea94#9`** (grounded; 2 chunks; 8 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
+**`multidoc2dial:ae63161a1d93c8c2c5d890fbafb44e97#13`** (grounded; 2 chunks; 12 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
 
 Last user message:
 
 ```text
 <documents>
-[1] Students with criminal convictions have limited eligibility for federal student aid.
-Your eligibility for federal student aid can be affected by incarceration and/or the type of conviction you have.
+[1] Veterans Affairs
+Veterans Affairs
 
-[2] My title certificate is lost and I need to remove a lien. What can I do?
-Send an Application for a Duplicate Certificate of Title PDF [2] MV-902 and the original proof that indicates that the lien is satisfied to the address above, or bring them to a DMV office. The DMV processes a duplicate title certificate that does not list the lien and mails the certificate to you. The fee is $20.00. If you request that the DMV remove a lien when you apply for a duplicate title certificate , you can apply by mail or at a DMV office [3].
+[2] How do I get these benefits?
+You ll need to file a claim for disability compensation. When you file , you ll have to provide evidence supporting documents like a doctor s report or medical test results showing that your disability prevents you from holding down a steady job. We ll also review your work and education history. Example : A Veteran has a service - connected heart condition and a 60% disability rating. She was still able to work until last year when she began to get chest pain when doing anything physical, like walking or lifting boxes. Her doctor told her to retire as soon as possible. She filed a claim for more disability compensation. We reviewed her work and education history and agreed that she was individually unemployable because of her service - connected disability. So we increased her disability compensation to the same rate as a 100% disabled Veteran.
 </documents>
 
-I have a lien on my title certificate, but my certificate is lost, is there anything I can do in this instance?
+How do I get these benefits?
 ```
 
 Target:
 
 ```text
-You must send an application for a Duplicate Certificate of Title and original proof which shows that a lien is satisfied to the address that is listed or alternatively, bring them to a DMV office. The DMV will issue you with a duplicate certificate but this does not list the lien. The certificate is mailed to you for a fee of $20.00
+You ll need to file a claim for disability compensation. you ll have to provide evidence supporting documents like a doctor s report or medical test results showing that your disability prevents you from holding down a steady job
 ```
 
-**`multidoc2dial:3ffa4cd8cf978d6ba2981b4290e9bb1c#9`** (grounded; 3 chunks; 6 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
+**`multidoc2dial:4051279d4e3340f7e422b18276439549#11`** (grounded; 4 chunks; 10 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
 
 Last user message:
 
 ```text
 <documents>
-[1] Benefits Planner: Disability | How You Apply | Social Security Administration#2
-If you wish to help another person apply for disability benefits , please read.
+[1] How To Apply
+Applying online is the easiest way to complete your application at a time that works for you, without a trip to the Social Security office. You can also apply by phone or at a Social Security office. This section will tell you about the different options.
 
-[2] How Early Can I Apply?
-Apply four months before you want your Social Security retirement benefits to start. If you want your benefits to start at age 62 , you can apply at age 61 and eight months.
+[2] You Can Apply For Retirement Benefits Or Medicare
+The easiest and quickest way to apply for retirement, spouse's, ex - spouse's, or Medicare benefits is to apply online.
 
-[3] Benefits Planner: Disability | How You Apply
-If you wish to help another person apply for disability benefits , please read.
+[3] Summary of what you need
+that the NY State sales tax was paid or proof of the purchase price of the ATV 1 proof
+
+[4] You Can Apply For Retirement Benefits Or Medicare
+The easiest and quickest way to apply for retirement, spouse's, ex - spouse's, or Medicare benefits is to apply online.
 </documents>
 
-And if it is my wife who wants to apply?
-what if I want to help her apply for the disability benefits?
+Whats the easiest way to apply?
 ```
 
 Target:
 
 ```text
-You can read all the information you need on our publications.
+The easiest and quickest way to apply is online
 ```
 
-**`multidoc2dial:334167bbf201262d3169005a96d019e2#13`** (grounded; 2 chunks; 10 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
+**`multidoc2dial:3921b8f276e637a098c2c0b4aee6052a#7`** (grounded; 2 chunks; 6 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
 
 Last user message:
 
 ```text
 <documents>
-[1] How much funding you ll receive through the program
-For example : A school could provide $1,000 for undergraduates, $1,500 for graduate students, and $2,000 for doctoral students. The school also could provide $1,800 for students in the school of engineering and $2,500 for students in the school of nursing.
+[1] Request a Reconsideration Online for a Non-Medical Determination
+If you received a non - medical determination letter from us that you disagree with or you were denied for a reason that is not disability related for example: income, resources, overpayments, living arrangements, you can request a non - medical appeal online.
 
-[2] How do I use the online application?
-Select the " Apply for Retirement Benefits " button above. You ll be asked to create or sign in to your my Social Security account and then go through a series of screens that will ask you questions about yourself, your family, and your work. Fill out the online application. You can complete your application in a single session or start the application now and finish it sometime later. If you: get stuck on a question , you can skip it and go back later. When you get to the end of the application , we'll let you know if there are any questions you still need to answer. can't complete your online application because you need to look something up, or for any other reason, you can " Return to a Saved Application " later without losing the information you entered. " Sign " the application electronically by clicking on the " Submit Now " button. It will appear on the screen after you have finished filling out the application. The only person who can " sign " the application is the person who is applying for benefits. A legal representative or person helping cannot sign the application. Helping Someone Apply Online.
+[2] I don t have enough proof of name identification to bring to the DMV. What can I do?
+You may already have more proof documents than you think , or you may be able to get some proof documents. Here are some suggestions. Bank card debit with your name preprinted on it. Some banks will give you a card the same day you open an account. Online bill printouts. You can print out a copy of a paperless bill. For example , a phone bill, electricity / gas bill, water bill or cable bill. Divorce papers. You can contact your lawyer to find out where to go to obtain the papers, or check with the state where you got divorced. Remember , you must show us the original documents or a certified copy. Duplicate marriage certificate. You can check with the city, town or county where you were married. A lot of localities will allow you to order duplicates online. High school diploma or GED. You can contact the education department in the state where you graduated for a certified copy. If you attended school at a Community College , you may have received a General Educational Development GED certificate. You can contact the college for a certified copy. U.S. college transcripts. You can order these from a college or university you attended, even if you did not graduate there. You will need to have a photo ID from the college. Work ID , paystub or a W2 from state. These documents do not have to be from New York and they do not have to be current. Union card. The card can be from another state. If you lost the card , you can ask the union for help getting a duplicate. Even if you no longer have that union job , you may be a member for life. Life insurance policy. Check with your parents or spouse if they ever had a life insurance policy in your name. The policy must be in effect for at least 2 years. Check cashing card from a supermarket chain with your name printed on it.
 </documents>
 
-Do I need to complete the application in one session?
+What should I do if I don't find the documents that prove my relationship and identity?
 ```
 
 Target:
 
 ```text
-If you get stuck on a question you can skip it and go back later
+Then you could also use a phone bill, electricity/gas bill, water bill or cable bill or divorce papers.
 ```
 
 ### not_covered (20)
 
-**`multidoc2dial:c9f18d4941c996aaefee60a1a2ce4ae2#6`** (not_covered; 2 chunks; 4 earlier turns not shown; k 3; distractor ids 0; removed ids 1)
+**`multidoc2dial:c9f18d4941c996aaefee60a1a2ce4ae2#6`** (not_covered; 2 chunks; 4 earlier turns not shown; k 3; distractor ids 0; removed ids 2)
 
 Last user message:
 
 ```text
 <documents>
-[1] Does my vehicle need to be authorized for TNC use?
-Not by DMV. But TNC companies may have requirements on the vehicles they allow.
+[1] Vision requirements & restrictions#3
+If you are mailing or bringing a Vision Test Report to DMV. It must be completed in English.
 
-[2] Disclaimer
-Please note: The Department of Education's link cannot appear on a web page with the primary purposes of marketing or ordering a product or service or on a web page urging readers to contact Congress or state legislators about pending legislation.
+[2] Does my vehicle need to be authorized for TNC use?
+Not by DMV. But TNC companies may have requirements on the vehicles they allow.
 </documents>
 
 but what would be the requirements?
@@ -742,14 +732,14 @@ Last user message:
 
 ```text
 <documents>
-[1] What if I answered "No" to every question?
-If so , then for federal student aid purposes , you re considered to be a dependent student , and you must provide information about your parents on the FAFSA form.
+[1] For purposes of applying for federal student aid, what s the difference between a dependent student and an independent student?
+Read the definitions, find out who has to provide parent information on the FAFSA form, and learn what to do if you aren t in contact with your parents.
 
-[2] Signing and Submitting the FAFSA Form
-Top FAFSA Tips Read all questions and instructions carefully. Meet deadlines. Check your email including spam regularly for any messages from Federal Student Aid or your college.
+[2] If I enter my tax information manually, will I be able to see it?
+Yes. Tax return information that s entered manually will be visible on fafsa.gov, in the mobile app, and on your Student Aid Report.
 
-[3] Schedule and view VA appointments online
-With our VA Appointments tools , you can schedule some VA health care appointments online. You can also view details about upcoming appointments and organize your health calendar. Find out if you re eligible, and how to sign up to begin using these tools on our My HealtheVet health management portal.
+[3] If you don t have a pre-need decision letter
+To start , you may want to choose a funeral director to help you plan the burial. Then either you or the funeral director will need to take these 3 steps to schedule the burial.
 </documents>
 
 I would also like to know for my benefits under Social Security, can you please provide me with more details, about the benefits available to my spouse?
@@ -793,8 +783,8 @@ Last user message:
 [1] Description
 90 or More Days Delinquent on any Debt : Any open account that is currently 90 or more days past due.
 
-[2] What types of dental care does VADIP cover, and how much will it cost?
-The costs for your coverage will depend on the insurance company and plan you choose.
+[2] Why might I want to buy private dental insurance through VADIP as a Veteran?
+If you're not eligible for free VA dental care , VADIP can help you buy private dental insurance at a reduced cost.
 
 [3] Adults Disabled Before Age 22
 An adult disabled before age 22 may be eligible for child's benefits if a parent is deceased or starts receiving retirement or disability benefits. We consider this a " child's " benefit because it is paid on a parent's Social Security earnings record.
@@ -867,8 +857,8 @@ Last user message:
 [1] When A Family Member Dies
 If you need to report a death or apply for benefits , call 1 - 800 - 772 - 1213 TTY 1 - 800 - 325 - 0778. You can speak to a Social Security representative between 7 a.m. and 7 p.m. Monday through Friday. You can also visit your local Social Security office. An appointment is not required , but if you call ahead and schedule one, it may reduce the time you spend waiting to speak to someone.
 
-[2] What if my parents are in a same-sex marriage?
-Same - sex couples must report their marital status as married if they were legally married in a state or other jurisdiction foreign country, without regard to where they live or where the student will be going to school.
+[2] What if I have a stepparent?
+If you have a stepparent who is married to the legal parent whose information you re reporting , you must provide information about that stepparent as well.
 </documents>
 
 If i received a Letter that states my license is suspended. What can I do?
@@ -912,14 +902,14 @@ Last user message:
 
 ```text
 <documents>
-[1] Veterans Vocational Rehabilitation programs
-Reemployment trackYou may have the right to return to the civilian job you held before you deployed. Find out how we can help with this process.
+[1] How do I apply?
+First , you ll need to apply for the VET TEC program by filling out an Application for Veteran Employment Through Technology Education Course VA Form 22 - 0994.
 
-[2] William D. Ford Federal Direct Loan ProgramFederal Direct PLUS Loan Request for Supplemental Information
-If you are a parent borrower , the Direct PLUS Loan Request also allows you to : Designate whether the school pays any credit balance to the student or to you. Request a deferment while the student is in school. Request an additional deferment for 6 months after the student ceases to be enrolled at least half time.
+[2] Direct PLUS Loan Application for ParentsWilliam D. Ford Federal Direct Loan ProgramFederal Direct PLUS Loan Request for Supplemental Information
+Your school will tell you what loans, if any, you are eligible to receive. If you have questions regarding your loan eligibility, the next steps in the processing of your loan, when the loan will be disbursed paid out, or no longer wish to receive the loan , contact your school's financial aid office.
 
 [3] Medical care for volunteers involved in chemical and biological testing
-Agent OrangeIf you served in the Republic of Vietnam or in or near the Korean Demilitarized Zone DMZ during the Vietnam Era or in certain related jobs you may have had contact with Agent Orange, an herbicide used to clear plants and trees during the war.
+If you have questions or need help getting medical care : Visit the U.S. Army web page , or Call 800 - 984 - 8523
 </documents>
 
 Hello, I want to know about county use taxes and supplemental fees.
@@ -932,23 +922,26 @@ I'm going to write up a report about the slow loading speeds.
 Give me one moment.
 ```
 
-**`multidoc2dial:315b9aff27b95c40e4e62e367e965a8d#15`** (not_covered; 1 chunks; 14 earlier turns not shown; k 3; distractor ids 0; removed ids 3)
+**`multidoc2dial:456afc173770670e8bd911ac98e882b4#7`** (not_covered; 2 chunks; 6 earlier turns not shown; k 3; distractor ids 2; removed ids 4)
 
 Last user message:
 
 ```text
 <documents>
-[1] my Social Security | Security and Protection
-my Social Security | Security and Protection
+[1] Switch my current plan to a new plan
+If you are currently enrolled in an income - driven repayment plan and would like to switch to another income - driven repayment plan.
+
+[2] To apply, you must provide proof of an honorable discharge
+* If your license or permit was issued before October 30 , 2017 and is not Enhanced , you have a Standard document.
 </documents>
 
-Sure, why not.
+When I am working how would I proceed if I need to change my name?
 ```
 
 Target:
 
 ```text
-I am checking with the system to see what is going on.
+Sure, one moment.
 ```
 
 **`multidoc2dial:d11b9fb52ee340d4abedb77161f4672e#15`** (not_covered; 3 chunks; 14 earlier turns not shown; k 3; distractor ids 0; removed ids 1)
@@ -957,14 +950,14 @@ Last user message:
 
 ```text
 <documents>
-[1] You must renew at a DMV office if you
+[1] You MUST bring to the office the following original or certified proof documents:
+The application process also requires the DMV to take a new photo.
+
+[2] You must renew at a DMV office if you
 You must renew at a DMV office if you
 
-[2] You must renew at a DMV office
+[3] You must renew at a DMV office
 You must renew at a DMV office
-
-[3] You MUST bring to the office the following original or certified proof documents:
-The application process also requires the DMV to take a new photo.
 </documents>
 
 The whole process must be done at the office?
@@ -976,17 +969,39 @@ Target:
 Just a minute while I search our system for you.
 ```
 
+**`multidoc2dial:62b1ec3760e7be9a27ed5aa2ae76e3e9#9`** (not_covered; 2 chunks; 8 earlier turns not shown; k 3; distractor ids 0; removed ids 1)
+
+Last user message:
+
+```text
+<documents>
+[1] Information for Advocates, Attorneys, and Third Parties
+Information for Advocates, Attorneys, and Third Parties
+
+[2] Information for Advocates, Attorneys, and Third Parties
+Information for Advocates, Attorneys, and Third Parties
+</documents>
+
+Will my information be shared with third parties?
+```
+
+Target:
+
+```text
+Thanks. One moment while i get you set up.
+```
+
 **`multidoc2dial:5c89beaf1d2ae87c1b26e8cdf0798dc6#3`** (not_covered; 2 chunks; 2 earlier turns not shown; k 3; distractor ids 0; removed ids 1)
 
 Last user message:
 
 ```text
 <documents>
-[1] Will the DMV accept copies or faxes of my Insurance Identification Card?
-Yes. However , the DMV will not accept a card if the DMV barcode reader cannot read scan the barcode.
+[1] If I remove a vehicle from the road, can I keep my personalized plates?
+Yes. You can store your personalized plates at most DMV offices.
 
-[2] Order at a DMV office
-Yes , but you can save yourself trip. It s faster and easier to do it online.
+[2] Will the DMV accept copies or faxes of my Insurance Identification Card?
+Yes. However , the DMV will not accept a card if the DMV barcode reader cannot read scan the barcode.
 </documents>
 
 yes
@@ -998,48 +1013,26 @@ Target:
 Ok let me check the error.
 ```
 
-**`multidoc2dial:53c7b360994751128c70e9407a19ceb9#3`** (not_covered; 3 chunks; 2 earlier turns not shown; k 3; distractor ids 0; removed ids 1)
+**`multidoc2dial:7860f5d4efeb502acd69ef13b19b5439#11`** (not_covered; 2 chunks; 10 earlier turns not shown; k 3; distractor ids 0; removed ids 1)
 
 Last user message:
 
 ```text
 <documents>
-[1] Veterans Affairs
-Veterans Affairs
-
-[2] In person
-Or get help through your state s Department of Veterans Affairs. Find your state s Department of Veterans Affairs
-
-[3] Follow us
+[1] Follow us
 Veterans Affairs Facebook Veterans Affairs Instagram Veterans Affairs Twitter Veterans Affairs YouTube
+
+[2] Veterans Affairs
+Veterans Affairs
 </documents>
 
-Yes, I have private insurance through my job.
+can we select a provider or do they make us talk to the next available person?
 ```
 
 Target:
 
 ```text
-OK. Let me check for you.
-```
-
-**`multidoc2dial:772eb987a83561cc68b736050717babe#11`** (not_covered; 1 chunks; 10 earlier turns not shown; k 3; distractor ids 0; removed ids 3)
-
-Last user message:
-
-```text
-<documents>
-[1] Am I eligible for Veterans Pension benefits from VA?
-Am I eligible for Veterans Pension benefits from VA?
-</documents>
-
-Okay. Now, if I am unable to function and I'm qualified for VA Individual Unemployability. What kind of advantages am I eligible for?
-```
-
-Target:
-
-```text
-Give me a moment to check our system
+Sure thing. Let me find that information for you.
 ```
 
 **`multidoc2dial:7d7826a53b6c0432587b577e9959490c#7`** (not_covered; 3 chunks; 6 earlier turns not shown; k 3; distractor ids 3; removed ids 3)
@@ -1048,14 +1041,14 @@ Last user message:
 
 ```text
 <documents>
-[1] What Happens to Your Complaint
-A DMV customer service representative will try to resolve the problem by discussing it with you and the shop. About half the complaints received by DMV are resolved through mediation . If the repair problem isn't resolved , your complaint will often be referred to a DMV regional office for investigation. A DMV inspector may contact you to ask questions or discuss your case in detail. These inspectors are experienced automotive technicians trained to investigate and resolve complaints . If the DMV investigation indicates the shop violated the Repair Shop Act or regulations, DMV will either send a warning letter to the shop or schedule a hearing. If a hearing determines there were violations , DMV will take action against the shop. This may include suspending or revoking the shop's registration and/or imposing fines . If you suffer a financial loss due to overcharging or unnecessary or poor quality repairs, the administrative law judge presiding at the hearing may offer the shop the option of paying restitution. The shop may then receive a shorter suspension period and/or a lower fine . DMV cannot force a shop to pay restitution. Restitution is limited to the amount you were overcharged or the cost of proper repairs. Other expenses, such as the cost of renting a replacement car, cannot be included. Filing a complaint with DMV does not prevent you from seeking help from other consumer protection agencies or from taking the shop to court. However , if you receive a court settlement or one is pending , restitution through DMV is not available.
+[1] If You Have a Repair Problem
+IMPORTANT : DMV staff will not investigate a complaint until a completed VS-35 Complaint Report has been received. The department does not investigate complaints that have been filed anonymously. There is a 90-day limit on reporting incidents related to a NYS Repair Shop. We cannot accept complaints against Repair Shops beyond the 90-day limit or 3,000 miles whichever comes first. The DMV cannot resolve disputes over the terms of manufacturer or third party warranties or guarantees. If you feel you have a NYS Lemon Law complaint , please see Lemon Law Complaints [3].
 
-[2] If your federal student loan payments are high compared to your income, you may want to repay your loans under an income-driven repayment plan.
-An income - driven repayment plan sets your monthly student loan payment at an amount that is intended to be affordable based on your income and family size. We offer four income - driven repayment plans : Revised Pay As You Earn Repayment Plan REPAYE Plan Pay As You Earn Repayment Plan PAYE Plan Income - Based Repayment Plan IBR Plan Income - Contingent Repayment Plan ICR Plan
+[2] Will I always pay the same amount each month under an income-driven repayment plan?
+No. Under all of the income - driven repayment plans , your required monthly payment amount may increase or decrease if your income or family size changes from year to year. Each year you must recertify your income and family size. This means that you must provide your loan servicer with updated income and family size information so that your servicer can recalculate your payment. You must do this even if there has been no change in your income or family size.
 
-[3] Drivers from other countries
-You can drive in New York State with a valid driver license from another country. You don t need to apply for a New York State driver license unless you become a New York State resident.
+[3] Your first license is valid for 5 years
+For example , a learner permit that was issued to you in 2014 will be valid until your birthday in 2019. You pay the fee for a document that is valid for 5 years. If you pass your road test in 2017 , your driver license will expire in 2019. Your driver license keeps the expiration date of your learner permit. When you a change from a Class DJ junior license to a Class D senior license , the date does not change.
 </documents>
 
 I just remember to ask about get extended for traditional or technicals. Do you have any information I can read online for someone that just came home from the service? agent :You can visit the Coaching Into Care website
