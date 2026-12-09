@@ -1,32 +1,45 @@
-"""MLflow record of queue jobs: params, metrics, batched memory series, failure isolation."""
+"""MLflow record of queue jobs: metrics, bounded calls, failure isolation, watchdog safety."""
 
 from __future__ import annotations
 
+import os
+import threading
+import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
+import pytest
 from fakes import write_meminfo
 
 from cx_voice.common.env import Settings
 from cx_voice.common.tracking import Tracker
-from cx_voice.ops.jobtrack import JobSampler, cmd_kind
-from cx_voice.ops.queue import DONE, FAILED, JobQueue, WorkerDeps
+from cx_voice.ops import jobtrack
+from cx_voice.ops.jobtrack import GpuPoller, GpuUnavailable, JobSampler, cmd_kind
+from cx_voice.ops.queue import CANCELLED, DONE, FAILED, RUNNING, JobQueue, WorkerDeps
 from cx_voice.ops.watchdog import MemoryWatchdog
 
 MakeDeps = Callable[..., WorkerDeps]
+TIMEOUT_VAR = "MLFLOW_HTTP_REQUEST_TIMEOUT"
 
 
 class FakeTracker:
-    def __init__(self, fail: bool = False) -> None:
+    def __init__(self, fail: bool = False, delay_s: float = 0.0) -> None:
         self.fail = fail
-        self.created: list[str] = []
-        self.finished: list[tuple[str, bool]] = []
+        self.delay_s = delay_s
+        self.created: list[tuple[str, str | None]] = []
+        self.ended: list[tuple[str, str]] = []
         self.records: list[dict[str, object]] = []
+        self.env_seen: list[str | None] = []  # the fast-timeout env during each call
 
-    def create_gpu_job_run(self, job_id: str) -> str:
+    def _enter(self) -> None:
+        self.env_seen.append(os.environ.get(TIMEOUT_VAR))
+        time.sleep(self.delay_s)
         if self.fail:
             raise RuntimeError("down")
-        self.created.append(job_id)
+
+    def create_gpu_job_run(self, job_id: str, parent_run_id: str | None = None) -> str:
+        self._enter()
+        self.created.append((job_id, parent_run_id))
         return f"run-of-{job_id}"
 
     def log_job_record(
@@ -37,15 +50,15 @@ class FakeTracker:
         metrics: Mapping[str, float],
         series: list[tuple[str, int, float]],
     ) -> None:
-        if self.fail:
-            raise RuntimeError("down")
+        self._enter()
         self.records.append(
             {"run": run_id, "params": dict(params), "tags": dict(tags),
              "metrics": dict(metrics), "series": list(series)}
         )  # fmt: skip
 
-    def finish_run(self, run_id: str, ok: bool = True) -> None:
-        self.finished.append((run_id, ok))
+    def end_run(self, run_id: str, status: str) -> None:
+        self._enter()
+        self.ended.append((run_id, status))
 
 
 def sh(script: str) -> list[str]:
@@ -54,28 +67,45 @@ def sh(script: str) -> list[str]:
 
 def test_job_with_run_gets_params_metrics_and_tags(queue: JobQueue, make_deps: MakeDeps) -> None:
     tr = FakeTracker()
-    queue.submit(["true"], env={"MLFLOW_RUN_ID": "child1"})
+    job = queue.submit(["true"], env={"MLFLOW_RUN_ID": "child1"})
     queue.worker(make_deps(tracker=tr), once=True)
     (rec,) = tr.records
     assert rec["run"] == "child1" and tr.created == []  # no extra run
     params, metrics, tags = rec["params"], rec["metrics"], rec["tags"]
     assert isinstance(params, dict) and isinstance(metrics, dict) and isinstance(tags, dict)
-    assert set(params) == {
-        "queue.job_id", "queue.submitted_at", "queue.image_digest", "queue.cmd_kind",
-    }  # fmt: skip
+    assert set(params) == {"queue.submitted_at", "queue.image_digest", "queue.cmd_kind"}
     assert params["queue.cmd_kind"] == "true"
-    assert {"queue.wait_s", "queue.run_s", "queue.exit_code", "mem.peak_used_gb"} <= set(metrics)
-    assert metrics["queue.exit_code"] == 0.0 and metrics["mem.min_available_gb"] == 100.0
-    assert tags == {"cxv.queue.status": DONE}
+    assert {
+        "queue.wait_s", "queue.run_s", "queue.exit_code", "host.mem_peak_used_gb",
+        "host.mem_min_available_gb", "host.mem_used_gb_at_start", "host.mem_peak_delta_gb",
+    } <= set(metrics)  # fmt: skip
+    assert not any(k.startswith("mem.") for k in metrics)
+    assert metrics["queue.exit_code"] == 0.0 and metrics["host.mem_min_available_gb"] == 100.0
+    assert metrics["host.mem_used_gb_at_start"] == 28.0  # 128 total - 100 available
+    assert metrics["host.mem_peak_delta_gb"] == 0.0
+    assert tags["cxv.queue.status"] == DONE and tags["cxv.queue.job_id"] == job.job_id
+    assert "cxv.watchdog" not in tags
 
 
-def test_job_without_run_gets_a_lightweight_run(queue: JobQueue, make_deps: MakeDeps) -> None:
+def test_job_without_run_gets_a_run_before_it_starts(
+    queue: JobQueue, make_deps: MakeDeps, tmp_path: Path
+) -> None:
+    tr = FakeTracker()
+    seen = tmp_path / "seen"
+    # the run exists before the job runs: the job sees the creation already recorded
+    job = queue.submit(sh(f"echo go > {seen}"), env={"CXV_PARENT_RUN_ID": "parent1"})
+    queue.worker(make_deps(tracker=tr), once=True)
+    assert tr.created == [(job.job_id, "parent1")]
+    assert queue.status(job.job_id).track_run_id == f"run-of-{job.job_id}"
+    assert tr.records[0]["run"] == f"run-of-{job.job_id}"
+    assert tr.ended == [(f"run-of-{job.job_id}", "FINISHED")]
+
+
+def test_failed_job_without_run_ends_its_run_failed(queue: JobQueue, make_deps: MakeDeps) -> None:
     tr = FakeTracker()
     job = queue.submit(sh("exit 2"))
     queue.worker(make_deps(tracker=tr), once=True)
-    assert tr.created == [job.job_id]
-    assert tr.records[0]["run"] == f"run-of-{job.job_id}"
-    assert tr.finished == [(f"run-of-{job.job_id}", False)]
+    assert tr.ended == [(f"run-of-{job.job_id}", "FAILED")]
 
 
 def test_watchdog_kill_sets_tag(queue: JobQueue, make_deps: MakeDeps, meminfo: Path) -> None:
@@ -85,7 +115,34 @@ def test_watchdog_kill_sets_tag(queue: JobQueue, make_deps: MakeDeps, meminfo: P
     queue.worker(make_deps(tracker=tr), once=True)
     tags = tr.records[0]["tags"]
     assert isinstance(tags, dict)
-    assert tags == {"cxv.queue.status": FAILED, "cxv.watchdog": "killed"}
+    assert tags["cxv.queue.status"] == FAILED and tags["cxv.watchdog"] == "killed"
+
+
+def test_cancelled_job_ends_its_own_run_killed(queue: JobQueue, make_deps: MakeDeps) -> None:
+    tr = FakeTracker()
+    killed: list[str] = []
+
+    def cancel_when_running(job_id: str) -> None:
+        for _ in range(200):
+            if queue.status(job_id).status == RUNNING:
+                break
+            time.sleep(0.05)
+        time.sleep(0.2)
+        queue.cancel(job_id)
+
+    def run_and_cancel(env: dict[str, str]) -> str:
+        job = queue.submit(sh("sleep 30"), env=env)
+        t = threading.Thread(target=cancel_when_running, args=(job.job_id,))
+        t.start()
+        queue.worker(make_deps(tracker=tr, kill_run=killed.append), once=True)
+        t.join()
+        assert queue.status(job.job_id).status == CANCELLED
+        return job.job_id
+
+    own = run_and_cancel({})
+    run_and_cancel({"MLFLOW_RUN_ID": "child"})
+    assert tr.ended == [(f"run-of-{own}", "KILLED")]
+    assert killed == ["child"]  # a child run is ended KILLED, not FAILED
 
 
 def test_tracking_error_does_not_fail_the_job(queue: JobQueue, make_deps: MakeDeps) -> None:
@@ -98,45 +155,161 @@ def test_tracking_error_does_not_fail_the_job(queue: JobQueue, make_deps: MakeDe
     assert queue.status(job2.job_id).status == DONE
 
 
-def test_memory_series_is_sampled_by_the_watchdog(queue: JobQueue, make_deps: MakeDeps) -> None:
+def test_every_tracking_call_runs_under_the_fast_env(queue: JobQueue, make_deps: MakeDeps) -> None:
+    tr = FakeTracker()
+    failed: list[str | None] = []
+
+    def fail_run(_: str) -> None:
+        failed.append(os.environ.get(TIMEOUT_VAR))
+
+    queue.submit(["true"])  # create + log + end
+    queue.submit(sh("exit 1"), env={"MLFLOW_RUN_ID": "c"})  # log + fail_run
+    os.environ.pop(TIMEOUT_VAR, None)
+    queue.worker(make_deps(tracker=tr, fail_run=fail_run), once=True)
+    assert len(tr.env_seen) == 4 and set(tr.env_seen) == {"10"}
+    assert failed == ["10"]
+    assert os.environ.get(TIMEOUT_VAR) is None  # restored
+
+
+def test_slow_tracking_server_cannot_stall_the_worker(queue: JobQueue, make_deps: MakeDeps) -> None:
+    job = queue.submit(["true"])
+    start = time.monotonic()
+    queue.worker(make_deps(tracker=FakeTracker(delay_s=5.0), track_deadline_s=0.2), once=True)
+    assert time.monotonic() - start < 3.0  # open, record: 0.2 s each, not 5 s
+    assert queue.status(job.job_id).status == DONE
+
+
+def test_memory_series_and_gpu_series_are_sampled(queue: JobQueue, make_deps: MakeDeps) -> None:
     tr = FakeTracker()
     queue.submit(sh("sleep 0.6"), env={"MLFLOW_RUN_ID": "r"})
     queue.worker(make_deps(tracker=tr, sample_interval_s=0.1, gpu_probe=lambda: 42.0), once=True)
     series = tr.records[0]["series"]
     assert isinstance(series, list)
-    used = [p for p in series if p[0] == "mem.used_gb"]
+    used = [p for p in series if p[0] == "host.mem_used_gb"]
     assert len(used) >= 2
     assert [p[1] for p in used] == sorted(p[1] for p in used)  # step = elapsed seconds
-    assert used[0][2] == 28.0  # 128 total - 100 available
+    assert used[0][2] == 28.0
     assert any(p[0] == "gpu.util_pct" and p[2] == 42.0 for p in series)
 
 
-def test_sampler_throttles_and_drops_dead_gpu_probe(meminfo: Path) -> None:
-    now = [0.0]
+def test_hung_gpu_probe_does_not_delay_a_breach_kill(meminfo: Path) -> None:
+    release = threading.Event()
+
+    def hung() -> float | None:
+        release.wait(10)  # nvidia-smi stuck in the driver
+        return 1.0
+
+    poller = GpuPoller(hung, interval_s=0.01)
+    sampler = JobSampler(interval_s=0.0, gpu=poller)
+    dog = MemoryWatchdog(1 << 30, floor_gb=10.0, meminfo=meminfo, poll_ms=20, on_sample=sampler)
+    poller.start()
+    dog.start()
+    time.sleep(0.15)  # sampling is running and the probe is stuck
+    t0 = time.monotonic()
+    write_meminfo(meminfo, 2.0)
+    while not dog.triggered and time.monotonic() - t0 < 3.0:
+        time.sleep(0.005)
+    delay = time.monotonic() - t0
+    t1 = time.monotonic()
+    dog.stop()
+    poller.stop()
+    release.set()
+    assert dog.triggered and delay < 0.5
+    assert time.monotonic() - t1 < 2.0  # stopping does not wait for the hung probe
+
+
+def test_hung_gpu_probe_does_not_stall_a_job(queue: JobQueue, make_deps: MakeDeps) -> None:
+    release = threading.Event()
+    job = queue.submit(sh("sleep 0.3"))
+    start = time.monotonic()
+    queue.worker(
+        make_deps(gpu_probe=lambda: release.wait(10) or None, sample_interval_s=0.05), once=True
+    )
+    release.set()
+    assert time.monotonic() - start < 4.0
+    assert queue.status(job.job_id).status == DONE
+
+
+def test_failing_on_sample_does_not_stop_a_later_breach(meminfo: Path) -> None:
     calls = [0]
 
-    def probe() -> float | None:
+    def boom(_: MemoryWatchdog) -> None:
         calls[0] += 1
-        return None  # nvidia-smi says N/A
+        if calls[0] == 3:
+            write_meminfo(meminfo, 2.0)  # memory collapses after a few failing samples
+        raise RuntimeError("x")
 
-    sampler = JobSampler(interval_s=5.0, gpu_probe=probe, clock=lambda: now[0])
+    dog = MemoryWatchdog(1 << 30, floor_gb=10.0, meminfo=meminfo, poll_ms=10, on_sample=boom)
+    dog.start()
+    deadline = time.monotonic() + 3.0
+    while not dog.triggered and time.monotonic() < deadline:
+        time.sleep(0.01)
+    dog.stop()
+    assert calls[0] >= 3 and dog.triggered
+
+
+def test_sampler_skips_failed_reads_and_throttles(meminfo: Path) -> None:
+    now = [0.0]
+    sampler = JobSampler(interval_s=5.0, clock=lambda: now[0])
     dog = MemoryWatchdog(1, floor_gb=1.0, meminfo=meminfo)
     dog.check_once()
+    dog.read_failures = 1  # last read failed: values are stale
+    sampler(dog)
+    assert sampler.flat() == []
+    dog.read_failures = 0
     for t in (0.0, 1.0, 4.9, 5.0, 10.0):
         now[0] = t
         sampler(dog)
-    assert [p[1] for p in sampler.series] == [0, 5, 10]
-    assert calls[0] == 1 and sampler.gpu_probe is None
+    assert [p[1] for p in sampler.flat()] == [0, 5, 10]
 
 
-def test_broken_on_sample_does_not_disturb_watchdog(meminfo: Path) -> None:
-    def boom(_: MemoryWatchdog) -> None:
-        raise RuntimeError("x")
+def test_series_are_downsampled_not_truncated(
+    meminfo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(jobtrack, "MAX_POINTS", 8)
+    now = [0.0]
+    sampler = JobSampler(interval_s=0.0, clock=lambda: now[0])
+    dog = MemoryWatchdog(1, floor_gb=1.0, meminfo=meminfo)
+    dog.check_once()
+    for t in range(100):
+        now[0] = float(t)
+        sampler(dog)
+    steps = [p[1] for p in sampler.flat()]
+    assert len(steps) < 8 and steps[0] == 0 and steps[-1] >= 90  # the tail is still covered
 
-    dog = MemoryWatchdog(1, floor_gb=1.0, meminfo=meminfo, poll_ms=10, on_sample=boom)
-    dog.start()
-    dog.stop()
-    assert not dog.triggered and not dog.error
+
+def test_gpu_poller_stops_only_on_unavailable() -> None:
+    answers: list[object] = [None, RuntimeError("x"), 5.0, GpuUnavailable("[N/A]"), 9.0]
+    calls = [0]
+
+    def probe() -> float | None:
+        item = answers[calls[0]]
+        calls[0] += 1
+        if isinstance(item, Exception):
+            raise item
+        return item  # type: ignore[return-value]
+
+    poller = GpuPoller(probe, interval_s=0.01)
+    poller.start()
+    deadline = time.monotonic() + 3.0
+    while not poller.unavailable and time.monotonic() < deadline:
+        time.sleep(0.01)
+    poller.stop()
+    assert poller.unavailable and calls[0] == 4  # timeouts and errors did not disable it
+
+
+def test_reconcile_closes_runs_of_a_dead_worker(queue: JobQueue, make_deps: MakeDeps) -> None:
+    ended: list[str] = []
+    a = queue.submit(["true"])
+    b = queue.submit(["true"], env={"MLFLOW_RUN_ID": "child"})
+    for job in (a, b):
+        job.status = RUNNING  # as left by a crashed worker
+        if job is a:
+            job.track_run_id = "queue-run"
+        queue._save(job)
+    queue.reconcile(make_deps(fail_run=ended.append))
+    assert sorted(ended) == ["child", "queue-run"]
+    assert queue.status(a.job_id).status == FAILED
 
 
 def test_cmd_kind() -> None:
@@ -145,17 +318,43 @@ def test_cmd_kind() -> None:
     assert cmd_kind([]) == ""
 
 
-def test_tracker_logs_to_local_store_in_batches(settings: Settings, tmp_path: Path) -> None:
+@pytest.fixture
+def local_tracker(settings: Settings, tmp_path: Path) -> Tracker:
     uri = f"sqlite:///{tmp_path}/mlflow.db"
-    tracker = Tracker(settings.model_copy(update={"mlflow_tracking_uri": uri}), str(tmp_path / "a"))
-    run_id = tracker.create_gpu_job_run("job1")
-    series = [("mem.used_gb", s, float(s)) for s in range(1500)]  # > 1000: two requests
+    return Tracker(settings.model_copy(update={"mlflow_tracking_uri": uri}), str(tmp_path / "a"))
+
+
+def test_tracker_logs_to_local_store_in_batches(local_tracker: Tracker) -> None:
+    tracker = local_tracker
+    parent = tracker.create_gpu_job_run("parent")
+    run_id = tracker.create_gpu_job_run("job1", parent)
+    series = [("host.mem_used_gb", s, float(s)) for s in range(1500)]  # > 1000: two requests
     tracker.log_job_record(
-        run_id, {"queue.job_id": "job1"}, {"cxv.watchdog": "killed"}, {"queue.wait_s": 1.5}, series
+        run_id, {"queue.cmd_kind": "x"}, {"cxv.watchdog": "killed"}, {"queue.wait_s": 1.5}, series
     )
     run = tracker.client.get_run(run_id)
-    assert run.data.params["queue.job_id"] == "job1"
-    assert run.data.tags["cxv.kind"] == "gpu_job" and run.data.tags["cxv.watchdog"] == "killed"
+    assert run.data.params["queue.cmd_kind"] == "x"
+    tags = run.data.tags
+    assert tags["cxv.kind"] == "gpu_job" and tags["cxv.watchdog"] == "killed"
+    assert tags["cxv.queue.job_id"] == "job1" and tags["mlflow.parentRunId"] == parent
     assert run.data.metrics["queue.wait_s"] == 1.5
-    hist = tracker.client.get_metric_history(run_id, "mem.used_gb")
+    hist = tracker.client.get_metric_history(run_id, "host.mem_used_gb")
     assert len(hist) == 1500 and max(m.step for m in hist) == 1499
+    tracker.end_run(run_id, "KILLED")
+    assert tracker.client.get_run(run_id).info.status == "KILLED"
+
+
+def test_conflicting_param_on_a_reused_run_keeps_the_metrics(local_tracker: Tracker) -> None:
+    tracker = local_tracker
+    run_id = tracker.create_gpu_job_run("job2")
+    tracker.log_params(run_id, {"queue.cmd_kind": "old"})
+    with pytest.raises(Exception):  # noqa: B017, PT011 - MLflow rejects the changed param
+        tracker.log_job_record(
+            run_id,
+            {"queue.cmd_kind": "new"},
+            {"cxv.queue.status": "done"},
+            {"queue.run_s": 3.0},
+            [],
+        )
+    run = tracker.client.get_run(run_id)
+    assert run.data.metrics["queue.run_s"] == 3.0 and run.data.tags["cxv.queue.status"] == "done"

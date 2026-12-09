@@ -14,6 +14,7 @@ import logging
 import os
 import signal
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -64,6 +65,8 @@ class MemoryWatchdog:
         self.total_gb: float | None = None
         self.min_available_gb: float | None = None
         self.last_available_gb: float | None = None
+        self.first_available_gb: float | None = None
+        self._sample_log_at = 0.0
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="cxv-watchdog", daemon=True)
 
@@ -80,7 +83,8 @@ class MemoryWatchdog:
     def stop(self) -> None:
         self._stop.set()
         if self._thread.is_alive():
-            self._thread.join()
+            # Bounded: a thread stuck in on_kill must not hold up the worker forever.
+            self._thread.join(max(5.0, 10 * self.poll_s))
 
     def check_once(self) -> bool:
         """Read memory once; kill the job if below the floor or blind. True if it killed."""
@@ -91,6 +95,8 @@ class MemoryWatchdog:
         self.read_failures = 0
         self.total_gb = total
         self.last_available_gb = avail
+        if self.first_available_gb is None:
+            self.first_available_gb = avail
         if self.min_available_gb is None or avail < self.min_available_gb:
             self.min_available_gb = avail
         if avail >= self.floor_gb:
@@ -139,7 +145,10 @@ class MemoryWatchdog:
         try:
             self.on_sample(self)
         except Exception:  # noqa: BLE001 - observability must never disturb the guard
-            log.warning("watchdog: on_sample failed", exc_info=True)
+            now = time.monotonic()
+            if now - self._sample_log_at >= 60.0:  # rate limited: one line a minute
+                self._sample_log_at = now
+                log.warning("watchdog: on_sample failed", exc_info=True)
 
     def _run(self) -> None:
         try:

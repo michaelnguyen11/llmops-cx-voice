@@ -171,22 +171,25 @@ Then check: an unauthenticated request is rejected (401), a user with only defau
 
 ## GPU jobs in MLflow
 
-Every `cxv queue` job is recorded in MLflow by the worker (best effort: a tracking error is warned in the job note and never fails or stalls the job). A job submitted by `cxv train run` logs into its child run (`MLFLOW_RUN_ID`); any other job gets a lightweight run `queue-<job_id>` with tag `cxv.kind=gpu_job`.
+Every `cxv queue` job is recorded in MLflow by the worker (FR-O1, FR-O2). The record goes to the job's own run (`MLFLOW_RUN_ID`, so the ms-swift loss curves and the queue record are one run). A job submitted without one gets a lightweight run `queue-<job_id>`, created just before it starts (child of `CXV_PARENT_RUN_ID` if set; tags `cxv.kind=gpu_job`) and ended FINISHED, FAILED or KILLED (cancelled). `cxv queue worker` start-up closes such runs left RUNNING by a crashed worker.
+
+Tracking never fails a job and is bounded in time: each MLflow step runs with a 10 s HTTP timeout and one retry under a 60 s overall deadline, and the GPU probe runs in its own thread, so a sick MLflow server or a hung `nvidia-smi` cannot delay the watchdog or the job. A skipped record is written in the job note (`cxv queue status`).
 
 | Where | Name | Meaning |
 |---|---|---|
-| params | `queue.job_id`, `queue.submitted_at`, `queue.image_digest`, `queue.cmd_kind` | which job, when queued, image id at launch, `swift sft` / `swift infer` / program name |
+| params | `queue.submitted_at`, `queue.image_digest`, `queue.cmd_kind` | when queued, image id at launch, `swift sft` / `swift infer` / program name |
 | metrics | `queue.wait_s`, `queue.run_s`, `queue.exit_code` | queue wait, run time, exit code (-9 when the process group was SIGKILLed) |
-| metrics | `mem.peak_used_gb`, `mem.min_available_gb` | host peak use and lowest `MemAvailable` (unified memory: this is GPU memory too) |
-| series | `mem.used_gb` (step = elapsed seconds, one point per 5 s) | from the watchdog's own polling, no second poller |
-| series | `gpu.util_pct` (same steps) | `nvidia-smi` utilisation; omitted when the GPU reports `N/A` |
-| tags | `cxv.queue.status` (`done`, `failed`, `cancelled`), `cxv.watchdog=killed` | the tag exists only if the watchdog killed the job |
+| metrics | `host.mem_peak_used_gb`, `host.mem_min_available_gb`, `host.mem_used_gb_at_start`, `host.mem_peak_delta_gb` | HOST-wide, from `/proc/meminfo` (unified memory, so GPU memory is included). Other work on the machine is included too: read `host.mem_peak_delta_gb` (peak minus the level at start) for the job's own share, and only when nothing else was running |
+| series | `host.mem_used_gb` (step = elapsed seconds, one point per 5 s) | from the watchdog's own polling, no second poller; a series over 5000 points is halved, not cut |
+| series | `gpu.util_pct` (same steps) | `nvidia-smi` utilisation; absent when the GPU reports `N/A` |
+| tags | `cxv.queue.job_id`, `cxv.queue.status` (`done`, `failed`, `cancelled`), `cxv.watchdog=killed` | `cxv.watchdog` exists only if the watchdog killed the job |
 
 Search filters (UI search box or `search_runs`):
 
 ```text
 tags.`cxv.kind` = 'gpu_job'
 tags.`cxv.watchdog` = 'killed'
-metrics.`mem.peak_used_gb` > 100
+tags.`cxv.queue.job_id` = '<job_id>'
+metrics.`host.mem_peak_used_gb` > 100
 params.`queue.cmd_kind` = 'swift sft' and metrics.`queue.run_s` > 3600
 ```

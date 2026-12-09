@@ -1,17 +1,26 @@
-"""MLflow observability of queue jobs (task R.6 follow-up): wait, run time, memory timeline.
+"""MLflow observability of queue jobs (FR-O1, FR-O2; task R.6 follow-up).
 
-Host side only: no swift, vllm, trl or unsloth. Everything here is best effort. The queue calls
-``record_job`` inside a try/except, and a tracking failure only logs a warning; it never fails or
-stalls a job. The memory series reuses the watchdog's own polling (``MemoryWatchdog.on_sample``):
-there is no second poller.
+Host side only: no swift, vllm, trl or unsloth. Everything here is best effort and bounded:
+
+* The memory series reuses the watchdog's own polling (``MemoryWatchdog.on_sample``), which only
+  appends floats. The GPU probe (``nvidia-smi``, which can hang in the driver) runs in its own
+  daemon thread (``GpuPoller``) and is never waited for, so it cannot delay a watchdog kill.
+* The queue runs every MLflow call under ``fast_mlflow_env`` and an overall deadline
+  (``run_bounded``); a sick server costs the job at most that deadline, never a stall.
+
+Memory metrics are HOST-wide (unified memory, ``/proc/meminfo``): other work on the machine is
+included. They are named ``host.mem_*`` for that reason.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
+import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -20,16 +29,23 @@ from cx_voice.ops.watchdog import MemoryWatchdog
 log = logging.getLogger("cx_voice.ops.jobtrack")
 
 SAMPLE_INTERVAL_S = 5.0
-MAX_SAMPLES = 20_000  # ~28 h at 5 s; later samples are dropped
+MAX_POINTS = 5_000  # per series; past this the series is halved (every 2nd point kept)
+TRACK_DEADLINE_S = 60.0
 GPU_QUERY = ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"]
+FAST_ENV = {"MLFLOW_HTTP_REQUEST_MAX_RETRIES": "1", "MLFLOW_HTTP_REQUEST_TIMEOUT": "10"}
 
-GpuProbe = Callable[[], float | None]
+
+class GpuUnavailable(Exception):
+    """The GPU does not report utilisation (no nvidia-smi, or ``[N/A]``): stop asking."""
+
+
+GpuProbe = Callable[[], float | None]  # None: a transient miss; raises GpuUnavailable: never
 
 
 class JobTracker(Protocol):
     """What the queue needs from ``Tracker`` (fakeable in tests)."""
 
-    def create_gpu_job_run(self, job_id: str) -> str: ...
+    def create_gpu_job_run(self, job_id: str, parent_run_id: str | None = None) -> str: ...
 
     def log_job_record(
         self,
@@ -40,62 +56,155 @@ class JobTracker(Protocol):
         series: list[tuple[str, int, float]],
     ) -> None: ...
 
-    def finish_run(self, run_id: str, ok: bool = True) -> None: ...
+    def end_run(self, run_id: str, status: str) -> None: ...
 
 
-def nvidia_smi_util(timeout_s: float = 1.0) -> float | None:
-    """GPU utilisation in percent, or ``None`` (no nvidia-smi, timeout, ``[N/A]``)."""
+@contextmanager
+def fast_mlflow_env() -> Iterator[None]:
+    """Short HTTP timeout and one retry for MLflow calls made while it is active."""
+    saved = {k: os.environ.get(k) for k in FAST_ENV}
+    os.environ.update(FAST_ENV)
     try:
-        out = subprocess.run(  # noqa: S603 - fixed argv
-            GPU_QUERY, capture_output=True, text=True, check=True, timeout=timeout_s
-        ).stdout.strip()
-        return float(out.splitlines()[0])
-    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        yield
+    finally:
+        for k, old in saved.items():
+            if old is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = old
+
+
+def run_bounded[T](fn: Callable[[], T], deadline_s: float) -> T:
+    """Run ``fn`` under the fast MLflow env in a daemon thread; ``TimeoutError`` after the deadline.
+
+    A call that outlives the deadline is abandoned (daemon thread), not waited for.
+    """
+    box: dict[str, object] = {}
+
+    def target() -> None:
+        try:
+            with fast_mlflow_env():
+                box["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001 - handed to the caller
+            box["error"] = exc
+
+    thread = threading.Thread(target=target, name="cxv-track", daemon=True)
+    thread.start()
+    thread.join(deadline_s)
+    if thread.is_alive():
+        raise TimeoutError(f"mlflow call exceeded {deadline_s:g}s")
+    if "error" in box:
+        raise box["error"]  # type: ignore[misc]
+    return box["value"]  # type: ignore[return-value]
+
+
+def nvidia_smi_util(timeout_s: float = 2.0) -> float | None:
+    """GPU utilisation in percent. ``None`` on a timeout or error; ``GpuUnavailable`` if the GPU
+    does not report it (no nvidia-smi, ``[N/A]``). Never waits on a hung child.
+    """
+    try:
+        proc = subprocess.Popen(  # noqa: S603 - fixed argv
+            GPU_QUERY, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
+        )
+    except OSError as exc:
+        raise GpuUnavailable("nvidia-smi not runnable") from exc
+    try:
+        out, _ = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        proc.kill()  # no wait(): a child stuck in the driver (D state) must not block us
         return None
+    first = (out or "").strip().splitlines()[:1]
+    try:
+        return float(first[0])
+    except (IndexError, ValueError) as exc:
+        raise GpuUnavailable(f"no utilisation reported: {first!r}") from exc
+
+
+class GpuPoller:
+    """Daemon thread that keeps the latest GPU utilisation in ``latest`` (a plain float).
+
+    ``stop()`` never blocks for more than ``join_s``: a hung probe is abandoned with its thread.
+    """
+
+    def __init__(self, probe: GpuProbe, interval_s: float, join_s: float = 0.5) -> None:
+        self.latest: float | None = None
+        self.unavailable = False
+        self._probe = probe
+        self._interval_s = interval_s
+        self._join_s = join_s
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="cxv-gpu-poll", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(self._join_s)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.latest = self._probe()
+            except GpuUnavailable:
+                self.unavailable = True
+                return  # [N/A] is permanent: stop asking
+            except Exception:  # noqa: BLE001 - a broken probe is a miss, not a crash
+                self.latest = None
+            self._stop.wait(self._interval_s)
+
+
+@dataclass
+class _Series:
+    points: list[tuple[int, float]] = field(default_factory=list)
+    stride: int = 1
+    ticks: int = 0
+
+    def add(self, step: int, value: float) -> None:
+        self.ticks += 1
+        if (self.ticks - 1) % self.stride:
+            return
+        self.points.append((step, value))
+        if len(self.points) >= MAX_POINTS:  # downsample instead of dropping the tail
+            self.points = self.points[::2]
+            self.stride *= 2
 
 
 @dataclass
 class JobSampler:
-    """Collects ``(metric, step, value)`` points from the watchdog, one per ``interval_s``.
+    """Watchdog ``on_sample`` callback: one ``(metric, step, value)`` point per ``interval_s``.
 
-    Step is the elapsed seconds since the job started. The GPU probe is dropped after its first
-    ``None`` so an unsupported GPU is not queried again.
+    Step is the elapsed seconds since the job started. It only reads floats the watchdog and the
+    ``GpuPoller`` already hold; it does no I/O. A poll with a failed meminfo read is skipped.
     """
 
     interval_s: float = SAMPLE_INTERVAL_S
-    gpu_probe: GpuProbe | None = None
+    gpu: GpuPoller | None = None
     clock: Callable[[], float] = time.monotonic
-    series: list[tuple[str, int, float]] = field(default_factory=list)
+    _series: dict[str, _Series] = field(default_factory=dict)
     _t0: float | None = None
     _last: float | None = None
+    _errors: int = 0
 
     def __call__(self, dog: MemoryWatchdog) -> None:
         now = self.clock()
         if self._t0 is None:
             self._t0 = now
-        if self._last is not None and now - self._last < self.interval_s:
+        if dog.read_failures > 0 or dog.total_gb is None or dog.last_available_gb is None:
             return
-        if len(self.series) >= MAX_SAMPLES or dog.total_gb is None:
+        if self._last is not None and now - self._last < self.interval_s:
             return
         self._last = now
         step = int(now - self._t0)
-        if dog.last_available_gb is not None:
-            self.series.append(
-                ("mem.used_gb", step, round(dog.total_gb - dog.last_available_gb, 3))
-            )
-        self._sample_gpu(step)
+        self._add("host.mem_used_gb", step, round(dog.total_gb - dog.last_available_gb, 3))
+        if self.gpu is not None and self.gpu.latest is not None:
+            self._add("gpu.util_pct", step, self.gpu.latest)
 
-    def _sample_gpu(self, step: int) -> None:
-        if self.gpu_probe is None:
-            return
-        try:
-            util = self.gpu_probe()
-        except Exception:  # noqa: BLE001 - a probe must never reach the watchdog thread
-            util = None
-        if util is None:
-            self.gpu_probe = None
-            return
-        self.series.append(("gpu.util_pct", step, util))
+    def _add(self, key: str, step: int, value: float) -> None:
+        self._series.setdefault(key, _Series()).add(step, value)
+
+    def flat(self) -> list[tuple[str, int, float]]:
+        return [(k, s, v) for k, series in self._series.items() for s, v in series.points]
 
 
 def cmd_kind(command: list[str]) -> str:

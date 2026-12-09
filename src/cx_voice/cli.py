@@ -259,6 +259,7 @@ def _worker_deps(settings: Settings) -> WorkerDeps:
         uat_exists=lambda: tracker.alias_exists(base, "uat"),
         repo=repo,
         fail_run=tracker.fail_run_if_running,
+        kill_run=tracker.kill_run_if_running,
         tracker=tracker,
         gpu_probe=nvidia_smi_util,
     )

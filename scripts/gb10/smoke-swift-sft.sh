@@ -39,6 +39,15 @@ else
   OTHERS=$(uv run cxv queue list | python3 -c "import json,sys; print(sum(j['status'] in ('queued','running') for j in json.load(sys.stdin)['jobs']))")
   [[ "$OTHERS" == "0" ]] || { echo "refusing: $OTHERS other job(s) queued/running; --once would run them all"; exit 2; }
 fi
+# One run per job: create it here and hand it to the job, so the ms-swift loss curves (HF MLflow
+# callback) and the queue record (wait, run time, memory, GPU) land in the same MLflow run.
+MLFLOW_RUN_ID=$(uv run python -c "
+import sys
+from cx_voice.common.env import load_settings
+from cx_voice.common.tracking import Tracker
+print(Tracker(load_settings()).create_child_run(sys.argv[1]))" "$RUN" 2>/dev/null | tail -1)
+export MLFLOW_RUN_ID
+echo "mlflow run: $MLFLOW_RUN_ID"
 SUBMIT=$(uv run cxv queue submit --image swift -- \
   swift sft configs/swift/smoke/sft-qwen35-0.8b.yaml \
   --dataset "$OUT/data.jsonl" --output_dir "$OUT/out" --add_version false --run_name "$RUN")
