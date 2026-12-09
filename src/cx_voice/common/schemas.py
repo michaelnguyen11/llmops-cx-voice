@@ -3,19 +3,34 @@
 Contract module: change it only in a ``contract:`` PR that also updates the specification.
 Every row model forbids unknown keys and checks its shape, so a malformed row fails before
 it is published. Training rows (:class:`SFTRow`, :class:`OPSDRow`) are in ms-swift's dataset
-format (``messages`` plus extra columns) and are written to JSONL with
-``row.model_dump(mode="json", exclude_none=True)``.
+format (``messages`` plus extra columns) and are written to JSONL with :func:`jsonl_dict`
+(``row.model_dump(mode="json", exclude_none=True)``, plus a fixed key set on grounded rows).
+
+Grounded columns ``rag_context`` and ``retrieval`` are typed models in Python but are written as
+compact JSON *strings* (sorted keys) in JSONL, and accept either a list/dict or such a string on
+input. ms-swift reads JSONL with the Hugging Face ``json`` builder, which infers one schema from
+the first chunk of the file; nested objects whose keys vary from row to row (chunks with and
+without ``url``/``tags``, ``small_talk`` rows with ``[]``) fail that cast (spec 2.2).
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from collections.abc import Sequence
 from datetime import date, datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    PlainSerializer,
+    field_validator,
+    model_validator,
+)
 
 Source = Literal["abcd", "twitter", "ubuntu", "xlam", "bitext", "multidoc2dial", "feedback", "cx"]
 """Data sources (spec 2.1). ``cx`` is real CX data, added after Phase -1. ``multidoc2dial`` is the
@@ -43,12 +58,21 @@ DECISIONS_BY_MODE: dict[str, frozenset[str]] = {
 
 _EMAIL = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
 
-CITATION_RE = re.compile(r"\[(\d+)\]")
-"""A citation marker ``[n]`` (spec 2.2): ``n`` is the 1-based position of a chunk in
-``rag_context``."""
-URL_RE = re.compile(r"https?://|www\.", re.IGNORECASE)
-"""Anything that starts a URL. Grounded targets never contain one: the app renders links."""
-_MARKER_RE = re.compile(r" ?\[\d+\]")
+CITATION_RE = re.compile(r"\[(\d+)\]", re.ASCII)
+"""A citation marker ``[n]`` (spec 2.2): ``n`` (ASCII digits) is the 1-based position of a chunk
+in ``rag_context``."""
+URL_TLDS = ("com", "org", "net", "gov", "edu", "io", "co", "us", "uk", "info", "biz", "mil")
+URL_RE = re.compile(
+    r"https?://"
+    r"|\bwww\."
+    r"|\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:" + "|".join(URL_TLDS) + r")\b(?:/\S*)?",
+    re.IGNORECASE | re.ASCII,
+)
+"""A URL in a reply: a scheme, ``www.`` at a word start, or a bare domain (word, dot, a common
+TLD from :data:`URL_TLDS`, optional path) at word boundaries. ``ssa.gov`` and
+``example.com/refund`` match; ``Awww.`` and ``e.g. this`` do not. Grounded targets never contain
+one: the app renders links from chunk metadata."""
+_MARKER_RE = re.compile(r" ?\[\d+\]", re.ASCII)
 """What :func:`strip_citations` removes: ``[n]`` and at most one space right before it."""
 
 
@@ -164,6 +188,18 @@ def _check_iso_date(v: str | None) -> str | None:
     return v
 
 
+def _check_aware_datetime(v: str, what: str) -> str:
+    try:
+        if "T" not in v:
+            raise ValueError
+        parsed = datetime.fromisoformat(v)
+    except ValueError:
+        raise ValueError(f"{what} must be an ISO datetime, got {v!r}") from None
+    if parsed.tzinfo is None:
+        raise ValueError(f"{what} must carry a timezone (e.g. 'Z' or '+00:00'), got {v!r}")
+    return v
+
+
 def chunk_id_fallback(url: str | None, title: str, content: str) -> str:
     """``RagChunk.id`` when the backend returns no chunk key (spec 2.2).
 
@@ -233,7 +269,7 @@ class RetrievalRecord(RowModel):
     top_k: int = Field(ge=1)
     """The k actually used for this call."""
     called_at: str
-    """ISO 8601 datetime of the retrieval call."""
+    """ISO 8601 datetime of the retrieval call, with a timezone."""
     filters: dict[str, Any] | None = None
     """Filters sent with the query (e.g. a ``knowledgeDomain`` product filter)."""
     access_mode: str | None = Field(default=None, min_length=1)
@@ -242,6 +278,21 @@ class RetrievalRecord(RowModel):
     filled_fields: list[str] | None = None
     """The :class:`RagChunk` fields the backend actually filled (e.g. ``title``, ``url``,
     ``content``); the rest were left empty or derived (``id`` from :func:`chunk_id_fallback`)."""
+    retrieved_ids: list[str] | None = None
+    """Ids of the chunks the backend returned (after access-safety drops), in rank order."""
+    distractor_ids: list[str] | None = None
+    """Ids of irrelevant chunks added to the row (``grounded.distractors``)."""
+    removed_ids: list[str] | None = None
+    """Ids of supporting chunks removed to make a ``not_covered`` row."""
+    dropped: dict[str, int] | None = None
+    """Chunks dropped by the access-safety filter, by reason (spec 3.4)."""
+
+    @field_validator("dropped")
+    @classmethod
+    def _counts(cls, v: dict[str, int] | None) -> dict[str, int] | None:
+        if v is not None and any(n < 0 for n in v.values()):
+            raise ValueError(f"dropped counts must be >= 0, got {v}")
+        return v
 
     @field_validator("filled_fields")
     @classmethod
@@ -257,13 +308,48 @@ class RetrievalRecord(RowModel):
     @field_validator("called_at")
     @classmethod
     def _iso_datetime(cls, v: str) -> str:
+        return _check_aware_datetime(v, "called_at")
+
+
+# --- JSONL wire format of the grounded columns (spec 2.2) ---------------------------------
+
+
+def _from_json_string(v: Any) -> Any:
+    """Accept the JSONL form (a JSON string) as well as a list/dict or model."""
+    if isinstance(v, str):
         try:
-            if "T" not in v:
-                raise ValueError
-            datetime.fromisoformat(v)
-        except ValueError:
-            raise ValueError(f"called_at must be an ISO datetime, got {v!r}") from None
-        return v
+            return json.loads(v)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"not valid JSON: {e}") from None
+    return v
+
+
+def _compact(value: Any) -> Any:
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json", exclude_none=True)
+    if isinstance(value, list):
+        return [_compact(v) for v in value]
+    return value
+
+
+def dump_json_column(value: Any) -> str:
+    """Compact JSON (sorted keys, ``None`` fields left out) of a grounded column."""
+    return json.dumps(_compact(value), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+RagContext = Annotated[
+    list[RagChunk] | None,
+    BeforeValidator(_from_json_string),
+    PlainSerializer(dump_json_column, return_type=str, when_used="json"),
+]
+"""``rag_context``: typed chunks (or ``None``) in Python, a JSON string in JSONL."""
+Retrieval = Annotated[
+    RetrievalRecord | None,
+    BeforeValidator(_from_json_string),
+    PlainSerializer(dump_json_column, return_type=str, when_used="json"),
+]
+"""``retrieval``: a typed record (or ``None``) in Python, a JSON string in JSONL (``"null"`` on a
+grounded row without one)."""
 
 
 def _check_rag(
@@ -278,8 +364,9 @@ def _check_rag(
 ) -> None:
     """Shared grounded rules (spec 2.2): pairing, docs vs variant, unique ids, docs in the prompt.
 
-    ``prompt`` are the messages the model sees; every chunk's content must appear verbatim in
-    one of them (layout-agnostic: it holds for any rendering of spec 2.7).
+    ``prompt`` are the messages the model sees. All chunk contents must appear verbatim in ONE of
+    them, in ``rag_context`` order and without overlapping, so ``[n]`` really is the n-th chunk
+    shown (layout-agnostic: it holds for any rendering of spec 2.7).
     """
     if (variant is None) != (rag_context is None):
         raise ValueError(f"{what}: {variant_key} and rag_context are both present or both absent")
@@ -300,18 +387,36 @@ def _check_rag(
     ids = [c.id for c in rag_context]
     if len(set(ids)) != len(ids):
         raise ValueError(f"{what}: rag_context chunk ids must be unique, got {ids}")
-    for i, c in enumerate(rag_context):
-        if not any(c.content in m.content for m in prompt):
-            raise ValueError(f"{what}: rag_context[{i}] content does not appear in the prompt")
+    if not any(_shows_in_order(m.content, rag_context) for m in prompt):
+        raise ValueError(
+            f"{what}: the rag_context contents do not all appear in one prompt message, "
+            "in rag_context order"
+        )
 
 
-def _check_grounded_target(variant: str, n_chunks: int, target: str) -> None:
-    """SFT target rules (spec 2.2): no URL; citations in range; none without grounding."""
+def _shows_in_order(text: str, chunks: Sequence[RagChunk]) -> bool:
+    pos = 0
+    for c in chunks:
+        at = text.find(c.content, pos)
+        if at < 0:
+            return False
+        pos = at + len(c.content)
+    return True
+
+
+_TARGET_RULES_OF = {"answer": "grounded", "abstain": "not_covered", "small_talk": "small_talk"}
+"""Eval ``expected_behavior`` -> the variant whose target rules its ``reference`` follows."""
+
+
+def _check_grounded_target(
+    variant: str, n_chunks: int, target: str, *, what: str = "target"
+) -> None:
+    """Target rules (spec 2.2): no URL; citations in range; none without grounding."""
     if URL_RE.search(target):
-        raise ValueError("grounded target must not contain a URL (cite [n] instead)")
+        raise ValueError(f"grounded {what} must not contain a URL (cite [n] instead)")
     nums = citation_numbers(target)
     if variant != "grounded" and nums:
-        raise ValueError(f"variant '{variant}' target must not contain [n] citations")
+        raise ValueError(f"variant '{variant}' {what} must not contain [n] citations")
     bad = sorted({n for n in nums if not 1 <= n <= n_chunks})
     if bad:
         raise ValueError(f"citation(s) {bad} out of range 1..{n_chunks} of rag_context")
@@ -328,9 +433,9 @@ class SFTRow(LineageRow):
 
     messages: list[Message] = Field(min_length=2)
     score: float | None = Field(default=None, ge=0.0, le=1.0)
-    rag_context: list[RagChunk] | None = None
+    rag_context: RagContext = None
     variant: Variant | None = None
-    retrieval: RetrievalRecord | None = None
+    retrieval: Retrieval = None
 
     @model_validator(mode="after")
     def _shape(self) -> SFTRow:
@@ -359,9 +464,9 @@ class OPSDRow(LineageRow):
     teacher_prompt: str | None = Field(default=None, min_length=1)
     teacher_id: TeacherId
     tools: list[dict[str, Any]] | None = Field(default=None, min_length=1)
-    rag_context: list[RagChunk] | None = None
+    rag_context: RagContext = None
     variant: Variant | None = None
-    retrieval: RetrievalRecord | None = None
+    retrieval: Retrieval = None
 
     @model_validator(mode="after")
     def _shape(self) -> OPSDRow:
@@ -431,8 +536,8 @@ class EvalItem(LineageRow):
     kind: EvalKind
     expected_tool_call: dict[str, Any] | None = None
     tools: list[dict[str, Any]] | None = Field(default=None, min_length=1)
-    rag_context: list[RagChunk] | None = None
-    retrieval: RetrievalRecord | None = None
+    rag_context: RagContext = None
+    retrieval: Retrieval = None
     expected_behavior: ExpectedBehavior | None = None
 
     @model_validator(mode="after")
@@ -450,6 +555,13 @@ class EvalItem(LineageRow):
             what="eval item",
             variant_key="expected_behavior",
         )
+        if self.expected_behavior is not None and self.rag_context is not None:
+            _check_grounded_target(
+                _TARGET_RULES_OF[self.expected_behavior],
+                len(self.rag_context),
+                self.reference,
+                what="reference",
+            )
         if self.context[-1].role == "assistant":
             raise ValueError("eval context must end before the agent turn (not with 'assistant')")
         if not self.id.startswith(f"{self.source}:"):
@@ -464,6 +576,35 @@ class EvalItem(LineageRow):
             names = {t["function"]["name"] for t in self.tools}
             _check_expected_tool_call(self.expected_tool_call, names)
         return self
+
+
+# --- JSONL rows ------------------------------------------------------------------------------
+
+GROUNDED_JSONL_KEYS: dict[type[LineageRow], tuple[str, ...]] = {
+    SFTRow: ("rag_context", "variant", "retrieval"),
+    OPSDRow: ("rag_context", "variant", "retrieval"),
+    EvalItem: ("rag_context", "retrieval", "expected_behavior"),
+}
+"""Keys every grounded row writes, so all rows of a grounded file have one key set."""
+_JSON_COLUMNS = frozenset({"rag_context", "retrieval"})
+
+
+def jsonl_dict(row: LineageRow) -> dict[str, Any]:
+    """The JSONL object for a published row (spec 2.2-2.4).
+
+    ``model_dump(mode="json", exclude_none=True)``. On a grounded row (``rag_context`` set),
+    every key of :data:`GROUNDED_JSONL_KEYS` for its type is written, and ``rag_context`` and
+    ``retrieval`` are always compact JSON *strings*: a ``small_talk`` row writes ``"[]"`` and
+    ``"null"``. A null column would make the Hugging Face ``json`` builder infer the null type
+    from the first chunk and fail on the first real record. Plain rows are unchanged.
+    """
+    out = row.model_dump(mode="json", exclude_none=True)
+    keys = GROUNDED_JSONL_KEYS.get(type(row), ())
+    if keys and getattr(row, "rag_context", None) is not None:
+        for k in keys:
+            v = getattr(row, k)
+            out[k] = dump_json_column(v) if k in _JSON_COLUMNS else v
+    return out
 
 
 # --- 2.5 Feedback record --------------------------------------------------------------------

@@ -32,7 +32,7 @@ DOCS_USER = {
     ),
 }
 PLAIN_USER = {"role": "user", "content": "hi there, how are you?"}
-RETRIEVAL = {
+RETRIEVAL: dict[str, Any] = {
     "backend": "multidoc2dial",
     "index_version": "2026-12-09",
     "query": "How do I renew?",
@@ -105,6 +105,7 @@ def _eval(**kw: Any) -> dict[str, Any]:
         ("not [a] marker [ 1] [1a] []", [], "not [a] marker [ 1] [1a] []"),
         ("repeat [2] then [2]", [2, 2], "repeat then"),
         ("line\n[1] next", [1], "line\n next"),  # a newline is not the removed space
+        ("arabic [\u0661] digit", [], "arabic [\u0661] digit"),  # ASCII digits only
     ],
 )
 def test_citation_helpers(text: str, nums: list[int], stripped: str) -> None:
@@ -121,7 +122,23 @@ def test_strip_restores_a_reply_with_inserted_markers() -> None:
 
 @pytest.mark.parametrize(
     ("text", "hit"),
-    [("http://x.org", True), ("HTTPS://x", True), ("go to www.gov.uk", True), ("dot.com", False)],
+    [
+        ("http://x.org", True),
+        ("HTTPS://x", True),
+        ("go to www.gov.uk", True),
+        ("visit ssa.gov", True),
+        ("visit ssa.gov.", True),
+        ("example.com/refund", True),
+        ("see Example.COM", True),
+        ("forms at dmv.ny.gov/renew?x=1", True),
+        ("Awww. sorry", False),
+        ("e.g. this", False),
+        ("i.e. that", False),
+        ("U.S. citizens", False),
+        ("version 2.0 is out", False),
+        ("it costs 25.00 dollars", False),
+        ("the end.Coffee", False),
+    ],
 )
 def test_url_re(text: str, hit: bool) -> None:
     assert bool(URL_RE.search(text)) is hit
@@ -258,7 +275,7 @@ def test_plain_sft_row_unchanged() -> None:
         (_sft("small_talk", "hi", rag_context=[C1]), "empty rag_context"),
         (_sft("small_talk", "hi", retrieval=RETRIEVAL), "must not have a retrieval"),
         (_sft(rag_context=[C1, {**C2, "id": "c1"}]), "ids must be unique"),
-        (_sft(rag_context=[C1, {**C2, "content": "Not in the prompt."}]), r"rag_context\[1\]"),
+        (_sft(rag_context=[C1, {**C2, "content": "Not in the prompt."}]), "one prompt message"),
         (_sft(target="See https://gov.example/renew [1]"), "URL"),
         (_sft(target="See www.gov.example [1]"), "URL"),
         (_sft(target="Renew online [3]."), r"out of range"),
@@ -278,7 +295,7 @@ def test_sft_docs_only_in_target_do_not_count() -> None:
     target = "Renew online at least 30 days early. The renewal fee is 25 dollars."
     row = _sft(target=target)
     row["messages"][1] = {"role": "user", "content": "How do I renew?"}
-    with pytest.raises(ValidationError, match="does not appear in the prompt"):
+    with pytest.raises(ValidationError, match="one prompt message"):
         SFTRow.model_validate(row)
 
 
@@ -307,7 +324,7 @@ def test_opsd_grounded_ok() -> None:
         ({"teacher_id": "base", "teacher_prompt": None}, "teacher_id 'voice'"),
         ({"variant": None}, "both present or both absent"),
         ({"retrieval": None}, "needs a retrieval record"),
-        ({"rag_context": [C1, {**C2, "content": "elsewhere"}]}, "does not appear"),
+        ({"rag_context": [C1, {**C2, "content": "elsewhere"}]}, "one prompt message"),
         ({"teacher_prompt": "Persona only"}, "contain the customer turn"),
     ],
 )
@@ -342,7 +359,7 @@ def test_eval_grounded_ok() -> None:
         ({"expected_behavior": "abstain", "rag_context": []}, "non-empty rag_context"),
         ({"expected_behavior": "small_talk"}, "empty rag_context"),
         ({"retrieval": None}, "needs a retrieval record"),
-        ({"context": [SYSTEM, PLAIN_USER]}, "does not appear"),
+        ({"context": [SYSTEM, PLAIN_USER]}, "one prompt message"),
         ({"kind": "slop_negative"}, "voice items only"),
         ({"expected_behavior": "refuse"}, "expected_behavior"),
     ],
@@ -378,3 +395,67 @@ def test_multidoc2dial_conversation_id() -> None:
         }
     )
     assert c.source == "multidoc2dial"
+
+
+# --- review fixes: order, timezone, lineage ids, eval reference --------------------------------
+
+
+def test_chunks_must_be_in_one_message_in_order() -> None:
+    swapped = _sft(rag_context=[C2, C1], target="It costs 25 dollars [1].")
+    with pytest.raises(ValidationError, match="one prompt message"):
+        SFTRow.model_validate(swapped)
+    split = _sft()
+    split["messages"] = [
+        {"role": "system", "content": SYSTEM["content"] + "\n" + C1["content"]},
+        {"role": "user", "content": C2["content"] + "\n\nHow do I renew?"},
+        split["messages"][-1],
+    ]
+    with pytest.raises(ValidationError, match="one prompt message"):
+        SFTRow.model_validate(split)
+
+
+def test_same_content_twice_needs_two_occurrences() -> None:
+    twin = {**C1, "id": "c9"}
+    with pytest.raises(ValidationError, match="one prompt message"):
+        SFTRow.model_validate(_sft(rag_context=[C1, twin], target="Renew online [1]."))
+
+
+def test_called_at_needs_a_timezone() -> None:
+    with pytest.raises(ValidationError, match="timezone"):
+        RetrievalRecord.model_validate({**RETRIEVAL, "called_at": "2026-12-09T10:00:00"})
+    ok = RetrievalRecord.model_validate({**RETRIEVAL, "called_at": "2026-12-09T10:00:00+07:00"})
+    assert ok.called_at.endswith("+07:00")
+
+
+def test_retrieval_lineage_ids() -> None:
+    r = RetrievalRecord.model_validate(
+        {
+            **RETRIEVAL,
+            "retrieved_ids": ["c1", "c2"],
+            "distractor_ids": ["c7"],
+            "removed_ids": ["c3"],
+            "dropped": {"deny_tag": 2, "crm_catalog": 0},
+        }
+    )
+    assert r.dropped == {"deny_tag": 2, "crm_catalog": 0}
+    with pytest.raises(ValidationError, match=">= 0"):
+        RetrievalRecord.model_validate({**RETRIEVAL, "dropped": {"deny_tag": -1}})
+
+
+@pytest.mark.parametrize(
+    ("behavior", "reference", "msg"),
+    [
+        ("answer", "See https://gov.example/renew", "URL"),
+        ("answer", "Renew online [3].", "out of range"),
+        ("abstain", "Let me check [1].", "must not contain"),
+        ("abstain", "Check ssa.gov", "URL"),
+    ],
+)
+def test_eval_reference_follows_target_rules(behavior: str, reference: str, msg: str) -> None:
+    with pytest.raises(ValidationError, match=msg):
+        EvalItem.model_validate(_eval(expected_behavior=behavior, reference=reference))
+
+
+def test_eval_reference_ok() -> None:
+    EvalItem.model_validate(_eval(reference="Renew online [1], fee 25 dollars [2]."))
+    EvalItem.model_validate(_eval(expected_behavior="abstain", reference="Let me check."))

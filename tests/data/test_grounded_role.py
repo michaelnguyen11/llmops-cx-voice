@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -11,6 +12,7 @@ from cx_voice.common.schemas import Conversation
 from cx_voice.data import build as build_mod
 from cx_voice.data.demacro import demacro_all
 from cx_voice.data.format import FormatReport, format_dataset
+from cx_voice.data.publish import _source_rows
 
 PERSONA = "persona"
 
@@ -33,6 +35,7 @@ def _cfg() -> DataConfig:
             "grounded": {
                 "docs_source": "multidoc2dial",
                 "retriever": {"backend": "multidoc2dial"},
+                "filler_source": "abcd",
             },
         }
     )
@@ -86,3 +89,10 @@ def test_demacro_passes_grounded_through() -> None:
     conv = _conv("multidoc2dial", "1")
     out = demacro_all([conv], DemacroConfig(), roles={"multidoc2dial": "grounded"})
     assert out == [conv]
+
+
+def test_plain_card_does_not_list_grounded_sources() -> None:
+    result = SimpleNamespace(manifest={"licenses": {"abcd": ["MIT"]}}, source_revisions={})
+    rows = _source_rows(_cfg(), result)  # type: ignore[arg-type]
+    assert any(r.startswith("| abcd |") for r in rows)
+    assert not any("multidoc2dial" in r for r in rows)

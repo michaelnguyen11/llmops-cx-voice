@@ -346,6 +346,7 @@ def _grounded_data(**grounded: Any) -> dict[str, Any]:
     block: dict[str, Any] = {
         "docs_source": "multidoc2dial",
         "retriever": {"backend": "multidoc2dial"},
+        "filler_source": "abcd",
         **grounded,
     }
     return {
@@ -417,7 +418,7 @@ def test_absent_grounded_block_keeps_the_dump_and_hash() -> None:
 
 
 def test_oscar_rag_retriever() -> None:
-    url = "https://rag.example.com/search/mop"
+    url = "https://rag.example.com/api/v1/rag/search/mop"
     cfg = DataConfig.model_validate(
         _grounded_data(retriever={"backend": "oscar_rag", "url": url, "top_k": 5})
     )
@@ -433,16 +434,34 @@ def test_oscar_rag_retriever() -> None:
         ({"variants": {"grounded": 0.5, "chit_chat": 0.5}}, "variants"),
         ({"retriever": {"backend": "oscar_rag"}}, "url is required"),
         (
-            {"retriever": {"backend": "multidoc2dial", "url": "https://x/search/mop"}},
+            {"retriever": {"backend": "multidoc2dial", "url": "https://x/api/v1/rag/search/mop"}},
             "only for backend 'oscar_rag'",
         ),
         ({"retriever": {"backend": "oscar_rag", "url": "https://x/search"}}, "/search/mop"),
+        ({"retriever": {"backend": "oscar_rag", "url": "https://x/search/mop"}}, "/search/mop"),
         (
-            {"retriever": {"backend": "oscar_rag", "url": "https://x/search/mop?scope=all"}},
+            {"retriever": {"backend": "oscar_rag", "url": "https://x/api/v1/rag/search/mop/"}},
             "/search/mop",
         ),
         (
-            {"retriever": {"backend": "oscar_rag", "url": "https://u:p@x/search/mop"}},
+            {"retriever": {"backend": "oscar_rag", "url": "http://x/api/v1/rag/search/mop"}},
+            "url",
+        ),
+        (
+            {"retriever": {"backend": "oscar_rag", "url": "https://x/api/v1/rag/search/mop#a"}},
+            "/search/mop",
+        ),
+        (
+            {
+                "retriever": {
+                    "backend": "oscar_rag",
+                    "url": "https://x/api/v1/rag/search/mop?scope=all",
+                }
+            },
+            "/search/mop",
+        ),
+        (
+            {"retriever": {"backend": "oscar_rag", "url": "https://u:p@x/api/v1/rag/search/mop"}},
             "credentials",
         ),
         ({"retriever": {"backend": "multidoc2dial", "top_k": 0}}, "top_k"),
@@ -452,7 +471,19 @@ def test_oscar_rag_retriever() -> None:
         ({"retriever": {"backend": "multidoc2dial", "timeout_s": 0}}, "timeout_s"),
         ({"retriever": {"backend": "multidoc2dial", "allow_missing_tags": True}}, "Extra"),
         ({"distractors": {"min": 3, "max": 2}}, "must be <= max"),
-        ({"distractors": {"min": 0, "max": 6}}, "max"),
+        ({"distractors": {"min": 1, "max": 6}}, "max"),
+        ({"distractors": {"min": 0, "max": 2}}, "min"),
+        ({"filler_source": None}, "filler_source"),
+        ({"retriever": {"backend": "multidoc2dial", "deny_tags": ["hr-private"]}}, "missing"),
+        (
+            {"retriever": {"backend": "multidoc2dial", "deny_tag_prefixes": ["sensitivity:"]}},
+            "missing",
+        ),
+        ({"retriever": {"backend": "multidoc2dial", "deny_source_systems": []}}, "missing"),
+        (
+            {"retriever": {"backend": "multidoc2dial", "allow_tags": ["sensitivity:internal"]}},
+            "may only narrow",
+        ),
         ({"min_grounded_share": 1.5}, "min_grounded_share"),
         ({"docs_source": "abcd"}, "role 'grounded'"),
         ({"docs_source": "nope"}, "role 'grounded'"),
@@ -480,3 +511,33 @@ def test_grounded_source_cannot_be_sampled() -> None:
     data["sources"]["multidoc2dial"]["sample"] = True
     with pytest.raises(ValidationError, match="only for voice sources"):
         DataConfig.model_validate(data)
+
+
+def test_grounded_filler_source_is_required() -> None:
+    data = _grounded_data()
+    del data["grounded"]["filler_source"]
+    with pytest.raises(ValidationError, match="filler_source"):
+        DataConfig.model_validate(data)
+
+
+def test_access_lists_can_only_get_stricter() -> None:
+    """Deny lists may add entries, allow_tags may drop them; matching is case-insensitive."""
+    from cx_voice.common.config import (
+        DEFAULT_DENY_SOURCE_SYSTEMS,
+        DEFAULT_DENY_TAG_PREFIXES,
+        DEFAULT_DENY_TAGS,
+    )
+
+    stricter = {
+        "backend": "multidoc2dial",
+        "deny_tags": [*(t.upper() for t in DEFAULT_DENY_TAGS), "contractor"],
+        "deny_tag_prefixes": [*DEFAULT_DENY_TAG_PREFIXES, "team:"],
+        "deny_source_systems": [*DEFAULT_DENY_SOURCE_SYSTEMS, "jira"],
+        "allow_tags": ["Sensitivity:Public"],
+    }
+    cfg = DataConfig.model_validate(_grounded_data(retriever=stricter))
+    assert cfg.grounded is not None
+    assert "contractor" in cfg.grounded.retriever.deny_tags
+    assert cfg.grounded.retriever.allow_tags == ["Sensitivity:Public"]
+    empty_allow = {"backend": "multidoc2dial", "allow_tags": []}
+    assert DataConfig.model_validate(_grounded_data(retriever=empty_allow)).grounded is not None

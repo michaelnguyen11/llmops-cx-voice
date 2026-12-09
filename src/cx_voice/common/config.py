@@ -187,8 +187,9 @@ class SplitConfig(ConfigModel):
 
 # --- grounded voice build (data.grounded, ADR-018) ------------------------------------------
 
-OSCAR_PUBLIC_SEARCH_PATH = "/search/mop"
-"""The only OSCAR endpoint ``oscar_rag`` may call: fixed public-only, global identity."""
+OSCAR_PUBLIC_SEARCH_PATH = "/api/v1/rag/search/mop"
+"""The only OSCAR endpoint ``oscar_rag`` may call (``/search/mop``): fixed public-only, global
+identity. ``retriever.url`` must be ``https`` and its path must end with exactly this."""
 
 DEFAULT_DENY_TAGS: tuple[str, ...] = (
     "hr-private",
@@ -205,6 +206,10 @@ DEFAULT_ALLOW_TAGS: tuple[str, ...] = ("sensitivity:public", "location:global", 
 DEFAULT_DENY_SOURCE_SYSTEMS: tuple[str, ...] = ("crm_catalog",)
 
 
+def _folded(values: list[str]) -> set[str]:
+    return {v.casefold() for v in values}
+
+
 class RetrieverConfig(ConfigModel):
     """Where grounded rows get their chunks (spec 3.4). Access safety: training data never holds
     a restricted chunk.
@@ -213,8 +218,10 @@ class RetrieverConfig(ConfigModel):
     guarantee (recorded as ``RetrievalRecord.access_mode``); it never sends filters that widen
     access. On top, a chunk is dropped when any tag is in ``deny_tags``, or starts with one of
     ``deny_tag_prefixes`` and is not in ``allow_tags`` (so ``sensitivity:public`` and
-    ``location:global`` pass), or its ``source_system`` is in ``deny_source_systems``. Tags are
-    matched exactly (case-sensitive). With ``require_tags: true`` a chunk without tags is dropped
+    ``location:global`` pass), or its ``source_system`` is in ``deny_source_systems``. Matching
+    is case-insensitive (``str.casefold`` on both sides), otherwise exact. The lists can only be
+    made stricter: the deny lists must contain their defaults and ``allow_tags`` must be a subset
+    of :data:`DEFAULT_ALLOW_TAGS`. With ``require_tags: true`` a chunk without tags is dropped
     (fail closed) for endpoints that are supposed to return tags; ``/search/mop`` returns none
     today, so it defaults to false. The API key is read from the env var named
     ``api_key_env``; its value never appears in a config.
@@ -223,7 +230,7 @@ class RetrieverConfig(ConfigModel):
     backend: RetrieverBackend
     top_k: int = Field(default=3, ge=1, le=5)
     """Chunks per query for training (production returns ~20: a train/serve gap, ADR-018)."""
-    url: str | None = Field(default=None, pattern=r"^https?://\S+$")
+    url: str | None = Field(default=None, pattern=r"^https://\S+$")
     api_key_env: str = Field(default="OSCAR_RAG_API_KEY", pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
     timeout_s: float = Field(default=30.0, gt=0.0)
     deny_tags: list[str] = Field(default_factory=lambda: list(DEFAULT_DENY_TAGS))
@@ -234,6 +241,25 @@ class RetrieverConfig(ConfigModel):
         default_factory=lambda: list(DEFAULT_DENY_SOURCE_SYSTEMS)
     )
     require_tags: bool = False
+
+    @model_validator(mode="after")
+    def _not_widened(self) -> RetrieverConfig:
+        for name, default in (
+            ("deny_tags", DEFAULT_DENY_TAGS),
+            ("deny_tag_prefixes", DEFAULT_DENY_TAG_PREFIXES),
+            ("deny_source_systems", DEFAULT_DENY_SOURCE_SYSTEMS),
+        ):
+            missing = sorted(_folded(list(default)) - _folded(getattr(self, name)))
+            if missing:
+                raise ValueError(
+                    f"retriever.{name} may only add entries to the defaults; missing {missing}"
+                )
+        extra = sorted(_folded(self.allow_tags) - _folded(list(DEFAULT_ALLOW_TAGS)))
+        if extra:
+            raise ValueError(
+                f"retriever.allow_tags may only narrow {list(DEFAULT_ALLOW_TAGS)}; got {extra}"
+            )
+        return self
 
     @field_validator("url")
     @classmethod
@@ -247,11 +273,11 @@ class RetrieverConfig(ConfigModel):
         if self.backend == "oscar_rag":
             if self.url is None:
                 raise ValueError("retriever.url is required for backend 'oscar_rag'")
-            path = urlsplit(self.url).path.rstrip("/")
-            if not path.endswith(OSCAR_PUBLIC_SEARCH_PATH) or urlsplit(self.url).query:
+            parts = urlsplit(self.url)
+            if not parts.path.endswith(OSCAR_PUBLIC_SEARCH_PATH) or parts.query or parts.fragment:
                 raise ValueError(
-                    f"retriever.url for 'oscar_rag' must be the public-only "
-                    f"'{OSCAR_PUBLIC_SEARCH_PATH}' endpoint with no query string, got {self.url!r}"
+                    f"retriever.url for 'oscar_rag' must be the public-only endpoint ending in "
+                    f"'{OSCAR_PUBLIC_SEARCH_PATH}', with no query string, got {self.url!r}"
                 )
         elif self.url is not None:
             raise ValueError("retriever.url is only for backend 'oscar_rag'")
@@ -259,10 +285,10 @@ class RetrieverConfig(ConfigModel):
 
 
 class DistractorsConfig(ConfigModel):
-    """Irrelevant chunks added to each grounded row (0 <= min <= max <= 5)."""
+    """Irrelevant chunks added to each grounded row (1 <= min <= max <= 5)."""
 
-    min: int = Field(default=1, ge=0, le=5)
-    max: int = Field(default=2, ge=0, le=5)
+    min: int = Field(default=1, ge=1, le=5)
+    max: int = Field(default=2, ge=1, le=5)
 
     @model_validator(mode="after")
     def _ordered(self) -> DistractorsConfig:
@@ -284,9 +310,10 @@ class GroundedConfig(ConfigModel):
     variants: dict[Variant, float] = Field(default_factory=_default_variants)
     distractors: DistractorsConfig = Field(default_factory=DistractorsConfig)
     min_grounded_share: float = Field(default=0.2, ge=0.0, le=1.0)
-    """A full build refuses (like ``MixError``) when grounded rows are below this share of the
-    available turns."""
-    filler_source: str = Field(default="abcd", min_length=1)
+    """A full build refuses (like ``MixError``) when ``grounded rows / eligible docs-corpus agent
+    turns`` is below this. Eligible: an agent turn of ``docs_source`` that a customer message
+    precedes and that is not small talk (spec 3.4)."""
+    filler_source: str = Field(min_length=1)
     """A ``voice`` source whose real agent turns give ``small_talk`` and ``not_covered`` targets."""
 
     @field_validator("variants")
