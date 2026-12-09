@@ -358,3 +358,129 @@ def test_conflicting_param_on_a_reused_run_keeps_the_metrics(local_tracker: Trac
         )
     run = tracker.client.get_run(run_id)
     assert run.data.metrics["queue.run_s"] == 3.0 and run.data.tags["cxv.queue.status"] == "done"
+
+
+def test_uat_lookup_is_bounded(queue: JobQueue, make_deps: MakeDeps, serve: object) -> None:
+    job = queue.submit(["true"])
+
+    def slow_uat() -> bool:
+        time.sleep(5)
+        return True
+
+    deps = make_deps(track_deadline_s=0.2)
+    deps.uat_exists = slow_uat
+    start = time.monotonic()
+    queue.worker(deps, once=True)
+    assert time.monotonic() - start < 3.0
+    assert "cannot check alias uat" in queue.status(job.job_id).note
+
+
+def test_only_one_tracking_call_at_a_time() -> None:
+    release = threading.Event()
+    with pytest.raises(TimeoutError):
+        jobtrack.run_bounded(lambda: release.wait(10), 0.1)  # abandoned, still alive
+    with pytest.raises(jobtrack.TrackingBusy):
+        jobtrack.run_bounded(lambda: 1, 1.0)
+    release.set()
+    deadline = time.monotonic() + 3.0
+    while jobtrack._inflight is not None and jobtrack._inflight.is_alive():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    assert jobtrack.run_bounded(lambda: 7, 1.0) == 7
+
+
+def test_done_job_child_run_is_finished_and_queued_cancel_is_killed(
+    queue: JobQueue, make_deps: MakeDeps
+) -> None:
+    finished: list[str] = []
+    killed: list[str] = []
+    queue.submit(["true"], env={"MLFLOW_RUN_ID": "ok"})
+    queued = queue.submit(["true"], env={"MLFLOW_RUN_ID": "never-ran"})
+    queue.cancel(queued.job_id)  # cancelled while queued: closed at the next reconcile
+    queue.worker(make_deps(finish_run=finished.append, kill_run=killed.append), once=True)
+    assert finished == ["ok"] and killed == ["never-ran"]
+    assert all(j.run_closed for j in queue.list())
+
+
+def test_reconcile_closes_a_run_left_open_by_a_crash_once(
+    queue: JobQueue, make_deps: MakeDeps
+) -> None:
+    ended: list[str] = []
+    job = queue.submit(["true"])
+    job.status, job.track_run_id = DONE, "queue-run"  # crashed between finalize and push
+    queue._save(job)
+    deps = make_deps(finish_run=ended.append)
+    queue.reconcile(deps)
+    queue.reconcile(deps)
+    assert ended == ["queue-run"]  # run_closed stops the repeat
+
+
+def test_reconcile_stops_after_the_first_failing_close(
+    queue: JobQueue, make_deps: MakeDeps
+) -> None:
+    calls: list[str] = []
+
+    def down(run_id: str) -> None:
+        calls.append(run_id)
+        raise RuntimeError("down")
+
+    for n in range(3):
+        job = queue.submit(["true"], env={"MLFLOW_RUN_ID": f"r{n}"})
+        job.status = FAILED
+        queue._save(job)
+    queue.reconcile(make_deps(fail_run=down))
+    assert len(calls) == 1
+
+
+def _fake_smi(tmp_path: Path, body: str) -> Path:
+    d = tmp_path / "smibin"
+    d.mkdir()
+    exe = d / "nvidia-smi"
+    exe.write_text(f"#!/bin/sh\n{body}\n")
+    exe.chmod(0o755)
+    return d
+
+
+def test_nvidia_smi_reads_utilisation_without_mlflow_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "env.txt"
+    d = _fake_smi(tmp_path, f"env > {out}\necho 37")
+    monkeypatch.setenv("PATH", f"{d}:{os.environ['PATH']}")
+    monkeypatch.setenv("MLFLOW_TRACKING_PASSWORD", "s3cret")
+    assert jobtrack.nvidia_smi_util() == 37.0
+    assert "MLFLOW_TRACKING" not in out.read_text() and "s3cret" not in out.read_text()
+
+
+def test_nvidia_smi_na_is_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PATH", f"{_fake_smi(tmp_path, 'echo [N/A]')}:{os.environ['PATH']}")
+    with pytest.raises(GpuUnavailable):
+        jobtrack.nvidia_smi_util()
+
+
+def test_nvidia_smi_missing_is_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(GpuUnavailable):
+        jobtrack.nvidia_smi_util()
+
+
+def test_nvidia_smi_timeout_is_a_miss_and_is_not_waited_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PATH", f"{_fake_smi(tmp_path, 'exec sleep 30')}:{os.environ['PATH']}")
+    start = time.monotonic()
+    assert jobtrack.nvidia_smi_util(timeout_s=0.2) is None
+    assert time.monotonic() - start < 2.0
+
+
+def test_no_new_probe_while_the_previous_child_lives(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Alive:
+        def poll(self) -> None:
+            return None
+
+    def no_spawn(*a: object, **k: object) -> None:
+        raise AssertionError("spawned while the previous child is alive")
+
+    monkeypatch.setattr(jobtrack, "_child", Alive())
+    monkeypatch.setattr(jobtrack.subprocess, "Popen", no_spawn)
+    assert jobtrack.nvidia_smi_util() is None

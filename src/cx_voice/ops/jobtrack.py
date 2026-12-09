@@ -24,6 +24,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Protocol
 
+from cx_voice.ops.launcher import clean_env
 from cx_voice.ops.watchdog import MemoryWatchdog
 
 log = logging.getLogger("cx_voice.ops.jobtrack")
@@ -74,11 +75,23 @@ def fast_mlflow_env() -> Iterator[None]:
                 os.environ[k] = old
 
 
+class TrackingBusy(RuntimeError):
+    """A previous tracking call is still running (abandoned after its deadline)."""
+
+
+_inflight: threading.Thread | None = None
+
+
 def run_bounded[T](fn: Callable[[], T], deadline_s: float) -> T:
     """Run ``fn`` under the fast MLflow env in a daemon thread; ``TimeoutError`` after the deadline.
 
-    A call that outlives the deadline is abandoned (daemon thread), not waited for.
+    A call that outlives the deadline is abandoned (daemon thread), not waited for. Only one
+    tracking call runs at a time: while an abandoned one is alive, ``TrackingBusy`` is raised
+    (the fast env and the credentials live in ``os.environ`` and must not overlap).
     """
+    global _inflight
+    if _inflight is not None and _inflight.is_alive():
+        raise TrackingBusy("a previous mlflow call is still running")
     box: dict[str, object] = {}
 
     def target() -> None:
@@ -89,6 +102,7 @@ def run_bounded[T](fn: Callable[[], T], deadline_s: float) -> T:
             box["error"] = exc
 
     thread = threading.Thread(target=target, name="cxv-track", daemon=True)
+    _inflight = thread
     thread.start()
     thread.join(deadline_s)
     if thread.is_alive():
@@ -98,14 +112,22 @@ def run_bounded[T](fn: Callable[[], T], deadline_s: float) -> T:
     return box["value"]  # type: ignore[return-value]
 
 
+_child: subprocess.Popen[str] | None = None  # the last nvidia-smi child
+
+
 def nvidia_smi_util(timeout_s: float = 2.0) -> float | None:
-    """GPU utilisation in percent. ``None`` on a timeout or error; ``GpuUnavailable`` if the GPU
-    does not report it (no nvidia-smi, ``[N/A]``). Never waits on a hung child.
+    """GPU utilisation in percent. ``None`` on a timeout, error or while the previous child is
+    still alive (stuck probes must not pile up); ``GpuUnavailable`` if the GPU does not report it
+    (no nvidia-smi, ``[N/A]``). Never waits on a hung child. The child gets no ``MLFLOW_*`` vars.
     """
+    global _child
+    if _child is not None and _child.poll() is None:
+        return None
     try:
-        proc = subprocess.Popen(  # noqa: S603 - fixed argv
-            GPU_QUERY, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
-        )
+        proc = _child = subprocess.Popen(  # noqa: S603 - fixed argv
+            GPU_QUERY, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            env=clean_env(),
+        )  # fmt: skip
     except OSError as exc:
         raise GpuUnavailable("nvidia-smi not runnable") from exc
     try:

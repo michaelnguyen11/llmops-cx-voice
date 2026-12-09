@@ -278,7 +278,7 @@ def test_mlflow_failure_while_ending_run_is_noted(queue: JobQueue, make_deps: Ma
 
     job = queue.submit(sh("exit 1"), env={"MLFLOW_RUN_ID": "r"})
     queue.worker(make_deps(fail_run=boom), once=True)
-    assert "not marked failed" in queue.status(job.job_id).note
+    assert "not closed" in queue.status(job.job_id).note
 
 
 def test_container_is_killed_after_client_exits_cleanly(

@@ -171,9 +171,9 @@ Then check: an unauthenticated request is rejected (401), a user with only defau
 
 ## GPU jobs in MLflow
 
-Every `cxv queue` job is recorded in MLflow by the worker (FR-O1, FR-O2). The record goes to the job's own run (`MLFLOW_RUN_ID`, so the ms-swift loss curves and the queue record are one run). A job submitted without one gets a lightweight run `queue-<job_id>`, created just before it starts (child of `CXV_PARENT_RUN_ID` if set; tags `cxv.kind=gpu_job`) and ended FINISHED, FAILED or KILLED (cancelled). `cxv queue worker` start-up closes such runs left RUNNING by a crashed worker.
+Every `cxv queue` job is recorded in MLflow by the worker (FR-O1, FR-O2). The record goes to the job's own run (`MLFLOW_RUN_ID`, so the ms-swift loss curves and the queue record are one run). A job submitted without one gets a lightweight run `queue-<job_id>`, created just before it starts (child of `CXV_PARENT_RUN_ID` if set; tags `cxv.kind=gpu_job`) and ended FINISHED, FAILED or KILLED (cancelled). When a job ends, its run is ended by the final status if still RUNNING (done FINISHED, cancelled KILLED, else FAILED). `cxv queue worker` start-up closes runs left RUNNING by a crashed worker, and the runs of jobs cancelled while queued.
 
-Tracking never fails a job and is bounded in time: each MLflow step runs with a 10 s HTTP timeout and one retry under a 60 s overall deadline, and the GPU probe runs in its own thread, so a sick MLflow server or a hung `nvidia-smi` cannot delay the watchdog or the job. A skipped record is written in the job note (`cxv queue status`).
+Tracking never fails a job and is bounded in time: each MLflow step runs with a 10 s HTTP timeout and one retry under a 60 s overall deadline, and the GPU probe runs in its own thread, so a sick MLflow server or a hung `nvidia-smi` cannot delay the watchdog or the job. The serve alias check (`uat`) after a job is bounded the same way. Only one tracking call runs at a time (a call still running after its deadline makes the next one skip and say so in the note), and `nvidia-smi`, docker and git child processes get no `MLFLOW_*` variables. A skipped record is written in the job note (`cxv queue status`).
 
 | Where | Name | Meaning |
 |---|---|---|

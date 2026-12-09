@@ -46,6 +46,7 @@ from cx_voice.ops.launcher import (
     JOB_LABEL,
     LaunchError,
     Runner,
+    clean_env,
     docker_argv,
     docker_prefix,
     launch_spec,
@@ -93,6 +94,7 @@ class Job:
     killed_by_watchdog: bool = False
     start_used_gb: float | None = None  # host memory in use when the watchdog first read it
     track_run_id: str | None = None  # the lightweight ``queue-<job_id>`` MLflow run, if we made it
+    run_closed: bool = False  # its MLflow run was ended; reconcile retries when False
     pid: int | None = None
     proc_start: str | None = None
 
@@ -150,13 +152,13 @@ def kill_job_containers(prefix: list[str], job_id: str, run: Runner = subprocess
     try:
         listed = run(
             docker_argv(prefix, ["ps", "-aq", "--filter", flt]),
-            capture_output=True, text=True, check=True, timeout=30,
+            capture_output=True, text=True, check=True, timeout=30, env=clean_env(),
         ).stdout  # fmt: skip
         ids = str(listed).split()
         if ids:
             run(
                 docker_argv(prefix, ["kill", *ids]),
-                capture_output=True, text=True, check=False, timeout=30,
+                capture_output=True, text=True, check=False, timeout=30, env=clean_env(),
             )  # fmt: skip
     except (OSError, subprocess.SubprocessError):
         log.warning("could not list or kill containers of job %s", job_id)
@@ -188,6 +190,7 @@ class WorkerDeps:
     # (or a lightweight ``queue-<job_id>`` run). Best effort: errors are warned, never raised.
     tracker: JobTracker | None = None
     kill_run: Callable[[str], object] | None = None  # Tracker.kill_run_if_running (cancelled)
+    finish_run: Callable[[str], object] | None = None  # Tracker.finish_run_if_running (done)
     track_deadline_s: float = TRACK_DEADLINE_S  # overall bound of each MLflow step
     gpu_probe: GpuProbe | None = None  # nvidia-smi utilisation; None disables the GPU series
     sample_interval_s: float = SAMPLE_INTERVAL_S
@@ -325,7 +328,8 @@ class JobQueue:
                 fcntl.flock(fh, fcntl.LOCK_UN)
 
     def reconcile(self, deps: WorkerDeps) -> None:
-        """Holding the worker lock: no job can really be running; fail leftovers."""
+        """Holding the worker lock: no job can really be running; fail leftovers, then close the
+        MLflow runs of finished jobs that were not closed (crash, cancel while queued)."""
         for job in self.list():
             if job.status != RUNNING:
                 continue
@@ -333,8 +337,22 @@ class JobQueue:
                 _signal_group(job.pid, signal.SIGKILL)
             kill_job_containers(docker_prefix(deps.base_env), job.job_id, deps.runner)
             self._finish(job, FAILED, "worker died")
-            for run_id in {job.env.get("MLFLOW_RUN_ID"), job.track_run_id} - {None}:
-                self._end_run(job, str(run_id), deps)
+        for job in self.list():
+            pending = job.status in (DONE, FAILED, CANCELLED) and not job.run_closed
+            if pending and not self._close_runs(job, deps):
+                break  # MLflow is down: do not pay the deadline once per job
+
+    def _close_runs(self, job: Job, deps: WorkerDeps) -> bool:
+        """End every MLflow run of ``job`` by its final status. False if a call failed."""
+        ids = {job.env.get("MLFLOW_RUN_ID"), job.track_run_id} - {None, ""}
+        if not ids:
+            return True
+        ok = all(self._end_run(job, str(rid), deps) for rid in sorted(ids, key=str))
+        if ok and ids:
+            fresh = self.status(job.job_id)
+            fresh.run_closed = True
+            self._save(fresh)
+        return ok
 
     def run_next(self, deps: WorkerDeps) -> Job | None:
         """Run the oldest queued job. The caller holds the worker lock."""
@@ -393,6 +411,9 @@ class JobQueue:
             final = self.status(job.job_id)
             samples = self._sampler.flat() if self._sampler else []
             run_bounded(lambda: self._push(final, tracker, samples), deps.track_deadline_s)
+            if final.track_run_id and not final.env.get("MLFLOW_RUN_ID"):
+                final.run_closed = True
+                self._save(final)
         except Exception as exc:  # noqa: BLE001 - tracking must not touch the job outcome
             log.warning("mlflow job record for %s skipped (%s)", job.job_id, type(exc).__name__)
             self._add_note(job, f"mlflow job record skipped ({type(exc).__name__})")
@@ -415,29 +436,36 @@ class JobQueue:
             if own_run:
                 tracker.end_run(run_id, END_STATUS.get(job.status, "FAILED"))
 
-    def _end_run(self, job: Job, run_id: str, deps: WorkerDeps, cancelled: bool = False) -> None:
-        fn = deps.kill_run if cancelled and deps.kill_run is not None else deps.fail_run
+    def _end_run(self, job: Job, run_id: str, deps: WorkerDeps) -> bool:
+        """End ``run_id`` by the job's final status if it is still RUNNING: done FINISHED,
+        cancelled KILLED, otherwise FAILED. Bounded; a failure is noted. True on success."""
+        status = self.status(job.job_id).status
+        fn = {DONE: deps.finish_run, CANCELLED: deps.kill_run}.get(status, deps.fail_run)
         if fn is None:
-            return
+            return True
         try:
             run_bounded(lambda: fn(run_id), deps.track_deadline_s)
         except Exception as exc:  # noqa: BLE001 - MLflow may be down; say so in the record
-            self._add_note(job, f"mlflow run {run_id} not marked failed ({type(exc).__name__})")
+            self._add_note(job, f"mlflow run {run_id} not closed ({type(exc).__name__})")
+            return False
+        return True
 
     def _fail_run(self, job: Job, deps: WorkerDeps) -> None:
-        """Failed, killed or refused job with an MLflow child run: end the run FAILED; cancelled:
-        KILLED. The HF MLflow callback ends the run FINISHED only on success."""
+        """Close the job's MLflow child run if it is still RUNNING (the HF callback ends it
+        FINISHED only on success): done FINISHED, cancelled KILLED, else FAILED."""
         run_id = job.env.get("MLFLOW_RUN_ID")
-        status = self.status(job.job_id).status
-        if not run_id or status == DONE:
+        if not run_id:
             return
-        self._end_run(job, run_id, deps, cancelled=status == CANCELLED)
+        if self._end_run(job, run_id, deps):
+            fresh = self.status(job.job_id)
+            fresh.run_closed = True
+            self._save(fresh)
 
     def _restore_serve(self, job: Job, deps: WorkerDeps) -> None:
         if self._shutdown.is_set():
             return  # worker is stopping: do not start a model on the way out
         try:
-            wanted = deps.uat_exists()
+            wanted = run_bounded(deps.uat_exists, deps.track_deadline_s)
         except Exception as exc:  # noqa: BLE001 - MLflow down: stay stopped, say why
             self._add_note(
                 job, f"serve left stopped: cannot check alias uat ({type(exc).__name__})"

@@ -355,6 +355,10 @@ class Tracker:
         """Mark the run FAILED if it is still RUNNING; True if it was changed."""
         return self._end_if_running(run_id, RunStatus.FAILED)
 
+    def finish_run_if_running(self, run_id: str) -> bool:
+        """Mark the run FINISHED if it is still RUNNING (a done job); True if changed."""
+        return self._end_if_running(run_id, RunStatus.FINISHED)
+
     def kill_run_if_running(self, run_id: str) -> bool:
         """Mark the run KILLED if it is still RUNNING (a cancelled job); True if changed."""
         return self._end_if_running(run_id, RunStatus.KILLED)
