@@ -1,0 +1,96 @@
+"""CLI wiring of parallel redaction and the stage cache (task 1.7)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from build_helpers import patch_loaders, write_config
+
+from cx_voice.common.env import Settings, load_settings
+from cx_voice.data import cli_ops
+
+
+def test_settings_read_redact_workers() -> None:
+    env = {"CXV_JOB_ID": "j", "HF_TOKEN": "t", "HF_ORG": "o", "MLFLOW_TRACKING_URI": "http://h"}
+    assert load_settings(environ=env).cxv_redact_workers is None
+    assert load_settings(environ={**env, "CXV_REDACT_WORKERS": "3"}).cxv_redact_workers == 3
+    assert load_settings(environ={**env, "CXV_REDACT_WORKERS": ""}).cxv_redact_workers is None
+
+
+def test_workers_option_beats_env_beats_default(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Mem:
+        available = 100 * 1024**3
+
+    monkeypatch.setattr(cli_ops.psutil, "virtual_memory", lambda: Mem())
+    log: list[str] = []
+    cfg = Path("x.yaml")
+    assert (
+        cli_ops.redact_workers(settings, cli_ops.BuildOptions(cfg, redact_workers=2), log.append)
+        == 2
+    )
+    env_set = settings.model_copy(update={"cxv_redact_workers": 3})
+    assert cli_ops.redact_workers(env_set, cli_ops.BuildOptions(cfg), log.append) == 3
+    assert (
+        cli_ops.redact_workers(env_set, cli_ops.BuildOptions(cfg, redact_workers=1), log.append)
+        == 1
+    )
+    assert cli_ops.redact_workers(settings, cli_ops.BuildOptions(cfg), log.append) >= 1
+
+
+def test_workers_are_capped_by_memory_above_the_floor(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Mem:
+        available = (settings.cxv_mem_floor_gb + 5) * 1024**3
+
+    monkeypatch.setattr(cli_ops.psutil, "virtual_memory", lambda: Mem())
+    log: list[str] = []
+    opts = cli_ops.BuildOptions(Path("x.yaml"), redact_workers=8)
+    assert cli_ops.redact_workers(settings, opts, log.append) == 2
+    assert any("8 workers requested, 2 fit" in m for m in log)
+    Mem.available = 1 * 1024**3  # below the floor: still one worker, never zero
+    assert cli_ops.redact_workers(settings, opts, log.append) == 1
+
+
+def test_bad_workers_refused(settings: Settings, tmp_path: Path) -> None:
+    opts = cli_ops.BuildOptions(write_config(tmp_path), no_publish=True, redact_workers=0)
+    code, out = cli_ops.run_build(settings, opts, lambda m: None)
+    assert code == 3 and "--redact-workers" in out["error"]
+
+
+def test_run_build_logs_cached_stages_and_no_stage_cache(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    patch_loaders(monkeypatch)
+    cfg = write_config(tmp_path)
+    out_dir = tmp_path / "build"
+
+    def go(**kw: Any) -> list[str]:
+        logs: list[str] = []
+        opts = cli_ops.BuildOptions(
+            cfg, no_publish=True, no_score=True, out_dir=out_dir, redact_workers=1, **kw
+        )
+        # an injected analyzer has no id, so redact is not cached here: clean and demacro are
+        code, payload = cli_ops.run_build(settings, opts, logs.append, analyzer=lambda t: [])
+        assert code == 0, payload
+        (out_dir / "eval" / "eval-v1.jsonl").unlink(missing_ok=True)
+        return logs
+
+    first = go()
+    assert any(m.startswith("clean: ") and m.endswith(" conversations") for m in first)
+    assert any(
+        m.startswith("redact: ") and "/" in m and m.endswith(" conversations") for m in first
+    )
+    again = go()
+    assert "stage: clean (cached)" in again
+    assert "stage: demacro (cached)" in again
+    assert "stage: redact" in again and "stage: redact (cached)" not in again
+    forced = go(no_stage_cache=True)
+    assert not any("(cached)" in m for m in forced)
+    manifest = json.loads((out_dir / "manifest.json").read_text())
+    assert manifest["build"]["stages"]

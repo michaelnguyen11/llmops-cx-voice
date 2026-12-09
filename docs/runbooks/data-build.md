@@ -22,11 +22,30 @@ reset at the start of every build. Per-stage counts (in, out, by source) and eve
 `manifest.json` (`build` section) and to the MLflow run (metrics `stage.<name>.out`, `clean.*`,
 `redact.*`, `demacro.*`, `score.*`, `format.*`).
 
+## Parallel redaction and stage checkpoints
+
+Presidio plus spaCy is the slow stage. `redact` splits the conversations over `N` spawned worker
+processes (each loads its own analyzer once, ~1-2 GB resident) and merges the report counters; the
+output is byte-identical to `--redact-workers 1` because a surrogate depends only on
+`(seed, conversation_id, type, value)`. Progress lines read `redact: N/M conversations` (counts
+only). Ctrl-C or SIGTERM kills the workers. A worker killed by the OOM killer aborts the stage
+with `BrokenProcessPool`; lower `CXV_REDACT_WORKERS` and re-run.
+
+`clean`, `redact` and `demacro` write `<build dir>/.stages/<stage>.jsonl` (+ `.meta.json`) after
+they finish. These files hold redacted (and for `clean`, unredacted) text: they stay in the build
+directory under `CXV_CACHE_DIR`, never in git, and delete with the build. A re-run with the same
+input, stage config and code version logs `stage: redact (cached)` and skips the work, so an
+interrupted build resumes at the first unfinished stage. A change to the data config of a stage,
+the stage's code, the seed or the Presidio/spaCy/Faker versions is a miss. `--no-stage-cache`
+forces a recompute. Redaction with an injected analyzer (tests) is not cached.
+
 ## Options
 
 | Option | Effect |
 |---|---|
 | `--eval-version E` | Eval set `eval-vE` (default 1) |
+| `--redact-workers N` | Redaction processes (default `CXV_REDACT_WORKERS` or `min(8, cpus - 2)`; 1 = serial). Capped so free memory stays above `CXV_MEM_FLOOR_GB` (~2 GB per worker) |
+| `--no-stage-cache` | Recompute every stage instead of reusing `<build dir>/.stages` (the fresh output is saved) |
 | `--version vN` | Dataset tag (default: next free `vN` in the Hub repo) |
 | `--no-score` | Build **without** quality scores (spec 1). Logged as a warning; `scored=false` in the manifest, card and MLflow tag. All targets are kept. Needs no `ANTHROPIC_API_KEY` or `CXV_JUDGE_MODEL` |
 | `--no-publish` | Write the files only (no Hub, no MLflow) |

@@ -109,6 +109,15 @@ def data_build(
     judge_concurrency: Annotated[
         int | None, typer.Option(help="Parallel claude calls (default CXV_JUDGE_CONCURRENCY or 4)")
     ] = None,
+    redact_workers: Annotated[
+        int | None,
+        typer.Option(
+            help="Redaction processes (default CXV_REDACT_WORKERS or min(8, cpus - 2); 1 = serial)"
+        ),
+    ] = None,
+    no_stage_cache: Annotated[
+        bool, typer.Option(help="Recompute every stage instead of reusing <build dir>/.stages")
+    ] = False,
 ) -> None:
     """Load, clean, redact, de-macro, score, format, split, publish (Hub tag vN)."""
     from cx_voice.data import cli_ops
@@ -126,6 +135,8 @@ def data_build(
         judge_backend.value if judge_backend else None,
         score_limit,
         judge_concurrency,
+        redact_workers,
+        no_stage_cache,
     )
     code, payload = cli_ops.run_build(settings, opts, _err)
     _emit(payload, code)
