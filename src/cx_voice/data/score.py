@@ -46,7 +46,7 @@ import json
 import random
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -77,9 +77,11 @@ from cx_voice.common.judge import (
 from cx_voice.common.judge_cli import (
     DEFAULT_CONCURRENCY,
     DEFAULT_TIMEOUT_S,
+    CallStats,
     ClaudeCliJudge,
     estimate_cli_run,
 )
+from cx_voice.common.judge_stats import call_stats_of, stats_metrics
 from cx_voice.common.schemas import Conversation, Turn
 from cx_voice.data.clean import is_short_target
 
@@ -239,6 +241,12 @@ class ScoreReport:
     """Token counts of ``claude_cli`` calls (subscription: no API price)."""
     cli_calls: int = 0
     cli_thinking_tokens: int = 0
+    stats: CallStats = field(default_factory=CallStats)
+    """Real ``claude`` calls of this run (latency, fallbacks, tokens per call)."""
+    sent: int = 0
+    """Items sent to the judge (stored verdicts included)."""
+    failed_items: int = 0
+    """Sent items the judge returned without a score."""
 
     @property
     def cost_usd(self) -> float | None:
@@ -277,6 +285,9 @@ class ScoreReport:
         out["score.tokens.cli.output"] = self.cli_usage.output_tokens
         out["score.cli.calls"] = self.cli_calls
         out["score.cli.thinking_tokens"] = self.cli_thinking_tokens
+        calls = replace(self.stats, calls=self.cli_calls)
+        out.update(stats_metrics("score", calls, self.sent))
+        out["score.failed_items"] = self.failed_items
         if self.score_limit is not None:
             out["score.score_limit"] = self.score_limit
         usd = self.cost_usd
@@ -379,6 +390,7 @@ def _record(v: Verdict, min_score: float, rep: ScoreReport) -> tuple[float | Non
         reason = v.reason or "unknown"
         rep.unscored[reason.split(":", 1)[0]] += 1
         rep.unscored_reasons[v.custom_id] = reason
+        rep.failed_items += 1
         return None, False
     verdict = ScoreVerdict.model_validate(v.payload)
     rep.scored += 1
@@ -406,6 +418,7 @@ def score_conversations(
     max_turn_chars: int = DEFAULT_MAX_TURN_CHARS,
     score_limit: int | None = None,
     on_plan: Callable[[str], None] | None = None,
+    on_items: Callable[[Sequence[JudgeItem]], None] | None = None,
 ) -> list[Conversation]:
     """Score eligible agent turns and annotate ``meta`` (see the module docstring).
 
@@ -414,7 +427,8 @@ def score_conversations(
 
     ``score_limit`` (pilot) sends only the first N eligible turns to the judge; the rest are
     counted as ``unscored.score_limit`` and stay unscored, so a pilot is a sample, never a
-    dataset. ``on_plan`` receives the call count and, for ``claude_cli``, the time estimate.
+    dataset. ``on_plan`` receives the call count and, for ``claude_cli``, the time estimate;
+    ``on_items`` the items about to be judged (the build recorder reports progress from them).
     """
     rep = report if report is not None else ScoreReport()
     rep.model, rep.min_score = cfg.judge.model, cfg.min_score
@@ -430,13 +444,17 @@ def score_conversations(
         rep.unscored["score_limit"] += len(targets) - len(sent)
     if on_plan is not None:
         on_plan(_plan_text(rep.backend, len(sent), judge))
-    verdicts = judge.run([t.item for t in sent], mode=mode)
+    sent_items = [t.item for t in sent]
+    rep.sent = len(sent_items)
+    if on_items is not None:
+        on_items(sent_items)
+    verdicts = judge.run(sent_items, mode=mode)
     rep.sync_usage, rep.batch_usage = total_usage(verdicts.values())
-    stats = getattr(judge, "call_stats", None)
-    real = stats() if callable(stats) else None
+    real = call_stats_of(judge)
     if real is not None and real.calls:  # real calls of this run: batch, fallback and retries
         rep.cli_usage, rep.cli_calls = real.usage, real.calls
         rep.cli_thinking_tokens = real.thinking_tokens
+        rep.stats = real
     else:  # nothing was called (all stored) or no call counter: from the stored verdicts
         rep.cli_usage, rep.cli_calls, rep.cli_thinking_tokens = cli_usage(verdicts.values())
     rep.cli_version = str(getattr(judge, "cli_version", lambda: "")())

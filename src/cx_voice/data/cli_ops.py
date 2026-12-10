@@ -29,6 +29,7 @@ from cx_voice.common.judge_cli import (
 )
 from cx_voice.common.prompt_registry import sync_prompts
 from cx_voice.common.tracking import Tracker, TrackingError, TrackingServerError
+from cx_voice.data.attempts import LEDGER_FILE, AttemptLedger, group_id
 from cx_voice.data.build import BuildResult, build_dataset
 from cx_voice.data.build_tracking import BuildRecorder
 from cx_voice.data.format import FrozenEvalError, data_config_hash
@@ -189,6 +190,26 @@ def migrate_score_store(
     return True
 
 
+def attempt_ledger(
+    settings: Settings, cfg: DataConfig, cfg_hash: str, opts: BuildOptions
+) -> AttemptLedger | None:
+    """Ledger of the usage-limit resume group of this build (``None``: unscored, no judge).
+
+    Group = build config hash + judge-store name + the pilot flags (a pilot never joins the
+    group of the full run); the file sits next to the verdict store.
+    """
+    if opts.no_score:
+        return None
+    store = score_run_name(cfg)
+    flags = (
+        opts.limit, opts.score_limit, opts.label_limit, opts.label_all, opts.no_label,
+        opts.label_splits, opts.eval_version,
+    )  # fmt: skip
+    return AttemptLedger(
+        settings.cxv_runs_dir / "score" / store / LEDGER_FILE, group_id(cfg_hash, store, flags)
+    )
+
+
 def make_scorer(
     cfg: DataConfig,
     settings: Settings,
@@ -347,6 +368,11 @@ def _summary(result: BuildResult) -> dict[str, Any]:
     }
 
 
+def _effective_batch_size(cfg: DataConfig) -> int:
+    """Items per judge call: ``score.judge.batch_size`` for ``claude_cli``, else 1."""
+    return cfg.score.judge.batch_size if cfg.score.judge.backend == CLI_BACKEND else 1
+
+
 def run_params(cfg: DataConfig, opts: BuildOptions, workers: int | None) -> dict[str, object]:
     """Flags and judge identity of the build, logged as MLflow params (``build.*``, ``judge.*``)."""
     return {
@@ -364,6 +390,7 @@ def run_params(cfg: DataConfig, opts: BuildOptions, workers: int | None) -> dict
         "build.redact_workers": workers if workers is not None else opts.redact_workers,
         "build.stage_cache": not opts.no_stage_cache,
         "judge.model": None if opts.no_score else cfg.score.judge.model,
+        "judge.batch_size": None if opts.no_score else _effective_batch_size(cfg),
         "judge.rubric_sha": None if opts.no_score else rubric_sha(),
     }
 
@@ -442,7 +469,7 @@ def _execute(
         git = git_state(REPO_ROOT)
         rec.begin(
             settings, tracker, cfg, cfg_hash, run_params(cfg, opts, None), git,
-            publish=not opts.no_publish,
+            publish=not opts.no_publish, ledger=attempt_ledger(settings, cfg, cfg_hash, opts),
         )  # fmt: skip
         rec.sync_prompts(git)
         rec.start_system_metrics(settings)
@@ -454,6 +481,7 @@ def _execute(
             if opts.no_label
             else make_labeller(cfg, settings, opts.judge_concurrency, log, label_judge)
         )
+        rec.attach_label_judge(settings, cfg, labeller, label_limit=opts.label_limit)
         result = build_dataset(
             cfg,
             local_dir(settings, opts, cfg_hash),
@@ -472,6 +500,7 @@ def _execute(
             stage_cache=not opts.no_stage_cache,
             on_metrics=rec.stage_metrics,
             on_progress=rec.progress,
+            on_items=rec.items,
         )
         rec.after_build(result)
         payload = {"status": "built_local", **_summary(result)}
@@ -486,6 +515,7 @@ def _execute(
             version=opts.version,
             freeze_unscored_eval=opts.freeze_unscored_eval,
             run_id=rec.run_id,
+            attempt_group=rec.group,
         )
     except JudgeLimitReached as exc:
         return EXIT_ERROR, {"status": "paused_usage_limit", "reset": exc.reset, "error": str(exc)}

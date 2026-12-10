@@ -5,6 +5,13 @@ pipeline starts, whether the build publishes or not, logs params, live stage met
 metrics and traces, artifacts and the review table, and ends it FINISHED, FAILED or KILLED.
 ``publish()`` then reuses the same run (renames it ``data-build-<version>``).
 
+Usage-limit resumes (``data/attempts.py``): every attempt is its own run, tied to the others by
+the tag ``cxv.attempt_group`` and numbered by ``cxv.attempt``; ``cxv.stop_reason`` says how it
+ended (``completed``, ``usage_limit``, ``error``, ``interrupted``). A run that stops on the limit
+logs the partial ``score.*`` / ``label.*`` metrics and the store progress before it ends. The
+real-call counters are summed over the attempts of the group (``judge.*``, ``score.*``,
+``label.*``) and also logged per attempt as ``attempt.<n>.<stage>.*``.
+
 Failure policy:
 
 * publishing: MLflow must work. ``begin`` raises, as the preflight does (exit 3 / 1).
@@ -30,7 +37,9 @@ from typing import Any
 
 from cx_voice.common.config import DataConfig
 from cx_voice.common.env import Settings, trace_sample
-from cx_voice.common.judge import Scorer
+from cx_voice.common.judge import JudgeItem, Scorer
+from cx_voice.common.judge_cli import CallStats
+from cx_voice.common.judge_stats import call_stats_of
 from cx_voice.common.judge_trace import JudgeObserver, MlflowTraceSink
 from cx_voice.common.prompt_registry import (
     PromptDef,
@@ -39,8 +48,11 @@ from cx_voice.common.prompt_registry import (
     sync_prompts,
 )
 from cx_voice.common.tracking import Tracker, TrackingError
-from cx_voice.data.build import BuildResult
+from cx_voice.data import attempts as att
+from cx_voice.data.attempts import AttemptEnd, AttemptLedger
+from cx_voice.data.build import BuildResult, stage_step
 from cx_voice.data.format import MANIFEST
+from cx_voice.data.label import load_rubric as load_label_rubric
 from cx_voice.data.score import rubric_sha
 
 log = logging.getLogger(__name__)
@@ -63,8 +75,19 @@ SYSTEM_METRICS = True
 Warn = Callable[[str], None]
 
 
-def run_name(now: datetime | None = None) -> str:
-    return f"{RUN_PREFIX}-{(now or datetime.now(UTC)).strftime('%Y%m%dT%H%M%SZ')}"
+def run_name(now: datetime | None = None, attempt: int = 1) -> str:
+    name = f"{RUN_PREFIX}-{(now or datetime.now(UTC)).strftime('%Y%m%dT%H%M%SZ')}"
+    return name if attempt <= 1 else f"{name}-a{attempt}"
+
+
+def stop_reason(status: str) -> str:
+    """``cxv.stop_reason`` of a final status (the payload ``status`` or ``interrupted``)."""
+    return {
+        "published": att.STOP_COMPLETED,
+        "built_local": att.STOP_COMPLETED,
+        "paused_usage_limit": att.STOP_LIMIT,
+        "interrupted": att.STOP_INTERRUPTED,
+    }.get(status, att.STOP_ERROR)
 
 
 def _text(value: object) -> str:
@@ -82,6 +105,14 @@ class BuildRecorder:
         self.tracker: Tracker | None = None
         self.run_id: str | None = None
         self.observer: JudgeObserver | None = None
+        self.label_observer: JudgeObserver | None = None
+        self.ledger: AttemptLedger | None = None
+        self.attempt: int = 1
+        self.group: str | None = None
+        self._judges: dict[str, Any] = {}
+        self._items: dict[str, Sequence[JudgeItem]] = {}
+        self._stage: str | None = None
+        self._reset: str | None = None
         self._stack = ExitStack()
         self._monitor: Any = None
         self._degraded = False
@@ -102,9 +133,15 @@ class BuildRecorder:
         git: tuple[str, bool],
         *,
         publish: bool,
+        ledger: AttemptLedger | None = None,
     ) -> None:
-        """Open the run. Raises ``TrackingError`` when publishing; otherwise warns and returns."""
+        """Open the run. Raises ``TrackingError`` when publishing; otherwise warns and returns.
+
+        ``ledger``: the attempt ledger of a scored build (``data/attempts.py``); without it the
+        run is a single attempt of no group.
+        """
         self._publish = publish
+        self.ledger = ledger
         try:
             if not publish:  # a publishing build already ran the preflight
                 tracker.check_server()
@@ -146,9 +183,35 @@ class BuildRecorder:
             "cxv.publish": _text(publish),
             STATUS_TAG: "running",
         }
-        self.run_id = tracker.create_child_run(run_name(), tags=tags)
+        tags.update(self._start_attempt())
+        self.run_id = tracker.create_child_run(run_name(attempt=self.attempt), tags=tags)
+        self._bind_attempt()
         tracker.log_config(self.run_id, cfg.model_dump(mode="json"), cfg_hash)
         tracker.log_params(self.run_id, {k: _text(v) for k, v in params.items()})
+
+    def _start_attempt(self) -> dict[str, str]:
+        """Open the next attempt in the ledger; its tags (group, number, previous run)."""
+        if self.ledger is None:
+            return {}
+        try:
+            start = self.ledger.start()
+        except (OSError, ValueError) as exc:
+            self._warn(f"WARNING: attempt ledger unusable ({type(exc).__name__}); no attempt group")
+            self.ledger = None
+            return {}
+        self.group, self.attempt = start.group, start.n
+        tags = {att.GROUP_TAG: start.group, att.ATTEMPT_TAG: str(start.n)}
+        if start.prev_run_id:
+            tags[att.PREV_RUN_TAG] = start.prev_run_id
+        return tags
+
+    def _bind_attempt(self) -> None:
+        if self.ledger is not None and self.run_id is not None:
+            try:
+                self.ledger.bind(self.attempt, self.run_id)
+            except (OSError, ValueError) as exc:
+                self._warn(f"WARNING: attempt ledger not updated ({type(exc).__name__})")
+                self.ledger = None
 
     def start_system_metrics(self, settings: Settings) -> None:
         """CPU, memory, disk and network (``system/*``): needs ``psutil``, already a dependency.
@@ -217,14 +280,84 @@ class BuildRecorder:
             rubric_sha=rubric_sha(),
             sample=sample,
             sink=sink,
+            stats=self._stats_source("score", scorer),
         )
         if hasattr(scorer, "observer"):
             setattr(scorer, "observer", obs)  # noqa: B010  (Scorer protocol has no observer)
             self.observer = obs
+            self._judges["score"] = scorer
             self._soft(
                 "tracing params",
                 lambda t, r: t.log_params(r, {"trace.sample": f"{sample:g}"}),
             )
+
+    def attach_label_judge(
+        self, settings: Settings, cfg: DataConfig, judge: Scorer | None, *, label_limit: int | None
+    ) -> None:
+        """Like :meth:`attach_judge` for the label stage (``judge.label.*`` metrics and traces)."""
+        if judge is None or self.tracker is None or self.run_id is None:
+            return
+        sample = trace_sample(settings, label_limit)
+        sink = None
+        try:
+            exp_id = self.tracker.experiment_id()
+            sink = MlflowTraceSink(exp_id, self.run_id) if sample > 0 else None
+        except Exception as exc:  # tracing is optional
+            log.warning("label tracing not started (%s)", type(exc).__name__)
+        obs = JudgeObserver(
+            model=cfg.score.judge.model,
+            backend=cfg.score.judge.backend,
+            rubric_sha=rubric_sha(load_label_rubric()),
+            sample=sample,
+            sink=sink,
+            prefix="judge.label",
+            trace_name="judge.label_turn",
+            stats=self._stats_source("label", judge),
+        )
+        if hasattr(judge, "observer"):
+            setattr(judge, "observer", obs)  # noqa: B010
+            self.label_observer = obs
+            self._judges["label"] = judge
+            self._soft(
+                "tracing params",
+                lambda t, r: t.log_params(r, {"trace.label_sample": f"{sample:g}"}),
+            )
+
+    def items(self, stage: str, items: Sequence[JudgeItem]) -> None:
+        """The items a judge stage is about to run (progress is counted from them at a stop)."""
+        self._items[stage] = list(items)
+        self._stage = stage
+
+    # -- cumulative counters -----------------------------------------------------------------
+
+    def _stats_source(self, stage: str, judge: Any) -> Callable[[], CallStats] | None:
+        if call_stats_of(judge) is None:
+            return None
+        return lambda: self._cumulative(stage, judge)
+
+    def _own_stats(self, stage: str) -> CallStats | None:
+        judge = self._judges.get(stage)
+        return None if judge is None else call_stats_of(judge)
+
+    def _prior(self, stage: str) -> CallStats:
+        if self.ledger is None:
+            return CallStats()
+        try:
+            return self.ledger.prior_stats(stage, self.attempt)
+        except (OSError, ValueError):
+            return CallStats()
+
+    def _cumulative(self, stage: str, judge: Any) -> CallStats:
+        """Real calls of ``stage`` over every attempt of the group, this one included."""
+        return self._prior(stage) + (call_stats_of(judge) or CallStats())
+
+    def _progress_of(self, stage: str) -> tuple[int, int] | None:
+        """``(items with a stored verdict, items)`` of a stage that started, else ``None``."""
+        items = self._items.get(stage)
+        store = getattr(self._judges.get(stage), "store", None)
+        if items is None or store is None:
+            return None
+        return sum(store.get(i) is not None for i in items), len(items)
 
     # -- live logging ------------------------------------------------------------------------
 
@@ -235,8 +368,9 @@ class BuildRecorder:
             fn(self.tracker, self.run_id)
         except Exception as exc:
             self._degraded = True
-            if self.observer is not None:
-                self.observer.disable(type(exc).__name__)  # no more traces for a dead server
+            for obs in (self.observer, self.label_observer):
+                if obs is not None:
+                    obs.disable(type(exc).__name__)  # no more traces for a dead server
             self._warn(
                 f"WARNING: MLflow {what} failed ({type(exc).__name__}); further tracking of "
                 "this build is skipped"
@@ -258,8 +392,33 @@ class BuildRecorder:
         )
 
     def after_build(self, result: BuildResult) -> None:
-        """Artifacts: manifest, stage summary, score distribution and the review sample."""
+        """Final metrics (cumulative over attempts), then the artifacts: manifest, stage summary,
+        score distribution and the review sample.
+
+        ``result.metrics`` is logged here (not only at publish), so a ``--no-publish`` run has
+        them too. The real-call counters of the stages are replaced by the sum over attempts
+        (``result`` holds only the last attempt's calls), in the result too, so publish logs the
+        same values.
+        """
+        result.metrics.update(self._cumulative_overrides(result.metrics))
+        step = stage_step("final")  # after every stage step: the latest value wins in the UI
+        self._soft("final metrics", lambda t, r: t.log_metrics(r, result.metrics, step=step))
         self._soft("artifacts", lambda t, r: self._log_artifacts(t, r, result))
+
+    def _cumulative_overrides(self, metrics: Mapping[str, float]) -> dict[str, float]:
+        if self.ledger is None:
+            return {}
+        sent = {
+            "score": int(metrics.get("score.scored", 0) + metrics.get("score.failed_items", 0)),
+            "label": int(metrics.get("label.sent", 0)),
+        }
+        out: dict[str, float] = {}
+        for stage in att.STAGES:
+            own = self._own_stats(stage)
+            total = self._prior(stage) + (own or CallStats())
+            if own is not None and total.calls:
+                out.update(att.stage_total_metrics(stage, total, sent[stage]))
+        return out
 
     def _log_artifacts(self, t: Tracker, run_id: str, result: BuildResult) -> None:
         t.log_dict(run_id, result.manifest, MANIFEST)
@@ -293,6 +452,7 @@ class BuildRecorder:
         """End the run from the result payload. Only the status and the exception class are
         tagged: the payload's ``error`` text can hold row content and stays on stdout."""
         status = str(payload.get("status", "error"))
+        self._reset = str(payload["reset"]) if payload.get("reset") else None
         if status in ("published", "built_local"):
             self._end("FINISHED", status, None)
         elif status == "paused_usage_limit":
@@ -322,17 +482,81 @@ class BuildRecorder:
             self._teardown()
 
     def _log_final(self, status: str, error_type: object) -> None:
-        pauses = 1.0 if status == "paused_usage_limit" else 0.0
+        reason = stop_reason(status)
+        pauses = 1.0 if reason == att.STOP_LIMIT else 0.0
+        ledger = self.ledger
+        if ledger is not None:
+            pauses += self._soft_int(lambda: ledger.prior_pauses(self.attempt))
         obs = self.observer.metrics() if self.observer else {}
-        self._soft(
-            "judge metrics", lambda t, r: t.log_metrics(r, {**obs, "judge.usage_pauses": pauses})
-        )
-        tags = {STATUS_TAG: status}
+        label_obs = self.label_observer.metrics() if self.label_observer else {}
+        metrics = {**obs, **label_obs, "judge.usage_pauses": pauses, **self._attempt_metrics()}
+        if reason == att.STOP_LIMIT:
+            metrics.update(self._partial_metrics())
+        self._soft("judge metrics", lambda t, r: t.log_metrics(r, metrics))
+        tags = {STATUS_TAG: status, att.STOP_REASON_TAG: reason}
+        if reason == att.STOP_LIMIT:
+            tags[att.STOP_STAGE_TAG] = self._stage or "unknown"
+        if self._reset:
+            tags[att.RESET_TAG] = self._reset[:100]
         if error_type:
             tags["cxv.error_type"] = str(error_type)[:100]
         self._soft("status tags", lambda t, r: t.set_tags(r, tags))
+        self._end_attempt(reason)
         self._stop_monitor()
         self._flush_traces()
+
+    @staticmethod
+    def _soft_int(fn: Callable[[], int]) -> float:
+        try:
+            return float(fn())
+        except (OSError, ValueError):
+            return 0.0
+
+    def _attempt_metrics(self) -> dict[str, float]:
+        """``attempt.<n>.<stage>.*`` of every attempt so far, and the store progress."""
+        out: dict[str, float] = {}
+        for stage in att.STAGES:
+            own = self._own_stats(stage)
+            if own is not None:
+                out.update(att.attempt_metrics(self.attempt, stage, own))
+            progress = self._progress_of(stage)
+            if progress is not None:
+                done, total = progress
+                out[f"{stage}.items_done"] = float(done)
+                out[f"{stage}.items_total"] = float(total)
+                out[f"{stage}.progress"] = done / total if total else 1.0
+        if self.ledger is not None:
+            try:
+                for row in self.ledger.previous(self.attempt):
+                    for stage, raw in (row.get("stats") or {}).items():
+                        out.update(att.attempt_metrics(row["n"], stage, CallStats.from_json(raw)))
+            except (OSError, ValueError):
+                pass
+        return out
+
+    def _partial_metrics(self) -> dict[str, float]:
+        """Cumulative ``score.*`` / ``label.*`` call metrics of the stage the limit stopped."""
+        stage = self._stage
+        if stage is None or stage not in self._judges:
+            return {}
+        items = len(self._items.get(stage, ()))
+        total = self._prior(stage) + (self._own_stats(stage) or CallStats())
+        return att.stage_total_metrics(stage, total, items)
+
+    def _end_attempt(self, reason: str) -> None:
+        if self.ledger is None or self.run_id is None:
+            return
+        stats = {stage: own for stage in att.STAGES if (own := self._own_stats(stage)) is not None}
+        items = {
+            stage: progress
+            for stage in att.STAGES
+            if (progress := self._progress_of(stage)) is not None
+        }
+        end = AttemptEnd(reason, self._reset, self._stage, stats, items)
+        try:
+            self.ledger.end(self.attempt, end)
+        except (OSError, ValueError) as exc:
+            self._warn(f"WARNING: attempt ledger not updated ({type(exc).__name__})")
 
     def _terminate(self, run_status: str) -> None:
         if self.tracker is None or self.run_id is None:
@@ -354,7 +578,8 @@ class BuildRecorder:
         off, so only a small backlog remains. MLflow drains it in its exit hook, each request
         ending by the fast-fail timeout (``FAST_FAIL_ENV`` stays set for the process).
         """
-        if self._degraded or self.observer is None or self.observer.traces == 0:
+        traced = sum(o.traces for o in (self.observer, self.label_observer) if o is not None)
+        if self._degraded or traced == 0:
             return
         import mlflow
 

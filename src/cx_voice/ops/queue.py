@@ -109,11 +109,18 @@ END_STATUS = {DONE: "FINISHED", CANCELLED: "KILLED"}
 
 
 def job_params(job: Job) -> dict[str, str]:
-    return {
+    """Queue params of a job's run; ``cxv.git_sha`` / ``cxv.git_dirty`` from the job env
+    (``CXV_GIT_COMMIT`` / ``CXV_GIT_DIRTY``, set by the launcher) when it carries them."""
+    params = {
         "queue.submitted_at": datetime.fromtimestamp(job.submitted_at, UTC).isoformat(),
         "queue.image_digest": job.image_id or "",
         "queue.cmd_kind": cmd_kind(job.command),
     }
+    if job.env.get("CXV_GIT_COMMIT"):
+        params["cxv.git_sha"] = job.env["CXV_GIT_COMMIT"]
+    if job.env.get("CXV_GIT_DIRTY") in ("0", "1"):
+        params["cxv.git_dirty"] = "true" if job.env["CXV_GIT_DIRTY"] == "1" else "false"
+    return params
 
 
 def job_metrics(job: Job) -> dict[str, float]:
