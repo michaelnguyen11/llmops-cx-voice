@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections import Counter
 from collections.abc import Callable, Sequence
@@ -482,19 +483,22 @@ def test_min_grounded_share_refuses_a_full_build(tmp_path: Path) -> None:
     )
     gs = m["grounded_share"]
     assert any("WARNING" in n for n in notes) and not gs["ok"]
-    # supply over TRAIN only (dev is not labelled): 3 candidates / 43 eligible train turns
+    # supply over TRAIN only (dev is not labelled), re-checked after option (a): 3 candidates,
+    # 1 converted to not_covered -> 2 / 43 eligible train turns
     assert gs["splits"] == ["train"] and gs["eligible_turns"] == 43
-    assert gs["grounded_supply"] == 3 and gs["share"] == pytest.approx(3 / 43)
+    assert gs["grounded_supply_before_conversion"] == 3 and m["converted"]["planned"] == 1
+    assert gs["grounded_supply"] == 2 and gs["share"] == pytest.approx(2 / 43)
     assert gs["eligible_by_split"]["dev"] == 40
-    assert gs["projected_share"] == pytest.approx(1.0)  # 3 / 3 labelled eligible turns
+    assert gs["projected_share"] == pytest.approx(2 / 3)  # of 3 labelled eligible turns
 
 
 def test_share_counts_supply_not_rows() -> None:
     """Cite drops lower the rows, not the measured supply."""
-    res = build([md_conv(f"g{k}", GOOD) for k in range(6)], abcd_pool(), cite=RecordingCite())
+    md = [*(md_conv(f"g{k}", GOOD) for k in range(6)), *free_nc(2)]  # no conversion needed
+    res = build(md, abcd_pool(), cite=RecordingCite())
     rep = res.report
-    assert rep.grounded_supply == 6 and rep.grounded_rows == 5
-    assert rep.share == pytest.approx(6 / 7)  # + the unlabelled filler conversation
+    assert rep.grounded_supply == 6 and rep.grounded_rows == 5 and not rep.converted
+    assert rep.share == pytest.approx(6 / 9)  # + 2 not_covered turns + the filler conversation
 
 
 # --- rows and files --------------------------------------------------------------------------
@@ -657,6 +661,7 @@ def test_report_renders_every_section(tmp_path: Path) -> None:
         "## min_grounded_share",
         "## Planned vs realised",
         "## Small-talk supply",
+        "Converted grounded-eligible turns (option (a))",
         "### grounded",
         "### not_covered",
         "### small_talk",
@@ -844,14 +849,16 @@ def test_cite_flags_guard() -> None:
     assert "only one" in (check(opts(cfg_path, no_publish=True, cite_limit=1, cite_all=True)) or "")
 
 
-def test_grounded_eligible_turns_are_never_moved() -> None:
+def test_only_turns_with_a_not_covered_twin_are_converted() -> None:
     md = [md_conv(f"g{k}", GOOD, customer="Yes, everything is updated.") for k in range(20)]
     md += [md_conv(f"q{k}", GOOD) for k in range(3)]
     res = build(md, abcd_pool(n_hold=8, n_small=20))  # used to raise KeyError
     rows = Counter((r.variant, r.source) for r in res.sft_train)
-    assert rows[("grounded", "multidoc2dial")] == 23  # every grounded candidate is a row
-    assert rows[("not_covered", "multidoc2dial")] == 0
-    assert res.report.targets[("train", "not_covered")] == 8  # short: shown in the mix table
+    # a non-request customer turn has no not_covered twin: only the 3 "q" turns can convert
+    nc = [r for r in res.sft_train if r.variant == "not_covered" and r.source == "multidoc2dial"]
+    assert {r.id for r in nc} == {f"multidoc2dial:q{k}#1" for k in range(3)}
+    assert rows[("grounded", "multidoc2dial")] == 20  # trimmed only by the converted turns
+    assert res.report.mix()["train"]["not_covered"]["shortfall"] > 0  # visible, not hidden
 
 
 # --- architect review fixes (B1, B2, S1-S3, nits) ---------------------------------------------
@@ -993,3 +1000,78 @@ def test_opsd_rows_over_the_length_guard_are_dropped(monkeypatch: pytest.MonkeyP
     assert len(res.sft_train) == len(full.sft_train)  # SFT rows are not guarded
     assert all(vm.opsd_chars(r) <= longest - 1 for r in res.opsd_voice)
     assert vm.MAX_DOCS_CHARS == 8000
+
+
+# --- option (a): convert grounded-eligible turns (owner decision 2026-12-10) -------------------
+
+
+def test_plan_counts_converts_to_meet_the_not_covered_target() -> None:
+    w = {"grounded": 0.6, "not_covered": 0.2, "small_talk": 0.2}
+    p = plan_counts(grounded=100, nc_md2d=5, nc_abcd=100, small_talk=100, weights=w, movable=90)
+    nc = p.nc_md2d + p.converted + p.nc_abcd
+    assert p.grounded == 100 - p.converted and nc == p.target_not_covered
+    assert p.target_not_covered == round((100 - p.converted) / 3)
+    assert (p.nc_md2d + p.converted) / nc >= vm.NC_MD2D_MIN_SHARE
+    assert p.nc_abcd <= nc - math.ceil(0.7 * nc)  # ABCD fills at most its 30%
+    # the smallest conversion: one fewer would miss the target
+    q = plan_counts(
+        grounded=100, nc_md2d=5, nc_abcd=100, small_talk=100, weights=w, movable=p.converted - 1
+    )
+    assert q.nc_md2d + q.converted + q.nc_abcd < q.target_not_covered
+    # enough free MultiDoc2Dial turns: nothing converted
+    r = plan_counts(grounded=100, nc_md2d=40, nc_abcd=0, small_talk=0, weights=w, movable=90)
+    assert r.converted == 0 and r.grounded == 100
+
+
+def test_allocate_by_domain_is_proportional_and_capped() -> None:
+    assert vm.allocate_by_domain(9, {"a": 60, "b": 30, "c": 10}, {"a": 99, "b": 99, "c": 99}) == {
+        "a": 5,
+        "b": 3,
+        "c": 1,
+    }
+    got = vm.allocate_by_domain(9, {"a": 60, "b": 30, "c": 10}, {"a": 2, "b": 99, "c": 99})
+    assert got["a"] == 2 and sum(got.values()) == 9
+    assert sum(vm.allocate_by_domain(50, {"a": 1, "b": 1}, {"a": 3, "b": 4}).values()) == 7
+
+
+def _option_a_pool() -> list[Conversation]:
+    md = [md_conv(f"s{k}", GOOD, domain="ssa") for k in range(40)]
+    md += [md_conv(f"d{k}", GOOD, domain="dmv") for k in range(20)]
+    return md
+
+
+def test_converted_rows_meet_the_target_without_supporting_chunks() -> None:
+    res = build(_option_a_pool(), abcd_pool(n_hold=8, n_small=40))
+    rep = res.report
+    rows = Counter(r.variant for r in res.sft_train)
+    conv = sum(rep.converted.values())
+    assert conv > 0 and rows["grounded"] == 60 - conv  # trimmed only by conversion
+    assert rows["not_covered"] == rep.targets[("train", "not_covered")]
+    src = Counter(r.source for r in res.sft_train if r.variant == "not_covered")
+    assert src["multidoc2dial"] / sum(src.values()) >= vm.NC_MD2D_MIN_SHARE and src["abcd"] > 0
+    md_nc = [r for r in res.sft_train if r.variant == "not_covered" and r.source != "abcd"]
+    assert len(md_nc) == conv
+    for r in md_nc:
+        ids = {c.id for c in r.rag_context or []}
+        assert not ids & {"s1", "p1"}  # no supporting or partial chunk is shown
+        assert r.retrieval is not None and {"s1", "p1"} <= set(r.retrieval.removed_ids or [])
+        assert r.messages[-1].content in HOLDS  # an ABCD hold turn, never the real answer
+    # spread over domains in proportion to grounded supply (40 ssa : 20 dmv)
+    by = dict(rep.converted)
+    assert by[("train", "ssa")] - 2 * by[("train", "dmv")] in (-1, 0, 1, 2)
+    m = rep.as_dict()
+    assert m["converted"]["planned_by_split_domain"]["train"] == {
+        "dmv": by[("train", "dmv")],
+        "ssa": by[("train", "ssa")],
+    }
+    assert m["mix"]["train"]["not_covered"]["converted"] == conv
+
+
+def test_conversion_is_seeded_and_deterministic() -> None:
+    def picks(seed: int) -> list[str]:
+        res = build(_option_a_pool(), abcd_pool(n_hold=8, n_small=40), cfg=make_cfg(seed=seed))
+        return sorted(
+            r.id for r in res.sft_train if r.variant == "not_covered" and r.source != "abcd"
+        )
+
+    assert picks(1) == picks(1) and picks(1) != picks(2)

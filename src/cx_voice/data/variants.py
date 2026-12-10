@@ -26,8 +26,11 @@ per row. The target is the real reply; a reply with a URL or a literal ``[n]`` i
   chunks labelled ``irrelevant`` are kept; with none, cross-domain fillers are used
   (``retrieval.distractor_ids``). The target is a real, generic ABCD hold turn from the same split
   (:func:`is_generic_hold`), picked by a seeded hash of the row id, each text used at most
-  :data:`MAX_HOLD_REUSE` times per split. Only turns that cannot be grounded rows (unsupported
-  claims, no irrelevant chunk, URL, ...) are used; a grounded-eligible turn stays grounded.
+  :data:`MAX_HOLD_REUSE` times per split. Turns that cannot be grounded rows (unsupported
+  claims, no irrelevant chunk, URL, ...) are used first; when they are short of the target,
+  grounded-eligible turns are converted (option (a), ADR-018 amendment 2): only turns whose
+  not_covered candidate exists (same rules; the real reply is never the target), the fewest
+  that meet the target, spread over domains in proportion to grounded supply, seeded.
   A supports id that is in no chunk store bans its article by the id prefix
   (``<doc_id>#...``).
 - ABCD-native (the rest): an ABCD conversation at a real generic hold turn after a customer
@@ -46,14 +49,16 @@ RNG per row.
 Mix and refusal (ADR-018 amendment 1, spec 3.4)
 ------------------------------------------------
 Per split, ``grounded.variants`` are targets relative to grounded (:func:`plan_counts`): every
-grounded candidate becomes a row (grounded is never trimmed because another variant is scarce),
-and each other variant gets ``min(round(w_v / w_grounded * n_grounded), available)``; the
-not_covered rows stay at least :data:`NC_MD2D_MIN_SHARE` MultiDoc2Dial. A grounded-eligible
-turn is never moved to not_covered (that would trim grounded). Surplus candidates are dropped as
+grounded candidate becomes a row unless converted to not_covered (option (a): grounded is
+trimmed only by converted turns, never because small talk is scarce), and each other variant
+gets ``min(round(w_v / w_grounded * n_grounded), available)``; the not_covered rows stay at
+least :data:`NC_MD2D_MIN_SHARE` MultiDoc2Dial (ABCD fills at most the rest). Surplus
+candidates are dropped as
 ``ratio_trim``; the manifest shows available, target, planned and realised counts and shares
 side by side, so a shortfall is visible.
 
-``min_grounded_share`` is measured on supply: grounded candidates (labelled, at least one
+``min_grounded_share`` is measured on supply, after conversion: grounded candidates minus
+converted turns (labelled, at least one
 ``supports`` chunk, all claims supported, passing the target rules) / eligible MultiDoc2Dial
 agent turns (spec 3.4: a customer message right before it, the only case that can become a row,
 and not small talk), both over the labelled splits among train and dev (``--label-splits``; the
@@ -426,6 +431,8 @@ class Candidate:
     """``<abcd conversation id>#<turn>`` of the hold target (MultiDoc2Dial not_covered)."""
     macro: bool = False
     """The target is a de-macro-flagged agent turn (allowed for small talk only)."""
+    converted: bool = False
+    """A grounded-eligible turn converted to not_covered (option (a))."""
     conv: Conversation | None = None
     turn: int = -1
 
@@ -474,6 +481,14 @@ class VariantReport:
     small_talk_supply: dict[str, dict[str, int]] = field(default_factory=dict)
     """Split -> ``{"cap<k>", "cap<k>_no_macro", "raw", "raw_no_macro"}`` small-talk candidates."""
     macro_small_talk: Counter[tuple[str, str]] = field(default_factory=Counter)
+    converted: Counter[tuple[str, str]] = field(default_factory=Counter)
+    """``(split, domain)`` -> grounded-eligible turns converted to not_covered (option (a))."""
+    converted_rows: Counter[tuple[str, str]] = field(default_factory=Counter)
+    """``(split, domain)`` -> converted turns written as not_covered rows."""
+    convertible: Counter[str] = field(default_factory=Counter)
+    """Split -> grounded-eligible turns with a not_covered twin (could be converted)."""
+    grounded_supply_before: int = 0
+    """Grounded candidates before conversion (the share uses the supply after it)."""
     """``(split, origin)`` -> small-talk candidates whose target is a de-macro-flagged turn."""
     label_splits: list[str] = field(default_factory=lambda: ["train"])
     share_splits: list[str] = field(default_factory=lambda: ["train"])
@@ -543,6 +558,13 @@ class VariantReport:
             },
             "hold_sources": dict(sorted(self.hold_sources.items())),
             "mix": self.mix(),
+            "converted": {
+                "planned_by_split_domain": nest2(self.converted),
+                "rows_by_split_domain": nest2(self.converted_rows),
+                "convertible_by_split": dict(sorted(self.convertible.items())),
+                "planned": sum(self.converted.values()),
+                "rows": sum(self.converted_rows.values()),
+            },
             "chunk_filters": dict(sorted(self.chunk_filters.items())),
             "small_talk_supply": {
                 "chosen_cap": MAX_SMALL_TALK_DUP,
@@ -554,6 +576,7 @@ class VariantReport:
                 "label_splits": self.label_splits,
                 "splits": self.share_splits,
                 "grounded_supply": self.grounded_supply,
+                "grounded_supply_before_conversion": self.grounded_supply_before,
                 "grounded_rows": self.grounded_rows,
                 "eligible_turns": self.eligible_turns,
                 "eligible_by_split": dict(sorted(self.eligible.items())),
@@ -578,6 +601,7 @@ class VariantReport:
             planned = {v: self.planned[(split, v)] for v in EXPECTED}
             realised = {v: self.rows[(split, v)] for v in EXPECTED}
             p_total, r_total = sum(planned.values()), sum(realised.values())
+            conv = sum(n for (s, _), n in self.converted.items() if s == split)
             out[split] = {
                 v: {
                     "available": self.available[(split, v)],
@@ -586,6 +610,7 @@ class VariantReport:
                     "realised": realised[v],
                     "planned_share": planned[v] / p_total if p_total else None,
                     "realised_share": realised[v] / r_total if r_total else None,
+                    "converted": (-conv if v == "grounded" else conv if v == "not_covered" else 0),
                     "shortfall": max(0, self.targets[(split, v)] - planned[v])
                     if v != "grounded"
                     else 0,
@@ -917,12 +942,15 @@ def _abcd_candidates(
 @dataclass(frozen=True)
 class Plan:
     grounded: int
+    """Grounded rows: the grounded candidates minus :attr:`converted`."""
     nc_md2d: int
-    """MultiDoc2Dial not_covered rows (turns that are not grounded-eligible)."""
+    """MultiDoc2Dial not_covered rows from turns that are not grounded-eligible."""
     nc_abcd: int
     small_talk: int
     target_not_covered: int
     target_small_talk: int
+    converted: int = 0
+    """Grounded-eligible MultiDoc2Dial turns converted to not_covered (option (a))."""
 
 
 def _round_half_up(x: float) -> int:
@@ -937,23 +965,60 @@ def plan_counts(
     small_talk: int,
     weights: Mapping[str, float],
     md2d_share: float = NC_MD2D_MIN_SHARE,
+    movable: int = 0,
 ) -> Plan:
-    """Rows per variant: weights are targets relative to grounded (ADR-018 amendment 1).
+    """Rows per variant: weights are targets relative to grounded (ADR-018 amendments 1, 2).
 
-    Every grounded candidate is kept. ``target(v) = round(w_v / w_grounded * grounded)``; each
-    other variant gets ``min(target, available)``. not_covered takes MultiDoc2Dial rows first and
-    ABCD rows only while the MultiDoc2Dial share stays at least ``md2d_share``.
+    ``target(v) = round(w_v / w_grounded * grounded rows)``; small talk gets
+    ``min(target, available)``. not_covered is at least ``md2d_share`` MultiDoc2Dial: ABCD rows
+    fill at most the rest. When the MultiDoc2Dial not_covered turns (``nc_md2d``) are short of
+    that, up to ``movable`` grounded-eligible turns are converted (option (a), owner decision
+    2026-12-10): the smallest number ``k`` that meets the target, with the targets recomputed
+    on ``grounded - k`` rows. Grounded is trimmed only by converted turns.
     """
     wg = float(weights.get("grounded", 0.0))
     if wg <= 0:
         raise ValueError("grounded.variants.grounded must be > 0")
     wn, ws = (float(weights.get(v, 0.0)) for v in ("not_covered", "small_talk"))
-    t_nc, t_st = _round_half_up(wn / wg * grounded), _round_half_up(ws / wg * grounded)
-    md = min(nc_md2d, t_nc)
-    ab = min(nc_abcd, t_nc - md)
+    movable = max(0, min(movable, grounded))
+    k = 0
+    for k in range(movable + 1):
+        t_nc = _round_half_up(wn / wg * (grounded - k))
+        ab_room = t_nc - math.ceil(md2d_share * t_nc - 1e-9)
+        md_need = t_nc - min(nc_abcd, ab_room)
+        if nc_md2d + k >= md_need:
+            break
+    g = grounded - k
+    t_nc, t_st = _round_half_up(wn / wg * g), _round_half_up(ws / wg * g)
+    free = min(nc_md2d, t_nc)
+    md = free + k
+    ab = min(nc_abcd, max(0, t_nc - md))
     while ab > 0 and md < math.ceil(md2d_share * (md + ab) - 1e-9):
         ab -= 1
-    return Plan(grounded, md, ab, min(t_st, small_talk), t_nc, t_st)
+    return Plan(g, free, ab, min(t_st, small_talk), t_nc, t_st, k)
+
+
+def allocate_by_domain(
+    total: int, weights: Mapping[str, int], caps: Mapping[str, int]
+) -> dict[str, int]:
+    """``total`` split over domains in proportion to ``weights`` (largest remainder, ties by
+    name), each at most ``caps[d]``; what a capped domain cannot take goes to the others."""
+    out = {d: 0 for d in weights}
+    left = min(total, sum(caps.get(d, 0) for d in weights))
+    while left > 0:
+        open_ = [d for d in sorted(weights) if out[d] < caps.get(d, 0)]
+        wsum = sum(max(0, weights[d]) for d in open_)
+        w = {d: (max(0, weights[d]) if wsum else 1) for d in open_}
+        quota = {d: left * w[d] / (wsum or len(open_)) for d in open_}
+        base = {d: math.floor(quota[d] + 1e-9) for d in open_}
+        order = sorted(open_, key=lambda d: (-(quota[d] - base[d]), d))
+        for d in order[: left - sum(base.values())]:
+            base[d] += 1
+        for d in open_:
+            n = min(base[d], caps[d] - out[d])
+            out[d] += n
+            left -= n
+    return out
 
 
 def _norm(text: str) -> str:
@@ -998,7 +1063,13 @@ def _select(
 ) -> list[Candidate]:
     """One split: apply :func:`plan_counts`; every turn ends up in at most one variant."""
     g_all = [c for c in cands if c.variant == "grounded"]
-    # a grounded-eligible turn stays grounded: its not_covered twin is never used
+    # a grounded-eligible turn stays grounded unless converted (its not_covered twin: the same
+    # question with supports and partial chunks removed and an ABCD hold target)
+    twins = {
+        c.row_id: c
+        for c in cands
+        if c.variant == "not_covered" and c.origin == "md2d" and c.grounded_eligible
+    }
     nc_md = [
         c
         for c in cands
@@ -1016,7 +1087,11 @@ def _select(
         nc_abcd=len(nc_ab),
         small_talk=len(st),
         weights=weights,
+        movable=len(twins),
     )
+    rep.convertible[split] = len(twins)
+    converted = _convert(split, g_all, twins, plan.converted, seed, rep)
+    conv_ids = {c.row_id for c in converted}
     rep.available.update(
         {
             (split, "grounded"): len(g_all),
@@ -1035,8 +1110,9 @@ def _select(
     st_md = sorted((c for c in st if c.origin == "md2d"), key=lambda c: c.key(seed))
     st_ab = sorted((c for c in st if c.origin == "abcd"), key=lambda c: c.key(seed))
     picked = [
-        *_top(g_all, plan.grounded, seed),
+        *_top((c for c in g_all if c.row_id not in conv_ids), plan.grounded, seed),
         *_top(nc_md, plan.nc_md2d, seed),
+        *converted,
         *_top(nc_ab, plan.nc_abcd, seed),
         *(st_md + st_ab)[: plan.small_talk],
     ]
@@ -1053,6 +1129,35 @@ def _select(
         if rid not in picked_ids:
             rep.drops[f"{v}.ratio_trim"] += 1
     return picked
+
+
+def _convert(
+    split: str,
+    g_all: Sequence[Candidate],
+    twins: Mapping[str, Candidate],
+    n: int,
+    seed: int,
+    rep: VariantReport,
+) -> list[Candidate]:
+    """``n`` grounded-eligible turns to convert to not_covered (option (a)), spread over the
+    domains in proportion to their grounded supply; seeded order within a domain. Only turns
+    with a not_covered twin qualify (a request; supports and partial chunks removed; shown
+    chunks found; the target is an ABCD hold text, never the real reply)."""
+    if n <= 0:
+        return []
+    supply = Counter(c.domain for c in g_all)
+    by_domain: dict[str, list[Candidate]] = {}
+    for c in twins.values():
+        by_domain.setdefault(c.domain, []).append(c)
+    share = allocate_by_domain(n, supply, {d: len(v) for d, v in by_domain.items()})
+    out: list[Candidate] = []
+    for d in sorted(share):
+        picks = _top(by_domain.get(d, []), share[d], seed)
+        for c in picks:
+            c.converted = True
+        rep.converted[(split, d)] += len(picks)
+        out += picks
+    return out
 
 
 # --- holds and retrieval for the selected rows -------------------------------------------
@@ -1290,7 +1395,11 @@ def _share(rep: VariantReport, min_share: float) -> None:
     """``min_grounded_share`` on supply over :attr:`VariantReport.share_splits` (spec 3.4)."""
     sp = rep.share_splits
     rep.grounded_rows = sum(rep.rows[(s, "grounded")] for s in sp)
-    rep.grounded_supply = sum(rep.available[(s, "grounded")] for s in sp)
+    rep.grounded_supply_before = sum(rep.available[(s, "grounded")] for s in sp)
+    # re-checked after option (a): converted turns are no longer grounded supply
+    rep.grounded_supply = rep.grounded_supply_before - sum(
+        n for (s, _), n in rep.converted.items() if s in sp
+    )
     rep.eligible_turns = sum(rep.eligible[s] for s in sp)
     rep.labelled_eligible_turns = sum(rep.labelled_eligible[s] for s in sp)
     rep.share = rep.grounded_supply / rep.eligible_turns if rep.eligible_turns else 0.0
@@ -1351,6 +1460,8 @@ def _emit(
         row = _eval(c, target)
         out.eval_items.append(row)
     rep.rows[(split, c.variant)] += 1
+    if c.converted:
+        rep.converted_rows[(split, c.domain)] += 1
     rep.domain_variant[(split, c.domain, c.variant)] += 1
     rep.origin_variant[(split, c.origin, c.variant)] += 1
     rep.chunk_counts[(c.variant, len(c.chunks))] += 1
@@ -1372,7 +1483,7 @@ def manifest_metrics(m: Mapping[str, Any]) -> dict[str, float]:
         out["variants.grounded_share_projected"] = float(gs["projected_share"])
     for split, per in (m.get("mix") or {}).items():
         for v, row in per.items():
-            for k in ("target", "planned", "shortfall"):
+            for k in ("target", "planned", "shortfall", "converted"):
                 out[f"variants.mix.{split}.{v}.{k}"] = float(row[k])
     for split, per in m["rows"].items():
         out.update({f"variants.rows.{split}.{v}": float(n) for v, n in per.items()})

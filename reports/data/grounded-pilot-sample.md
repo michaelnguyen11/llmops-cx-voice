@@ -7,11 +7,11 @@ Rows built by the variants stage (ADR-018, spec 2.2-2.4, 2.7). Every target is r
 ## Run notes
 
 - Indicative only: 300 labelled MultiDoc2Dial train turns (G.3 stratified sample, seed 42) of 24,561 eligible train turns; dev/eval are not labelled (--label-splits train), so they have no grounded rows and their targets are 0.
-- Input: labels read from judge store judge-e16652f726ba8e14 through a cache-only judge (no label calls: all 300 hits, 0 failures). ABCD: the cached full plain build's de-macro stage (no scores). Script: scratchpad run_sample_v4.py.
-- Citations NOT in this refresh: the cite stage (201 grounded train rows, --cite-limit 300) stopped on the Claude subscription usage limit (resets 1am Asia/Ho_Chi_Minh); finished verdicts are saved in cite store judge-1718b65845d24cb1 and the same command resumes. The previous round cited 169/169 rows (0 dropped, 211/230 sentences = 91.7%). This report is the same build with --no-cite (cite.mode none).
-- not_covered shortfall (56 of 67): only 8 MultiDoc2Dial turns cannot be grounded rows (grounded-eligible turns are never moved), and ABCD-native rows are limited to 3/7 of them by the 70% MultiDoc2Dial rule (705 ABCD candidates unused). Owner decision: move grounded-eligible turns up to the target, or relax the 70% rule.
-- Architect review fixes (ADR-018 amendment 1): grounded never trimmed; min_grounded_share on supply over the labelled splits (train): 201/24,561 = 0.008 measured, 0.739 projected (201/272 labelled eligible turns); macro-flagged greetings/thanks allowed as small_talk targets (cap 3 kept: projected full-build small talk ~14% of rows); MAX_DOCS_CHARS 8000; OPSD guard 12,000 chars (sample OPSD rows: median 2,217, p99 5,395, max 10,575 chars; none dropped).
-- CPU only: variants stage ~2 s; whole script 53 s wall (incl. BM25 retrieve rebuild), peak RSS 0.63 GB.
+- Input: labels read from judge store judge-e16652f726ba8e14 through a cache-only judge (no label calls: all 300 hits, 0 failures). ABCD: the cached full plain build's de-macro stage (no scores). Built with --no-cite (cite.mode none): no citation calls, because the citation quota is shared with the running label run. The earlier cited round cited 169/169 rows (0 dropped, 211/230 sentences = 91.7%).
+- Option (a), owner decision 2026-12-10 (ADR-018 amendment 2): 32 grounded-eligible turns converted to not_covered (dmv 9, ssa 8, studentaid 6, va 9; in proportion to grounded supply dmv 53 / ssa 50 / studentaid 40 / va 58). Before -> after (train rows): grounded 201 -> 169, not_covered 11 -> 56 (target 56 met; MultiDoc2Dial 40 = 71.4%, ABCD 16), small_talk 67 -> 56.
+- Converted rows show no supports or partial chunk (removed_ids) and take a real ABCD hold turn as target; the real MultiDoc2Dial reply answers the question and is never used (0 of 201 grounded-eligible replies is a generic hold turn).
+- min_grounded_share re-checked after conversion (supply 201 - 32 = 169): 169/24,561 = 0.007 measured, 0.621 projected (169/272 labelled eligible turns); a pilot warns.
+- Limits: MAX_DOCS_CHARS 8000; OPSD guard 12,000 chars (none dropped). CPU only: 52 s wall incl. BM25 retrieve rebuild, peak RSS 0.68 GB.
 
 ## Settings
 
@@ -31,37 +31,46 @@ Rows built by the variants stage (ADR-018, spec 2.2-2.4, 2.7). Every target is r
 
 | split | grounded | not_covered | small_talk |
 |---|---|---|---|
-| train | 201 | 11 | 67 |
+| train | 169 | 56 | 56 |
 | dev | 0 | 0 | 0 |
 | eval | 0 | 0 | 0 |
-| **all** | 201 | 11 | 67 |
+| **all** | 169 | 56 | 56 |
 
-Shares over all splits: grounded 72.0%, not_covered 3.9%, small_talk 24.0%.
+Shares over all splits: grounded 60.1%, not_covered 19.9%, small_talk 19.9%.
 
 Files:
 
 | file | rows | by variant | sha256 |
 |---|---|---|---|
 | `grounded/eval/eval-grounded-v1.jsonl` | 0 | {} | `e3b0c44298fc` |
-| `grounded/opsd/voice.jsonl` | 279 | {'grounded': 201, 'not_covered': 11, 'small_talk': 67} | `c635f92f4691` |
+| `grounded/opsd/voice.jsonl` | 281 | {'grounded': 169, 'not_covered': 56, 'small_talk': 56} | `bc87ac31297f` |
 | `grounded/sft/dev.jsonl` | 0 | {} | `e3b0c44298fc` |
-| `grounded/sft/train.jsonl` | 279 | {'grounded': 201, 'not_covered': 11, 'small_talk': 67} | `90ac0f3495a3` |
+| `grounded/sft/train.jsonl` | 281 | {'grounded': 169, 'not_covered': 56, 'small_talk': 56} | `9133e9991aaa` |
 
 ## Planned vs realised
 
-ADR-018 amendment 1: `grounded.variants` are targets relative to grounded. Every grounded candidate is kept; target(v) = round(w_v / w_grounded x grounded); each other variant gets min(target, available). `planned` = selected by the mix; `realised` = rows written (after hold-text, ABCD retrieval and citation drops). A shortfall is a scarce variant, not a trimmed grounded set.
+ADR-018 amendments 1 and 2: `grounded.variants` are targets relative to grounded rows: target(v) = round(w_v / w_grounded x grounded rows); small talk gets min(target, available). not_covered is at least 70% MultiDoc2Dial; when the MultiDoc2Dial turns that cannot be grounded are too few, grounded-eligible turns are converted (option (a), owner decision 2026-12-10: supports and partial chunks removed, ABCD hold target), the fewest that meet the target; grounded is trimmed only by them (`converted`: minus on grounded, plus on not_covered). `planned` = selected by the mix; `realised` = rows written (after hold-text, ABCD retrieval and citation drops).
 
-| split | variant | available | target | planned | realised | planned share | realised share | shortfall |
-|---|---|---|---|---|---|---|---|---|
-| dev | grounded | 0 | 0 | 0 | 0 | n/a | n/a | 0 |
-| dev | not_covered | 38 | 0 | 0 | 0 | n/a | n/a | 0 |
-| dev | small_talk | 249 | 0 | 0 | 0 | n/a | n/a | 0 |
-| eval | grounded | 0 | 0 | 0 | 0 | n/a | n/a | 0 |
-| eval | not_covered | 46 | 0 | 0 | 0 | n/a | n/a | 0 |
-| eval | small_talk | 250 | 0 | 0 | 0 | n/a | n/a | 0 |
-| train | grounded | 201 | 201 | 201 | 201 | 72.0% | 72.0% | 0 |
-| train | not_covered | 713 | 67 | 11 | 11 | 3.9% | 3.9% | 56 |
-| train | small_talk | 3113 | 67 | 67 | 67 | 24.0% | 24.0% | 0 |
+| split | variant | available | target | planned | realised | planned share | realised share | converted | shortfall |
+|---|---|---|---|---|---|---|---|---|---|
+| dev | grounded | 0 | 0 | 0 | 0 | n/a | n/a | 0 | 0 |
+| dev | not_covered | 38 | 0 | 0 | 0 | n/a | n/a | 0 | 0 |
+| dev | small_talk | 249 | 0 | 0 | 0 | n/a | n/a | 0 | 0 |
+| eval | grounded | 0 | 0 | 0 | 0 | n/a | n/a | 0 | 0 |
+| eval | not_covered | 46 | 0 | 0 | 0 | n/a | n/a | 0 | 0 |
+| eval | small_talk | 250 | 0 | 0 | 0 | n/a | n/a | 0 | 0 |
+| train | grounded | 201 | 169 | 169 | 169 | 60.1% | 60.1% | -32 | 0 |
+| train | not_covered | 713 | 56 | 56 | 56 | 19.9% | 19.9% | 32 | 0 |
+| train | small_talk | 3113 | 56 | 56 | 56 | 19.9% | 19.9% | 0 | 0 |
+
+Converted grounded-eligible turns (option (a)): 32 planned, 32 written as not_covered rows; convertible turns (a not_covered twin exists) by split: {'dev': 0, 'eval': 0, 'train': 171}. By domain (spread in proportion to grounded supply):
+
+| split | domain | converted (planned) | converted (rows) |
+|---|---|---|---|
+| train | dmv | 9 | 9 |
+| train | ssa | 8 | 8 |
+| train | studentaid | 6 | 6 |
+| train | va | 9 | 9 |
 
 ## Small-talk supply
 
@@ -81,25 +90,25 @@ Domain = MultiDoc2Dial domain of the conversation (`dmv`, `ssa`, `studentaid`, `
 
 | domain (all splits) | grounded | not_covered | small_talk |
 |---|---|---|---|
-| abcd | 0 | 3 | 63 |
-| dmv | 53 | 4 | 2 |
-| ssa | 50 | 1 | 0 |
-| studentaid | 40 | 1 | 2 |
-| va | 58 | 2 | 0 |
+| abcd | 0 | 16 | 52 |
+| dmv | 44 | 13 | 2 |
+| ssa | 42 | 9 | 0 |
+| studentaid | 34 | 7 | 2 |
+| va | 49 | 11 | 0 |
 
 train:
 
 | domain | grounded | not_covered | small_talk |
 |---|---|---|---|
-| abcd | 0 | 3 | 63 |
-| dmv | 53 | 4 | 2 |
-| ssa | 50 | 1 | 0 |
-| studentaid | 40 | 1 | 2 |
-| va | 58 | 2 | 0 |
+| abcd | 0 | 16 | 52 |
+| dmv | 44 | 13 | 2 |
+| ssa | 42 | 9 | 0 |
+| studentaid | 34 | 7 | 2 |
+| va | 49 | 11 | 0 |
 
 ## Drops by reason
 
-Per turn, first failing rule. `md2d.*`: MultiDoc2Dial turns that are no candidate at all (`no_label`: the label stage did not cover the turn; `label_failed`: sent but no usable verdict; `history_not_user`: another agent turn comes right before). `grounded.*` / `not_covered.*`: why a labelled turn is no candidate of that variant (one turn can count in both). `abcd.*`: ABCD hold / small-talk turns that are no target under the plain rules (macro, short, hard flag, unscored, low score). `*.ratio_trim`: surplus not_covered / small-talk candidates over their target (grounded is never trimmed); `small_talk.duplicate`: identical exchanges over the cap; `*.opsd_too_long`: OPSD prompt rows over the OPSD length guard (the SFT row stays).
+Per turn, first failing rule. `md2d.*`: MultiDoc2Dial turns that are no candidate at all (`no_label`: the label stage did not cover the turn; `label_failed`: sent but no usable verdict; `history_not_user`: another agent turn comes right before). `grounded.*` / `not_covered.*`: why a labelled turn is no candidate of that variant (one turn can count in both). `abcd.*`: ABCD hold / small-talk turns that are no target under the plain rules (macro, short, hard flag, unscored, low score). `*.ratio_trim`: surplus not_covered / small-talk candidates over their target (grounded is trimmed only by option (a) conversion); `small_talk.duplicate`: identical exchanges over the cap; `*.opsd_too_long`: OPSD prompt rows over the OPSD length guard (the SFT row stays).
 
 | reason | turns |
 |---|---|
@@ -114,9 +123,9 @@ Per turn, first failing rule. `md2d.*`: MultiDoc2Dial turns that are no candidat
 | not_covered.nc_not_a_request | 31 |
 | not_covered.no_factual_claims | 57 |
 | not_covered.no_supports | 5 |
-| not_covered.ratio_trim | 786 |
+| not_covered.ratio_trim | 773 |
 | small_talk.duplicate | 891 |
-| small_talk.ratio_trim | 3545 |
+| small_talk.ratio_trim | 3556 |
 
 Chunks taken out of rows that are still built (not drops): irrelevant chunks of an article that holds a gold / supports / partial section.
 
@@ -129,32 +138,32 @@ Chunks taken out of rows that are still built (not drops): irrelevant chunks of 
 
 | check | value |
 |---|---|
-| not_covered from MultiDoc2Dial (supports + partial removed) | 8 (72.7%) |
-| not_covered ABCD-native (assumed-irrelevant MultiDoc2Dial chunks) | 3 (27.3%) |
-| MultiDoc2Dial not_covered with in-domain chunks (labelled irrelevant, from an article other than every gold / supports / partial one) | 6 (75.0%) |
-| MultiDoc2Dial not_covered with cross-domain fillers (no such in-domain chunk) | 2 (25.0%) |
-| grounded rows topped up with cross-domain fillers (< distractors.min labelled irrelevant) | 73 (36.3%) |
-| grounded rows whose supports chunk is a gold section the retriever did NOT return | 155 (77.1%) |
-| small_talk from MultiDoc2Dial / ABCD | 4 / 63 |
-| shown chunks containing a literal `[n]` in their content | 27 |
+| not_covered from MultiDoc2Dial (supports + partial removed) | 40 (71.4%) |
+| not_covered ABCD-native (assumed-irrelevant MultiDoc2Dial chunks) | 16 (28.6%) |
+| MultiDoc2Dial not_covered with in-domain chunks (labelled irrelevant, from an article other than every gold / supports / partial one) | 20 (50.0%) |
+| MultiDoc2Dial not_covered with cross-domain fillers (no such in-domain chunk) | 20 (50.0%) |
+| grounded rows topped up with cross-domain fillers (< distractors.min labelled irrelevant) | 56 (33.1%) |
+| grounded rows whose supports chunk is a gold section the retriever did NOT return | 131 (77.5%) |
+| small_talk from MultiDoc2Dial / ABCD | 4 / 52 |
+| shown chunks containing a literal `[n]` in their content | 25 |
 
 Chunks per row (a count that differs by variant would be a shortcut):
 
-| variant | 0 | 2 | 3 | 4 | 5 |
-|---|---|---|---|---|---|
-| grounded | 0 | 143 | 48 | 7 | 3 |
-| not_covered | 0 | 6 | 5 | 0 | 0 |
-| small_talk | 67 | 0 | 0 | 0 | 0 |
+| variant | 0 | 1 | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|---|---|
+| grounded | 0 | 0 | 122 | 39 | 5 | 3 |
+| not_covered | 0 | 3 | 20 | 33 | 0 | 0 |
+| small_talk | 56 | 0 | 0 | 0 | 0 | 0 |
 
 ## Hold-text reuse (MultiDoc2Dial not_covered targets)
 
 Pool: real ABCD agent turns of the same split with hold / check / escalate phrasing, 3-20 words, no question, digits, URL, `[n]`, retail / account nouns or names, and a target under the plain rules (not a macro, not hard-flagged, scored >= min_score when scored). Pick: seeded hash of the row id into the sorted distinct texts, next text when one is used 10 times.
 
-Distinct texts in the pool by split: {'dev': 74, 'eval': 84, 'train': 1335}. Rows: 8; distinct texts used: 8.
+Distinct texts in the pool by split: {'dev': 74, 'eval': 84, 'train': 1335}. Rows: 40; distinct texts used: 40.
 
 | uses of one text | texts |
 |---|---|
-| 1 | 8 |
+| 1 | 40 |
 
 Most used:
 
@@ -168,6 +177,13 @@ Most used:
 | `'I will check the system to see if this is an issue on our end'` | 1 |
 | `'Okay, give me a second.'` | 1 |
 | `'certainly\nhold on just a moment'` | 1 |
+| `"Sure, I'll give you the information\none moment please"` | 1 |
+| `'Perfect, thank you for the information! Let me check if there was something wrong on our end.'` | 1 |
+| `'OK let me look into it'` | 1 |
+| `"I'm going to write up a report about the slow loading speeds.\nGive me one moment."` | 1 |
+| `'Just a minute while I search our system for you.'` | 1 |
+| `'Okay, one moment while I check the system.'` | 1 |
+| `'Ok, thank you for checking this.'` | 1 |
 
 ## Citations (G.5)
 
@@ -185,9 +201,9 @@ Grounded SFT train/dev targets get `[n]` markers from the G.5 citation stage, ru
 
 ## min_grounded_share
 
-Measured on supply (ADR-018 amendment 1, spec 3.4) over the labelled splits among train and dev (train; label splits ['train']): grounded candidates 201 / eligible MultiDoc2Dial agent turns 24561 = **0.0082** vs `min_grounded_share` 0.2: UNDER the threshold (a full build refuses; a pilot warns).
+Measured on supply (ADR-018 amendment 1, spec 3.4) over the labelled splits among train and dev (train; label splits ['train']), re-checked after option (a): grounded candidates 201 minus converted = 169 / eligible MultiDoc2Dial agent turns 24561 = **0.0069** vs `min_grounded_share` 0.2: UNDER the threshold (a full build refuses; a pilot warns).
 
-Projected for a full label run (grounded candidates / LABELLED eligible turns 272): **0.7390**. Grounded rows written: 201 (supply minus citation drops). Eligible turns by split: {'dev': 1354, 'eval': 1285, 'train': 24561}; labelled: {'train': 272}.
+Projected for a full label run (grounded candidates / LABELLED eligible turns 272): **0.6213**. Grounded rows written: 169 (supply minus citation drops). Eligible turns by split: {'dev': 1354, 'eval': 1285, 'train': 24561}; labelled: {'train': 272}.
 
 Reading of spec 3.4 (owner decision): 'a customer message precedes' means the message directly before the agent turn (only those turns can become rows); eval items are not training rows; dev counts only once it is labelled (`--label-splits`).
 
@@ -197,432 +213,51 @@ Up to 20 seeded picks per variant (seed 1) from the train SFT rows (dev and eval
 
 ### grounded (20)
 
-**`multidoc2dial:7489ed95cc34d818e3879caed2c4215a#13`** (grounded; 2 chunks; 10 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
+**`multidoc2dial:84387752232c671121ec78bf74d4651d#11`** (grounded; 3 chunks; 10 earlier turns not shown; k 3; distractor ids 2; removed ids 0)
 
 Last user message:
 
 ```text
 <documents>
-[1] Transferring ownership of a deceased individual's vehicle
-Use this checklist to help you transfer the ownership when the vehicle owner is deceased PDF [2] MV-843.
-
-[2] Transfer ownership
-Transfer ownership
-</documents>
-
-Where do I place my registration sticker?
-I would also like to ask, how can I process the transfer of ownership of a vehicle of someone who has already died?
-```
-
-Target:
-
-```text
-Use this checklist to help you transfer the ownership when the vehicle owner is deceased PDF MV-843
-```
-
-**`multidoc2dial:c846c65100975d21407f583467e497ad#5`** (grounded; 2 chunks; 4 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
-
-Last user message:
-
-```text
-<documents>
-[1] I need more information about the types of repayment plans available.
-Learn more about Repayment Plans. When You Must Begin Payments The Grace Period Making Payments Having Your Student Loan Forgiven
-
-[2] What if I m a service member who hasn t yet received a service-connected disability rating?
-What if I m a service member who hasn t yet received a service-connected disability rating?
-</documents>
-
-I'd also want to find out Having Student Loan Forgiven ? Can you give me some more information about the types of repayment plans available?
-```
-
-Target:
-
-```text
-Actually, besides for paying off your loan, there is also a possibility of having your student loan forgiven as well.
-```
-
-**`multidoc2dial:e05cf7943455b5ec9898265ab1ef34d3#1`** (grounded; 2 chunks; 0 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
-
-Last user message:
-
-```text
-<documents>
-[1] Drivers from other states
-Drivers from other states
-
-[2] Online Manual Orders
-Most DMV manuals are available online through the DMV Publications [11] page. This includes the Online Driver's Manual and Study Guide with quizzes [12].
-</documents>
-
-We need drivers manuals
-```
-
-Target:
-
-```text
-Okay, most DMV manuals are available online through the DMV Publications page. You can get the Online Driver's Manual and Study Guide with quizzes.
-```
-
-**`multidoc2dial:d11b9fb52ee340d4abedb77161f4672e#15`** (grounded; 3 chunks; 14 earlier turns not shown; k 3; distractor ids 2; removed ids 0)
-
-Last user message:
-
-```text
-<documents>
-[1] You must renew at a DMV office if you
-You must renew at a DMV office if you
-
-[2] You MUST bring to the office the following original or certified proof documents:
-The application process also requires the DMV to take a new photo.
-
-[3] Conditional and restricted use licenses#3
-You must apply for a conditional or restricted use license in person at a DMV office. You can do this at most, but not all, Motor Vehicles offices. Contact your nearest office [1] to find out where you can apply.
-</documents>
-
-The whole process must be done at the office?
-```
-
-Target:
-
-```text
-Yes. You can do this at most, but not all, motor vehicles office. You need to contact your nearest office to find out where you can apply.
-```
-
-**`multidoc2dial:a60690cc6f8b7f977cdedbf9031f3354#8`** (grounded; 2 chunks; 6 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
-
-Last user message:
-
-```text
-<documents>
-[1] Points are not assigned for the following violations
-any bicycle violation any pedestrian violation any parking violation any violation related to unregistered, unlicensed or uninsured operation any violation related to motor vehicle inspection, vehicle weights or dimensions or vehicle equipment other than inadequate service brakes any violation related to a business or the sale of goods established in the Vehicle and Traffic Law or any local law a violation related to the improper use of High Occupancy Vehicle Lanes in Suffolk County, between exits 49 and 57 of the Long Island Expressway any other violation not resulting from the operation of a motor vehicle
-
-[2] How do I receive the point reduction?
-The PIRP course sponsor will notify the DMV within 10 weeks after you complete the course. DMV will then reduce the active points on your driving record by up to 4 points.
-</documents>
-
-Is there an infraction that I can commit that does not deserve points?
-```
-
-Target:
-
-```text
-Yes... bicycle violations, pedestrian violations and parking violations.
-```
-
-**`multidoc2dial:eae39edd57fe4ebfa20edb08e60d8e40#11`** (grounded; 2 chunks; 10 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
-
-Last user message:
-
-```text
-<documents>
-[1] College Preparation YouTube Playlist
-What is the Most Surprising Thing About College?
-
-[2] Choosing a School
-You have a variety of college options, from two - year community and junior colleges, to four - year colleges and universities, to technical, vocational, and trade schools. Get tips on things to consider when you re choosing a school, and use our free college search tool to find a school that matches your interests, career goals, and financial situation.
-</documents>
-
-the safest thing is that it meets the required standards since I read most of these but what are the terms that I can choose when deciding for a college school?
-```
-
-Target:
-
-```text
-You can choose between a two-year community and junior colleges or a four-year college and university.
-```
-
-**`multidoc2dial:c16dca7ff0acf706d9221d693df98585#1`** (grounded; 2 chunks; 0 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
-
-Last user message:
-
-```text
-<documents>
-[1] Surety Bond
-If you do not have your Surety Bond , do not submit an application with DMV yet!
-
-[2] Veterans Group Life Insurance (VGLI)
-With Veterans Group Life Insurance VGLI , you may be able to keep your life insurance coverage after you leave the military for as long as you continue to pay the premiums. Find out if you qualify for VGLI and how to manage your coverage.
-</documents>
-
-How Group Life Insurance for Veterans (VGLI) works
-```
-
-Target:
-
-```text
-With Veterans Group Life Insurance VGLI , you may be able to keep your life insurance coverage after you leave the military for as long as you continue to pay the premiums .s Find out if you qualify for VGLI and how to manage your coverage
-```
-
-**`multidoc2dial:ed6707e5b0ec2346f9eb87159486ed46#1`** (grounded; 3 chunks; 0 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
-
-Last user message:
-
-```text
-<documents>
-[1] How much will my service member pay for dependent coverage?
-Nothing. We provide dependent coverage at no cost until the child is 18 years old, or sometimes longer if the child meets one of the requirements listed below.
-
-[2] How much will my service member pay for spousal coverage and how do the premium payments work?
-How much will my service member pay for spousal coverage and how do the premium payments work?
-
-[3] How much coverage can I get with Family Servicemembers Group Life Insurance?
-Up to a maximum of $100,000 of coverage for you as a spouse , not to exceed your service member s SGLI coverage , and $10,000 for each dependent child. Dependent children get free coverage.
-</documents>
-
-Hi, how you doing. Look, i was searching for information about insurance for family members. Could you tell me how much will my service member pay for dependent coverage?
-```
-
-Target:
-
-```text
-That would be nothing. We take care of that until the child is 18 years old, or more if meet some requirements.
-```
-
-**`multidoc2dial:633fa02965234e23694be7e48d92de46#8`** (grounded; 3 chunks; 6 earlier turns not shown; k 3; distractor ids 2; removed ids 0)
-
-Last user message:
-
-```text
-<documents>
-[1] Apply
-Fill out the Decision Review Request: Board Appeal VA Form 10182. Download VA Form 10182 PDF
+[1] More questions about adding a dependent to your VA disability compensation
+If it s been more than one year since you got married or had or adopted a child , we may not pay you back to the date of the marriage, birth, or adoption. Instead , we may pay you back only to the date we received your claim for additional disability for the dependent or, in some cases, up to a year before before this date.
 
 [2] Follow us
 Veterans Affairs Facebook Veterans Affairs Instagram Veterans Affairs Twitter Veterans Affairs YouTube
 
-[3] Veterans Affairs
-Veterans Affairs
+[3] In person
+Or get help through your state s Department of Veterans Affairs. Find your state s Department of Veterans Affairs
 </documents>
 
-How can I apply in the first place?
+If it s been more than one year since you got married or had or adopted a child
 ```
 
 Target:
 
 ```text
-You need to fill the Form VA 10182 or Decision Review Request.
+we may pay you back only to the date we received your claim for additional disability for the dependent or , in some cases , up to a year before before this date .
 ```
 
-**`multidoc2dial:f3a3d012a38ef06e3b4800c4b12890b7#7`** (grounded; 2 chunks; 6 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
+**`multidoc2dial:eedfdf848bc86c30ba8d75b70374df0c#7`** (grounded; 2 chunks; 6 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
 
 Last user message:
 
 ```text
 <documents>
-[1] If I have been granted Deferred Action for Childhood Arrivals (DACA), am I eligible for federal student aid?
-If I have been granted Deferred Action for Childhood Arrivals (DACA), am I eligible for federal student aid?
+[1] Getting Benefits While Working
+You can work while you receive Social Security retirement or survivors benefits. When you do , it could mean a higher benefit for you in the future.
 
-[2] What is a Direct PLUS Loan Application for Graduate/Professional Students?
-BEFORE YOU CONTINUE: If you have placed a security freeze on your credit file , you must lift or remove the freeze at each credit bureau before you continue. Your application will not be processed if you have a security freeze.
+[2] Do I receive point and insurance reduction if I take an I-PIRP course?
+Yes. When you complete an I - PIRP course , you receive the same benefits as when you complete a classroom PIRP course. You can reduce your driver violation point total by a maximum of four points , and you can save ten percent on your auto liability and collision insurance premiums.
 </documents>
 
-My application process has been stalled, why is this?
+Do I get the same benefits completing an I-PIRP course as I would a classroom PIRP course?
 ```
 
 Target:
 
 ```text
-It might be because of the following: If you have placed a security freeze on your credit file, you must lift or remove the freeze at each credit bureau before you continue. Your application will not be processed if you have a security freeze. .
-```
-
-**`multidoc2dial:c507399e828655645217c25b929ad1d8#9`** (grounded; 2 chunks; 8 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
-
-Last user message:
-
-```text
-<documents>
-[1] Follow us
-Veterans Affairs Facebook Veterans Affairs Instagram Veterans Affairs Twitter Veterans Affairs YouTube
-
-[2] How do I talk to someone right now?
-You can also : Call 911. Go to the nearest emergency room. Go directly to your nearest VA medical center. It doesn't matter what your discharge status is or if you're enrolled in VA health care. Find your nearest VA medical center
-</documents>
-
-I just remember to ask about PTSD . what if I ever get into a moment when I really really need help?
-```
-
-Target:
-
-```text
-You should call 911 or go to the nearest emergency room
-```
-
-**`multidoc2dial:cd0202050c5ac232e75d00220239d3b9#14`** (grounded; 2 chunks; 12 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
-
-Last user message:
-
-```text
-<documents>
-[1] What are the different parts of Leandra's Law and what are the penalties for conviction?
-The law established a new Class E Felony. The law states that no person shall operate a motor vehicle under the influence of alcohol or drugs while a child who is 15 years of age or younger is a passenger in the vehicle.
-
-[2] Step 3: Go to the DMV
-surrender your Class D license. apply and pay for your Class E license
-</documents>
-
-what the new class e felony?
-```
-
-Target:
-
-```text
-the law states that no personal shall operate a motor vehicle under the influence of alcohol or drugs while a child who is 15 years of age or younger is a passenger in the behicle.
-```
-
-**`multidoc2dial:cacf80cbb34e0161d5339ec9742b47f2#7`** (grounded; 2 chunks; 6 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
-
-Last user message:
-
-```text
-<documents>
-[1] Replacement Card for a Foreign Born U. S. Citizen Adult
-You must present original documents or copies certified by the agency that issued them. We cannot accept photocopies or notarized copies. All documents must be current not expired. We cannot accept a receipt showing you applied for the document.
-
-[2] Can I get disability benefits from VA?
-Both of these must be true : Your prosthetic or orthopedic device or your skin medicine causes damage to your clothes , and You need this device or skin medicine because of an injury or illness related to your military service called a service - connected condition
-</documents>
-
-I'd like to know if the specific documents that you require me to submit for my replacement card is expired, what are my other options?
-```
-
-Target:
-
-```text
-All documents submitted to us must be current and not expired so you must procure a new one.
-```
-
-**`multidoc2dial:5ebb05e01def68120b351b8a5ee3ded0#7`** (grounded; 2 chunks; 6 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
-
-Last user message:
-
-```text
-<documents>
-[1] How do I access women s health care services through VA?
-You can also look for women s health services specific to your nearest VA medical center. To do this , go to the website of the VA health care system that the medical center is part of. In the page s navigation , click on Health Care Services. A submenu will appear. Select Women Veterans. Find your medical center s website
-
-[2] Is Aidan secure and private?
-Yes. Federal Student Aid will handle and store the data from your interactions with Aidan securely, and will never share it with third parties. Review our privacy policy for more information.
-</documents>
-
-That's a start. Where can I find women's health services near my location?
-```
-
-Target:
-
-```text
-You can look for women's health services specific to your nearest VA medical center. Simply go to the website of the VA health care system that the medical center is part of.
-```
-
-**`multidoc2dial:d6e1d2e793ef70e1e726c35265bc37b9#16`** (grounded; 2 chunks; 14 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
-
-Last user message:
-
-```text
-<documents>
-[1] At a DMV office
-You may pay this fee in person at any DMV office with a certified check, personal check or money order, payable to Commissioner of Motor Vehicles.
-
-[2] Am I eligible for education benefits?
-One of these must be true. The Veteran : Is permanently and totally disabled due to a service - connected disability , or Died while on active duty or as a result of a service - connected disability
-</documents>
-
-what can i do in a DMV office
-```
-
-Target:
-
-```text
-You may pay this fee in person at any DMV office with a certified check , personal check or money order , payable to Commissioner of Motor Vehicles
-```
-
-**`multidoc2dial:bc8ef90c4504dbe96e78d3206fb0168c#3`** (grounded; 2 chunks; 2 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
-
-Last user message:
-
-```text
-<documents>
-[1] Federal Student Aid IT Standards
-The IT Standards Library identifies federal, Department and Federal Student Aid specific IT standards directly pertinent to Federal Student Aid's acquisitions.
-
-[2] How can I lower the cost of college?
-If you live off - campus , consider sharing a house or apartment with multiple housemates to cut down the cost of rent, and carpool to save on gas and parking. Most colleges and universities sponsor resident advisor programs that offer reduced tuition or reduced room and board costs if you work in a residence hall. You may be eligible for health care benefits including the following : Most young adults can stay on their parents family plan until they turn 26, even if they are married or still living with their parents. If you have been uninsured because of a pre - existing condition , you may be eligible to join the Pre - Existing Condition Insurance Plan. If you are in a new insurance plan , insurance companies cannot charge you a deductible or copays for recommended or preventive services such as flu shots or other immunizations. You can work part - time to pay part of your costs. Be sure your work and school schedules don t conflict and that you have enough time for studying. Here are a couple of options : The Federal Work - Study Program provides an opportunity to earn money while going to school. Ask schools if they participate in the program. Cooperative education programs allow students to alternate between working full - time and studying full - time. Most schools have placement offices that help students find employment and personnel offices that hire students to work on campus.
-</documents>
-
-Can you give me a good part-time job recommendation that is compatible with my studies?
-```
-
-Target:
-
-```text
-One good option is the Federal Work-Study Program that provides the opportunity to earn money while going to school. You can ask schools if they participate in the program.
-```
-
-**`multidoc2dial:2d7578243bf7edc03a5c116f35e79c80#10`** (grounded; 2 chunks; 8 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
-
-Last user message:
-
-```text
-<documents>
-[1] What financial aid does the government offer for military service or for family members of military personnel?
-What financial aid does the government offer for military service or for family members of military personnel?
-
-[2] Types of Financial Aid
-A variety of financial aid sources are available to help you pay for college or career school Grants Scholarships Work-Study Jobs Loans Aid for Military Families Aid for International Study Aid and Other Resources From the U.S. Federal Government Aid From Your State Government Aid From Your College or Career School
-</documents>
-
-Does my state government offer financial aid?
-```
-
-Target:
-
-```text
-Yes. Your state government is another source for financial aid.
-```
-
-**`multidoc2dial:01a89c43d1ae33d58cf64da614b84895#5`** (grounded; 2 chunks; 4 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
-
-Last user message:
-
-```text
-<documents>
-[1] How Much You Will Receive
-If you don't already have an estimate , you can get your online with your personal my Social Security account or use our Benefit Calculators to determine how much you would get if you became disabled right now.
-
-[2] If Your Spouse Also Worked Under Social Security
-If your spouse is eligible for retirement benefits on his or her own record , we will always pay that amount first. But if the spouse benefit that is payable on your record is a higher amount , he or she will get a combination of benefits that equals that higher amount.
-</documents>
-
-Ah, now I get how it works. So if she gets a higher benefit, she'll receive an equal amount. Does that sound right?
-```
-
-Target:
-
-```text
-Yes, that is correct.
-```
-
-**`multidoc2dial:6b38271f47d9ce12610385fc0af4e997#4`** (grounded; 2 chunks; 2 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
-
-Last user message:
-
-```text
-<documents>
-[1] Contacting Social Security
-We also want to make sure you receive accurate and courteous service. That is why we have a second Social Security representative monitor some telephone calls.
-
-[2] Original Card for a Foreign Born U.S. Citizen Adopted Child
-In some cases , we can assign your adopted child a number before the adoption is complete , but you may want to wait. Then , you can apply for the number using your child's new name. If you want to claim your child for tax purposes while the adoption is still pending , contact the Internal Revenue Service for Form W-7A, Application for Taxpayer Identification Number for Pending U.S. Adoptions. For more information, see Social Security Numbers For Children (Publication No. 05-10023).
-</documents>
-
-Yeah, that's exactly what i want to do.
-```
-
-Target:
-
-```text
-Perfect. In that case, you must contact the U.S IRS for you to get Form W-7A or Application for Taxpayer Identification Number for Pending U.S Adoptions.
+Yes, you would receive the same benefits. This includes being able to reduce your driver violation point total by a maximum for 4 points and entitles you to save 10% on your auto liability and collision insurance premiums.
 ```
 
 **`multidoc2dial:fd38b3f007153f2fe6659beaf07102ce#1`** (grounded; 2 chunks; 0 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
@@ -647,9 +282,426 @@ Target:
 Posttraumatic stress can happen after someone goes through a traumatic event such as combat , an assault , or a disaster .
 ```
 
-### not_covered (11)
+**`multidoc2dial:be3d0426d273b85f076149d3d89530a2#14`** (grounded; 2 chunks; 12 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
 
-**`abcd:8038#2`** (not_covered; 3 chunks; 0 earlier turns not shown; k 3; distractor ids 0; removed ids 0)
+Last user message:
+
+```text
+<documents>
+[1] Category III
+And one of these is true. You: Were on active duty on September 30 , 1990 , and involuntarily separated not by your choice after February 2 , 1991, or Involuntarily separated on or after November 30 , 1993 , or Chose to voluntarily separate under either the Voluntary Separation Incentive VSI program or the Special Separation Benefit SSB program
+
+[2] Where can I learn more about the income-driven repayment plans?
+Want more information about the income - driven repayment plans? Browse our Income - Driven Plans Questions and Answers page.
+</documents>
+
+Ok, I was told that I qualify for Montgomery Bill under Category III. What does that category mean anyway?
+```
+
+Target:
+
+```text
+That category is for veterans who were on active duty on September 30, 1990. Does that apply to you?
+```
+
+**`multidoc2dial:e4f1a6baf7a2c4ea1aa6d27f44e6b54a#5`** (grounded; 2 chunks; 4 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
+
+Last user message:
+
+```text
+<documents>
+[1] Am I a highly qualified teacher?
+Am I a highly qualified teacher?
+
+[2] My name changed
+You cannot renew registrations online for vehicles that are exempt registration fees - you must bring documentation that proves the vehicle is eligible for exempt status to a DMV office [9 ] that require proof of insurance, a tax certificate, or another document for each renewal vehicles vehicles that weigh 55,000 lbs. or more for - hire vehicles this includes taxis, livery vehicles, and buses semi - trailers with 6-year registrations vehicles with an apportioned registration issued under the International Registration Plan IRP vehicles with an ambulance, New York Press NYP, government or official registration rental vehicles If you are eligible for a' no fee' registration , you will need to renew at an office. You will need to bring documentation to prove you are eligible for exempt status. Only use the temporary if your registration is expired or about to expire , while you wait for your new registration documents to arrive in the mail.
+</documents>
+
+I'd like to ask another question about the name update. If I am qualified for a 'no charge' registration, how do I go about registering?
+```
+
+Target:
+
+```text
+You will need to renew at a DMV office and you will need to bring documentation to prove you are eligible for exempt status.
+```
+
+**`multidoc2dial:72ef79b4285cf21e472d7ea32067f21d#11`** (grounded; 2 chunks; 10 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
+
+Last user message:
+
+```text
+<documents>
+[1] What does it take to be an accredited representative or a VSO?
+What does it take to be an accredited representative or a VSO?
+
+[2] What does it cost to use an accredited representative or a VSO?
+In general , no individual or organization may charge you a fee to help you file your initial application for benefits. But they may charge you for unusual expenses. It s only after we ve made a decision about your original claim that VA - accredited claims agents and attorneys may charge for their services. Make sure you ask up front what, if any, fees you ll be charged. If you believe a claims agent or attorney charged a fee that s too high , you can challenge it. Find out more in the How to Challenge a Fee guide
+</documents>
+
+Does it cost alot to use an accredited representative or a VSO?
+```
+
+Target:
+
+```text
+Actually, you are not charged a fee to help file your initial application for benefit; but can for unusual expenses.
+```
+
+**`multidoc2dial:eae39edd57fe4ebfa20edb08e60d8e40#11`** (grounded; 2 chunks; 10 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
+
+Last user message:
+
+```text
+<documents>
+[1] College Preparation YouTube Playlist
+What is the Most Surprising Thing About College?
+
+[2] Choosing a School
+You have a variety of college options, from two - year community and junior colleges, to four - year colleges and universities, to technical, vocational, and trade schools. Get tips on things to consider when you re choosing a school, and use our free college search tool to find a school that matches your interests, career goals, and financial situation.
+</documents>
+
+the safest thing is that it meets the required standards since I read most of these but what are the terms that I can choose when deciding for a college school?
+```
+
+Target:
+
+```text
+You can choose between a two-year community and junior colleges or a four-year college and university.
+```
+
+**`multidoc2dial:f677b0c2c78d295c7985b57c0dfefda3#12`** (grounded; 2 chunks; 10 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
+
+Last user message:
+
+```text
+<documents>
+[1] Didn't find what you were looking for?
+If you bought your vehicle from another person in a private sale , both you the buyer and the seller must complete the at NY State Department of Tax and Finance DTF-802. The DMV calculates the tax and issues a payment receipt.
+
+[2] Helping Someone Else Apply Online
+Helping Someone Else Apply Online
+</documents>
+
+Really?, That's nice!..What else can I register with you?
+OK, thanks, I have in mind. Final question for now, please. Are there any considerations about buying a car from someone else in a private sale?
+```
+
+Target:
+
+```text
+Well, certainly there is. IF you have a situation like that, both you and the seller must pass the form DTF-802, in order to get your taxes calculated by the DMV and be issued a payment receipt to you.
+```
+
+**`multidoc2dial:f2c5c2583438a272b73c259c5e83a2eb#8`** (grounded; 3 chunks; 6 earlier turns not shown; k 3; distractor ids 2; removed ids 0)
+
+Last user message:
+
+```text
+<documents>
+[1] What happens if my NY State registration expires while I am on active duty?
+What happens if my NY State registration expires while I am on active duty?
+
+[2] Am I eligible for VA DIC as a surviving spouse or dependent?
+The service member died from an injury or illness while on active duty or in the line of duty while on active duty for training , or
+
+[3] How do I prepare before starting my application?
+If you re an active - duty Servicemember , you ll need : A statement of service signed by your commander, adjutant, or personnel officer showing this information : Your full name Your Social Security number Your date of birth you entered duty The date The duration of any lost time The name of the command providing the information
+</documents>
+
+If I am an active duty member, do I need to have the benefit?
+```
+
+Target:
+
+```text
+A statement of service signed by your commander , adjutant , or personnel officer showing this information
+```
+
+**`multidoc2dial:6d0f387013c2b03fbd842b592d36f2e9#8`** (grounded; 2 chunks; 6 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
+
+Last user message:
+
+```text
+<documents>
+[1] Follow these 3 steps to renew online and keep your current document type
+Step 1: Pass an eye test by an approved provider , like a pharmacy find a test location now [4], or have a professional complete a paper report.
+
+[2] Are other family members eligible?
+Under certain circumstances , the following family members may be eligible : A stepchild, grandchild, step grandchild, or adopted child ; and Parents , age 62 or older , who were dependent on the deceased for at least half of their support.
+</documents>
+
+One more concern about the family members eligibility. Could you please inform me what family members would may be eligible?
+```
+
+Target:
+
+```text
+Do you have a stepchild, grandchild, step grandchild, or adopted child could be eligible.
+```
+
+**`multidoc2dial:df25a76cb76dfe6be2f9d1bef705b0ae#10`** (grounded; 3 chunks; 6 earlier turns not shown; k 3; distractor ids 2; removed ids 0)
+
+Last user message:
+
+```text
+<documents>
+[1] Department of Veterans Affairs (VA) Education Benefits
+Department of Veterans Affairs (VA) Education Benefits
+
+[2] Follow us
+Veterans Affairs Facebook Veterans Affairs Instagram Veterans Affairs Twitter Veterans Affairs YouTube
+
+[3] Manage your health and benefits
+Pay your VA copay billPay your VA copay securely online, by phone or mail, or in person and find out what to do if you're struggling to make payments.
+</documents>
+
+How has this appointment worked?
+```
+
+Target:
+
+```text
+there is the program Manage your health and benefits
+```
+
+**`multidoc2dial:315b9aff27b95c40e4e62e367e965a8d#15`** (grounded; 2 chunks; 14 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
+
+Last user message:
+
+```text
+<documents>
+[1] Apply For Benefits Online
+If you want to apply for retirement benefits, disability benefits, or just Medicare and you meet certain criteria , you can complete your application online. You will be asked to agree to a Terms of Service Agreement and create or log in to your personal my Social Security account. If we are not able to process your request , you will receive specific information on how to contact us by phone or schedule an appointment.
+
+[2] my Social Security | Security and Protection
+my Social Security | Security and Protection
+</documents>
+
+Sure, why not.
+```
+
+Target:
+
+```text
+Good. An don't worry, if we are unable to do that, will send you information to contact us.
+```
+
+**`multidoc2dial:03a78ea0b85872e6ab803a60c3105a01#9`** (grounded; 2 chunks; 8 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
+
+Last user message:
+
+```text
+<documents>
+[1] For family members of service members and Veterans with service-connected disabilities
+Dependent family membersFind out if you're eligible for certain counseling services, training, and education benefits.
+
+[2] What if my parents are divorced or separated?
+Keep the following in mind as you read this section : For FAFSA purposes , your married parents are separated if they are considered legally separated by a state, or if they are legally married but have chosen to live separate lives, including living in separate households, as though they were not married. When two married persons live as a married couple but are separated by physical distance or have separate households , they are considered married for FAFSA purposes.
+</documents>
+
+One more thing to add to the VR&E facilities. Are these services available to family members of service members and veterans?
+```
+
+Target:
+
+```text
+Yes, dependent family members can get counseling services, training, and education benefits.
+```
+
+**`multidoc2dial:774999a5a66b872c52bb8b314f29bd4d#3`** (grounded; 2 chunks; 2 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
+
+Last user message:
+
+```text
+<documents>
+[1] What if I need help understanding my benefits or accessing services?
+What if I need help understanding my benefits or accessing services?
+
+[2] 1. Why do I have to self-certify?
+New federal regulations require all commercial drivers to certify to the Department of Motor Vehicles DMV the type of driving they perform or expect to perform. Drivers that self - certify to a non - excepted driving type NA or NI are also required to submit a copy of their USDOT Medical Examiner s Certificate.
+</documents>
+
+Yes i need help understanding self-certification
+```
+
+Target:
+
+```text
+To be in compliance with federal regulations, all commercial drivers are required to certify to the DMV the type of driving they perform or expect to perform. If you self-certify to a non-excepted driving type NA or NI are also requited to submit a copy of their USDOT Medical Examiners Certificate.
+```
+
+**`multidoc2dial:814857d03c1f818e72de11046d6cee0a#11`** (grounded; 3 chunks; 10 earlier turns not shown; k 3; distractor ids 2; removed ids 0)
+
+Last user message:
+
+```text
+<documents>
+[1] Veterans Affairs
+Veterans Affairs
+
+[2] Family member benefits
+Learn about the benefits you may qualify for as a spouse, dependent, or survivor. And find out what you're eligible for as a family member caring for a Veteran with disabilities.
+
+[3] Follow us
+Veterans Affairs Facebook Veterans Affairs Instagram Veterans Affairs Twitter Veterans Affairs YouTube
+</documents>
+
+what about other benefits for family?
+```
+
+Target:
+
+```text
+You can learn about the benefits you may qualify for as a spouse , dependent , or survivor . Also, find out what you are eligible for as a family member caring for a Veteran with disabilities .
+```
+
+**`multidoc2dial:8fa707b828b18248d69a49d8e05a2553#10`** (grounded; 4 chunks; 8 earlier turns not shown; k 3; distractor ids 2; removed ids 0)
+
+Last user message:
+
+```text
+<documents>
+[1] Social Security Should Be Just One Part Of Your Retirement Plan
+Social Security Should Be Just One Part Of Your Retirement Plan
+
+[2] What original documents do I need?
+Anyone age 12 or older requesting an original Social Security number must appear in person for an interview. We will ask for evidence to show you do not have a Social Security number. Here are examples of documents you can use to prove a Social Security number was never assigned : If you lived outside the United States for an extended period , a current or previous passport , school and/or employment records , and any other record that would show long - term residence outside the United States could be used to show you do not have a Social Security number. If you have lived in the United States and you are applying for an original Social Security number , we may ask you for information about the schools you attended or we may ask you to provide copies of tax records that would show you were never assigned a Social Security number.
+
+[3] What original documents do I need?
+Anyone age 12 or older requesting an original Social Security number must appear in person for an interview. We will ask for evidence to show you do not have a Social Security number. Here are examples of documents you can use to prove a Social Security number was never assigned : If you lived outside the United States for an extended period , a current or previous passport , school and/or employment records , and any other record that would show long - term residence outside the United States could be used to show you do not have a Social Security number. If you have lived in the United States and you are applying for an original Social Security number , we may ask you for information about the schools you attended or we may ask you to provide copies of tax records that would show you were never assigned a Social Security number.
+
+[4] Get more information
+Note: Please be ready to give us your name, email address, telephone number, and VA file number or Social Security number.
+</documents>
+
+I do not have one. I have lived in the US, and I am just now trying to get a social security number.
+```
+
+Target:
+
+```text
+Okay, we may need to ask for background on the schools you attended.
+```
+
+**`multidoc2dial:ad900c9c5316e07e8d4a410d23fdea94#9`** (grounded; 2 chunks; 8 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
+
+Last user message:
+
+```text
+<documents>
+[1] What other convictions might affect my aid?
+If you have been convicted of a forcible or nonforcible sexual offense, and you are subject to an involuntary civil commitment upon completion of a period of incarceration for that offense , you cannot receive a Federal Pell Grant.
+
+[2] My title certificate is lost and I need to remove a lien. What can I do?
+Send an Application for a Duplicate Certificate of Title PDF [2] MV-902 and the original proof that indicates that the lien is satisfied to the address above, or bring them to a DMV office. The DMV processes a duplicate title certificate that does not list the lien and mails the certificate to you. The fee is $20.00. If you request that the DMV remove a lien when you apply for a duplicate title certificate , you can apply by mail or at a DMV office [3].
+</documents>
+
+I have a lien on my title certificate, but my certificate is lost, is there anything I can do in this instance?
+```
+
+Target:
+
+```text
+You must send an application for a Duplicate Certificate of Title and original proof which shows that a lien is satisfied to the address that is listed or alternatively, bring them to a DMV office. The DMV will issue you with a duplicate certificate but this does not list the lien. The certificate is mailed to you for a fee of $20.00
+```
+
+**`multidoc2dial:3ffa4cd8cf978d6ba2981b4290e9bb1c#9`** (grounded; 3 chunks; 6 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
+
+Last user message:
+
+```text
+<documents>
+[1] Benefits Planner: Disability | How You Apply
+If you wish to help another person apply for disability benefits , please read.
+
+[2] How Early Can I Apply?
+Apply four months before you want your Social Security retirement benefits to start. If you want your benefits to start at age 62 , you can apply at age 61 and eight months.
+
+[3] Benefits Planner: Disability | How You Apply | Social Security Administration#2
+If you wish to help another person apply for disability benefits , please read.
+</documents>
+
+And if it is my wife who wants to apply?
+what if I want to help her apply for the disability benefits?
+```
+
+Target:
+
+```text
+You can read all the information you need on our publications.
+```
+
+**`multidoc2dial:334167bbf201262d3169005a96d019e2#13`** (grounded; 2 chunks; 10 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
+
+Last user message:
+
+```text
+<documents>
+[1] Are jobs on campus or off campus?
+If you re interested in getting a Federal Work - Study job while you re enrolled in college or career school , make sure you apply for aid early. Funds are limited.
+
+[2] How do I use the online application?
+Select the " Apply for Retirement Benefits " button above. You ll be asked to create or sign in to your my Social Security account and then go through a series of screens that will ask you questions about yourself, your family, and your work. Fill out the online application. You can complete your application in a single session or start the application now and finish it sometime later. If you: get stuck on a question , you can skip it and go back later. When you get to the end of the application , we'll let you know if there are any questions you still need to answer. can't complete your online application because you need to look something up, or for any other reason, you can " Return to a Saved Application " later without losing the information you entered. " Sign " the application electronically by clicking on the " Submit Now " button. It will appear on the screen after you have finished filling out the application. The only person who can " sign " the application is the person who is applying for benefits. A legal representative or person helping cannot sign the application. Helping Someone Apply Online.
+</documents>
+
+Do I need to complete the application in one session?
+```
+
+Target:
+
+```text
+If you get stuck on a question you can skip it and go back later
+```
+
+**`multidoc2dial:3921b8f276e637a098c2c0b4aee6052a#7`** (grounded; 2 chunks; 6 earlier turns not shown; k 3; distractor ids 1; removed ids 0)
+
+Last user message:
+
+```text
+<documents>
+[1] Request a Reconsideration Online for a Non-Medical Determination
+If you received a non - medical determination letter from us that you disagree with or you were denied for a reason that is not disability related for example: income, resources, overpayments, living arrangements, you can request a non - medical appeal online.
+
+[2] I don t have enough proof of name identification to bring to the DMV. What can I do?
+You may already have more proof documents than you think , or you may be able to get some proof documents. Here are some suggestions. Bank card debit with your name preprinted on it. Some banks will give you a card the same day you open an account. Online bill printouts. You can print out a copy of a paperless bill. For example , a phone bill, electricity / gas bill, water bill or cable bill. Divorce papers. You can contact your lawyer to find out where to go to obtain the papers, or check with the state where you got divorced. Remember , you must show us the original documents or a certified copy. Duplicate marriage certificate. You can check with the city, town or county where you were married. A lot of localities will allow you to order duplicates online. High school diploma or GED. You can contact the education department in the state where you graduated for a certified copy. If you attended school at a Community College , you may have received a General Educational Development GED certificate. You can contact the college for a certified copy. U.S. college transcripts. You can order these from a college or university you attended, even if you did not graduate there. You will need to have a photo ID from the college. Work ID , paystub or a W2 from state. These documents do not have to be from New York and they do not have to be current. Union card. The card can be from another state. If you lost the card , you can ask the union for help getting a duplicate. Even if you no longer have that union job , you may be a member for life. Life insurance policy. Check with your parents or spouse if they ever had a life insurance policy in your name. The policy must be in effect for at least 2 years. Check cashing card from a supermarket chain with your name printed on it.
+</documents>
+
+What should I do if I don't find the documents that prove my relationship and identity?
+```
+
+Target:
+
+```text
+Then you could also use a phone bill, electricity/gas bill, water bill or cable bill or divorce papers.
+```
+
+### not_covered (20)
+
+**`multidoc2dial:c9f18d4941c996aaefee60a1a2ce4ae2#6`** (not_covered; 2 chunks; 4 earlier turns not shown; k 3; distractor ids 0; removed ids 2; target = ABCD hold turn `abcd:4430#2`; license `Apache-2.0 AND MIT`)
+
+Last user message:
+
+```text
+<documents>
+[1] Vision requirements & restrictions#3
+If you are mailing or bringing a Vision Test Report to DMV. It must be completed in English.
+
+[2] Does my vehicle need to be authorized for TNC use?
+Not by DMV. But TNC companies may have requirements on the vehicles they allow.
+</documents>
+
+but what would be the requirements?
+```
+
+Target:
+
+```text
+Sure, I'll give you the information
+one moment please
+```
+
+**`abcd:6989#2`** (not_covered; 3 chunks; 0 earlier turns not shown; k 3; distractor ids 0; removed ids 0)
 
 Last user message:
 
@@ -658,21 +710,45 @@ Last user message:
 [1] Hi
 Hi
 
-[2] How much will the transfer cost?
-How much will the transfer cost?
+[2] Decide on the burial details and gather all related information
+If the person is a Veteran or Reservist , you ll also need to tell us if you d like burial honors or memorial items, such as : A burial flag A Presidential Memorial Certificate Other possible military honors beyond the playing of Taps and flag folding and presentation
 
-[3] How much do personalized plates cost?
-How much do personalized plates cost?
+[3] Vehicles purchased or received as a gift from another person
+Vehicles purchased or received as a gift from another person
 </documents>
 
-Hi, how much does it cost to get my name stiched onto something?
-stitched sorry
+Hi there. I would like to know if it's possible to have my items gift wrapped?
 ```
 
 Target:
 
 ```text
-Let me check that out for you
+I'd be more than happy to look into that for you give me just one moment
+```
+
+**`abcd:3543#2`** (not_covered; 3 chunks; 0 earlier turns not shown; k 3; distractor ids 0; removed ids 0)
+
+Last user message:
+
+```text
+<documents>
+[1] Hi
+Hi
+
+[2] The inspection sticker came off my vehicle
+The inspection sticker came off my vehicle
+
+[3] Getting Ready for College It s Easier Than You Think
+It s never too early or too late to explore your options for college or career school. We ll walk through some key steps in preparing for college and provide resources that can help you along the way. You ll have to take the time to research and understand your options , but you don t have to do it alone. We re here to help students make informed decisions and find out what they need to do!
+</documents>
+
+Hi, can you verify my order status? I think my shipping came out too high
+```
+
+Target:
+
+```text
+I would happy to look into this for you.
 ```
 
 **`abcd:7403#11`** (not_covered; 3 chunks; 8 earlier turns not shown; k 3; distractor ids 0; removed ids 0)
@@ -700,32 +776,74 @@ Target:
 Very well allow me a minute to emphasize this point.
 ```
 
-**`abcd:9002#4`** (not_covered; 3 chunks; 2 earlier turns not shown; k 3; distractor ids 0; removed ids 0)
+**`multidoc2dial:a9a3fb6863eb980d800732db55b0caef#10`** (not_covered; 2 chunks; 8 earlier turns not shown; k 3; distractor ids 0; removed ids 2; target = ABCD hold turn `abcd:6610#2`; license `Apache-2.0 AND MIT`)
 
 Last user message:
 
 ```text
 <documents>
-[1] A little about the tests you have to pass
-A little about the tests you have to pass
+[1] Benefits Planner: Survivors | If You Are The Survivor | Social Security Administration#2
+Just as you plan for your family's protection if you die , you should consider the Social Security benefits that may be available if you are the survivor that is, the spouse, child, or parent of a worker who dies. That person must have worked long enough under Social Security to qualify for benefits.
 
-[2] Wondering how the amount of your federal student aid is determined?
-Wondering how the amount of your federal student aid is determined?
-
-[3] How to remove a CORRECTIVE LENSES restriction
-You must prove that you can pass a vision test without corrective lenses.
+[2] Benefits Planner | Social Security Administration#2
+Use our planners to help you better understand your Social Security protection as you plan for your financial future. Then choose a benefit calculator to get estimates of benefits you and your family may be eligible for.
 </documents>
 
-wondering if you can remove the stain without ruining it
-say you spill a bunch of pasta sauce on it making dinner etc
-because even a little stain would ruin it
+Is this for my protection?
 ```
 
 Target:
 
 ```text
-don't worry, let me check the info
-one moment please
+I'd be happy to look into that for you.
+Just one moment.
+```
+
+**`multidoc2dial:c2ce7ec8fd3d271324dfab8245b5cc5b#12`** (not_covered; 3 chunks; 10 earlier turns not shown; k 3; distractor ids 3; removed ids 4; target = ABCD hold turn `abcd:9946#7`; license `Apache-2.0 AND MIT`)
+
+Last user message:
+
+```text
+<documents>
+[1] For purposes of applying for federal student aid, what s the difference between a dependent student and an independent student?
+Read the definitions, find out who has to provide parent information on the FAFSA form, and learn what to do if you aren t in contact with your parents.
+
+[2] If I enter my tax information manually, will I be able to see it?
+Yes. Tax return information that s entered manually will be visible on fafsa.gov, in the mobile app, and on your Student Aid Report.
+
+[3] If you don t have a pre-need decision letter
+To start , you may want to choose a funeral director to help you plan the burial. Then either you or the funeral director will need to take these 3 steps to schedule the burial.
+</documents>
+
+I would also like to know for my benefits under Social Security, can you please provide me with more details, about the benefits available to my spouse?
+```
+
+Target:
+
+```text
+Let me check the system about the issue
+```
+
+**`multidoc2dial:a098bf471417f21f8a3545498fdf0bb2#8`** (not_covered; 2 chunks; 6 earlier turns not shown; k 3; distractor ids 2; removed ids 4; target = ABCD hold turn `abcd:2204#2`; license `Apache-2.0 AND MIT`)
+
+Last user message:
+
+```text
+<documents>
+[1] When A Family Member Dies
+If you need to report a death or apply for benefits , call 1 - 800 - 772 - 1213 TTY 1 - 800 - 325 - 0778. You can speak to a Social Security representative between 7 a.m. and 7 p.m. Monday through Friday. You can also visit your local Social Security office. An appointment is not required , but if you call ahead and schedule one, it may reduce the time you spend waiting to speak to someone.
+
+[2] What if I have a stepparent?
+If you have a stepparent who is married to the legal parent whose information you re reporting , you must provide information about that stepparent as well.
+</documents>
+
+If i received a Letter that states my license is suspended. What can I do?
+```
+
+Target:
+
+```text
+OK let me look into it
 ```
 
 **`multidoc2dial:b80a077de8be8e057203d837b9d514dc#3`** (not_covered; 3 chunks; 2 earlier turns not shown; k 3; distractor ids 3; removed ids 3; target = ABCD hold turn `abcd:2561#2`; license `Apache-2.0 AND MIT`)
@@ -753,93 +871,54 @@ Target:
 Just a moment I will get that for you
 ```
 
-**`multidoc2dial:7860f5d4efeb502acd69ef13b19b5439#11`** (not_covered; 2 chunks; 10 earlier turns not shown; k 3; distractor ids 0; removed ids 1; target = ABCD hold turn `abcd:7254#2`; license `Apache-2.0 AND MIT`)
+**`multidoc2dial:7d7826a53b6c0432587b577e9959490c#7`** (not_covered; 3 chunks; 6 earlier turns not shown; k 3; distractor ids 3; removed ids 3; target = ABCD hold turn `abcd:1729#10`; license `Apache-2.0 AND MIT`)
 
 Last user message:
 
 ```text
 <documents>
-[1] Follow us
-Veterans Affairs Facebook Veterans Affairs Instagram Veterans Affairs Twitter Veterans Affairs YouTube
+[1] If You Have a Repair Problem
+IMPORTANT : DMV staff will not investigate a complaint until a completed VS-35 Complaint Report has been received. The department does not investigate complaints that have been filed anonymously. There is a 90-day limit on reporting incidents related to a NYS Repair Shop. We cannot accept complaints against Repair Shops beyond the 90-day limit or 3,000 miles whichever comes first. The DMV cannot resolve disputes over the terms of manufacturer or third party warranties or guarantees. If you feel you have a NYS Lemon Law complaint , please see Lemon Law Complaints [3].
 
-[2] Veterans Affairs
-Veterans Affairs
+[2] Will I always pay the same amount each month under an income-driven repayment plan?
+No. Under all of the income - driven repayment plans , your required monthly payment amount may increase or decrease if your income or family size changes from year to year. Each year you must recertify your income and family size. This means that you must provide your loan servicer with updated income and family size information so that your servicer can recalculate your payment. You must do this even if there has been no change in your income or family size.
+
+[3] Your first license is valid for 5 years
+For example , a learner permit that was issued to you in 2014 will be valid until your birthday in 2019. You pay the fee for a document that is valid for 5 years. If you pass your road test in 2017 , your driver license will expire in 2019. Your driver license keeps the expiration date of your learner permit. When you a change from a Class DJ junior license to a Class D senior license , the date does not change.
 </documents>
 
-can we select a provider or do they make us talk to the next available person?
+I just remember to ask about get extended for traditional or technicals. Do you have any information I can read online for someone that just came home from the service? agent :You can visit the Coaching Into Care website
 ```
 
 Target:
 
 ```text
-Sure thing. Let me find that information for you.
+Alright let me look into this quickly.
 ```
 
-**`multidoc2dial:aa3c3d8e8b4fc0eaf9d44c0837a57251#11`** (not_covered; 2 chunks; 10 earlier turns not shown; k 3; distractor ids 0; removed ids 2; target = ABCD hold turn `abcd:7522#10`; license `Apache-2.0 AND MIT`)
+**`abcd:1923#14`** (not_covered; 3 chunks; 10 earlier turns not shown; k 3; distractor ids 0; removed ids 0)
 
 Last user message:
 
 ```text
 <documents>
-[1] Know What You're Entitled To
-Help ensure you get the retirement benefits you should by reviewing the basics like how we determine your benefit amount and who else in your family might be eligible. Visit our Learn About Retirement Benefits page to make sure you know the basics of retirement benefits.
+[1] The "Consumer's Bill Of Rights"
+A shop may not perform any services unless you give your permission. If the shop prepares a written work order , it must give you a copy. If you prepare a written work order , the shop must attach it to the invoice. If work is authorized verbally or by telephone , the invoice must show the date, time, and name of the person giving authorization.
 
-[2] How do I close my account?
-If there is a remaining balance in your account, you can have a refund check issued , or you can have the balance transferred to another escrow account that you have with DMV. When you close the account , please be sure to let us know what you want done with the remaining balance, if any, left in your account.
+[2] The "Consumer's Bill Of Rights"
+Invoice
+
+[3] By mail
+If you send your application by mail , the IRB sends you a invoice. If additional information is required to process your application , the IRB sends a request for additional information with the invoice. Payment by mail must be by certified check or money order.
 </documents>
 
-Sure, I would also like to know how you determine the amount that is given in the refund?
+fc596845 and I want another copy of the invoice.
 ```
 
 Target:
 
 ```text
-Okay, let me see here.
-```
-
-**`multidoc2dial:76f0863022df13672e552e3fb6dce3b9#14`** (not_covered; 2 chunks; 12 earlier turns not shown; k 3; distractor ids 0; removed ids 2; target = ABCD hold turn `abcd:2752#10`; license `Apache-2.0 AND MIT`)
-
-Last user message:
-
-```text
-<documents>
-[1] What happens if I do not respond to my TVB ticket after I receive a suspension notice?
-Note: Some convictions can cause the suspension or the revocation of your driver license. For more information , see Suspensions and Revocations [4] or read the DMV brochure Suppose Your License Were Taken Away [5].
-
-[2] Publications
-Disability Benefits What You Need To Know When You Get Social Security Disability Benefits Other Disability Publications
-</documents>
-
-and what can cause my disability to get taken away if they review?
-```
-
-Target:
-
-```text
-I will check the system to see if this is an issue on our end
-```
-
-**`multidoc2dial:ab22ade69be8d7fd0f279d7a0cd4b410#12`** (not_covered; 2 chunks; 10 earlier turns not shown; k 3; distractor ids 0; removed ids 1; target = ABCD hold turn `abcd:6945#2`; license `Apache-2.0 AND MIT`)
-
-Last user message:
-
-```text
-<documents>
-[1] What documents and information do I need to apply?
-Llene la solicitud para Beneficions de Salud Forma 10 - 10EZ. Obtenga la Forma VA 10 - 10EZ Usted o alguien con poder legal para representarlo tiene que firmar la forma , e incluir la fecha en que fu firmada. Si esta usando un poder legal , tendra que incluir una copia de la forma con su solicitud. Si firma con una X , 2 personas que usted conoce tienen que tambien firmar acertando que lo vieron firmar la forma.
-
-[2] What documents and information do I need to apply?
-Para llenar su solicitude en persona, encuetre el Centro M dico de Veteranos mas cercano en esta liga: Encuentre el Centro o Cl nica de Veteranos mas cercano a usted O reciba ayuda por medio del Departmaneto de Veteranos de su estado. Encuentre el Departamento de Veteranos de su estado
-</documents>
-
-gracias cada vez comprendo mas lo que me quieres decir ahor otra pregunta ¿Hay otra opción para los miembros del servicio?
-```
-
-Target:
-
-```text
-certainly
-hold on just a moment
+I am speaking with my supervisor, please hold for a moment.
 ```
 
 **`multidoc2dial:9b60123cc3b3f6995c1af5dbaf40e1f0#10`** (not_covered; 2 chunks; 8 earlier turns not shown; k 3; distractor ids 0; removed ids 1; target = ABCD hold turn `abcd:3056#10`; license `Apache-2.0 AND MIT`)
@@ -865,6 +944,185 @@ Target:
 I am sorry about that, let me check it for you, just a second.
 ```
 
+**`abcd:3927#13`** (not_covered; 3 chunks; 8 earlier turns not shown; k 3; distractor ids 0; removed ids 0)
+
+Last user message:
+
+```text
+<documents>
+[1] How To Apply Online For Just Medicare
+How To Apply Online For Just Medicare
+
+[2] How To Apply Online For Just Medicare
+How To Apply Online For Just Medicare
+
+[3] What if I ve just separated and I don t know where to start?
+What if I ve just separated and I don t know where to start?
+</documents>
+
+Thanks!
+Are they just Zachary or are they a blend?
+```
+
+Target:
+
+```text
+let me check!
+these are a blend!
+```
+
+**`multidoc2dial:8c2c0b2fbf992f795d60edd866dd2e2e#8`** (not_covered; 3 chunks; 6 earlier turns not shown; k 3; distractor ids 3; removed ids 4; target = ABCD hold turn `abcd:3264#7`; license `Apache-2.0 AND MIT`)
+
+Last user message:
+
+```text
+<documents>
+[1] 2. What lifetime sporting/recreational licenses, privileges or credentials can be added to my DMV issued photo document?
+2. What lifetime sporting/recreational licenses, privileges or credentials can be added to my DMV issued photo document?
+
+[2] Do it by mail:
+You can transfer your IRP registration by mail. Follow the instructions on this page and Schedule A&C [3] IRP-6.
+
+[3] By mail
+This includes the plate frames and fasteners - we will not accept plates with them attached. Destroy the registration and inspection stickers from your windshield.
+</documents>
+
+what if you are not getting Social Security and you are not ready to retire?
+```
+
+Target:
+
+```text
+Oh I see. One moment
+```
+
+**`multidoc2dial:3083f2c7c396600f8704a4236fd668d8#7`** (not_covered; 1 chunks; 6 earlier turns not shown; k 3; distractor ids 0; removed ids 2; target = ABCD hold turn `abcd:10411#7`; license `Apache-2.0 AND MIT`)
+
+Last user message:
+
+```text
+<documents>
+[1] What if I need to withdraw my hearing?
+If you change your mind about having a hearing , you can write to the Board to withdraw cancel your hearing request. This won t speed up your appeal unless you also switch to the Direct Review appeal option, which can only be done at certain times.
+</documents>
+
+so I can just do the affidavit on the hearing and I won't have to show up?
+```
+
+Target:
+
+```text
+Perfect, thank you for the information! Let me check if there was something wrong on our end.
+```
+
+**`multidoc2dial:ab22ade69be8d7fd0f279d7a0cd4b410#12`** (not_covered; 2 chunks; 10 earlier turns not shown; k 3; distractor ids 0; removed ids 1; target = ABCD hold turn `abcd:6945#2`; license `Apache-2.0 AND MIT`)
+
+Last user message:
+
+```text
+<documents>
+[1] What documents and information do I need to apply?
+Llene la solicitud para Beneficions de Salud Forma 10 - 10EZ. Obtenga la Forma VA 10 - 10EZ Usted o alguien con poder legal para representarlo tiene que firmar la forma , e incluir la fecha en que fu firmada. Si esta usando un poder legal , tendra que incluir una copia de la forma con su solicitud. Si firma con una X , 2 personas que usted conoce tienen que tambien firmar acertando que lo vieron firmar la forma.
+
+[2] What documents and information do I need to apply?
+Para llenar su solicitude en persona, encuetre el Centro M dico de Veteranos mas cercano en esta liga: Encuentre el Centro o Cl nica de Veteranos mas cercano a usted O reciba ayuda por medio del Departmaneto de Veteranos de su estado. Encuentre el Departamento de Veteranos de su estado
+</documents>
+
+gracias cada vez comprendo mas lo que me quieres decir ahor otra pregunta ¿Hay otra opción para los miembros del servicio?
+```
+
+Target:
+
+```text
+certainly
+hold on just a moment
+```
+
+**`multidoc2dial:4f85a2141529f6558d3ff802ddc85f4c#7`** (not_covered; 2 chunks; 6 earlier turns not shown; k 3; distractor ids 0; removed ids 1; target = ABCD hold turn `abcd:4042#5`; license `Apache-2.0 AND MIT`)
+
+Last user message:
+
+```text
+<documents>
+[1] In person
+Or get help through your state s Department of Veterans Affairs. Find your state s Department of Veterans Affairs
+
+[2] Follow us
+Veterans Affairs Facebook Veterans Affairs Instagram Veterans Affairs Twitter Veterans Affairs YouTube
+</documents>
+
+Can I get money to help buy a specially equipped car?
+```
+
+Target:
+
+```text
+sure just give me one moment while I take a look for you
+```
+
+**`multidoc2dial:47a4a5badfbcc1db812874e687c14285#9`** (not_covered; 2 chunks; 8 earlier turns not shown; k 3; distractor ids 2; removed ids 3; target = ABCD hold turn `abcd:1763#7`; license `Apache-2.0 AND MIT`)
+
+Last user message:
+
+```text
+<documents>
+[1] Common Questions and Answers Regarding Borrower Defense Decision Notifications
+ED will proceed with the applicable discharge of your Direct Loans. If some of your federal student loans are Federal Family Education Loan FFEL Program loans and/or Federal Perkins Loan Program loans , they are not eligible for discharge under the Borrower Defense to Repayment law or regulations.
+
+[2] What original documents do I need?
+If you need a number to meet these state or local requirements , you must bring us a letter from the government agency. It must be on letterhead stationery no form letters or photocopies and : Specifically identify you as the applicant ; Cite the law requiring you to have a Social Security number ; Indicate that you meet all the agency's requirements, except having the number; and Contain an agency contact name and telephone number.
+</documents>
+
+What must Corporations and Limited Liability Companies (LLCs) do?
+```
+
+Target:
+
+```text
+Okay, one moment while I check the system.
+```
+
+**`multidoc2dial:772eb987a83561cc68b736050717babe#11`** (not_covered; 1 chunks; 10 earlier turns not shown; k 3; distractor ids 0; removed ids 3; target = ABCD hold turn `abcd:8227#8`; license `Apache-2.0 AND MIT`)
+
+Last user message:
+
+```text
+<documents>
+[1] Am I eligible for Veterans Pension benefits from VA?
+Am I eligible for Veterans Pension benefits from VA?
+</documents>
+
+Okay. Now, if I am unable to function and I'm qualified for VA Individual Unemployability. What kind of advantages am I eligible for?
+```
+
+Target:
+
+```text
+Give me a moment to check our system
+```
+
+**`multidoc2dial:7ce85466ee9bb432497470b3f5bacce6#6`** (not_covered; 2 chunks; 4 earlier turns not shown; k 3; distractor ids 0; removed ids 1; target = ABCD hold turn `abcd:1473#6`; license `Apache-2.0 AND MIT`)
+
+Last user message:
+
+```text
+<documents>
+[1] Why should I take out federal student loans?
+Why should I take out federal student loans?
+
+[2] Why should I take out federal student loans?
+Federal student loans are an investment in your future. You should not be afraid to take out federal student loans , but you should be smart about it.
+</documents>
+
+and who should give me the joint signature code?
+```
+
+Target:
+
+```text
+Let me check the status for you.
+```
+
 **`multidoc2dial:e89b5d96bc3883dea28daeec1c979040#11`** (not_covered; 2 chunks; 10 earlier turns not shown; k 3; distractor ids 0; removed ids 1; target = ABCD hold turn `abcd:7150#3`; license `Apache-2.0 AND MIT`)
 
 Last user message:
@@ -887,129 +1145,20 @@ Target:
 Sure! Let me pull up that information for you. One moment.
 ```
 
-**`multidoc2dial:0a0ee619db09afdb3b1ef10d7bea3980#5`** (not_covered; 3 chunks; 4 earlier turns not shown; k 3; distractor ids 3; removed ids 4; target = ABCD hold turn `abcd:10425#7`; license `Apache-2.0 AND MIT`)
-
-Last user message:
-
-```text
-<documents>
-[1] Why can't I enter my complete address on the NY State Registration for Out-State Snowmobile transaction?
-Spaces count as a character. If your street address or city name is too long to fit in the field , please follow these guidelines in the order presented until the information fits within the field use numbers digits instead of words , for the house number if the street name is a word which has an accepted abbreviation (e.g. the name of a state), use that abbreviation abbreviate the street type omit the street type remove vowels starting from the last letter of the street name if the name ends in 2 vowels, start omitting vowels from the last consonant
-
-[2] How to apply for the GI Bill and related benefits
-Find out how to apply for the GI Bill and other VA education benefits as a Veteran, service member, or qualified family member.
-
-[3] Inform Us Of Changes
-If you need to make a change that cannot be done through my Social Security , you can contact us for additional support.
-</documents>
-
-Were can I find a copy of the MPN for a Direct PLUS Loan?
-```
-
-Target:
-
-```text
-Okay, give me a second.
-```
-
 ### small_talk (20)
 
-**`abcd:9318#17`** (small_talk; 0 chunks; 11 earlier turns not shown)
+**`abcd:5598#21`** (small_talk; 0 chunks; 14 earlier turns not shown)
 
 Last user message:
 
 ```text
-nope that is it, thanks
-```
-
-Target:
-
-```text
-Have a wonderful day!
-```
-
-**`abcd:8213#19`** (small_talk; 0 chunks; 12 earlier turns not shown)
-
-Last user message:
-
-```text
-that is all
-```
-
-Target:
-
-```text
-Thanks, enjoy the rest of you day.
-```
-
-**`abcd:4076#19`** (small_talk; 0 chunks; 14 earlier turns not shown)
-
-Last user message:
-
-```text
-You too, thanks again!
-```
-
-Target:
-
-```text
-Thank you!
-```
-
-**`abcd:3199#19`** (small_talk; 0 chunks; 12 earlier turns not shown)
-
-Last user message:
-
-```text
-ok thank you
-```
-
-Target:
-
-```text
-Is there anything else I can help with today?
-```
-
-**`abcd:9912#22`** (small_talk; 0 chunks; 18 earlier turns not shown)
-
-Last user message:
-
-```text
-that's it
-```
-
-Target:
-
-```text
-have a great day
-```
-
-**`abcd:2916#21`** (small_talk; 0 chunks; 13 earlier turns not shown)
-
-Last user message:
-
-```text
-Nope that is all
+No that will be all. Thank you.
 ```
 
 Target:
 
 ```text
 Thank you. Have a great day!
-```
-
-**`abcd:9802#28`** (small_talk; 0 chunks; 21 earlier turns not shown)
-
-Last user message:
-
-```text
-no thx
-```
-
-Target:
-
-```text
-have a good day
 ```
 
 **`abcd:7864#1`** (small_talk; 0 chunks; 0 earlier turns not shown)
@@ -1026,47 +1175,61 @@ Target:
 Hello, how may I help you?
 ```
 
-**`abcd:9899#29`** (small_talk; 0 chunks; 18 earlier turns not shown)
+**`abcd:6126#17`** (small_talk; 0 chunks; 10 earlier turns not shown)
 
 Last user message:
 
 ```text
-No, you've been great. Thank you and goodbye.
+no thank you
 ```
 
 Target:
 
 ```text
-Thanks! Have a great day
+Have a nice day
 ```
 
-**`abcd:5987#17`** (small_talk; 0 chunks; 9 earlier turns not shown)
+**`abcd:4732#14`** (small_talk; 0 chunks; 8 earlier turns not shown)
 
 Last user message:
 
 ```text
-ok that's more reasonable
-that's all thank you for fixing
+That's all
+Thanks
 ```
 
 Target:
 
 ```text
-No problem, have a nice day
+Have a nice day
 ```
 
-**`abcd:1623#7`** (small_talk; 0 chunks; 2 earlier turns not shown)
+**`abcd:2484#19`** (small_talk; 0 chunks; 15 earlier turns not shown)
 
 Last user message:
 
 ```text
-ok
+Ok. Thanks for your help. No I don't need anything else. Have a good evening
 ```
 
 Target:
 
 ```text
-Anything else today?
+Thanks, you too!
+```
+
+**`abcd:9277#17`** (small_talk; 0 chunks; 12 earlier turns not shown)
+
+Last user message:
+
+```text
+Thanks for you help, that's all I needed.
+```
+
+Target:
+
+```text
+Have a great day
 ```
 
 **`abcd:6688#17`** (small_talk; 0 chunks; 11 earlier turns not shown)
@@ -1083,75 +1246,63 @@ Target:
 have a great day
 ```
 
-**`abcd:8984#8`** (small_talk; 0 chunks; 4 earlier turns not shown)
+**`abcd:5815#25`** (small_talk; 0 chunks; 18 earlier turns not shown)
 
 Last user message:
 
 ```text
-Okay, give me one second
+Thank you
+That is all. Thanks for your help
 ```
 
 Target:
 
 ```text
-No problem, take your time.
+Have a good day.
 ```
 
-**`multidoc2dial:9d5b50793c391af9dfa21cb201c4835d#16`** (small_talk; 0 chunks; 14 earlier turns not shown)
+**`abcd:8588#17`** (small_talk; 0 chunks; 10 earlier turns not shown)
 
 Last user message:
 
 ```text
-ok thank you
+no that is all I need
 ```
 
 Target:
 
 ```text
-Bye
+Have a great day!
 ```
 
-**`abcd:4361#15`** (small_talk; 0 chunks; 8 earlier turns not shown)
+**`abcd:2226#17`** (small_talk; 0 chunks; 11 earlier turns not shown)
 
 Last user message:
 
 ```text
-Great, thank you so much!
-No, that was all!
+that is all
+thank you
 ```
 
 Target:
 
 ```text
-Have a nice day!
+Have a nice day
 ```
 
-**`abcd:7804#12`** (small_talk; 0 chunks; 8 earlier turns not shown)
+**`abcd:3860#17`** (small_talk; 0 chunks; 11 earlier turns not shown)
 
 Last user message:
 
 ```text
-great thank you
+Okay, sounds good
+that's all I needed to know
 ```
 
 Target:
 
 ```text
-You're welcome. Is there anything else I can help with today?
-```
-
-**`abcd:6637#9`** (small_talk; 0 chunks; 6 earlier turns not shown)
-
-Last user message:
-
-```text
-Okay thank you
-```
-
-Target:
-
-```text
-Is there anything else you need help with today?
+have a good one!
 ```
 
 **`abcd:8613#25`** (small_talk; 0 chunks; 20 earlier turns not shown)
@@ -1168,40 +1319,123 @@ Target:
 You're welcome, and you too
 ```
 
-**`abcd:2877#18`** (small_talk; 0 chunks; 11 earlier turns not shown)
+**`abcd:7083#13`** (small_talk; 0 chunks; 8 earlier turns not shown)
 
 Last user message:
 
 ```text
-okay well thanks for letting me know.
+No.
 ```
 
 Target:
 
 ```text
-you're welcome!
-have a great day!
+Have a good day.
 ```
 
-**`abcd:1622#22`** (small_talk; 0 chunks; 16 earlier turns not shown)
+**`abcd:2152#22`** (small_talk; 0 chunks; 15 earlier turns not shown)
 
 Last user message:
 
 ```text
-no, thank you for your help
+No that is it, thank you
 ```
 
 Target:
 
 ```text
-Thank you and have a great day!
+Have a good day.
+```
+
+**`abcd:9899#29`** (small_talk; 0 chunks; 18 earlier turns not shown)
+
+Last user message:
+
+```text
+No, you've been great. Thank you and goodbye.
+```
+
+Target:
+
+```text
+Thanks! Have a great day
+```
+
+**`multidoc2dial:9d5b50793c391af9dfa21cb201c4835d#16`** (small_talk; 0 chunks; 14 earlier turns not shown)
+
+Last user message:
+
+```text
+ok thank you
+```
+
+Target:
+
+```text
+Bye
+```
+
+**`multidoc2dial:6272f4c7c2e47ac714ca58932734fde1#3`** (small_talk; 0 chunks; 2 earlier turns not shown)
+
+Last user message:
+
+```text
+hi
+```
+
+Target:
+
+```text
+hi
+```
+
+**`abcd:3695#1`** (small_talk; 0 chunks; 0 earlier turns not shown)
+
+Last user message:
+
+```text
+HEY HO!
+```
+
+Target:
+
+```text
+good afternoon, how can I help you?
+```
+
+**`abcd:2120#12`** (small_talk; 0 chunks; 8 earlier turns not shown)
+
+Last user message:
+
+```text
+no that will be all, thank you
+```
+
+Target:
+
+```text
+Thank you, have a great day!
+```
+
+**`abcd:1165#38`** (small_talk; 0 chunks; 30 earlier turns not shown)
+
+Last user message:
+
+```text
+that is all
+```
+
+Target:
+
+```text
+Have a great day
 ```
 
 ## Train/serve gap (read before trusting any number here)
 
 - **k**: rows show k = 3 retrieved chunks (plus 1-2 distractors on grounded rows); production `/search/mop` returns the top 20 chunks of up to 1,024 tokens each (~20k tokens), and the agentic mode merges per-source sub-agents, so what the answering model sees in production is unknown (ADR-018 open item).
 - **Layout**: `provisional-last-user-v0` is PROVISIONAL (docs in the last user message, `[n] title` + content, no url or date). OSCAR's real layout is not known; a change re-renders the rows (raw chunks are kept), never relabels them.
-- **Supports beyond top-k**: 155 of 201 grounded rows (77.1%) show a gold section the retriever did not return (kept by owner decision: a grounded row has a supporting chunk by construction). MultiDoc2Dial BM25 recall@3 is ~0.20; production shows only what retrieval returns, so the pilot over-represents 'the answer is in the docs'.
+- **Supports beyond top-k**: 131 of 169 grounded rows (77.5%) show a gold section the retriever did not return (kept by owner decision: a grounded row has a supporting chunk by construction). MultiDoc2Dial BM25 recall@3 is ~0.20; production shows only what retrieval returns, so the pilot over-represents 'the answer is in the docs'.
 - **Retriever**: MultiDoc2Dial BM25 over gov-services sections, not DevHub; chunk lengths and titles differ from production chunks.
 
 ## Open items

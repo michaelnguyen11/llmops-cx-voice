@@ -84,4 +84,16 @@ Decision:
 
 `GroundedConfig` is unchanged: the knobs are module constants in `cx_voice.data.variants`.
 
-Consequence: with only non-grounded-eligible MultiDoc2Dial turns and the 70% rule, `not_covered` falls short of its target (about 4% of rows on the sample instead of 20%). Shown as a shortfall in the mix table; the remedy (move grounded-eligible turns up to the target, or relax the 70% rule) is an owner decision.
+Consequence: with only non-grounded-eligible MultiDoc2Dial turns and the 70% rule, `not_covered` falls short of its target (about 4% of rows on the sample instead of 20%). Resolved by amendment 2.
+
+## Amendment 2 (2026-12-10): convert grounded-eligible turns to not_covered (owner decision, option (a))
+
+Decision (owner, 2026-12-10: "do as your recommendation", option (a)):
+
+- When the MultiDoc2Dial turns that cannot be grounded rows are too few for the `not_covered` target, grounded-eligible MultiDoc2Dial turns are converted: their `supports` and `partial` chunks are removed (`retrieval.removed_ids`), only chunks labelled `irrelevant` from other articles are shown (or cross-domain fillers), and the target is a real generic ABCD hold turn. The real agent reply answers the question, so it is never the target.
+- Only turns whose `not_covered` candidate exists under the existing rules qualify: the customer turn is a question or request, it has factual claims and a `supports` chunk, and the shown chunks are found and fit the length cap.
+- The planner converts the fewest turns that meet the target, with targets recomputed on the grounded rows that remain. Grounded is trimmed only by converted turns.
+- `not_covered` stays at least 70% MultiDoc2Dial; ABCD hold rows fill at most the other 30%.
+- Converted turns are spread over the MultiDoc2Dial domains in proportion to grounded supply (largest remainder, capped by each domain's convertible turns), and picked in a seeded order within a domain. The domain × variant table therefore keeps the grounded domain mix.
+- The grounded manifest (`converted`, `mix.*.converted`) and the report show converted counts by split and domain. `min_grounded_share` is re-checked after conversion: grounded supply minus converted turns, over eligible turns.
+- Pilot sample (300 labelled train turns): 32 of 171 convertible turns were converted (dmv 9, ssa 8, studentaid 6, va 9). Train rows went from grounded 201 / not_covered 11 / small_talk 67 to 169 / 56 / 56; the `not_covered` target is met with 71% MultiDoc2Dial rows. The projected full build is about 0.62 × 24.6k ≈ 15k grounded rows and 5k `not_covered` rows. Small talk stays at its cap-3 supply of about 3.1k rows (about 13% of rows), so the amendment 1 cap holds.

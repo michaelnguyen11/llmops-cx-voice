@@ -247,7 +247,8 @@ def _drops_section(m: Mapping[str, Any]) -> list[str]:
         "(one turn can count in both). `abcd.*`: ABCD hold / small-talk turns that are no "
         "target under the plain rules (macro, short, hard flag, unscored, low score). "
         "`*.ratio_trim`: surplus not_covered / small-talk candidates over their target "
-        "(grounded is never trimmed); `small_talk.duplicate`: identical exchanges over the cap; "
+        "(grounded is trimmed only by option (a) conversion); `small_talk.duplicate`: "
+        "identical exchanges over the cap; "
         "`*.opsd_too_long`: OPSD prompt rows over the OPSD length guard (the SFT row stays).",
         "",
     ]
@@ -267,11 +268,14 @@ def _drops_section(m: Mapping[str, Any]) -> list[str]:
 def _planned_section(m: Mapping[str, Any]) -> list[str]:
     out = ["", "## Planned vs realised", ""]
     out += [
-        "ADR-018 amendment 1: `grounded.variants` are targets relative to grounded. Every "
-        "grounded candidate is kept; target(v) = round(w_v / w_grounded x grounded); each other "
-        "variant gets min(target, available). `planned` = selected by the mix; `realised` = rows "
-        "written (after hold-text, ABCD retrieval and citation drops). A shortfall is a scarce "
-        "variant, not a trimmed grounded set.",
+        "ADR-018 amendments 1 and 2: `grounded.variants` are targets relative to grounded "
+        "rows: target(v) = round(w_v / w_grounded x grounded rows); small talk gets "
+        "min(target, available). not_covered is at least 70% MultiDoc2Dial; when the "
+        "MultiDoc2Dial turns that cannot be grounded are too few, grounded-eligible turns are "
+        "converted (option (a), owner decision 2026-12-10: supports and partial chunks removed, "
+        "ABCD hold target), the fewest that meet the target; grounded is trimmed only by them "
+        "(`converted`: minus on grounded, plus on not_covered). `planned` = selected by the mix; "
+        "`realised` = rows written (after hold-text, ABCD retrieval and citation drops).",
         "",
     ]
     rows = []
@@ -288,6 +292,7 @@ def _planned_section(m: Mapping[str, Any]) -> list[str]:
                     r["realised"],
                     _share(r["planned_share"]),
                     _share(r["realised_share"]),
+                    r.get("converted", 0),
                     r["shortfall"],
                 ]
             )
@@ -301,10 +306,28 @@ def _planned_section(m: Mapping[str, Any]) -> list[str]:
             "realised",
             "planned share",
             "realised share",
+            "converted",
             "shortfall",
         ],
         rows,
     )
+    conv = m.get("converted") or {}
+    if conv:
+        planned = conv.get("planned_by_split_domain") or {}
+        written = conv.get("rows_by_split_domain") or {}
+        out += [
+            "",
+            f"Converted grounded-eligible turns (option (a)): {conv.get('planned', 0)} planned, "
+            f"{conv.get('rows', 0)} written as not_covered rows; convertible turns (a not_covered "
+            f"twin exists) by split: {conv.get('convertible_by_split')}. By domain (spread in "
+            "proportion to grounded supply):",
+            "",
+        ]
+        keys = sorted({(s, d) for s, per in planned.items() for d in per})
+        out += _table(
+            ["split", "domain", "converted (planned)", "converted (rows)"],
+            [[s, d, planned[s][d], (written.get(s) or {}).get(d, 0)] for s, d in keys],
+        )
     return out
 
 
@@ -474,8 +497,10 @@ def _share_section(m: Mapping[str, Any]) -> list[str]:
         "## min_grounded_share",
         "",
         f"Measured on supply (ADR-018 amendment 1, spec 3.4) over the labelled splits among "
-        f"train and dev ({splits}; label splits {s.get('label_splits')}): grounded candidates "
-        f"{s['grounded_supply']} / eligible MultiDoc2Dial agent turns {s['eligible_turns']} = "
+        f"train and dev ({splits}; label splits {s.get('label_splits')}), re-checked after "
+        f"option (a): grounded candidates {s.get('grounded_supply_before_conversion')} minus "
+        f"converted = {s['grounded_supply']} / eligible MultiDoc2Dial agent turns "
+        f"{s['eligible_turns']} = "
         f"**{s['share']:.4f}** vs `min_grounded_share` {s['min_grounded_share']}: {status}.",
         "",
         f"Projected for a full label run (grounded candidates / LABELLED eligible turns "
