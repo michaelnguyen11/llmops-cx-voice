@@ -12,7 +12,8 @@ target. Targets stay real agent text; these are the only edits, in this order:
    (a distractor), ``url_not_supporting``: the L2 rule is that a claim next to ``{{link:n}}`` must
    be backed by document ``n``, and a distractor by construction does not back it, so mapping it
    would train an unfaithful link. A URL that cannot become a standalone placeholder (glued to
-   other text) or a reply that already holds link-like text drops the row, ``link_malformed``.
+   other text) or a reply that already holds link-like text (checked first, on the original
+   reply, a valid ``{{link:1}}`` included) drops the row, ``link_malformed``.
 3. **Cap.** More than :data:`~cx_voice.common.schemas.MAX_LINKS` links drops the row,
    ``too_many_links``.
 4. **Append.** A reply with no link, whose main supporting chunk
@@ -20,7 +21,8 @@ target. Targets stay real agent text; these are the only edits, in this order:
    ``reply + "\\n" + line``; ``line`` is a mined real agent phrase
    (:mod:`cx_voice.data.link_mining`) chosen by a seeded hash of the row id. Hard check: the
    target minus that line is byte-identical to the reply, else the row is dropped,
-   ``link_line_not_identical``. A non-linkable main chunk appends nothing.
+   ``link_line_not_identical``. A non-linkable main chunk appends nothing, and neither does a
+   line that would push the target over ``max_chars`` (the row is kept, ``append_skipped``).
 
 Placement is the agent's (rule 1: where the URL was) or the closing line (rule 3). No raw URL
 survives: every URL is a placeholder or the row is dropped. Pure and deterministic; no I/O.
@@ -35,6 +37,7 @@ from typing import Final
 
 from cx_voice.common.links import chunk_for_url
 from cx_voice.common.schemas import (
+    LINK_LIKE_RE,
     URL_RE,
     RagChunk,
     RetrievalRecord,
@@ -68,6 +71,9 @@ class LinkTarget:
     """URLs replaced by a placeholder (rule 1)."""
     appended: str | None = None
     """The template of the closing line added (rule 3)."""
+    append_skipped: bool = False
+    """The closing line would push the target over ``max_chars``: the row is kept with the real
+    reply and nothing appended (counted ``links.append_skipped_too_long``)."""
     main_linkable: bool | None = None
     """Whether the main supporting chunk is linkable (``None``: the row has no supporting chunk).
     Counted for every kept row, so rows with a non-linkable main chunk are visible."""
@@ -104,10 +110,14 @@ def build_link_target(
     *,
     seed: int,
     row_id: str,
+    max_chars: int | None = None,
 ) -> LinkTarget:
     """The grounded target for ``reply`` (module docstring). ``chunks`` and ``record`` are the
     row's shown chunks and retrieval record (``record.distractor_ids`` set: supporting chunks
-    are the others)."""
+    are the others). ``max_chars``: a target longer than this gets no closing line (rule 3 is
+    skipped, the row is kept with the real reply)."""
+    if LINK_LIKE_RE.search(reply):  # a real reply never holds a placeholder, valid or not
+        return LinkTarget(None, drop="link_malformed")
     sup = supporting_positions(chunks, record)
     got = _map_urls(reply, chunks, sup)
     if isinstance(got, str):
@@ -124,6 +134,8 @@ def build_link_target(
         return LinkTarget(target, mapped=mapped, main_linkable=main_linkable)
     template = pick_template(phrases, seed, row_id)
     line = render_line(template, main)
+    if max_chars is not None and len(reply) + 1 + len(line) > max_chars:
+        return LinkTarget(target, append_skipped=True, main_linkable=main_linkable)
     target = append_line(reply, line)
     if not is_reply_plus_line(target, reply, line):
         return LinkTarget(None, drop="link_line_not_identical", main_linkable=main_linkable)

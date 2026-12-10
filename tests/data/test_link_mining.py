@@ -42,9 +42,13 @@ def test_tail_after_the_url_is_kept_when_short() -> None:
         ("Call 555-1234, link: https://x.example.com/1", "digits_or_symbols"),  # number
         ("Mail bob@acme.com here: https://x.example.com/1", "digits_or_symbols"),
         ("Check " + "the link " * 6 + "here: https://x.example.com/1", "too_long"),
+        ("Steps here: https://x.example.com/1", "asserts_page_content"),
+        ("Here's how: https://x.example.com/1", "asserts_page_content"),
+        ("Just follow the steps at https://x.example.com/1", "asserts_page_content"),
+        ("See the instructions here: https://x.example.com/1", "asserts_page_content"),
         ("Here: https://x.example.com/1", "fragment"),  # one word
         ("Use https://x.example.com/1", "fragment"),  # a verb and a bare link
-        ("Follow the steps in the next link: https://x.example.com/1", "non_generic_word"),
+        ("Follow the next link: https://x.example.com/1", "non_generic_word"),
         ("https://x.example.com/1", "bare_url"),
         ("Link https://a.example.com/1 and https://b.example.com/2", "url_context"),
         (
@@ -73,9 +77,7 @@ def test_no_kept_template_holds_a_url_digit_or_non_generic_word() -> None:
 
 
 def test_min_count_and_source_counts_are_recorded() -> None:
-    texts = ["More info here: https://x.example.com/1"] * 3 + [
-        "Steps here: https://x.example.com/2"
-    ]
+    texts = ["More info here: https://x.example.com/1"] * 3 + ["Look here: https://x.example.com/2"]
     doc = lm.mine({"abcd": texts, "twitter": texts[:2]}, min_count=3)
     assert templates(doc) == ["More info here: {{link:n}}"]
     assert doc["phrases"][0]["count"] == 5  # type: ignore[index]
@@ -121,3 +123,23 @@ def test_committed_resource_is_valid_generic_and_pii_free() -> None:
     assert all(p["count"] >= doc["params"]["min_count"] for p in doc["phrases"])
     assert set(doc["sources"]) == set(lm.SOURCES)
     assert all(doc["sources"][s]["turns_with_url"] > 0 for s in lm.SOURCES)
+
+
+def test_word_lists_are_consistent() -> None:
+    assert lm.LINK_NOUNS <= lm.GENERIC_WORDS
+    assert not lm.DENY_WORDS & lm.GENERIC_WORDS and not lm.DENY_WORDS & lm.LINK_NOUNS
+    assert {"how", "steps", "instructions", "guide", "process"} <= lm.DENY_WORDS
+
+
+def test_committed_resource_asserts_nothing_about_the_page_and_records_its_sources() -> None:
+    doc = json.loads(lm.RESOURCE.read_text(encoding="utf-8"))
+    for t in lm.load_phrases():
+        assert (
+            not {w.lower() for w in t.replace(lm.PLACEHOLDER, " ").replace(":", " ").split()}
+            & lm.DENY_WORDS
+        )
+    assert doc["filtered"].get("asserts_page_content", 0) > 0
+    assert set(doc["params"]["deny_words"]) == set(lm.DENY_WORDS)
+    src = doc["source_data"]
+    assert src["abcd"]["pinned"] is True and src["abcd"]["commit"]
+    assert {src[k]["hf_id"] for k in ("twitter", "ubuntu")} and not src["twitter"]["pinned"]

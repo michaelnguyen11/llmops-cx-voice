@@ -1257,7 +1257,9 @@ def test_link_counts_are_over_written_rows() -> None:
     vm._count_links(appended, "dev", rep)
     vm._count_links(LinkTarget("plain", main_linkable=False), "train", rep)
     vm._count_links(None, "train", rep)
+    vm._count_links(LinkTarget("long", append_skipped=True, main_linkable=True), "train", rep)
     lk = rep.links_dict()
+    assert lk["append_skipped_too_long"] == 1
     assert (lk["mapped"], lk["appended"], lk["rows_with_mapped_link"]) == (2, 1, 1)
     assert lk["appended_by_phrase"] == {"L {{link:n}}": 1} and lk["main_not_linkable"] == 1
-    assert lk["by_split"] == {"dev": {"appended": 1}, "train": {"mapped": 1, "none": 1}}
+    assert lk["by_split"] == {"dev": {"appended": 1}, "train": {"mapped": 1, "none": 2}}

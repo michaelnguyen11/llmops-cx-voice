@@ -563,6 +563,8 @@ class VariantReport:
     """Written grounded rows with at least one mapped URL."""
     links_appended: Counter[str] = field(default_factory=Counter)
     """Closing-line template -> written grounded rows that got it (rule 3)."""
+    links_append_skipped: int = 0
+    """Written grounded rows that got no closing line because it would pass ``MAX_TARGET_CHARS``."""
     main_not_linkable: int = 0
     """Written grounded rows whose main supporting chunk is not linkable (nothing appended)."""
     links_by_split: Counter[tuple[str, str]] = field(default_factory=Counter)
@@ -681,6 +683,7 @@ class VariantReport:
             "rows_with_mapped_link": self.links_mapped_rows,
             "grounded_rows": sum(n for (_, v), n in self.rows.items() if v == "grounded"),
             "main_not_linkable": self.main_not_linkable,
+            "append_skipped_too_long": self.links_append_skipped,
             "chunks_linkable": sum(n for k, n in self.chunks_by_link_source.items() if k != "none"),
             "chunks_not_linkable": self.chunks_by_link_source.get("none", 0),
             "drops": {r: self.drops.get(f"grounded.{r}", 0) for r in DROP_REASONS},
@@ -1010,7 +1013,9 @@ def _md2d_candidates(
                 rec = record.model_copy(
                     update={"distractor_ids": [c.id for c in shown if c.id not in sup_ids]}
                 )
-                lt = build_link_target(reply, shown, rec, phrases, seed=seed, row_id=row_id)
+                lt = build_link_target(
+                    reply, shown, rec, phrases, seed=seed, row_id=row_id, max_chars=MAX_TARGET_CHARS
+                )
                 if lt.drop is not None:
                     reason = lt.drop
                 elif _docs_chars(shown) > MAX_DOCS_CHARS or len(lt.target or "") > MAX_TARGET_CHARS:
@@ -1674,6 +1679,7 @@ def _count_links(lt: LinkTarget | None, split: str, rep: VariantReport) -> None:
     if lt.appended is not None:
         rep.links_appended[lt.appended] += 1
     rep.main_not_linkable += lt.main_linkable is False
+    rep.links_append_skipped += lt.append_skipped
     kind = "appended" if lt.appended else "mapped" if lt.mapped else "none"
     rep.links_by_split[(split, kind)] += 1
 
@@ -1738,7 +1744,13 @@ def manifest_metrics(m: Mapping[str, Any]) -> dict[str, float]:
         if isinstance(urls.get(k), int):
             out[f"variants.urls.{k}"] = float(urls[k])
     links = m.get("links") or {}
-    for k in ("mapped", "appended", "main_not_linkable", "rows_with_mapped_link"):
+    for k in (
+        "mapped",
+        "appended",
+        "main_not_linkable",
+        "append_skipped_too_long",
+        "rows_with_mapped_link",
+    ):
         if isinstance(links.get(k), int):
             out[f"variants.links.{k}"] = float(links[k])
     out.update(

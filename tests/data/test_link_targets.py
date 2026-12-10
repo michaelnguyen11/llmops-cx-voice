@@ -14,6 +14,7 @@ from cx_voice.common.schemas import (
     urls_in,
 )
 from cx_voice.data import link_targets as lt
+from cx_voice.data.link_mining import render_line
 from cx_voice.data.link_targets import build_link_target, pick_template
 
 PHRASES = ["Here's the article: {{link:n}}", "More info here: {{link:n}}", "Steps here: {{link:n}}"]
@@ -212,3 +213,23 @@ def test_phrase_choice_is_a_seeded_hash_of_the_row_id() -> None:
     assert other != first  # the seed matters
     got = [build(REPLY, [RENEW], [], row_id=f"c#{i}").appended for i in range(10)]
     assert got == [pick_template(PHRASES, SEED, f"c#{i}") for i in range(10)]
+
+
+def test_reply_that_already_holds_a_valid_placeholder_is_dropped() -> None:
+    """Review nit: a real reply never holds ``{{link:1}}``; it is not "already linked"."""
+    got = build("Renew here {{link:1}} today.", [RENEW], [])
+    assert got.target is None and got.drop == "link_malformed"
+    assert build("{{link:1}}", [RENEW], []).drop == "link_malformed"
+
+
+def test_closing_line_over_the_cap_is_skipped_and_the_row_kept() -> None:
+    rec = record(["renew"], [])
+    reply = "x" * 990
+    got = build_link_target(reply, [RENEW], rec, PHRASES, seed=SEED, row_id="r", max_chars=1000)
+    assert got.drop is None and got.target == reply and got.appended is None
+    assert got.append_skipped and got.main_linkable is True
+    fits = build_link_target("x" * 10, [RENEW], rec, PHRASES, seed=SEED, row_id="r", max_chars=1000)
+    assert fits.appended is not None and not fits.append_skipped
+    exact = len(reply) + 1 + len(render_line(pick_template(PHRASES, SEED, "r"), 1))
+    on_cap = build_link_target(reply, [RENEW], rec, PHRASES, seed=SEED, row_id="r", max_chars=exact)
+    assert on_cap.appended is not None  # exactly at the cap still fits

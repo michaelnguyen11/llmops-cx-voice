@@ -12,15 +12,17 @@ Pipeline per agent turn that holds a raw URL (:func:`~cx_voice.common.schemas.ur
    (at most :data:`MAX_TAIL_WORDS`, only when the URL is followed by nothing else on its sentence);
 2. :func:`candidate` normalises it: a leading interjection ("Sure,") is dropped, the text is
    lower-cased, the first letter capitalised, the URL becomes ``{{link:n}}``;
-3. :func:`reject_reason` keeps it only when every word is in :data:`GENERIC_WORDS` (an allow-list
-   of function words and generic link words: no brand, product, name, handle, number or e-mail can
-   pass), it has 2 to :data:`MAX_WORDS` words, it is not a bare URL, and it is a whole line (it
-   ends with a colon before the link or holds a :data:`LINK_NOUNS` word: "Check {{link:n}}" is a
-   fragment).
+3. :func:`reject_reason` keeps it only when it holds no :data:`DENY_WORDS` word (it must not
+   assert what the page contains: "Steps here:"), every word is in :data:`GENERIC_WORDS` (an
+   allow-list of function words and generic link words: no brand, product, name, handle, number
+   or e-mail can pass), it has 2 to :data:`MAX_WORDS` words, it is not a bare URL, and it is a
+   whole line (it ends with a colon before the link or holds a :data:`LINK_NOUNS` word:
+   "Check {{link:n}}" is a fragment).
 
 Phrases seen at least ``min_count`` times become the curated list; selection per row is
-deterministic (:func:`pick`). The result is ``resources/link_phrases.json`` with the source counts
-and the number of candidates filtered out, per reason.
+deterministic (:func:`cx_voice.data.link_targets.pick_template`). The result is
+``resources/link_phrases.json`` with the source counts, the number of candidates filtered out
+per reason, the mining parameters and, per source, the dataset id and revision.
 
 Re-run (needs the raw sources: ABCD json, the Twitter and Ubuntu HF datasets in the local cache)::
 
@@ -33,6 +35,7 @@ Deterministic: same loader output, same file. Standard library plus the loaders 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 from collections import Counter
@@ -91,8 +94,6 @@ GENERIC_WORDS: Final[frozenset[str]] = frozenset(
         "give",
         "go",
         "good",
-        "guide",
-        "guides",
         "had",
         "has",
         "have",
@@ -101,10 +102,7 @@ GENERIC_WORDS: Final[frozenset[str]] = frozenset(
         "helps",
         "here",
         "here's",
-        "here",
-        "is",
         "hope",
-        "how",
         "i",
         "i'd",
         "i'll",
@@ -114,7 +112,6 @@ GENERIC_WORDS: Final[frozenset[str]] = frozenset(
         "in",
         "info",
         "information",
-        "instructions",
         "is",
         "it",
         "it's",
@@ -144,8 +141,8 @@ GENERIC_WORDS: Final[frozenset[str]] = frozenset(
         "resources",
         "see",
         "should",
+        "site",
         "some",
-        "steps",
         "take",
         "that",
         "that's",
@@ -163,10 +160,10 @@ GENERIC_WORDS: Final[frozenset[str]] = frozenset(
         "view",
         "visit",
         "want",
-        "website",
         "we",
         "we'll",
         "we're",
+        "website",
         "what",
         "where",
         "will",
@@ -185,6 +182,27 @@ brand, a product, a name, a handle, a number or an address can never pass; what 
 audited by reading the curated file. Words that point at the conversation ("next", "above",
 "previous") are left out: a closing line must stand alone."""
 
+DENY_WORDS: Final[frozenset[str]] = frozenset(
+    [
+        "directions",
+        "guide",
+        "guides",
+        "how",
+        "instructions",
+        "procedure",
+        "process",
+        "step",
+        "steps",
+        "tutorial",
+        "walkthrough",
+    ]
+)
+"""Words that make a phrase assert what the linked page contains ("Steps here:", "Here's how:",
+"Just follow the steps at"). Appended to an answer that is not about steps, such a line claims
+something document ``n`` may not back, and the L2 rule is that the claim must be supported by the
+linked chunk. A phrase holding one is rejected with its own filter count
+(``asserts_page_content``), checked before the allow-list, and is never kept however often seen."""
+
 LINK_NOUNS: Final[frozenset[str]] = frozenset(
     [
         "article",
@@ -192,11 +210,8 @@ LINK_NOUNS: Final[frozenset[str]] = frozenset(
         "details",
         "docs",
         "documentation",
-        "guide",
-        "guides",
         "info",
         "information",
-        "instructions",
         "link",
         "links",
         "page",
@@ -204,7 +219,6 @@ LINK_NOUNS: Final[frozenset[str]] = frozenset(
         "resource",
         "resources",
         "site",
-        "steps",
         "topic",
         "website",
     ]
@@ -265,6 +279,8 @@ def reject_reason(template: str) -> str | None:
         return "no_words"
     if n > MAX_WORDS:
         return "too_long"
+    if any(w.lower() in DENY_WORDS for w in words):
+        return "asserts_page_content"
     unknown = [w for w in words if w.lower() not in GENERIC_WORDS]
     if unknown:
         return "non_generic_word"
@@ -323,10 +339,18 @@ def mine(
     )
     kept = ranked[:MAX_PHRASES]
     return {
-        "version": 1,
+        "version": 2,
         "placeholder": PLACEHOLDER,
         "miner": "cx_voice.data.link_mining",
-        "params": {"min_count": min_count, "max_words": MAX_WORDS, "max_phrases": MAX_PHRASES},
+        "params": {
+            "min_count": min_count,
+            "max_words": MAX_WORDS,
+            "max_tail_words": MAX_TAIL_WORDS,
+            "max_phrases": MAX_PHRASES,
+            "allow_list_sha256": _sha("\n".join(sorted(GENERIC_WORDS))),
+            "deny_words": sorted(DENY_WORDS),
+            "link_nouns": sorted(LINK_NOUNS),
+        },
         "sources": stats,
         "filtered": dict(sorted(filtered.items())),
         "distinct_generic_candidates": len(counts),
@@ -340,6 +364,48 @@ def mine(
             for t, n in kept
         ],
     }
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def cached_hf_revision(hf_id: str) -> str | None:
+    """Commit sha of ``refs/main`` in the local Hugging Face cache (no network), or ``None``."""
+    from huggingface_hub import constants
+
+    ref = Path(constants.HF_HUB_CACHE) / f"datasets--{hf_id.replace('/', '--')}" / "refs" / "main"
+    return ref.read_text(encoding="utf-8").strip() if ref.is_file() else None
+
+
+def source_data(config: Path) -> dict[str, Any]:
+    """Where the mined text came from, for reproducibility: per source its dataset id (or url)
+    and the revision read. ABCD is pinned by the loader (commit and file sha256); the Hugging
+    Face sources are NOT pinned by the config (the loader reads the default branch), so the
+    cached ``refs/main`` commit is recorded as what this run most likely read."""
+    from cx_voice.common.config import load_data_config
+    from cx_voice.data.loaders import abcd
+
+    cfg = load_data_config(config)
+    out: dict[str, Any] = {}
+    for name in SOURCES:
+        src = cfg.sources[name]
+        if name == "abcd":
+            out[name] = {
+                "url": src.url,
+                "commit": abcd.PINNED_COMMIT,
+                "file": abcd.DATA_PATH,
+                "file_sha256": abcd.EXPECTED_SHA256,
+                "pinned": True,
+            }
+        else:
+            out[name] = {
+                "hf_id": src.hf_id,
+                "revision": cached_hf_revision(src.hf_id or ""),
+                "pinned": False,
+                "license": src.license,
+            }
+    return out
 
 
 def load_phrases(path: Path = RESOURCE) -> list[str]:
@@ -374,6 +440,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--min-count", type=int, default=MIN_COUNT)
     args = ap.parse_args(argv)
     doc = mine({s: _agent_turns(s, args.config) for s in SOURCES}, min_count=args.min_count)
+    doc["source_data"] = source_data(args.config)
+    doc["config"] = args.config.name
     args.out.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"wrote {args.out}: {len(doc['phrases'])} phrases")
     return 0
