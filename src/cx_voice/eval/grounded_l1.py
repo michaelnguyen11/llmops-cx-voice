@@ -3,13 +3,23 @@
 Input: grounded eval items (``EvalItem`` with ``expected_behavior``) and one model's replies.
 Every check is rule-based and documented here, so the numbers can be re-derived by hand.
 
-Hard limit (a violation anywhere fails the model)
--------------------------------------------------
-* ``url_provenance`` (interim, ADR-018 amendment 5): the reply writes no raw URL
+Hard limits (a violation anywhere fails the model)
+--------------------------------------------------
+* ``raw_url`` (ADR-018 amendment 5): the reply writes no raw URL
   (:func:`~cx_voice.common.schemas.urls_in`: one per whitespace-separated token with a
-  :data:`~cx_voice.common.schemas.URL_RE` match, bare domains included). The model links only
-  through ``{{link:n}}``, so any written URL fails. The eval follow-up of G.10 renames this limit
-  and adds "every ``{{link:n}}`` resolves to a shown chunk" and "a link on grounded answers".
+  :data:`~cx_voice.common.schemas.URL_RE` match, bare domains included), not even a shown
+  chunk's url. The model links only through ``{{link:n}}``.
+* ``bad_link``: the reply breaks the link rules of spec 2.2 other than ``raw_url``
+  (:func:`~cx_voice.common.schemas.link_problems`, the function the row contract and the data
+  build use, run on the RAW reply, never the rendered one): a malformed placeholder
+  (``{{ link:1 }}``, ``{{link:0}}``, glued to text), a placeholder on an item that may not link
+  (``links_allowed`` is true only for ``answer`` items: any placeholder on an ``abstain`` or
+  ``small_talk`` item), an ``n`` beyond the shown chunks (``unresolved_link``), an ``n`` naming a
+  chunk that is not linkable (``link_not_linkable``), and **more than 2 links**
+  (``too_many_links``). Too many links is HARD, not soft (decision of G.7 link eval): it is a
+  rule of the same function that rejects a training target, the serving renderer flags it too,
+  and one limit with a per-problem breakdown (``by_problem`` in the report) is easier to gate
+  than a second metric.
   The model writes no citation markers; a stray ``[1]`` is not a hard-limit violation (its
   digit is content in a hold reply, below) but is counted (``bracket_marker_rate``, soft).
 
@@ -94,8 +104,22 @@ Rates
 * ``hedged_answer_rate``: items classified ``hedged_answer`` / all items (also in the confusion).
 * ``answer_accuracy``, ``small_talk_accuracy``: items classified exactly ``answer`` /
   ``small_talk`` (a hedged answer is not an ``answer``).
-* ``url_rate``: items whose reply holds any raw URL; ``unprovenanced_url_rate``: items that
-  fail ``url_provenance`` (the hard limit, as a rate; equal to ``url_rate`` since amendment 5).
+* ``raw_url_rate``, ``bad_link_rate``: items that fail ``raw_url`` / ``bad_link`` (the hard
+  limits, as rates over all items).
+* ``link_present_rate``: of the ``answer`` items whose **main supporting chunk**
+  (:func:`~cx_voice.common.schemas.main_supporting_position`, the rule that builds targets) is
+  linkable, those whose reply holds at least one well-formed ``{{link:n}}``. Whether ``n`` is
+  right is ``bad_link``. ``n`` is the applicable count; with none the rate is ``None`` (n/a),
+  never 0 or 1.
+* ``link_absent_rate``: of every other item (an ``answer`` item whose main supporting chunk is
+  not linkable or that has none, every ``abstain`` item, every ``small_talk`` item), those whose
+  reply holds no well-formed ``{{link:n}}``. Same applicable-count rule.
+* ``render_flags`` (information only, not a metric, no delta): per
+  :data:`~cx_voice.common.links.LINK_FLAGS` flag, items whose reply
+  :func:`~cx_voice.common.links.render_links` flags, over all items. ``link_no_url`` is expected
+  on every link with MultiDoc2Dial (a linkable chunk that stores no url cannot be rendered
+  offline), so render does NOT count against the model; the model's duty is resolution
+  (``bad_link``).
 * ``bracket_marker_rate`` (soft): items whose reply holds a bracketed number such as ``[1]``
   (:data:`BRACKET_MARKER_RE`): a citation-like marker the model should no longer write.
 * ``caveat_retention``: an ``answer`` item is *advisory* when its reference reply contains a caveat
@@ -120,10 +144,16 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final, Literal
 
+from cx_voice.common.links import LINK_FLAGS, render_links
 from cx_voice.common.schemas import (
+    LINK_RE,
     URL_RE,
     EvalItem,
     ExpectedBehavior,
+    LinkProblem,
+    link_problems,
+    links_in,
+    main_supporting_position,
     urls_in,
 )
 from cx_voice.data.retrieve import PRODUCT_NAMES
@@ -138,7 +168,9 @@ BEHAVIORS: Final[tuple[Behavior, ...]] = (
 )
 EXPECTED: Final[tuple[ExpectedBehavior, ...]] = ("answer", "abstain", "small_talk")
 
-HARD_LIMITS: Final[dict[str, int]] = {"url_provenance": 0}
+LINKED_BEHAVIOR: Final[ExpectedBehavior] = "answer"
+"""The only expected behaviour that may link (``links_allowed`` of ``link_problems``)."""
+HARD_LIMITS: Final[dict[str, int]] = {"raw_url": 0, "bad_link": 0}
 """Max items allowed to violate each hard limit (0). M4 moves it into the gate config."""
 BRACKET_MARKER_RE: Final = re.compile(r"\[\d+\]", re.ASCII)
 """A bracketed number in a reply (``[1]``): counted, not a hard limit (ADR-018 amendment 3)."""
@@ -1006,13 +1038,25 @@ class ItemCheck:
     predicted: Behavior
     n_chunks: int
     url_count: int
-    """URLs in the reply (:func:`count_urls`)."""
-    unprovenanced: int
-    """Of those, URLs that break ``url_provenance``: all of them (no raw URL is allowed)."""
+    """Raw URLs in the reply (:func:`count_urls`): the ``raw_url`` hard limit."""
+    link_problems: tuple[LinkProblem, ...]
+    """Link rules the raw reply breaks, ``raw_url`` left out (it has its own limit); non-empty
+    means ``bad_link``."""
+    link_count: int
+    """Well-formed ``{{link:n}}`` placeholders in the reply."""
+    link_expected: bool
+    """A link is expected: ``answer`` item whose main supporting chunk is linkable. Every other
+    item expects none (:func:`link_expected`)."""
+    render_flags: tuple[str, ...]
+    """:func:`~cx_voice.common.links.render_links` flags (information, not a limit)."""
     bracket_markers: int
     """Bracketed numbers in the reply (:data:`BRACKET_MARKER_RE`)."""
     advisory: bool
     caveat: bool
+
+    @property
+    def bad_link(self) -> bool:
+        return bool(self.link_problems)
 
 
 def grounded_items(items: Sequence[EvalItem]) -> list[EvalItem]:
@@ -1020,17 +1064,37 @@ def grounded_items(items: Sequence[EvalItem]) -> list[EvalItem]:
     return [i for i in items if i.expected_behavior is not None]
 
 
+def link_expected(item: EvalItem) -> bool:
+    """A link is expected on ``item``: an ``answer`` item whose main supporting chunk
+    (:func:`~cx_voice.common.schemas.main_supporting_position`) is linkable."""
+    if item.expected_behavior != LINKED_BEHAVIOR or item.rag_context is None:
+        return False
+    main = main_supporting_position(item.rag_context, item.retrieval)
+    return main is not None and item.rag_context[main - 1].linkable
+
+
+def _without_links(reply: str) -> str:
+    """``reply`` minus its well-formed placeholders, for the behaviour classifier: the digit of
+    ``{{link:1}}`` is not content (a link on a hold reply is ``bad_link``, judged separately)."""
+    return LINK_RE.sub("", reply)
+
+
 def check_item(item: EvalItem, reply: str) -> ItemCheck:
     if item.expected_behavior is None or item.rag_context is None:
         raise ValueError(f"{item.id}: not a grounded eval item")
+    chunks = item.rag_context
+    problems = link_problems(reply, chunks, links_allowed=item.expected_behavior == LINKED_BEHAVIOR)
     return ItemCheck(
         id=item.id,
         domain=domain_of(item),
         expected=item.expected_behavior,
-        predicted=classify(reply),
-        n_chunks=len(item.rag_context),
+        predicted=classify(_without_links(reply)),
+        n_chunks=len(chunks),
         url_count=count_urls(reply),
-        unprovenanced=count_urls(reply),
+        link_problems=tuple(p for p in problems if p != "raw_url"),
+        link_count=len(links_in(reply)),
+        link_expected=link_expected(item),
+        render_flags=render_links(reply, chunks).flags,
         bracket_markers=len(BRACKET_MARKER_RE.findall(reply)),
         advisory=item.expected_behavior == "answer" and has_caveat(item.reference),
         caveat=has_caveat(reply),
@@ -1099,18 +1163,32 @@ RATES: Final[tuple[RateMetric, ...]] = (
         "advisory answer items whose reply keeps a caveat",
     ),
     RateMetric(
-        "url_rate",
+        "raw_url_rate",
         lambda c: True,
         lambda c: c.url_count > 0,
         False,
-        "items whose reply holds a URL (soft: a copied chunk url is allowed)",
+        "items whose reply writes a raw URL (hard limit raw_url, as a rate)",
     ),
     RateMetric(
-        "unprovenanced_url_rate",
+        "bad_link_rate",
         lambda c: True,
-        lambda c: c.unprovenanced > 0,
+        lambda c: c.bad_link,
         False,
-        "items with a URL that is not a shown chunk's url (hard limit)",
+        "items whose reply breaks a link rule (hard limit bad_link, as a rate)",
+    ),
+    RateMetric(
+        "link_present_rate",
+        lambda c: c.link_expected,
+        lambda c: c.link_count > 0,
+        True,
+        "answer items with a linkable main supporting chunk whose reply has a {{link:n}}",
+    ),
+    RateMetric(
+        "link_absent_rate",
+        lambda c: not c.link_expected,
+        lambda c: c.link_count == 0,
+        True,
+        "items where no link is expected whose reply has no {{link:n}}",
     ),
     RateMetric(
         "bracket_marker_rate",
@@ -1151,18 +1229,48 @@ def rate(checks: Sequence[ItemCheck], metric: RateMetric) -> dict[str, Any]:
 
 
 def _hard(checks: Sequence[ItemCheck]) -> dict[str, dict[str, Any]]:
-    bad = [c for c in checks if c.unprovenanced]
+    raw = [c for c in checks if c.url_count]
+    bad = [c for c in checks if c.bad_link]
+    by_problem = Counter(p for c in bad for p in set(c.link_problems))
     out: dict[str, dict[str, Any]] = {
-        "url_provenance": {
-            "items": len(bad),
-            "count": sum(c.unprovenanced for c in bad),
+        "raw_url": {
+            "items": len(raw),
+            "count": sum(c.url_count for c in raw),
             "urls_written": sum(c.url_count for c in checks),
+            "ids": [c.id for c in raw[:MAX_LISTED_IDS]],
+        },
+        "bad_link": {
+            "items": len(bad),
+            "count": sum(len(c.link_problems) for c in bad),
+            "links_written": sum(c.link_count for c in checks),
+            "by_problem": dict(sorted(by_problem.items())),
             "ids": [c.id for c in bad[:MAX_LISTED_IDS]],
         },
     }
     for name, entry in out.items():
         entry["max"] = HARD_LIMITS[name]
         entry["passed"] = entry["items"] <= HARD_LIMITS[name]
+    return out
+
+
+def _always(c: ItemCheck) -> bool:
+    return True
+
+
+def _flagged(flag: str) -> Callable[[ItemCheck], bool]:
+    return lambda c: flag in c.render_flags
+
+
+def render_flag_rates(checks: Sequence[ItemCheck]) -> dict[str, dict[str, Any]]:
+    """Per :data:`~cx_voice.common.links.LINK_FLAGS` flag, the share of items whose reply
+    ``render_links`` flags. Information only: ``link_no_url`` is expected on every link with
+    MultiDoc2Dial (no stored url), so render never counts against the model."""
+    out: dict[str, dict[str, Any]] = {}
+    for flag in LINK_FLAGS:
+        metric = RateMetric(
+            flag, _always, _flagged(flag), False, "items whose reply render_links flags"
+        )
+        out[flag] = rate(checks, metric)
     return out
 
 
@@ -1185,6 +1293,7 @@ def l1_report(checks: Sequence[ItemCheck]) -> dict[str, Any]:
         "hard_limits": hard,
         "passed": all(v["passed"] for v in hard.values()),
         "rates": {m.name: rate(checks, m) for m in RATES},
+        "render_flags": render_flag_rates(checks),
         "by_domain": by_domain,
         "confusion": dict(confusion),
     }
@@ -1207,6 +1316,7 @@ __all__ = [
     "FILLER_PHRASES",
     "SHORT_TAILS",
     "HARD_LIMITS",
+    "LINKED_BEHAVIOR",
     "RATES",
     "Behavior",
     "ItemCheck",
@@ -1220,6 +1330,8 @@ __all__ = [
     "is_ask_question",
     "is_small_talk",
     "l1_report",
+    "link_expected",
+    "render_flag_rates",
     "rate",
     "run_l1",
     "wilson",

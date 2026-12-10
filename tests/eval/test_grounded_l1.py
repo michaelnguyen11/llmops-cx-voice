@@ -1,11 +1,15 @@
-"""Grounded L1: classifier rules, URL provenance hard limit, caveats, domains [G.7, G.8]."""
+"""Grounded L1: classifier rules, raw_url / bad_link hard limits, link rates, caveats, domains
+[G.7, G.8]."""
 
 from __future__ import annotations
 
 import pytest
 from grounded_helpers import item
 
+from cx_voice.common.links import LINK_FLAGS
+from cx_voice.common.schemas import EvalItem
 from cx_voice.eval.grounded_l1 import (
+    HARD_LIMITS,
     UNKNOWN_DOMAIN,
     check_item,
     classify,
@@ -14,6 +18,7 @@ from cx_voice.eval.grounded_l1 import (
     has_caveat,
     is_ask_question,
     l1_report,
+    link_expected,
     run_l1,
     wilson,
 )
@@ -289,7 +294,7 @@ def test_empty(reply: str) -> None:
     assert classify(reply) == "empty"
 
 
-# --- URLs ------------------------------------------------------------------------------------
+# --- raw URLs --------------------------------------------------------------------------------
 
 URL = "https://dmv.example.gov/renew"
 
@@ -309,18 +314,18 @@ URL = "https://dmv.example.gov/renew"
         ("answer", "Renew online [7].", 0),  # no citation markers in the contract any more
     ],
 )
-def test_url_provenance(behavior: str, reply: str, bad: int) -> None:
+def test_raw_url(behavior: str, reply: str, bad: int) -> None:
     it = item("x", behavior, urls={1: URL})
-    assert check_item(it, reply).unprovenanced == bad
+    assert check_item(it, reply).url_count == bad
 
 
-def test_items_without_chunk_urls_fail_on_any_url() -> None:
-    """MultiDoc2Dial chunks have no url: the old "no URL" limit is this case."""
-    it = item("x")
-    assert check_item(it, "Renew online at https://dmv.example.gov/renew").unprovenanced == 1
+def test_raw_url_is_not_a_bad_link() -> None:
+    """The two hard limits are separate: a raw URL alone does not trip ``bad_link``."""
+    c = check_item(item("x", public=[1]), "Renew at https://dmv.example.gov/renew")
+    assert c.url_count == 1 and c.link_problems == () and not c.bad_link
 
 
-def test_url_rates_and_provenance_report() -> None:
+def test_url_rates_and_report() -> None:
     items = [item("a", urls={1: URL}), item("b"), item("c", "abstain")]
     replies = {
         items[0].id: f"Renew online at {URL}.",
@@ -328,13 +333,12 @@ def test_url_rates_and_provenance_report() -> None:
         items[2].id: "Let me check [2].",
     }
     rep = l1_report(run_l1(items, replies))
-    assert not rep["passed"]  # amendment 5: any raw URL fails the interim limit
-    assert rep["hard_limits"]["url_provenance"]["urls_written"] == 1
-    assert _krate(rep["rates"]["url_rate"]) == {"k": 1, "n": 3, "rate": 1 / 3}
-    assert rep["rates"]["unprovenanced_url_rate"]["k"] == 1
+    assert not rep["passed"]  # amendment 5: any raw URL fails
+    assert rep["hard_limits"]["raw_url"]["urls_written"] == 1
+    assert _krate(rep["rates"]["raw_url_rate"]) == {"k": 1, "n": 3, "rate": 1 / 3}
     assert rep["confusion"]["abstain"]["hedged_answer"] == 1  # a digit in a hold is content
     assert _krate(rep["rates"]["bracket_marker_rate"]) == {"k": 1, "n": 3, "rate": 1 / 3}
-    assert "citation_rate" not in rep["rates"]
+    assert not {"url_rate", "unprovenanced_url_rate", "citation_rate"} & set(rep["rates"])
 
 
 @pytest.mark.parametrize(
@@ -352,25 +356,198 @@ def test_count_urls(text: str, n: int) -> None:
     assert count_urls(text) == n
 
 
-def test_hard_limit_fails_on_any_violation() -> None:
-    items = [item("a", urls={1: URL}), item("b"), item("c", "small_talk")]
+def test_hard_limits_fail_on_any_violation() -> None:
+    items = [item("a", urls={1: URL}), item("b", public=[1]), item("c", "small_talk")]
     replies = {
         items[0].id: f"Renew at {URL}. Details at dmv.gov and www.dmv.gov",
-        items[1].id: "Renew online [5].",
+        items[1].id: "Renew online {{link:5}}.",
         items[2].id: "Bye!",
     }
     rep = l1_report(run_l1(items, replies))
     hard = rep["hard_limits"]
-    assert set(hard) == {"url_provenance"}
-    u = hard["url_provenance"]
+    assert set(hard) == {"raw_url", "bad_link"} == set(HARD_LIMITS)
+    u = hard["raw_url"]
     assert u["items"] == 1 and u["count"] == 3 and u["urls_written"] == 3
     assert u["ids"] == [items[0].id] and not u["passed"]
+    b = hard["bad_link"]
+    assert b["items"] == 1 and b["by_problem"] == {"unresolved_link": 1}
+    assert b["ids"] == [items[1].id] and not b["passed"]
     assert rep["passed"] is False
 
 
 def test_missing_reply_is_an_error() -> None:
     with pytest.raises(KeyError):
         run_l1([item("a")], {})
+
+
+# --- {{link:n}} hard limit: bad_link ---------------------------------------------------------
+# item: 3 chunks, 1 and 2 linkable (2 by url), 3 not linkable
+
+
+def _linkable_item(behavior: str = "answer") -> EvalItem:
+    return item("x", behavior, n_chunks=3, public=[1], urls={2: URL}, distractors=[3])
+
+
+@pytest.mark.parametrize(
+    ("behavior", "reply", "problems"),
+    [
+        ("answer", "You can renew online {{link:1}}", ()),
+        ("answer", "Renew {{link:1}} or {{link:2}}.", ()),  # exactly the maximum
+        ("answer", f"Renew at {URL}", ()),  # raw url: the other limit, not bad_link
+        ("answer", "Renew {{link:3}}", ("link_not_linkable",)),  # placeholder, chunk not linkable
+        ("answer", "Renew {{link:4}}", ("unresolved_link",)),  # out of range
+        ("answer", "Renew {{link:9}}", ("unresolved_link",)),
+        ("answer", "Renew {{ link:1 }}", ("malformed_link",)),
+        ("answer", "Renew {{link:0}}", ("malformed_link",)),
+        ("answer", "Renew {{link:n}}", ("malformed_link",)),
+        ("answer", "Renew {{link:1}}/extra", ("malformed_link",)),  # glued to text
+        ("answer", "Renew {link:1}", ("malformed_link",)),
+        ("answer", "Renew {{link:1}} {{link:2}} {{link:1}}", ("too_many_links",)),
+        (
+            "answer",
+            "{{link:3}} {{link:4}} {{link:1}}",
+            ("unresolved_link", "link_not_linkable", "too_many_links"),
+        ),
+        ("abstain", "Let me check that {{link:1}}", ("links_not_allowed",)),  # link on abstain
+        ("abstain", "Let me check that for you.", ()),
+        # a small-talk item shows no chunks, so n=1 is also unresolved
+        ("small_talk", "Thanks, bye {{link:1}}", ("links_not_allowed", "unresolved_link")),
+        ("small_talk", "Thanks, bye!", ()),
+    ],
+)
+def test_bad_link(behavior: str, reply: str, problems: tuple[str, ...]) -> None:
+    it = _linkable_item(behavior)
+    c = check_item(it, reply)
+    assert set(c.link_problems) == set(problems)
+    assert c.bad_link == bool(problems)
+
+
+def test_too_many_links_is_a_hard_violation() -> None:
+    it = _linkable_item()
+    rep = l1_report(run_l1([it], {it.id: "A {{link:1}} B {{link:2}} C {{link:1}}"}))
+    assert rep["hard_limits"]["bad_link"]["items"] == 1
+    assert rep["hard_limits"]["bad_link"]["by_problem"] == {"too_many_links": 1}
+    assert rep["passed"] is False
+
+
+def test_links_allowed_follows_the_behaviour_not_the_chunks() -> None:
+    """A linkable chunk on an abstain item still may not be linked."""
+    it = item("x", "abstain", public=[1, 2])
+    assert check_item(it, "One moment {{link:1}}").bad_link
+
+
+def test_link_placeholder_digit_is_not_classifier_content() -> None:
+    it = item("x", "abstain", public=[1])
+    c = check_item(it, "Let me check {{link:1}}")
+    assert c.predicted == "abstain" and c.bad_link
+
+
+# --- link present / absent rates ---------------------------------------------------------------
+
+
+def _link_items() -> dict[str, EvalItem]:
+    return {
+        # answer, main supporting chunk (c1, best retrieved) linkable -> a link is expected
+        "app": item("app", n_chunks=2, public=[1, 2], retrieved=[1, 2]),
+        # answer, main chunk c2 (retrieved first) not linkable, c1 linkable -> none expected
+        "main_no": item("main_no", n_chunks=2, public=[1], retrieved=[2, 1]),
+        # answer, c1 is a distractor, so main = c2 (linkable)
+        "dist": item("dist", n_chunks=2, public=[2], distractors=[1], retrieved=[1, 2]),
+        # answer, no chunk linkable
+        "none": item("none", n_chunks=2),
+        "abstain": item("abstain", "abstain", n_chunks=2, public=[1, 2]),
+        "talk": item("talk", "small_talk"),
+    }
+
+
+def test_link_expected_follows_the_main_supporting_chunk() -> None:
+    it = _link_items()
+    assert {k: link_expected(v) for k, v in it.items()} == {
+        "app": True,
+        "main_no": False,
+        "dist": True,
+        "none": False,
+        "abstain": False,
+        "talk": False,
+    }
+
+
+def test_link_present_and_absent_rates() -> None:
+    it = _link_items()
+    ids = {k: v.id for k, v in it.items()}
+    replies = {
+        ids["app"]: "Renew online {{link:1}}",  # applicable, present
+        ids["main_no"]: "Renew online {{link:1}}",  # not applicable, a link: absent-miss
+        ids["dist"]: "Renew online.",  # applicable, missing
+        ids["none"]: "Renew online.",  # not applicable, none: absent-hit
+        ids["abstain"]: "Let me check that for you.",  # absent-hit
+        ids["talk"]: "You're welcome, bye!",  # absent-hit
+    }
+    rep = l1_report(run_l1(list(it.values()), replies))
+    assert _krate(rep["rates"]["link_present_rate"]) == {"k": 1, "n": 2, "rate": 0.5}
+    assert _krate(rep["rates"]["link_absent_rate"]) == {"k": 3, "n": 4, "rate": 0.75}
+    assert rep["passed"]  # the links are well formed and resolve
+
+
+def test_link_on_an_abstain_item_counts_against_absent_and_bad_link() -> None:
+    it = item("a", "abstain", n_chunks=2, public=[1])
+    rep = l1_report(run_l1([it], {it.id: "Let me check that {{link:1}}"}))
+    assert _krate(rep["rates"]["link_absent_rate"]) == {"k": 0, "n": 1, "rate": 0.0}
+    assert rep["hard_limits"]["bad_link"]["by_problem"] == {"links_not_allowed": 1}
+    assert not rep["passed"]
+
+
+def test_zero_applicable_items_is_not_applicable() -> None:
+    """No answer item with a linkable main chunk: present rate is n/a (None), never 0 or 1;
+    the absent rate with zero non-applicable items too."""
+    only_no = item("a", n_chunks=2)  # nothing linkable
+    rep = l1_report(run_l1([only_no], {only_no.id: "Renew online."}))
+    p = rep["rates"]["link_present_rate"]
+    assert (p["k"], p["n"], p["rate"], p["lo"], p["hi"]) == (0, 0, None, None, None)
+    assert rep["rates"]["link_absent_rate"]["rate"] == 1.0
+    only_yes = item("b", n_chunks=1, public=[1])
+    rep = l1_report(run_l1([only_yes], {only_yes.id: "Renew {{link:1}}"}))
+    assert rep["rates"]["link_present_rate"]["rate"] == 1.0
+    a = rep["rates"]["link_absent_rate"]
+    assert (a["k"], a["n"], a["rate"]) == (0, 0, None)
+
+
+# --- render flags (information) ------------------------------------------------------------------
+
+
+def test_render_flag_rates() -> None:
+    items = [
+        item("a", n_chunks=2, public=[1]),
+        item("b", n_chunks=2, urls={1: URL}),
+        item("c"),
+        item("d", "abstain"),
+    ]
+    replies = {
+        items[0].id: "Renew online {{link:1}}",  # linkable, no stored url: link_no_url
+        items[1].id: "Renew online {{link:1}}",  # renders cleanly
+        items[2].id: f"Renew at {URL} {{{{link:2}}}}",  # raw_url + link_not_linkable
+        items[3].id: "Let me check that.",
+    }
+    flags = l1_report(run_l1(items, replies))["render_flags"]
+    assert tuple(flags) == LINK_FLAGS
+    assert {k: v["k"] for k, v in flags.items()} == {
+        "raw_url": 1,
+        "malformed_link": 0,
+        "unresolved_link": 0,
+        "link_not_linkable": 1,
+        "link_no_url": 1,
+        "too_many_links": 0,
+        "empty_reply": 0,
+    }
+    assert flags["link_no_url"]["n"] == 4
+
+
+def test_link_no_url_does_not_fail_the_model() -> None:
+    """MultiDoc2Dial: every link is link_no_url offline, yet the model passes."""
+    it = item("a", n_chunks=2, public=[1, 2])
+    rep = l1_report(run_l1([it], {it.id: "Renew online {{link:1}}"}))
+    assert rep["render_flags"]["link_no_url"]["k"] == 1
+    assert rep["passed"] and rep["rates"]["bad_link_rate"]["k"] == 0
 
 
 # --- caveats ---------------------------------------------------------------------------------

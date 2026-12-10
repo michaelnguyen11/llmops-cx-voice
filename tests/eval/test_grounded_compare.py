@@ -23,6 +23,7 @@ from cx_voice.eval.grounded_compare import (
     load_eval,
     load_replies,
     parse_replies_spec,
+    render_markdown,
     template_for,
 )
 from cx_voice.eval.grounded_l2 import NOT_SAMPLED, L2Score
@@ -32,7 +33,7 @@ runner = CliRunner()
 
 def _items() -> list[EvalItem]:
     return [
-        item("a1"),
+        item("a1", public=[1]),
         item("a2", domain="ssa", reference="Renew online unless it expired [1]."),
         item("b1", "abstain", domain="abcd"),
         item("b2", "abstain", domain="va"),
@@ -118,23 +119,71 @@ def test_bad_replies_spec(spec: str) -> None:
 # --- report ----------------------------------------------------------------------------------
 
 
+def _md(rep: dict[str, Any]) -> str:
+    meta = {
+        "name": "t",
+        "eval": {"path": "e", "sha256": "0" * 64},
+        "replies": {m: {"path": m, "sha256": "0" * 64} for m in rep["models"]},
+        "template": {**rep["template"], "source": "code"},
+    }
+    return render_markdown(rep, meta)
+
+
 def test_compare_flags_hard_limits_and_deltas() -> None:
     items = _items()
     good = _good(items)
     bad = {**good, items[0].id: "See dmv.gov [9]."}
     rep = compare(items, {"good": good, "bad": bad})
     assert rep["failed_models"] == ["bad"]
-    assert rep["hard_limits"] == {"url_provenance": 0}
+    assert rep["hard_limits"] == {"raw_url": 0, "bad_link": 0}
     assert rep["models"]["bad"]["l1"]["hard_by_expected"]["answer"] == {
-        "urls": 1,
-        "url_provenance": 1,
+        "raw_url": 1,
+        "bad_link": 0,
     }
     d = rep["deltas"]["bad"]
-    assert d["url_rate"]["delta"] == pytest.approx(0.2)
-    assert d["unprovenanced_url_rate"]["delta"] == pytest.approx(0.2)
-    assert "citation_rate" not in d
+    assert d["raw_url_rate"]["delta"] == pytest.approx(0.2)
+    assert d["bad_link_rate"]["delta"] == 0.0
+    assert not {"url_rate", "unprovenanced_url_rate", "citation_rate"} & set(d)
     assert d["abstention_accuracy"]["delta"] == 0.0
     assert rep["by_domain"] == {"abcd": 2, "dmv": 1, "ssa": 1, "va": 1}
+
+
+def test_compare_link_rules_flow_into_report_and_markdown() -> None:
+    items = _items()
+    good = {**_good(items), items[0].id: "You can renew online {{link:1}}"}
+    bad_link = {**good, items[0].id: "Renew {{link:7}}", items[2].id: "One moment {{link:1}}"}
+    rep = compare(items, {"good": good, "bad": bad_link})
+    assert rep["failed_models"] == ["bad"]
+    g, b = rep["models"]["good"]["l1"], rep["models"]["bad"]["l1"]
+    assert g["passed"] and g["rates"]["link_present_rate"]["n"] == 1  # only a1 is applicable
+    assert g["rates"]["link_present_rate"]["rate"] == 1.0
+    assert g["rates"]["link_absent_rate"]["n"] == 4
+    assert b["hard_limits"]["bad_link"]["by_problem"] == {
+        "link_not_linkable": 1,
+        "links_not_allowed": 1,
+        "unresolved_link": 1,
+    }
+    assert b["rates"]["link_present_rate"]["rate"] == 1.0  # present, but it fails bad_link
+    assert b["rates"]["link_absent_rate"]["rate"] == 0.75
+    assert rep["models"]["bad"]["l1"]["hard_by_expected"]["abstain"]["bad_link"] == 1
+    assert rep["deltas"]["bad"]["link_absent_rate"]["delta"] == pytest.approx(-0.25)
+    md = _md(rep)
+    for text in ("`raw_url`", "`bad_link`", "link_present_rate", "link_absent_rate",
+                 "link_no_url", "does not count against the model", "(1/1)", "too many is hard",
+                 "links_not_allowed 1"):  # fmt: skip
+        assert text in md
+    assert "unprovenanced" not in md and "url_provenance" not in md
+
+
+def test_compare_link_rates_are_not_applicable_without_applicable_items() -> None:
+    items = [item("a1"), item("b1", "abstain")]  # no linkable chunk anywhere
+    rep = compare(items, {"m": _good(items), "n": _good(items)})
+    p = rep["models"]["m"]["l1"]["rates"]["link_present_rate"]
+    assert (p["k"], p["n"], p["rate"]) == (0, 0, None)
+    d = rep["deltas"]["n"]["link_present_rate"]
+    assert d["n"] == 0 and d["delta"] is None and d["lo"] is None
+    md = _md(rep)
+    assert "n/a (0/0)" in md
 
 
 def _cli(files: dict[str, Path], out: Path, *extra: str) -> Any:

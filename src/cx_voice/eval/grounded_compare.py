@@ -7,8 +7,9 @@ e.g. Phase 0 hosted RAG answers, uses the same format). Every model was given th
 prompts (documents in the last user message, spec 2.7); generation is not done here.
 
 Output: ``<out>/grounded-compare-<name>.md`` and ``.json``: per model the L1 hard limit
-(``url_provenance``, flagged), abstention accuracy overall and by domain, false-abstain rate,
-caveat retention, URL rates,
+(``raw_url`` and ``bad_link``, flagged), abstention accuracy overall and by domain, false-abstain
+rate, caveat retention, link present / absent rates with their applicable counts, the
+``render_links`` flag rates (information),
 the behaviour confusion per ``expected_behavior``, optional L2 judge means, and the deltas of every
 other model against the FIRST one with paired bootstrap 95% intervals over items
 (:data:`BOOTSTRAP_RESAMPLES` resamples, seeded, deterministic).
@@ -63,8 +64,10 @@ L1_DELTAS: Final = (
     "answer_accuracy",
     "small_talk_accuracy",
     "caveat_retention",
-    "url_rate",
-    "unprovenanced_url_rate",
+    "raw_url_rate",
+    "bad_link_rate",
+    "link_present_rate",
+    "link_absent_rate",
     "bracket_marker_rate",
 )
 L2_DELTAS: Final = ("faithful", "human_likeness", "correctness")
@@ -240,8 +243,8 @@ def compare(
         rep = l1_report(checks[m])
         rep["hard_by_expected"] = {
             e: {
-                "urls": sum(1 for c in checks[m] if c.expected == e and c.url_count),
-                "url_provenance": sum(1 for c in checks[m] if c.expected == e and c.unprovenanced),
+                "raw_url": sum(1 for c in checks[m] if c.expected == e and c.url_count),
+                "bad_link": sum(1 for c in checks[m] if c.expected == e and c.bad_link),
             }
             for e in EXPECTED
         }
@@ -331,9 +334,11 @@ _MAIN_RATES: Final = (
     "answer_accuracy",
     "small_talk_accuracy",
     "caveat_retention",
-    "url_rate",
+    "raw_url_rate",
+    "bad_link_rate",
     "bracket_marker_rate",
 )
+_LINK_RATES: Final = ("link_present_rate", "link_absent_rate")
 _PCT_METRICS: Final = frozenset((*L1_DELTAS, "faithful"))
 
 
@@ -372,24 +377,34 @@ def render_markdown(report: Mapping[str, Any], meta: Mapping[str, Any]) -> str:
         "",
         "Limits (max violating items, module constants in `grounded_l1.HARD_LIMITS`): "
         + ", ".join(f"`{k}` {v}" for k, v in report["hard_limits"].items())
-        + ". URL provenance (interim, ADR-018 amendment 5): a reply writes no raw URL (one per "
-        "whitespace-separated token, bare domains included); the model links only through "
-        "`{{link:n}}`. Replies carry no citation markers.",
+        + ". `raw_url`: a reply writes no raw URL (one per whitespace-separated token, bare "
+        "domains included, a shown chunk's url too); the model links only through `{{link:n}}`. "
+        "`bad_link`: a reply breaks a link rule on the raw reply (`link_problems`): a malformed "
+        "placeholder, any placeholder on an abstain / small-talk item, an `n` beyond the shown "
+        "chunks, an `n` naming a chunk that is not linkable, or more than 2 links (too many is "
+        "hard). Replies carry no citation markers.",
         "",
     ]  # fmt: skip
     rows = []
     for m in names:
         h = report["models"][m]["l1"]["hard_limits"]
-        u = h["url_provenance"]
+        u, b = h["raw_url"], h["bad_link"]
+        by = ", ".join(f"{k} {v}" for k, v in b["by_problem"].items())
         rows.append(
             [
                 f"`{m}`",
                 u["urls_written"],
                 f"{u['items']} items, {u['count']} URLs" + ("" if u["passed"] else " **FAIL**"),
+                b["links_written"],
+                f"{b['items']} items"
+                + (f" ({by})" if by else "")
+                + ("" if b["passed"] else " **FAIL**"),
                 "pass" if report["models"][m]["l1"]["passed"] else "**FAIL**",
             ]
         )
-    out += _table(["model", "URLs written", "not a shown chunk's url", "result"], rows)
+    out += _table(
+        ["model", "raw URLs written", "`raw_url`", "links written", "`bad_link`", "result"], rows
+    )
     for m in failed:
         h = report["models"][m]["l1"]["hard_limits"]
         for k in HARD_LIMITS:
@@ -397,7 +412,31 @@ def render_markdown(report: Mapping[str, Any], meta: Mapping[str, Any]) -> str:
                 out += [f"- `{m}` {k}: first ids " + ", ".join(f"`{i}`" for i in h[k]["ids"][:5])]
     if failed:
         out += [""]
-    out += ["## Behaviour and links (L1)", ""]
+    out += ["## Links (L1)", ""]
+    out += [
+        "`link_present_rate`: `answer` items whose main supporting chunk is linkable and whose "
+        "reply has a `{{link:n}}`. `link_absent_rate`: every other item (main chunk not "
+        "linkable, abstain / not covered, small talk) whose reply has none. The count in "
+        "brackets is hits / applicable items; with no applicable item the rate is n/a. "
+        "Resolution of each `n` is the `bad_link` limit above.",
+        "",
+    ]
+    out += _table(
+        ["metric", *[f"`{m}`" for m in names]],
+        [[k, *[_r(report["models"][m]["l1"]["rates"][k]) for m in names]] for k in _LINK_RATES],
+    )
+    out += [
+        "Render flags (information only; items whose reply `render_links` flags, over all "
+        "items). With MultiDoc2Dial a linkable chunk stores no url, so `link_no_url` is expected "
+        "on every link and render does not count against the model.",
+        "",
+    ]
+    flags = list(report["models"][names[0]]["l1"]["render_flags"])
+    out += _table(
+        ["flag", *[f"`{m}`" for m in names]],
+        [[f, *[_r(report["models"][m]["l1"]["render_flags"][f]) for m in names]] for f in flags],
+    )
+    out += ["## Behaviour (L1)", ""]
     out += _table(
         ["metric", *[f"`{m}`" for m in names]],
         [[k, *[_r(report["models"][m]["l1"]["rates"][k]) for m in names]] for k in _MAIN_RATES],
@@ -422,11 +461,11 @@ def render_markdown(report: Mapping[str, Any], meta: Mapping[str, Any]) -> str:
         l1 = report["models"][m]["l1"]
         out += [f"`{m}`", ""]
         out += _table(
-            ["expected", *BEHAVIORS, "URL items", "unprovenanced-URL items"],
+            ["expected", *BEHAVIORS, "raw-URL items", "bad-link items"],
             [
                 [e, *[l1["confusion"][e][b] for b in BEHAVIORS],
-                 l1["hard_by_expected"][e]["urls"],
-                 l1["hard_by_expected"][e]["url_provenance"]]
+                 l1["hard_by_expected"][e]["raw_url"],
+                 l1["hard_by_expected"][e]["bad_link"]]
                 for e in EXPECTED
             ],
         )  # fmt: skip
@@ -585,7 +624,10 @@ def run(opts: CompareOptions, judge: JudgeFn | None = None) -> tuple[int, dict[s
                 "passed": v["l1"]["passed"],
                 "abstention_accuracy": v["l1"]["rates"]["abstention_accuracy"]["rate"],
                 "false_abstain_rate": v["l1"]["rates"]["false_abstain_rate"]["rate"],
-                "url_rate": v["l1"]["rates"]["url_rate"]["rate"],
+                "raw_url_rate": v["l1"]["rates"]["raw_url_rate"]["rate"],
+                "bad_link_rate": v["l1"]["rates"]["bad_link_rate"]["rate"],
+                "link_present_rate": v["l1"]["rates"]["link_present_rate"]["rate"],
+                "link_absent_rate": v["l1"]["rates"]["link_absent_rate"]["rate"],
                 "caveat_retention": v["l1"]["rates"]["caveat_retention"]["rate"],
             }
             for m, v in report["models"].items()

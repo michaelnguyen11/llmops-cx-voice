@@ -14,9 +14,14 @@ from cx_voice.common.schemas import EvalItem, Message, RagChunk, jsonl_dict
 PRODUCT = {"dmv": "DMV", "ssa": "Social Security", "va": "Veterans Affairs"}
 
 
-def chunk(n: int, url: str | None = None) -> RagChunk:
+def chunk(n: int, url: str | None = None, *, public: bool = False) -> RagChunk:
+    """``public`` marks a MultiDoc2Dial-style chunk: linkable without a stored url."""
     return RagChunk(
-        id=f"c{n}", title=f"Doc {n}", url=url, content=f"Rule number {n} applies to renewals."
+        id=f"c{n}",
+        title=f"Doc {n}",
+        url=url,
+        content=f"Rule number {n} applies to renewals.",
+        source_system="multidoc2dial" if public else None,
     )
 
 
@@ -29,12 +34,19 @@ def item(
     n_chunks: int = 2,
     customer: str = "How do I renew my licence?",
     urls: Mapping[int, str] | None = None,
+    public: Sequence[int] = (),
+    distractors: Sequence[int] = (),
+    retrieved: Sequence[int] | None = None,
 ) -> EvalItem:
-    """A valid grounded eval item; ``domain`` ``abcd`` makes an ABCD item."""
+    """A valid grounded eval item; ``domain`` ``abcd`` makes an ABCD item. A chunk is linkable
+    when it has a url (``urls``) or is in ``public``; ``distractors`` are 1-based positions of
+    shown non-supporting chunks, ``retrieved`` the positions in retrieval order."""
     source = "abcd" if domain == "abcd" else "multidoc2dial"
     docs = behavior != "small_talk"
     urls = urls or {}
-    chunks = [chunk(i, urls.get(i)) for i in range(1, n_chunks + 1)] if docs else []
+    chunks = (
+        [chunk(i, urls.get(i), public=i in public) for i in range(1, n_chunks + 1)] if docs else []
+    )
     default_ref = {
         "answer": "You can renew online.",
         "abstain": "Let me check that for you, one moment.",
@@ -48,7 +60,8 @@ def item(
             "query": query,
             "top_k": 3,
             "called_at": "2026-12-09T10:00:00Z",
-            "distractor_ids": [],
+            "distractor_ids": [f"c{i}" for i in distractors],
+            **({} if retrieved is None else {"retrieved_ids": [f"c{i}" for i in retrieved]}),
         }
         if docs
         else None
