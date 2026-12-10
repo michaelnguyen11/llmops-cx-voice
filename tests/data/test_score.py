@@ -242,7 +242,7 @@ def test_only_anthropic_backend() -> None:
 
 def test_score_verdict_validation() -> None:
     v = ScoreVerdict.model_validate({"score": 0.5, "reasons": "r" * 500, "flags": ["macro"]})
-    assert len(v.reasons) == 200
+    assert len(v.reasons) == 80
     for bad in (
         {"score": 1.2, "reasons": "", "flags": []},
         {"score": 0.1, "reasons": "", "flags": ["x"]},

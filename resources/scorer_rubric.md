@@ -490,6 +490,6 @@ object that follows the output schema exactly.
 
 # Output
 
-Return only the JSON object required by the output schema: `score`, `reasons` (one or two plain
-sentences, at most 200 characters, naming the main reason for the score), and `flags`. Do not
+Return only the JSON object required by the output schema: `score`, `reasons` (one plain
+sentence, at most 80 characters, naming the main reason for the score), and `flags`. Do not
 quote customer personal data in `reasons`.

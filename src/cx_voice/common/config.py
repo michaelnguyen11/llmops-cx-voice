@@ -77,6 +77,9 @@ class JudgeConfig(ConfigModel):
     backend: JudgeBackend
     model: str = Field(min_length=1)
     base_url: str | None = Field(default=None, pattern=r"^https?://\S+$")
+    batch_size: int = Field(default=1, ge=1, le=50)
+    """Items per ``claude -p`` call (``claude_cli`` only). 1 = one call per item (the stored
+    verdicts of such a run stay valid); above 1 the judge store is separate (digest changes)."""
 
     @field_validator("base_url")
     @classmethod
@@ -91,7 +94,18 @@ class JudgeConfig(ConfigModel):
             raise ValueError("judge.base_url is required for backend 'openai_compatible'")
         if self.backend in ("anthropic", "claude_cli") and self.base_url is not None:
             raise ValueError("judge.base_url is only for backend 'openai_compatible'")
+        if self.batch_size > 1 and self.backend != "claude_cli":
+            raise ValueError("judge.batch_size > 1 is only for backend 'claude_cli'")
         return self
+
+    @model_serializer(mode="wrap")
+    def _omit_default_batch_size(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Leave ``batch_size`` out of dumps when it is 1, so the config hashes and build
+        directories of every config that does not batch stay exactly as before."""
+        out: dict[str, Any] = handler(self)
+        if self.batch_size == 1:
+            out.pop("batch_size", None)
+        return out
 
 
 # --- data (configs/data/*.yaml, section `data`) ---------------------------------------------

@@ -124,6 +124,24 @@ class Usage:
         return cls(raw["input"], raw["cache_read"], raw["cache_creation"], raw["output"])
 
 
+def split_int(total: int, parts: int) -> list[int]:
+    """``parts`` integers that sum to ``total``; the remainder goes to the first."""
+    base, rest = divmod(total, parts)
+    return [base + rest] + [base] * (parts - 1)
+
+
+def split_usage(usage: Usage, parts: int) -> list[Usage]:
+    """Even integer split of one call's usage over ``parts`` items (sums back to ``usage``)."""
+    cols = zip(
+        split_int(usage.input_tokens, parts),
+        split_int(usage.cache_read_tokens, parts),
+        split_int(usage.cache_creation_tokens, parts),
+        split_int(usage.output_tokens, parts),
+        strict=True,
+    )
+    return [Usage(*c) for c in cols]
+
+
 def usage_from_api(usage: Any) -> Usage:
     """Read an API ``usage`` object; missing or null counters are 0."""
     return Usage(
@@ -236,6 +254,8 @@ class JudgeSpec:
     output_model: type[BaseModel]
     effort: Effort = DEFAULT_EFFORT
     max_tokens: int = DEFAULT_MAX_TOKENS
+    batch_size: int = 1
+    """Items per ``claude_cli`` call. Part of :meth:`digest` only when above 1."""
 
     def canonical_schema(self) -> dict[str, Any]:
         """Key-sorted copy, so the request bytes (and the prompt cache key) are stable."""
@@ -244,16 +264,16 @@ class JudgeSpec:
 
     def digest(self) -> str:
         """Identity of the settings that shape answers; a stored run must match it."""
-        blob = json.dumps(
-            [
-                self.model,
-                self.system,
-                self.canonical_schema(),
-                self.effort,
-                self.max_tokens,
-            ],
-            sort_keys=True,
-        )
+        parts: list[Any] = [
+            self.model,
+            self.system,
+            self.canonical_schema(),
+            self.effort,
+            self.max_tokens,
+        ]
+        if self.batch_size > 1:  # batch 1 keeps the pre-batching digest, so old stores stay valid
+            parts.append({"batch_size": self.batch_size})
+        blob = json.dumps(parts, sort_keys=True)
         return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
@@ -272,6 +292,9 @@ class Verdict:
     """Which backend produced this verdict (``anthropic`` or ``claude_cli``); stored with it."""
     thinking_tokens: int = 0
     """Thinking tokens reported by the backend (``claude_cli`` only); part of output tokens."""
+    batch_size: int = 1
+    """Items that shared the ``claude_cli`` call behind this verdict; ``usage`` and
+    ``thinking_tokens`` are this item's even share of that call (see :func:`split_usage`)."""
 
     @property
     def scored(self) -> bool:
@@ -437,6 +460,7 @@ class JudgeStore:
             bool(row["batch"]),
             backend=str(row.get("backend", "anthropic")),  # rows before 1.5-cli
             thinking_tokens=int(row.get("thinking_tokens", 0)),
+            batch_size=int(row.get("batch_size", 1)),  # rows before batching
         )
         return row["id"], (row["sha"], v)
 
@@ -489,6 +513,8 @@ class JudgeStore:
             "backend": verdict.backend,
             "thinking_tokens": verdict.thinking_tokens,
         }
+        if verdict.batch_size > 1:  # absent for single-item rows: old readers see no change
+            row["batch_size"] = verdict.batch_size
         with self._verdicts.open("a", encoding="utf-8") as f:
             f.write(json.dumps(row, sort_keys=True) + "\n")
 
@@ -767,8 +793,10 @@ def total_usage(verdicts: Iterable[Verdict]) -> tuple[Usage, Usage]:
 
 def cli_usage(verdicts: Iterable[Verdict]) -> tuple[Usage, int, int]:
     """``(usage, calls, thinking tokens)`` over ``claude_cli`` verdicts (no API price)."""
-    usage, calls, thinking = Usage(), 0, 0
+    usage, thinking = Usage(), 0
+    shares = 0.0  # a batch of k verdicts is one call: each counts 1/k
     for v in verdicts:
         if v.backend == CLI_BACKEND:
-            usage, calls, thinking = usage + v.usage, calls + 1, thinking + v.thinking_tokens
-    return usage, calls, thinking
+            usage, thinking = usage + v.usage, thinking + v.thinking_tokens
+            shares += 1.0 / max(v.batch_size, 1)
+    return usage, round(shares), thinking

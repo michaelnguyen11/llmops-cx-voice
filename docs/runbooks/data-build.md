@@ -127,6 +127,56 @@ charge, but the subscription usage limits apply.
 
 The manifest, dataset card and MLflow run record the backend and `claude --version`.
 
+## Batched judging
+
+`score.judge.batch_size: 20` (the data configs keep 1 until the experiment below passes the bar of
+`docs/adr/019-batched-judging.md`) sends 20 turns per `claude -p` call, so the ~7.7k-token rubric is read once per 20 turns, and `reasons` are capped at 80
+characters (both cut subscription tokens). Label and cite keep one turn per call.
+
+- The judge store is separate from single-turn runs (`batch_size` is part of the spec digest; the
+  model and the rubric text are too): the first batched build scores everything again. Setting
+  `batch_size: 1` goes back to the old store when the rubric text matches it.
+- A batch answers every turn or the missing ones are retried as single calls; a bad batch costs
+  one extra call per turn, so watch `score.cli.calls`: it should be about turns / 20. If it is
+  much higher the model is not returning valid batches; lower `batch_size` or check a pilot
+  (`--score-limit 200`).
+- Resume after a usage limit works as before: verdicts are stored per turn as each batch lands, a
+  limited batch stores nothing and is sent again.
+- Per-turn tokens in the verdicts are an even share of the call (integer split); `score.cli.calls`
+  and the token metrics count every real call once, failed batches and fallbacks included.
+- `--judge-backend anthropic` on a batched config uses batch size 1, hence a different store: the
+  batched verdicts are not reused there.
+- A turn whose text contains `<item` or `</item` is never batched.
+
+### Experiment grid (not part of the build)
+
+Score a fixed list of turns at chosen batch sizes and models. This makes real `claude -p` calls on
+the subscription, so run it deliberately:
+
+```bash
+# ids.txt: one scorer custom_id per line (t + 40 hex); conversations.jsonl: Conversation JSONL
+for b in 1 5 20; do
+  uv run python -m cx_voice.data.score_experiment --conversations conversations.jsonl \
+    --ids ids.txt --batch-size $b --model "$CXV_JUDGE_MODEL" --out runs/exp
+done
+```
+
+Each (model, batch size) cell has its own store under `<out>/store/` and writes
+`results-<model>-b<size>.json` (per item: source, score, flags, reasons, batch size, usage; no turn
+text) plus a metrics summary on stdout. It also logs one MLflow run in the `cx-voice` experiment
+(`--no-mlflow` skips it): name `judge-exp-<model>-b<size>-n<N>`, tags `cxv.kind=experiment`,
+`cxv.experiment=judge-batch-model`, params (model, batch_size, concurrency, rubric_sha,
+judge_digest, n, seed = the batch-grouping seed, i.e. the digest), metrics (`pass_rate`,
+`pass_rate.<source>`, `mean_score`, `hard_flags`, `failed_items`, `fallback_items`, `calls`,
+`tokens_total`, `tokens_output`, `tokens_per_item`, `tokens_per_call`, `latency_p50_s`,
+`latency_p95_s`, `wall_seconds`) and the artifact `results.json`. `--baseline results-<...>.json`
+(another cell, usually batch size 1) adds `vs_baseline.keep_agreement`, `.kappa` (keep/drop),
+`.score_mad` and `.hard_flag_recall`. `fallback_items` counts verdicts that came from a
+single-item call in a batched cell (a failed or partial batch; a last short group of one item
+counts too). Re-running a cell resumes it; a usage
+limit exits 1 and the same command resumes. An id that is not an eligible turn of the input stops
+the run before any call.
+
 ## Publish
 
 The repo `data.output_repo` must already exist (it is never created). One commit is pushed, then
