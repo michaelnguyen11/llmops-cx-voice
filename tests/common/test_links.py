@@ -88,6 +88,16 @@ def test_nothing_to_render_is_unchanged(reply: str) -> None:
         ("You can renew your licence online at the state office {{link:2}}.",
          "You can renew your licence online at the state office."),
         ("Apply online at {{link:2}}.", "Apply online at."),  # "at" is not a lead-in word
+        # review B2: a long clause is content even when it ends with a lead-in word
+        ("You can apply for benefits on the SSA website {{link:2}}",
+         "You can apply for benefits on the SSA website"),
+        # a short lead-in after the last comma goes with its comma, the content stays
+        ("You can renew your license online, see {{link:2}}", "You can renew your license online"),
+        ("Renew online, check it out {{link:2}}.", "Renew online."),
+        # short lead-ins (at most 3 words with a lead-in word) go whole
+        ("Renew online.\nSee {{link:2}}", "Renew online."),
+        ("Renew online. Here you go {{link:2}}", "Renew online."),
+        ("Renew online. Check it out {{link:2}}!", "Renew online."),
     ],
 )  # fmt: skip
 def test_link_to_an_unlinkable_chunk_is_removed_and_flagged(reply: str, text: str) -> None:
@@ -95,6 +105,13 @@ def test_link_to_an_unlinkable_chunk_is_removed_and_flagged(reply: str, text: st
     assert out.text == text
     assert out.flags == ("link_not_linkable",) and not out.ok
     assert out.linked == ()
+
+
+def test_adjacent_placeholder_takes_the_conjunction() -> None:
+    """A removed link right after a lead-in takes the ``and`` that joined it to the next one."""
+    out = _r("See {{link:2}} and {{link:1}}")
+    assert out.text == f"See {URL1}" and out.linked == (1,)
+    assert out.flags == ("link_not_linkable",)
 
 
 def test_urlless_and_resolvable_in_one_reply() -> None:
@@ -141,6 +158,54 @@ def test_flagged_links_are_removed(reply: str, text: str, flags: tuple[str, ...]
     out = _r(reply)
     assert out.text == text
     assert out.flags == flags and not out.ok
+
+
+@pytest.mark.parametrize(
+    ("reply", "text"),
+    [
+        # review B1: a placeholder glued to other text never renders as a longer URL
+        ("Done.\nCheck {{link:1}}/extra", "Done."),
+        ("Done. x{{link:1}} today", "Done. today"),
+        ("Done. {{link:1}}.com", "Done."),
+        # review N1: unclosed, plural and extra-brace look-alikes are malformed
+        ("Done. {{link:1", "Done."),
+        ("Done. {{links:1}}", "Done."),
+        ("Done. {{link:1}}}", "Done."),
+        ("Done. {{LINK:1}}", "Done."),
+    ],
+)
+def test_glued_and_lookalike_placeholders_are_malformed(reply: str, text: str) -> None:
+    from cx_voice.common.schemas import link_problems, links_in
+
+    out = _r(reply)
+    assert out.text == text and out.flags == ("malformed_link",)
+    assert "{" not in out.text and "}" not in out.text and URL1 not in out.text
+    assert links_in(reply) == []
+    assert link_problems(reply, CHUNKS, links_allowed=True) == ["malformed_link"]
+
+
+def test_placeholder_inside_a_url_goes_with_the_url() -> None:
+    """Review B1: ``https://x.com/{{link:1}}`` is one URL token; no ``}}`` survives."""
+    from cx_voice.common.schemas import link_problems
+
+    reply = "Go to https://x.com/{{link:1}} now"
+    out = _r(reply)
+    assert out.text == "Go to now" and out.flags == ("raw_url",)
+    assert "raw_url" in link_problems(reply, CHUNKS, links_allowed=True)
+
+
+@pytest.mark.parametrize(
+    ("reply", "text"),
+    [
+        ("({{link:1}})", f"({URL1})"),
+        ('"{{link:1}}"', f'"{URL1}"'),
+        ("{{link:1}}!", f"{URL1}!"),
+        ("[{{link:1}}].", f"[{URL1}]."),
+        ("A:\n{{link:1}}\nB", f"A:\n{URL1}\nB"),
+    ],
+)
+def test_placeholders_next_to_punctuation_render(reply: str, text: str) -> None:
+    assert _r(reply) == RenderedReply(text=text, flags=(), linked=(1,))
 
 
 def test_raw_url_is_stripped_even_when_it_is_a_chunk_url() -> None:
@@ -211,6 +276,7 @@ def test_flag_names_match_the_contract_problems() -> None:
         ("https://d.example.com/core/v5.2/install", "https://d.example.com/core/5.3.1/install"),
         ("https://d.example.com/core/latest/install", "https://d.example.com/core/v4/install"),
         ("https://d.example.com/core/5.x/install", "https://d.example.com/core/stable/install"),
+        ("https://app.example.com/#/renew?x=1", "app.example.com#/renew?x=1"),  # route kept
     ],
 )
 def test_normalise_url_equal(a: str, b: str) -> None:
@@ -228,6 +294,13 @@ def test_normalise_url_equal(a: str, b: str) -> None:
         ("https://ssa.gov/articles/12345", "https://ssa.gov/articles/12346"),  # ids, not versions
         ("https://ssa.gov/news/2024", "https://ssa.gov/news/2025"),  # a year is not a version
         ("https://ssa.gov/v5.2-notes", "https://ssa.gov/v5.3-notes"),  # whole segment only
+        # review N3: the last segment names the page, so it is not a version
+        ("https://ssa.gov/releases/5.2", "https://ssa.gov/releases/5.3"),
+        ("https://ssa.gov/channels/stable", "https://ssa.gov/channels/latest"),
+        ("https://ssa.gov/docs/current", "https://ssa.gov/docs/v4"),
+        # hash routes name a page of a single-page app
+        ("https://app.example.com/#/renew", "https://app.example.com/#/pay"),
+        ("https://app.example.com/#!/faq", "https://app.example.com/"),
     ],
 )
 def test_normalise_url_different(a: str, b: str) -> None:
@@ -247,6 +320,15 @@ def test_chunk_for_url() -> None:
     assert chunk_for_url("https://docs.example.com/core/other", CHUNKS) is None
     assert chunk_for_url(URL1, [NO_URL]) is None  # a url-less chunk matches nothing
     assert chunk_for_url(URL1, []) is None
+
+
+def test_chunk_for_url_prefers_the_supporting_chunk() -> None:
+    """Review N4: a url shared by a distractor and a supporting chunk links the supporting one."""
+    dup = WITH_URL.model_copy(update={"id": "c5"})
+    chunks = [WITH_URL, NO_URL, dup]
+    assert chunk_for_url(URL1, chunks) == 1
+    assert chunk_for_url(URL1, chunks, prefer=[3]) == 3
+    assert chunk_for_url(URL1, chunks, prefer=[2, 1]) == 1  # 2 does not match
 
 
 def test_standard_library_and_contract_only() -> None:

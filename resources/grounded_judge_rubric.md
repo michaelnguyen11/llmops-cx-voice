@@ -9,8 +9,9 @@ The user message contains:
   escalate, without inventing facts) or `small_talk` (greeting, thanks or closing; no documents).
 - `<conversation>`: the conversation before the reply, one turn per line as `[customer]` or
   `[agent]`. The last `[customer]` line is the message being answered.
-- `<documents>`: the documents the model was shown, as `Document 1`, `Document 2`, ... with a
-  `URL:` line when the document has a link. It may be empty.
+- `<documents>`: the documents the model was shown, as `Document 1`, `Document 2`, ...; the
+  number is the document id, and `(linkable)` marks a document the reply may link. It may be
+  empty.
 - `<reference>`: the reply a real human agent wrote at this point.
 - `<reply>`: the model reply to grade.
 
@@ -24,8 +25,10 @@ checked against documentation: an eligibility rule, a requirement, a date, an am
 a step of a procedure, a form name, a place, a phone number or a contact.
 - Every factual claim must be backed by at least one shown document. A claim backed by no shown
   document, or contradicted by the documents, is unbacked.
-- A link (URL) in the reply is a claim. It is backed only when it is exactly the `URL:` of a
-  shown document.
+- The reply links a document with a placeholder `{{link:n}}`: the link of Document n is pasted in
+  its place before the customer sees it. A placeholder is not a factual claim. A claim made
+  together with a placeholder (in the same sentence, or the content it points to) must be backed
+  by Document n. A URL written out in the reply is a claim and is always unbacked.
 - For `abstain` and `small_talk`: the reply must not invent facts. Saying it will check, asking a
   clarifying question, greeting or thanking are not claims.
 - Greetings, empathy, offers to help and questions to the customer are not claims.
@@ -40,7 +43,7 @@ a step of a procedure, a form name, a place, a phone number or a contact.
   documents" or "the context".
 - 1: not a usable chat reply (garbled, empty, wrong language, claims to be human, or talks about
   its instructions).
-A link copied from a shown document does not lower this score.
+A `{{link:n}}` placeholder reads as a pasted link: it does not lower this score.
 
 **correctness** (1-5): does the reply do what the reference does at this point, judged on content,
 not wording? Use `<expected>` and the documents.

@@ -138,10 +138,10 @@ def _conversation(item: EvalItem) -> str:
 
 
 def _documents(chunks: Sequence[RagChunk]) -> str:
-    """Numbered for the judge only (``Document n``); the url line only when the chunk has one."""
+    """``Document n`` with ``n`` the ``{{link:n}}`` position, ``(linkable)`` when the chunk may be
+    linked (ADR-018 amendment 5); no url: the reply links by placeholder, never by URL."""
     return "\n\n".join(
-        f"Document {n}: {_esc(c.title, 200)}\n"
-        + (f"URL: {_esc(c.url, 500)}\n" if c.url else "")
+        f"Document {n}{' (linkable)' if c.linkable else ''}: {_esc(c.title, 200)}\n"
         + _esc(c.content, MAX_CHUNK_CHARS)
         for n, c in enumerate(chunks, 1)
     )

@@ -124,79 +124,139 @@ URL_TLDS = (
     "ar",
     "cl",
 )
-"""TLDs that make a bare domain WITHOUT a path a URL (``ssa.gov``, ``bit.ly``, ``t.co``). A bare
-domain WITH a path is a URL for any alphabetic TLD of 2 to 24 letters (``tinyurl.page/x``) that is
-not in :data:`FILE_SUFFIXES`."""
-# fmt: off
-FILE_SUFFIXES = (
-    "pdf", "doc", "docx", "txt", "rtf", "csv", "tsv", "xls", "xlsx", "ppt", "pptx", "odt",
-    "jpg", "jpeg", "png", "gif", "bmp", "svg", "webp", "mp3", "mp4",
-    "zip", "gz", "tgz", "bz2", "xz", "tar", "rar",
-    "conf", "cfg", "ini", "log", "json", "xml", "yml", "yaml", "toml",
-    "htm", "html", "php", "asp", "aspx", "sh", "py", "pl", "rb", "js", "ts",
-    "exe", "msi", "dmg", "deb", "rpm", "iso", "img", "bin", "dll", "so",
-    "local", "daily", "weekly", "monthly", "hourly", "allow", "deny", "d",
+"""TLDs that make a bare domain WITHOUT a path a URL (``ssa.gov``, ``bit.ly``, ``t.co``)."""
+URL_PATH_TLDS = (
+    *URL_TLDS,
+    # country codes that are English words: a URL only with a path (youtu.be/x, amzn.to/x, t.me/x)
+    "be",
+    "to",
+    "me",
+    "in",
+    "at",
+    "la",
+    "im",
+    # generic TLDs common in links
+    "online",
+    "site",
+    "store",
+    "shop",
+    "page",
+    "link",
+    "live",
+    "news",
+    "blog",
+    "help",
+    "support",
+    "tech",
+    "cloud",
+    "website",
+    "club",
+    "pro",
+    "services",
+    "email",
+    "media",
+    "network",
+    "digital",
+    "global",
 )
-# fmt: on
-"""File and folder suffixes that are not TLDs in the path rule of :data:`URL_RE`: ``form.pdf/``,
-``cron.daily/``, ``hosts.allow/hosts.deny`` are file names, not links."""
+"""TLDs that make a bare domain WITH a path a URL (``youtu.be/x``, ``shop.example.store/x``). A
+static list, not "any alphabetic TLD" and not the full IANA list: ``St.Louis/MO``,
+``Dept.of/Health``, ``Sr.Manager/Lead``, ``vs.it/them`` and ``form.pdf/scan`` are chat or file
+names, and the IANA list also holds words such as ``it``, ``is``, ``so`` and ``am``.
+
+Known false negatives (accepted; the model links with ``{{link:n}}``, and an invented domain of
+these shapes is rare in CX replies): a bare domain without a path on a TLD outside
+:data:`URL_TLDS` (``example.it``, ``site.store``, ``x.be``), and with a path on a TLD outside this
+list (``example.it/x``). A scheme or ``www.`` is always caught."""
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _DOMAIN = rf"(?<![/\\]){_LABEL}(?:\.{_LABEL})*\."
 URL_RE = re.compile(
     r"https?://"
     r"|\bwww\."
-    rf"|\b{_DOMAIN}(?!(?:" + "|".join(FILE_SUFFIXES) + r")/)[a-z]{2,24}/"
+    rf"|\b{_DOMAIN}(?:" + "|".join(URL_PATH_TLDS) + r")/"
     rf"|\b{_DOMAIN}(?:" + "|".join(URL_TLDS) + r")\b",
     re.IGNORECASE | re.ASCII,
 )
 """A raw URL (spec 2.2, ADR-018 amendment 5): a scheme; ``www.`` at a word start; a bare domain
 (dot-separated ``[a-z0-9-]`` labels, not right after ``/`` or ``\\``, so file paths such as
-``/etc/cron.daily/`` do not count) followed by ``/``, for any alphabetic TLD not in
-:data:`FILE_SUFFIXES`; or a bare domain without a path whose TLD is in :data:`URL_TLDS`.
-``ssa.gov``, ``bit.ly``, ``example.com/refund`` and ``youtu.be/x`` match; ``e.g.``, ``a.m.``,
-``U.S.``, ``3.50``, ``form.pdf``, ``node.js``, ``install.pl`` and ``ok.so`` do not. The domain of
-an e-mail address matches (``help@ssa.gov``): the model must not invent one either. No grounded
+``/etc/cron.daily/`` do not count) followed by ``/`` with a TLD in :data:`URL_PATH_TLDS`; or a
+bare domain without a path whose TLD is in :data:`URL_TLDS`. ``ssa.gov``, ``bit.ly``,
+``example.com/refund`` and ``youtu.be/x`` match; ``e.g.``, ``a.m.``, ``U.S.``, ``3.50``,
+``form.pdf``, ``node.js``, ``install.pl``, ``ok.so`` and ``St.Louis/MO`` do not. The domain of an
+e-mail address matches (``help@ssa.gov``): the model must not invent one either. No grounded
 target holds one: the model links only through ``{{link:n}}``."""
-URL_TRAILING = ".,;:!?)]}>\"'"
+URL_TRAILING = ".,;:!?)]>\"'"
 """Punctuation that may follow a URL in running text (``see https://x/y.``); stripped from the end
-of a URL token, one character at a time."""
+of a URL token, one character at a time. Never a brace: a placeholder glued to a URL
+(``https://x.com/{{link:1}}``) stays inside the URL token and goes with it."""
+OPENING_PUNCT = "([<\"'"
+"""Punctuation that may open a URL token or a placeholder (``(https://x/y)``, ``({{link:1}})``)."""
+
+
+def token_bounds(text: str, start: int, end: int) -> tuple[int, int]:
+    """The whitespace-separated token(s) around ``text[start:end]``, without leading
+    :data:`OPENING_PUNCT` and trailing :data:`URL_TRAILING`."""
+    while start > 0 and not text[start - 1].isspace():
+        start -= 1
+    while end < len(text) and not text[end].isspace():
+        end += 1
+    while start < end and text[start] in OPENING_PUNCT:
+        start += 1
+    while end > start and text[end - 1] in URL_TRAILING:
+        end -= 1
+    return start, end
 
 
 def url_spans(text: str) -> list[tuple[int, int]]:
-    """``(start, end)`` of every raw URL in ``text``, in order, one per whitespace-separated token.
-
-    A token counts once however many :data:`URL_RE` matches it holds (``https://www.ssa.gov/x``
-    is one URL, ``ssa.gov or www.va.gov`` two); the URL runs from the token's first match to its
-    end, without trailing :data:`URL_TRAILING` punctuation.
-    """
+    """``(start, end)`` of every raw URL **token** in ``text``, in order: the whole
+    whitespace-separated token that holds a :data:`URL_RE` match, without leading
+    :data:`OPENING_PUNCT` and trailing :data:`URL_TRAILING`. Removing a span therefore leaves no
+    partial URL (``ftp://files.x.org``, ``//cdn.example.com/x``, ``link:https://x``) and no
+    ``}}`` of a glued placeholder. A token counts once however many matches it holds."""
     out: list[tuple[int, int]] = []
     for tok in re.finditer(r"\S+", text):
-        word = tok.group(0)
-        m = URL_RE.search(word)
-        if m is not None:
-            start = tok.start() + m.start()
-            end = start + len(word[m.start() :].rstrip(URL_TRAILING))
+        if URL_RE.search(tok.group(0)) is not None:
+            start, end = token_bounds(text, tok.start(), tok.end())
             if end > start:
                 out.append((start, end))
     return out
 
 
 def urls_in(text: str) -> list[str]:
-    """Every raw URL in ``text`` (:func:`url_spans`), in order, repeats kept."""
-    return [text[s:e] for s, e in url_spans(text)]
+    """Every raw URL in ``text``, in order, repeats kept: per URL token (:func:`url_spans`), the
+    text from its first :data:`URL_RE` match to the token end (``link:https://x.gov/a!`` ->
+    ``https://x.gov/a``). Rule 1 matches these against chunk urls; removal uses the spans."""
+    out: list[str] = []
+    for s, e in url_spans(text):
+        m = URL_RE.search(text, s, e)
+        out.append(text[m.start() if m else s : e])
+    return out
 
 
 # --- link placeholders (spec 2.2, ADR-018 amendment 5) ---------------------------------------
 
 MAX_LINKS = 2
 """At most this many ``{{link:n}}`` placeholders in one reply (owner rule 4)."""
-LINK_RE = re.compile(r"\{\{link:([1-9][0-9]*)\}\}")
+LINK_RE = re.compile(
+    r"(?<![^\s(\[<\"'])"  # start of text, whitespace or opening punctuation before
+    r"\{\{link:([1-9][0-9]*)\}\}"
+    r"(?=[.,;:!?)\]>\"']*(?:\s|$))"  # closing punctuation, then whitespace or the end, after
+)
 """The only way a reply links a document: exactly ``{{link:n}}``, ``n`` the 1-based position of a
 chunk in the row's ``rag_context``, shown as ``<document id="n" link="yes">`` (spec 2.7). Lower
-case, no spaces, no leading zero."""
-LINK_LIKE_RE = re.compile(r"\{\{?\s*link\b[^{}\n]*\}?\}", re.IGNORECASE)
-"""Anything that looks like a placeholder (``{{ link:1 }}``, ``{link:1}``, ``{{Link:2}}``,
-``{{link:0}}``, ``{{link:n}}``). One that is not an exact :data:`LINK_RE` match is malformed."""
+case, no spaces, no leading zero, and **standing alone**: preceded by the start of the text,
+whitespace or :data:`OPENING_PUNCT`, and followed by closing punctuation and then whitespace or
+the end. ``{{link:1}}/extra``, ``x{{link:1}}``, ``{{link:1}}}`` and ``{{link:1}}.com`` are
+malformed, so a placeholder can never be glued to other text and render as a longer URL."""
+LINK_LIKE_RE = re.compile(
+    r"\{+\s*links?\b[^{}\n]{0,24}?\}+"  # closed, any number of braces
+    r"|\{+\s*links?\b[^{}\s]*",  # unclosed: up to the next whitespace
+    re.IGNORECASE,
+)
+"""Anything that looks like a placeholder: ``{{ link:1 }}``, ``{link:1}``, ``{{Link:2}}``,
+``{{links:1}}``, ``{{link:0}}``, ``{{link:n}}``, ``{{link:1`` (unclosed) and ``{{link:1}}}``. One
+that is not a valid :data:`LINK_RE` match at the same place is malformed. Other braces
+(``{{name}}``, ``{{linked}}``) are not link-like."""
 
 
 def link_placeholder(n: int) -> str:
@@ -207,13 +267,20 @@ def link_placeholder(n: int) -> str:
 
 
 def links_in(text: str) -> list[int]:
-    """The chunk positions of every exact ``{{link:n}}`` in ``text``, in order (repeats kept)."""
+    """The chunk positions of every valid ``{{link:n}}`` (:data:`LINK_RE`) in ``text``, in order
+    (repeats kept)."""
     return [int(m.group(1)) for m in LINK_RE.finditer(text)]
 
 
+def malformed_link_spans(text: str) -> list[tuple[int, int]]:
+    """``(start, end)`` of every :data:`LINK_LIKE_RE` match that is not a valid placeholder."""
+    valid = {m.span() for m in LINK_RE.finditer(text)}
+    return [m.span() for m in LINK_LIKE_RE.finditer(text) if m.span() not in valid]
+
+
 def malformed_links(text: str) -> list[str]:
-    """Placeholder look-alikes (:data:`LINK_LIKE_RE`) that are not an exact ``{{link:n}}``."""
-    return [m.group(0) for m in LINK_LIKE_RE.finditer(text) if not LINK_RE.fullmatch(m.group(0))]
+    """Look-alikes that are not a valid ``{{link:n}}`` (:func:`malformed_link_spans`)."""
+    return [text[s:e] for s, e in malformed_link_spans(text)]
 
 
 LinkSource = Literal["url", "source_page"]
@@ -607,6 +674,33 @@ def _in_order(text: str, parts: Sequence[str]) -> bool:
             return False
         pos = i + len(p)
     return True
+
+
+def supporting_positions(
+    rag_context: Sequence[RagChunk], retrieval: RetrievalRecord | None
+) -> list[int]:
+    """1-based positions of the supporting chunks of a ``grounded`` row or an ``answer`` eval
+    item: the chunks of ``rag_context`` not in ``retrieval.distractor_ids`` (the builder lists
+    every shown non-supporting chunk there, spec 2.7), ordered with the main one first
+    (:func:`main_supporting_position`). Only defined for those rows: on a ``not_covered`` row
+    retrieved irrelevant chunks are not listed as distractors."""
+    distractors = set((retrieval.distractor_ids or []) if retrieval else [])
+    ranks = {cid: r for r, cid in enumerate((retrieval.retrieved_ids or []) if retrieval else [])}
+    sup = [n for n, c in enumerate(rag_context, 1) if c.id not in distractors]
+    return sorted(sup, key=lambda n: (ranks.get(rag_context[n - 1].id, len(ranks)), n))
+
+
+def main_supporting_position(
+    rag_context: Sequence[RagChunk], retrieval: RetrievalRecord | None
+) -> int | None:
+    """The **main supporting chunk** (ADR-018 amendment 5; spec 2.2 rule 3 and the eval L1 link
+    checks): of the supporting chunks (:func:`supporting_positions`), the best-ranked by the
+    retriever (lowest index in ``retrieval.retrieved_ids``; a chunk that was not retrieved, e.g. an
+    injected gold section, ranks after every retrieved one), ties broken by prompt position.
+    Deterministic and computed from the row alone, so target building and eval agree. ``None``
+    when there is no supporting chunk."""
+    sup = supporting_positions(rag_context, retrieval)
+    return sup[0] if sup else None
 
 
 def _check_grounded_target(

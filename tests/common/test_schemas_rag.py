@@ -19,7 +19,9 @@ from cx_voice.common.schemas import (
     link_placeholder,
     link_problems,
     links_in,
+    main_supporting_position,
     malformed_links,
+    supporting_positions,
     url_spans,
     urls_in,
 )
@@ -116,6 +118,7 @@ def _eval(**kw: Any) -> dict[str, Any]:
         ("e.g. this, U.S. citizens", []),
         ("short: bit.ly/3xYz and t.co/abc", ["bit.ly/3xYz", "t.co/abc"]),
         ("Here's the article: {{link:1}}", []),  # a placeholder is not a URL
+        ("ftp://files.x.org/a ok", ["x.org/a"]),  # rule 1 key: from the first match
     ],
 )
 def test_urls_in(text: str, urls: list[str]) -> None:
@@ -127,6 +130,22 @@ def test_url_spans_point_into_the_text() -> None:
     spans = url_spans(text)
     assert [text[s:e] for s, e in spans] == ["https://x.gov/a", "ssa.gov"]
     assert spans[0] == (5, 20)
+
+
+@pytest.mark.parametrize(
+    ("text", "span"),
+    [
+        # review N2: a span is the whole token, so removing it leaves no partial URL
+        ("get ftp://files.x.org now", "ftp://files.x.org"),
+        ("cdn //cdn.example.com/x now", "//cdn.example.com/x"),
+        ("see link:https://x.gov/a!", "link:https://x.gov/a"),
+        # review B1: a glued placeholder goes with the URL, no "}}" survives
+        ("Go to https://x.com/{{link:1}} now", "https://x.com/{{link:1}}"),
+        ("Go to https://x.com/{{link:1}}}.", "https://x.com/{{link:1}}}"),
+    ],
+)
+def test_url_spans_cover_the_whole_token(text: str, span: str) -> None:
+    assert [text[s:e] for s, e in url_spans(text)] == [span]
 
 
 @pytest.mark.parametrize(
@@ -150,7 +169,7 @@ def test_url_spans_point_into_the_text() -> None:
         ("docs.opswat.io", True),
         ("myapp.ai", True),
         ("example.de", True),
-        ("shop.example.store/x", True),  # any alphabetic TLD with a path
+        ("shop.example.store/x", True),  # a URL_PATH_TLDS entry with a path
         ("mail help@ssa.gov", True),  # an e-mail's domain: no invented contacts either
         # not URLs
         ("Awww. sorry", False),
@@ -173,6 +192,14 @@ def test_url_spans_point_into_the_text() -> None:
         ("tar.gz/tar.bz2", False),
         ("Ph.D./M.Sc.", False),
         ("1.5/2 stars", False),
+        # review N2: chat abbreviations with a slash are not URLs (static path-TLD list)
+        ("from St.Louis/MO", False),
+        ("the Dept.of/Health", False),
+        ("Sr.Manager/Lead", False),
+        ("this vs.it/them", False),
+        # accepted false negatives (documented on URL_PATH_TLDS)
+        ("example.it", False),
+        ("example.it/x", False),
     ],
 )
 def test_url_re(text: str, hit: bool) -> None:
@@ -190,7 +217,9 @@ def test_node_js_alone_is_not_a_url() -> None:
         ("no link", []),
         ("Here's the article: {{link:1}}", [1]),
         ("{{link:2}} and {{link:12}}.", [2, 12]),
-        ("{{link:1}}{{link:1}}", [1, 1]),
+        ("({{link:1}}), [{{link:2}}].", [1, 2]),
+        ("{{link:1}}{{link:1}}", []),  # glued: malformed
+        ("{{link:1}}/extra x{{link:1}} {{link:1}}} {{link:1}}.com", []),  # glued: malformed
         ("{{ link:1 }} {{link: 1}} {link:1} {{Link:1}} {{link:0}} {{link:01}} {{link:n}}", []),
     ],
 )
@@ -202,7 +231,12 @@ def test_malformed_links() -> None:
     text = "{{link:1}} {{ link:1 }} {link:2} {{Link:3}} {{link:0}} {{link:n}} {{linked}}"
     assert malformed_links(text) == ["{{ link:1 }}", "{link:2}", "{{Link:3}}", "{{link:0}}",
                                      "{{link:n}}"]  # fmt: skip
-    assert malformed_links("{{link:1}} plain {braces}") == []
+    assert malformed_links("{{link:1}} plain {braces} {{name}} {{linked}}") == []
+    # review N1: unclosed, plural, extra brace, glued
+    assert malformed_links("{{link:1 then") == ["{{link:1"]
+    assert malformed_links("{{links:1}}") == ["{{links:1}}"]
+    assert malformed_links("{{link:1}}}") == ["{{link:1}}}"]
+    assert malformed_links("{{link:1}}/extra") == ["{{link:1}}"]
 
 
 def test_link_placeholder() -> None:
@@ -227,6 +261,8 @@ def test_link_placeholder() -> None:
         ("See {{link:3}}", "UN", True, ["unresolved_link"]),
         ("See {{link:2}}", "UN", True, ["link_not_linkable"]),
         ("See {{link:1 }}", "UN", True, ["malformed_link"]),
+        ("Check {{link:1}}/extra", "UN", True, ["malformed_link"]),  # review B1
+        ("Go to https://x.com/{{link:1}} now", "UN", True, ["raw_url", "malformed_link"]),
         ("{{link:1}} {{link:1}} {{link:2}}", "UU", True, ["too_many_links"]),
         (
             "x.gov {{link:0}} {{link:5}} {{link:2}} {{link:1}}",
@@ -613,3 +649,26 @@ def test_grounded_row_may_link_a_multidoc2dial_page() -> None:
     SFTRow.model_validate(
         _sft(rag_context=[C1, md2d], target="The fee is 25 dollars.\nHere it is: {{link:2}}")
     )
+
+
+def _rec(retrieved: list[str] | None, distractors: list[str] | None) -> RetrievalRecord:
+    return RetrievalRecord.model_validate(
+        {
+            **RETRIEVAL,
+            "retrieved_ids": retrieved,
+            "distractor_ids": distractors,
+        }
+    )
+
+
+def test_main_supporting_chunk_is_the_best_ranked_supporting_one() -> None:
+    """Review B3: one rule for target rule 3 and the eval L1 link checks [G.10]."""
+    chunks = [RagChunk(id=i, title="", content="x") for i in ("d", "s2", "gold", "s1")]
+    rec = _rec(["s1", "d", "s2"], ["d"])  # gold was injected, not retrieved
+    assert supporting_positions(chunks, rec) == [4, 2, 3]
+    assert main_supporting_position(chunks, rec) == 4
+    # no retrieval ranks: prompt order
+    assert main_supporting_position(chunks, _rec(None, ["d"])) == 2
+    # every shown chunk is a distractor, or no chunks
+    assert main_supporting_position(chunks, _rec(None, ["d", "s2", "gold", "s1"])) is None
+    assert main_supporting_position([], None) is None

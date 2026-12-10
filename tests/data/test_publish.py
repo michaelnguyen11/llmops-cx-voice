@@ -162,6 +162,24 @@ def test_next_version_and_taken_version(tracker: Tracker, built: BuildResult) ->
         run_publish(hub, tracker, built, "v3")
 
 
+def test_grounded_build_with_prompt_v2_is_never_published(
+    tracker: Tracker, built: BuildResult
+) -> None:
+    """Review N6: refused until target rule 3 lands; the G.10 follow-up removes the guard."""
+    from cx_voice.common.rag_prompt import TEMPLATE_ID
+
+    hub = FakeHub()
+    built.manifest["build"]["grounded"] = {"variants": {"template": {"id": TEMPLATE_ID}}}
+    with pytest.raises(PublishRefused, match="link target building"):
+        run_publish(hub, tracker, built)
+    built.manifest["build"]["grounded"] = {"variants": {}}  # no template recorded: refused too
+    with pytest.raises(PublishRefused, match="link target building"):
+        run_publish(hub, tracker, built)
+    assert hub.uploads == []
+    assert pub.link_targets_refusal(False) is None
+    assert pub.link_targets_refusal(True, "provisional-last-user-v1") is None
+
+
 def test_missing_repo_is_refused_not_created(tracker: Tracker, built: BuildResult) -> None:
     hub = FakeHub(exists=False)
     with pytest.raises(PublishRefused, match="does not exist"):

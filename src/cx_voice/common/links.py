@@ -25,8 +25,12 @@ What :func:`render_links` does, in this order:
 
 1. A raw URL typed by the model (:data:`~cx_voice.common.schemas.URL_RE`) is removed and flagged
    ``raw_url``: the serving layer never sends a link the model invented.
-2. A placeholder look-alike (``{{ link:1 }}``, ``{{link:0}}``, ``{{link:n}}``) is removed and
-   flagged ``malformed_link``.
+2. A placeholder look-alike (``{{ link:1 }}``, ``{{link:0}}``, ``{{link:n}}``, ``{{links:1}}``,
+   an unclosed ``{{link:1``, a stray ``}}``) or a placeholder glued to other text
+   (``{{link:1}}/extra``, ``x{{link:1}}``, ``{{link:1}}}``) is removed with its whole
+   whitespace-separated token and flagged ``malformed_link``, so a placeholder can never render
+   as part of a longer URL. A placeholder inside a URL token (``https://x.com/{{link:1}}``) goes
+   with the URL in step 1.
 3. A placeholder whose ``n`` names no chunk is removed and flagged ``unresolved_link``.
 4. A placeholder whose chunk is not linkable is removed and flagged ``link_not_linkable`` (a
    model error: training never links one, the row contract rejects it).
@@ -42,12 +46,16 @@ customer:
 
 * when the link ends its sentence (only closing punctuation after it on the line) and the clause
   before it, from the last sentence end on that line, is a *lead-in* (it is empty, ends with
-  ``:`` or a dash, or has at most :data:`LEAD_IN_MAX_WORDS` words and ends with a
-  :data:`LEAD_IN_WORDS` word such as "here"), the whole clause goes: ``"Hope that helps. Here's
-  the article: {{link:9}}"`` becomes ``"Hope that helps."``, and a line left empty is removed with
-  its line break;
-* otherwise only the link goes, with the space before it, a ``:`` right before it, and an
-  empty ``()`` around it.
+  ``:`` or a dash, or has at most :data:`LEAD_IN_MAX_WORDS` words one of which is a
+  :data:`LEAD_IN_WORDS` word: "See", "Here you go", "Check it out"), the whole clause goes:
+  ``"Hope that helps. Here's the article: {{link:9}}"`` becomes ``"Hope that helps."``, and a
+  line left empty is removed with its line break;
+* when the clause is not a lead-in but its last comma- or semicolon-separated part is (``"You can
+  renew online, see {{link:2}}"``), that part goes with its comma: ``"You can renew online"``;
+* otherwise only the link goes, with the space before it, a ``:`` right before it, an empty
+  ``()`` around it, and an ``and`` / ``or`` left right after a lead-in (``"See {{link:2}} and
+  {{link:1}}"`` keeps ``"See {{link:1}}"``): ``"You can apply on the SSA website {{link:2}}"``
+  becomes ``"You can apply on the SSA website"``.
 
 A reply that is empty after removal is flagged ``empty_reply``. A reply with nothing to render
 is returned unchanged, byte for byte.
@@ -63,11 +71,12 @@ from typing import Final, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from cx_voice.common.schemas import (
-    LINK_LIKE_RE,
     LINK_RE,
     MAX_LINKS,
     RagChunk,
     links_in,
+    malformed_link_spans,
+    token_bounds,
     url_spans,
 )
 
@@ -109,13 +118,16 @@ LEAD_IN_WORDS: Final[frozenset[str]] = frozenset(
         "check",
         "read",
         "out",
+        "go",
+        "more",
     }
 )
-"""Last words of a lead-in clause without a colon ("You can read more here {{link:1}}", "See
-{{link:1}}", "Check it out {{link:1}}"). Not "at": "Apply online at {{link:1}}" carries
-content, so only the link goes."""
-LEAD_IN_MAX_WORDS: Final = 12
-"""A colon-less clause longer than this is content, not a lead-in, and is kept."""
+"""Words that make a short colon-less clause a lead-in ("See {{link:1}}", "Here you go
+{{link:1}}", "Check it out {{link:1}}", "Read more here {{link:1}}"). Not "at": "Apply online
+at {{link:1}}" carries content, so only the link goes."""
+LEAD_IN_MAX_WORDS: Final = 3
+"""A colon-less clause longer than this is content, not a lead-in, and is kept ("You can apply
+for benefits on the SSA website {{link:2}}" keeps everything but the link)."""
 
 _CLOSING = ".,;:!?)]}\"' \t"
 """What may follow a link that ends its sentence."""
@@ -151,9 +163,8 @@ def _is_lead_in(clause: str) -> bool:
     c = clause.strip()
     if not c or c.endswith(_LEAD_IN_END):
         return True
-    words = c.split()
-    last = words[-1].strip(".,;!?\"'()").casefold()
-    return len(words) <= LEAD_IN_MAX_WORDS and last in LEAD_IN_WORDS
+    words = [w.strip(".,;!?\"'()").casefold() for w in c.split()]
+    return len(words) <= LEAD_IN_MAX_WORDS and any(w in LEAD_IN_WORDS for w in words)
 
 
 def _remove(text: str, start: int, end: int) -> str:
@@ -167,13 +178,25 @@ def _remove(text: str, start: int, end: int) -> str:
         left, right = left[:-1], right[1:]
     if not right.strip(_CLOSING):  # the link ends its sentence
         cut = _sentence_start(left)
-        lead_in = _is_lead_in(left[cut:])
-        line = left[:cut].rstrip() if lead_in else left.rstrip() + right.strip()
+        clause = left[cut:]
+        part = max(clause.rfind(","), clause.rfind(";"))
+        if _is_lead_in(clause):
+            line = left[:cut].rstrip()
+        elif part >= 0 and clause[part + 1 :].strip() and _is_lead_in(clause[part + 1 :]):
+            line = left[: cut + part].rstrip() + right.strip()
+        else:
+            head = left.rstrip()
+            if head.endswith(":"):
+                head = head[:-1].rstrip()
+            line = head + right.strip()
     else:
         head = left.rstrip()
         if head.endswith(":"):
             head = head[:-1].rstrip()
         tail = right.lstrip()
+        conj = re.match(r"(?:and|or)\s+", tail)
+        if conj and head and _is_lead_in(head[_sentence_start(head) :]):
+            tail = tail[conj.end() :]
         sep = "" if not head or tail[:1] in tuple(".,;:!?)") else " "
         line = head + sep + tail
     if line.strip():
@@ -188,9 +211,9 @@ def _next_removal(text: str, chunks: Sequence[RagChunk]) -> tuple[int, int, Link
     spans = url_spans(text)
     if spans:
         return spans[0][0], spans[0][1], "raw_url"
-    for m in LINK_LIKE_RE.finditer(text):
-        if not LINK_RE.fullmatch(m.group(0)):
-            return m.start(), m.end(), "malformed_link"
+    for s, e in malformed_link_spans(text):
+        start, end = token_bounds(text, s, e)
+        return (start, end, "malformed_link") if end > start else (s, e, "malformed_link")
     for m in LINK_RE.finditer(text):
         n = int(m.group(1))
         if n > len(chunks):
@@ -238,7 +261,9 @@ VERSION_SEGMENT_RE: Final = re.compile(
 )
 """A path segment that names a documentation version, matched against the WHOLE segment:
 ``v5``, ``v5.2.1``, ``5.2``, ``5.x``, ``latest``, ``current``, ``stable``. A bare number (``12345``,
-``2024``) is an id or a year, not a version, and is kept."""
+``2024``) is an id or a year, not a version, and is kept. Only a segment with a segment after it
+is a version: the last segment names the page (``/releases/5.2``, ``/channels/stable``) and is
+kept."""
 VERSION_TOKEN: Final = "{version}"
 """What :func:`normalise_url` puts in place of a version segment."""
 TRACKING_PARAMS: Final[frozenset[str]] = frozenset({"fbclid", "gclid", "mc_cid", "mc_eid"})
@@ -266,10 +291,12 @@ def normalise_url(url: str) -> str:
       443 dropped, user info dropped;
     * path: empty segments dropped (so a trailing slash and ``//`` do not matter), percent
       escapes made canonical (RFC 3986 6.2.2), every version segment
-      (:data:`VERSION_SEGMENT_RE`) replaced by :data:`VERSION_TOKEN`; case is kept (paths are
-      case-sensitive);
+      (:data:`VERSION_SEGMENT_RE`) that is not the last segment replaced by
+      :data:`VERSION_TOKEN`; case is kept (paths are case-sensitive);
     * query: ``utm_*`` and :data:`TRACKING_PARAMS` keys dropped, the rest sorted;
-    * fragment: dropped (an anchor in the same page links the same page).
+    * fragment: dropped (an anchor in the same page links the same page), except a hash route
+      (a fragment starting with ``/`` or ``!``, ``#/account/renew``, ``#!/faq``), which names a
+      page of a single-page app and is kept.
 
     ``https://www.Docs.example.com/core/v5.2/install/?utm_source=x#top`` and
     ``docs.example.com/core/5.3/install`` both give ``docs.example.com/core/{version}/install``.
@@ -288,8 +315,10 @@ def normalise_url(url: str) -> str:
     if port is not None and port not in (80, 443):
         host = f"{host}:{port}"
     segments = [_pct(s) for s in parts.path.split("/") if s]
+    last = len(segments) - 1
     path = "".join(
-        "/" + (VERSION_TOKEN if VERSION_SEGMENT_RE.fullmatch(s) else s) for s in segments
+        "/" + (VERSION_TOKEN if i < last and VERSION_SEGMENT_RE.fullmatch(s) else s)
+        for i, s in enumerate(segments)
     )
     params = sorted(
         (k, v)
@@ -297,14 +326,23 @@ def normalise_url(url: str) -> str:
         if not k.lower().startswith("utm_") and k.lower() not in TRACKING_PARAMS
     )
     query = "?" + urlencode(params) if params else ""
-    return host + path + query
+    route = "#" + parts.fragment if parts.fragment.startswith(("/", "!")) else ""
+    return host + path + query + route
 
 
-def chunk_for_url(url: str, chunks: Sequence[RagChunk]) -> int | None:
-    """The 1-based position of the first chunk whose url matches ``url`` under
-    :func:`normalise_url`; ``None`` when none does (a chunk without a url matches nothing)."""
+def chunk_for_url(
+    url: str, chunks: Sequence[RagChunk], *, prefer: Sequence[int] = ()
+) -> int | None:
+    """The 1-based position of the chunk whose url matches ``url`` under :func:`normalise_url`;
+    ``None`` when none does (a chunk without a url matches nothing).
+
+    When several chunks match, the first of ``prefer`` that matches wins, else the first in
+    prompt order. Target rule 1 passes the row's supporting positions, main first
+    (:func:`~cx_voice.common.schemas.supporting_positions`), so a URL shared by a supporting
+    chunk and a distractor links the supporting one (spec 2.2)."""
     key = normalise_url(url)
-    for n, c in enumerate(chunks, 1):
-        if c.url and normalise_url(c.url) == key:
+    hits = [n for n, c in enumerate(chunks, 1) if c.url and normalise_url(c.url) == key]
+    for n in prefer:
+        if n in hits:
             return n
-    return None
+    return hits[0] if hits else None

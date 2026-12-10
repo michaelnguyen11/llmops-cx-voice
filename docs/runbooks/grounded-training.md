@@ -19,6 +19,12 @@ and OPSD as GKD with `lmbda: 1`, `beta: 1`, `sft_alpha: 0` and the dynamic self-
 > a `link="yes"` marker, no url and a `{{link:n}}` instruction line). A layout change renders the rows
 > again (new `vN`) and needs a retrain with these configs; the numbers below were measured on v0
 > with `[n]` markers and need measuring again (see the G.8 note below).
+>
+> **No grounded dataset is published with template v2 yet** (G.10 review): the prompt asks for
+> `{{link:n}}`, but target rule 3 (the appended link line, spec §2.2) is not built, so the targets
+> never link and training would teach the model not to. `cxv data build` without `--no-publish`
+> on a grounded config exits 3, and `publish` refuses such a build. Train on a local
+> `--no-publish` build for experiments; the target-building follow-up of G.10 lifts the guard.
 
 ## How to run
 

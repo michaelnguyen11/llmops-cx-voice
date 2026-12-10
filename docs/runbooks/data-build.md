@@ -182,6 +182,11 @@ the run before any call.
 The repo `data.output_repo` must already exist (it is never created). One commit is pushed, then
 tag `eval-vE` (when new) and then `vN`. The commit is pinned to the `main` sha read during the checks (`parent_commit`), so a racing build fails instead of leaving an untagged commit; only the manifest's files plus `manifest.json` and `README.md` are uploaded. Hub tags: `vN`, `eval-vE`, `vN-approved`.
 
+- **Grounded builds are not published yet (G.10).** Prompt template `provisional-last-user-v2`
+  asks for `{{link:n}}`, but link target building (spec §2.2 rule 3) is a follow-up, so a
+  grounded build (a config with a `grounded` block, unless `--no-label`) without `--no-publish`
+  exits 3 before any judge call, and `publish` refuses a build whose manifest has grounded rows
+  with that template. Use `--no-publish` until the follow-up removes the guard.
 - **eval-vE is frozen.** If tag `eval-vE` exists and its `eval/eval-vE.jsonl` sha256 differs from
   this build, the publish is refused before anything is pushed; rebuild with `--eval-version E+1`.
   If it is identical, the file is uploaded again (no change) and the tag is left where it is. A re-score can
