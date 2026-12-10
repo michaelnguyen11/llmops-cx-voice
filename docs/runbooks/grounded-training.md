@@ -230,8 +230,19 @@ retrieve, label (store only), variants and write, and logs one MLflow run. What 
 - Redact has no cache hit after the redact library list changed (the cache key covers library
   versions): expect about 45 minutes for 797k conversations on 8 workers. It needs
   `uv sync --extra dev --extra data` (Presidio, spaCy model).
-- The Hub freeze check does not cover grounded files (open item); the local one ignores
-  `retrieval.called_at`.
+- `--label-cache-only` needs `--no-score` (exit 3 otherwise: the score stage would run
+  `claude auth status` and `claude -p`) and a non-empty label store (checked before the pipeline).
+- **Provisional freeze.** A `--no-score` build's `grounded/eval/eval-grounded-v1.jsonl` is an
+  unscored, local, provisional freeze, not the eval of record: its ABCD items (abstain and
+  small_talk, 283 of 1,186 in the first build; sha256 `3e307cc7...`) are not filtered by
+  `min_score`. The grounded train and dev files' ABCD `small_talk` / `not_covered` rows are
+  affected the same way. `grounded/manifest.json` records `scored: false`. A later scored build
+  writes a different directory (the config hash and `-scored` are in its name) and nothing
+  refuses it, so the eval of record must be chosen by hand until grounded publishing exists.
+- Open item (grounded publish): the Hub freeze check does not cover grounded files, and the build
+  directory does not tell a scored from an unscored eval; the local freeze ignores
+  `retrieval.called_at` only. Making `scored` part of the freeze needs a contract change
+  (follow-up, not done here).
 
 ## Time estimates (before any GPU run)
 

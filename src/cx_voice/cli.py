@@ -136,8 +136,8 @@ def data_build(
     label_cache_only: Annotated[
         bool,
         typer.Option(
-            help="Grounded: read labels from the label store, fail on the first miss, "
-            "start no judge (no claude call)"
+            help="Grounded: read labels from the label store only and fail on a miss; "
+            "needs --no-score (the score stage would call claude)"
         ),
     ] = False,
 ) -> None:

@@ -240,8 +240,6 @@ def label_guard(cfg: DataConfig, opts: BuildOptions) -> str | None:
             else None
         )
     if opts.no_label:
-        if opts.label_cache_only:
-            return "--label-cache-only needs labelling (drop --no-label)"
         return (
             "--label-splits needs labelling (drop --no-label)"
             if opts.label_splits != ("train",)
@@ -279,7 +277,9 @@ def make_labeller(
     if cfg.grounded is None:
         return None
     run_dir = settings.cxv_runs_dir / "label" / label_run_name(cfg.score)
-    if judge is None and cache_only:  # no claude, no API client: the store only
+    if cache_only and judge is not None:
+        raise ValueError("cache_only and an injected judge are exclusive")
+    if cache_only:  # no claude, no API client: the store only
         return make_cache_only_judge(cfg.score, run_dir)
     if judge is None:
         if cfg.score.judge.backend == CLI_BACKEND:
@@ -343,6 +343,11 @@ def _check_options(opts: BuildOptions) -> str | None:
         return "--label-limit builds a pilot sample: use it with --no-publish"
     if opts.label_limit is not None and opts.label_limit < 1:
         return "--label-limit must be >= 1"
+    if opts.label_cache_only and not opts.no_score:
+        return (
+            "--label-cache-only needs --no-score: without it the score stage starts claude "
+            "(auth check and scoring calls); cached scores cannot cover the sample"
+        )
     if opts.label_cache_only and opts.label_limit is None and not opts.label_all:
         return "--label-cache-only needs --label-limit N or --label-all (it reads, never sends)"
     if sum([opts.label_limit is not None, opts.label_all, opts.no_label]) > 1:

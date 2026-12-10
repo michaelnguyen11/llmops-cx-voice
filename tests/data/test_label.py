@@ -434,11 +434,11 @@ def test_label_splits_widen_the_pool_without_reordering_train() -> None:
 # --- --label-cache-only: the store is read, a judge is never started ----------------------------
 
 
-def _store_with(tmp_path: Path, items: Sequence[JudgeItem]) -> Path:
+def _store_with(tmp_path: Path, items: Sequence[JudgeItem], score: ScoreConfig = SCORE) -> Path:
     from cx_voice.common.judge import JudgeStore
 
-    run_dir = tmp_path / "label" / lb.label_run_name(SCORE)
-    store = JudgeStore(run_dir, lb.build_label_spec(SCORE))
+    run_dir = tmp_path / "label" / lb.label_run_name(score)
+    store = JudgeStore(run_dir, lb.build_label_spec(score))
     for it in items:
         payload = {
             "chunks": [{"n": 1, "label": "supports"}],
@@ -479,9 +479,19 @@ def test_cache_only_label_stage_reads_the_store(tmp_path: Path) -> None:
     judge = lb.make_cache_only_judge(SCORE, run_dir)
     out, rep = lb.label_conversations([c], CHUNKS, SCORE, judge, seed=42, label_all=True)
     assert rep.sent == 1 and judge.misses == 0 and "grounding_labels" in (out[0].meta or {})
-    empty = lb.make_cache_only_judge(SCORE, tmp_path / "other" / lb.label_run_name(SCORE))
-    with pytest.raises(lb.LabelCacheMiss):
-        lb.label_conversations([c], CHUNKS, SCORE, empty, seed=42, label_all=True)
+    assert rep.cache_only and rep.store_hits == 1  # lineage: read, not called
+    assert rep.calls == 0 and rep.thinking_tokens == 0 and rep.usage == Usage()
+    d = rep.as_dict()
+    assert d["cache_only"] is True and d["store_hits"] == 1 and d["thinking_tokens"] == 0
+    missing = tmp_path / "other" / lb.label_run_name(SCORE)
+    with pytest.raises(lb.LabelCacheMiss, match="missing or empty"):
+        lb.make_cache_only_judge(SCORE, missing)
+    assert not missing.exists()  # fail fast, and no store was created
+    missing.mkdir(parents=True)
+    (missing / "verdicts.jsonl").write_text("")
+    with pytest.raises(lb.LabelCacheMiss, match="missing or empty"):
+        lb.make_cache_only_judge(SCORE, missing)
+    assert not (missing / "meta.json").exists()
 
 
 def test_make_labeller_cache_only_starts_no_claude(
@@ -499,6 +509,15 @@ def test_make_labeller_cache_only_starts_no_claude(
     monkeypatch.setattr(subprocess, "run", boom)
     monkeypatch.setattr(judge_cli.ClaudeCliJudge, "check_ready", boom)
     cfg = load_data_config(GROUNDED, env=cli_ops.config_env(settings))
+    run_dir = settings.cxv_runs_dir / "label" / lb.label_run_name(cfg.score)
+    with pytest.raises(lb.LabelCacheMiss, match="missing or empty"):
+        cli_ops.make_labeller(cfg, settings, None, print, cache_only=True)  # before any pipeline
+    assert not run_dir.exists()
+    monkeypatch.undo()  # the store is written by ordinary code
+    _store_with(settings.cxv_runs_dir, [JudgeItem("t1", "text")], cfg.score)
+    monkeypatch.setattr(subprocess, "Popen", boom)
+    monkeypatch.setattr(subprocess, "run", boom)
+    monkeypatch.setattr(judge_cli.ClaudeCliJudge, "check_ready", boom)
     judge = cli_ops.make_labeller(cfg, settings, None, print, cache_only=True)
     assert isinstance(judge, lb.CacheOnlyJudge) and judge.backend == cfg.score.judge.backend
 
@@ -506,10 +525,22 @@ def test_make_labeller_cache_only_starts_no_claude(
 def test_label_cache_only_flag_rules() -> None:
     p = Path("x.yaml")
     check, opts = cli_ops._check_options, cli_ops.BuildOptions
-    assert "--label-all" in (check(opts(p, no_publish=True, label_cache_only=True)) or "")
-    assert check(opts(p, no_publish=True, label_all=True, label_cache_only=True)) is None
+    no_score = {"no_publish": True, "no_score": True, "label_cache_only": True}
+    assert "--label-all" in (check(opts(p, **no_score)) or "")
+    assert check(opts(p, label_all=True, **no_score)) is None
+    # without --no-score the score stage would start claude: refused (exit 3)
+    scored = check(opts(p, no_publish=True, label_all=True, label_cache_only=True)) or ""
+    assert "--no-score" in scored
     plain = Path(__file__).resolve().parents[2] / "configs" / "data" / "phase-minus-1.yaml"
     from cx_voice.common.config import load_data_config
 
     cfg = load_data_config(plain, env={"HF_ORG": "o", "CXV_JUDGE_MODEL": "m"})
     assert "grounded block" in (cli_ops.label_guard(cfg, opts(p, label_cache_only=True)) or "")
+
+
+def test_make_labeller_refuses_cache_only_with_an_injected_judge(settings: Any) -> None:
+    from cx_voice.common.config import load_data_config
+
+    cfg = load_data_config(GROUNDED, env=cli_ops.config_env(settings))
+    with pytest.raises(ValueError, match="exclusive"):
+        cli_ops.make_labeller(cfg, settings, None, print, FakeJudge(), cache_only=True)

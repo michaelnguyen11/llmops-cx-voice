@@ -1697,8 +1697,13 @@ def write_variants(
     *,
     pilot: bool,
     note: Callable[[str], None] | None = None,
+    scored: bool | None = None,
 ) -> dict[str, Any]:
     """Write the grounded files and ``grounded/manifest.json``; returns the manifest.
+
+    ``scored``: whether the ABCD filler conversations went through v1 scoring (``min_score``);
+    recorded as ``scored`` in the manifest (``None``: not known). An unscored build's ABCD
+    ``small_talk`` / ``not_covered`` rows and eval items are not filtered by ``min_score``.
 
     The grounded eval file is frozen like the plain one: an existing file of this version with
     different content raises :class:`~cx_voice.data.format.FrozenEvalError`; content is compared
@@ -1726,7 +1731,11 @@ def write_variants(
     frozen = out_dir / eval_name
     if eval_name in blobs and frozen.exists():
         kept = frozen.read_bytes()
-        if freeze_digest(kept) != freeze_digest(blobs[eval_name]):
+        try:
+            same = freeze_digest(kept) == freeze_digest(blobs[eval_name])
+        except (ValueError, AttributeError):  # not JSON lines: a damaged frozen file
+            raise FrozenEvalError(f"{frozen} exists but cannot be read as an eval file") from None
+        if not same:
             raise FrozenEvalError(f"{frozen} exists with different content; bump the eval version")
         blobs[eval_name] = kept  # same content: keep the frozen bytes (and their sha256)
     entries: dict[str, Any] = {}
@@ -1746,6 +1755,7 @@ def write_variants(
     manifest = {
         "eval_version": eval_version,
         "student_system_sha256": student_system_sha256(),
+        "scored": scored,
         "files": entries,
         **res.report.as_dict(),
     }

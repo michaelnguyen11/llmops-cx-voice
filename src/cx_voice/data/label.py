@@ -322,6 +322,11 @@ class LabelReport:
     calls: int = 0
     thinking_tokens: int = 0
     wall_seconds: float = 0.0
+    cache_only: bool = False
+    """``--label-cache-only``: every verdict came from the store; ``calls``, ``thinking_tokens`` and
+    ``usage`` are zero (the stored verdicts' historical cost is not this run's)."""
+    store_hits: int = 0
+    """Verdicts read from the store (cache-only runs)."""
 
     def as_metrics(self) -> dict[str, float]:
         out: dict[str, float] = {
@@ -338,6 +343,8 @@ class LabelReport:
             "label.tokens.cache_creation": self.usage.cache_creation_tokens,
             "label.tokens.output": self.usage.output_tokens,
             "label.wall_seconds": self.wall_seconds,
+            "label.cache_only": float(self.cache_only),
+            "label.store_hits": self.store_hits,
         }
         out.update({f"label.failure.{k}": v for k, v in sorted(self.failures.items())})
         out.update({f"label.chunk.{k}": v for k, v in sorted(self.chunk_labels.items())})
@@ -363,6 +370,8 @@ class LabelReport:
             "gold_labels": dict(sorted(self.gold_labels.items())),
             "retrieved_only_labels": dict(sorted(self.retrieved_only_labels.items())),
             "thinking_tokens": self.thinking_tokens,
+            "cache_only": self.cache_only,
+            "store_hits": self.store_hits,
             "has_factual_claims": self.has_claims,
             "all_claims_supported": self.all_supported,
             "wall_seconds": round(self.wall_seconds, 1),
@@ -455,6 +464,13 @@ class CacheOnlyJudge:
 
 
 def make_cache_only_judge(cfg: ScoreConfig, run_dir: Path) -> CacheOnlyJudge:
+    """The store reader; fails fast on a missing or empty store, without creating one."""
+    verdicts, meta = run_dir / "verdicts.jsonl", run_dir / "meta.json"
+    if not (meta.is_file() and verdicts.is_file() and verdicts.stat().st_size > 0):
+        raise LabelCacheMiss(
+            f"--label-cache-only: the label store {run_dir} is missing or empty (it is not "
+            "created); check CXV_RUNS_DIR and CXV_JUDGE_MODEL, which name the store"
+        )
     return CacheOnlyJudge(cfg, run_dir)
 
 
@@ -531,6 +547,9 @@ def label_conversations(
     sync, batch = total_usage(verdicts.values())
     cli, rep.calls, rep.thinking_tokens = cli_usage(verdicts.values())
     rep.usage = sync + batch + cli
+    if getattr(judge, "cache_only", False):  # nothing was called: the stored cost is not this run's
+        rep.cache_only, rep.store_hits = True, len(verdicts)
+        rep.calls, rep.thinking_tokens, rep.usage = 0, 0, Usage()
     rep.cli_version = str(getattr(judge, "cli_version", lambda: "")())
     labels: dict[int, dict[str, Any]] = {}
     for it in items:
