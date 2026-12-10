@@ -1,0 +1,189 @@
+{
+  "version": 2,
+  "placeholder": "{{link:n}}",
+  "miner": "cx_voice.data.link_mining",
+  "params": {
+    "min_count": 5,
+    "max_words": 9,
+    "max_tail_words": 4,
+    "max_phrases": 12,
+    "allow_list_sha256": "4acd765e01fa3eb4c6e4907eb8754c775a3150ca21b3f2eedbc970bb3d4dfeff",
+    "deny_words": [
+      "directions",
+      "guide",
+      "guides",
+      "how",
+      "instructions",
+      "procedure",
+      "process",
+      "step",
+      "steps",
+      "tutorial",
+      "walkthrough"
+    ],
+    "link_nouns": [
+      "article",
+      "articles",
+      "details",
+      "docs",
+      "documentation",
+      "info",
+      "information",
+      "link",
+      "links",
+      "page",
+      "pages",
+      "resource",
+      "resources",
+      "site",
+      "topic",
+      "website"
+    ]
+  },
+  "sources": {
+    "abcd": {
+      "agent_turns": 95129,
+      "turns_with_url": 83,
+      "urls": 84,
+      "kept_candidates": 0
+    },
+    "twitter": {
+      "agent_turns": 1179439,
+      "turns_with_url": 390042,
+      "urls": 406694,
+      "kept_candidates": 5633
+    },
+    "ubuntu": {
+      "agent_turns": 1976311,
+      "turns_with_url": 90667,
+      "urls": 99009,
+      "kept_candidates": 1470
+    }
+  },
+  "filtered": {
+    "asserts_page_content": 6473,
+    "bare_url": 119735,
+    "digits_or_symbols": 160398,
+    "fragment": 5280,
+    "no_words": 548,
+    "non_generic_word": 80992,
+    "too_long": 41617,
+    "url_context": 83641
+  },
+  "distinct_generic_candidates": 2043,
+  "dropped_below_min_count": 1822,
+  "phrases": [
+    {
+      "template": "For more info, check out: {{link:n}}",
+      "count": 413,
+      "by_source": {
+        "twitter": 413
+      }
+    },
+    {
+      "template": "More info here: {{link:n}}",
+      "count": 234,
+      "by_source": {
+        "twitter": 229,
+        "ubuntu": 5
+      }
+    },
+    {
+      "template": "Here's the link: {{link:n}}",
+      "count": 141,
+      "by_source": {
+        "twitter": 132,
+        "ubuntu": 9
+      }
+    },
+    {
+      "template": "Check this out: {{link:n}}",
+      "count": 124,
+      "by_source": {
+        "twitter": 83,
+        "ubuntu": 41
+      }
+    },
+    {
+      "template": "Check out: {{link:n}}",
+      "count": 113,
+      "by_source": {
+        "twitter": 105,
+        "ubuntu": 8
+      }
+    },
+    {
+      "template": "We have more info about this here: {{link:n}}",
+      "count": 103,
+      "by_source": {
+        "twitter": 103
+      }
+    },
+    {
+      "template": "For more information, please visit {{link:n}}",
+      "count": 99,
+      "by_source": {
+        "twitter": 99
+      }
+    },
+    {
+      "template": "Take a look here: {{link:n}}",
+      "count": 85,
+      "by_source": {
+        "twitter": 68,
+        "ubuntu": 17
+      }
+    },
+    {
+      "template": "You can read more here: {{link:n}}",
+      "count": 83,
+      "by_source": {
+        "twitter": 83
+      }
+    },
+    {
+      "template": "Here's more info: {{link:n}}",
+      "count": 79,
+      "by_source": {
+        "twitter": 79
+      }
+    },
+    {
+      "template": "You can check here: {{link:n}}",
+      "count": 70,
+      "by_source": {
+        "twitter": 70
+      }
+    },
+    {
+      "template": "Look here: {{link:n}}",
+      "count": 63,
+      "by_source": {
+        "twitter": 12,
+        "ubuntu": 51
+      }
+    }
+  ],
+  "source_data": {
+    "abcd": {
+      "url": "https://github.com/asappresearch/abcd",
+      "commit": "0548f35968a93f407035bc0c8a6334c6cf5d07ef",
+      "file": "data/abcd_v1.1.json.gz",
+      "file_sha256": "2bdf53ac359543dcdc38d55bc6513e78df120363f8f44870716e909f4606de15",
+      "pinned": true
+    },
+    "twitter": {
+      "hf_id": "TNE-AI/customer-support-on-twitter-conversation",
+      "revision": "878553003db208b7cb8797b26a43a461896db940",
+      "pinned": false,
+      "license": "CC-BY-NC-SA-4.0"
+    },
+    "ubuntu": {
+      "hf_id": "rojagtap/ubuntu_dialogs_corpus",
+      "revision": "aa91178b6788fcddc58c378df3cdb07270197e68",
+      "pinned": false,
+      "license": "unknown"
+    }
+  },
+  "config": "grounded-pilot.yaml"
+}

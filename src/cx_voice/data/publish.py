@@ -17,12 +17,11 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final, Literal
+from typing import Any, Literal
 
 from cx_voice.common.config import DataConfig
 from cx_voice.common.hub import HubClient, check_tag
 from cx_voice.common.lineage import UNKNOWN, LineageRecord
-from cx_voice.common.rag_prompt import TEMPLATE_ID
 from cx_voice.common.tracking import Tracker, default_http_retries
 from cx_voice.data.build import BuildResult
 from cx_voice.data.format import MANIFEST, data_config_hash, eval_path
@@ -313,24 +312,6 @@ def _run_tags(result: BuildResult, version: str, eval_state: EvalState) -> dict[
     }
 
 
-LINK_TARGETS_PENDING: Final[frozenset[str]] = frozenset({"provisional-last-user-v2"})
-"""Prompt templates whose grounded targets are not final yet (ADR-018 amendment 5, G.10): the
-prompt asks for ``{{link:n}}`` but target rule 3 (the appended link line) is not built, so a
-model trained on such a build would learn never to link. The target-building follow-up of G.10
-removes this guard."""
-
-
-def link_targets_refusal(grounded: bool, template_id: str | None = None) -> str | None:
-    """Refusal text when a grounded build would be published before target rule 3 exists."""
-    template = template_id or TEMPLATE_ID
-    if grounded and template in LINK_TARGETS_PENDING:
-        return (
-            f"a grounded build with prompt template {template} is never published until link "
-            "target building (spec 2.2 rule 3, G.10 follow-up) lands: build with --no-publish"
-        )
-    return None
-
-
 def publish(
     hub: HubClient,
     tracker: Tracker,
@@ -362,12 +343,6 @@ def publish(
         raise PublishRefused("a --limit pilot build is never published")
     if (result.manifest.get("mix") or {}).get("empty_sources"):
         raise PublishRefused("a pilot build with an empty OPD source is never published")
-    variants = (result.manifest["build"].get("grounded") or {}).get("variants")
-    if variants is not None:  # grounded rows were written
-        template = (variants.get("template") or {}).get("id")
-        refusal = link_targets_refusal(True, template if isinstance(template, str) else None)
-        if refusal:
-            raise PublishRefused(refusal)
     if not hub.repo_exists(repo, "dataset"):
         raise PublishRefused(
             f"dataset repo {repo} does not exist; create it first (not created here)"

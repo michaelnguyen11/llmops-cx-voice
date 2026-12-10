@@ -29,6 +29,7 @@ from cx_voice.data import variants as vm
 from cx_voice.data.format import MixError, load_persona, split_of
 from cx_voice.data.grounded import GroundedResult, RetrieveReport, run_variants
 from cx_voice.data.label import TRAIN_SPLIT
+from cx_voice.data.link_targets import DROP_REASONS
 from cx_voice.data.variants import (
     VariantReport,
     build_variants,
@@ -334,19 +335,34 @@ def test_grounded_prompt_marks_link_availability_but_never_shows_the_url() -> No
 
 
 @pytest.mark.parametrize(
-    "reply",
+    ("reply", "target"),
     [
-        f"You can apply online at {URL}.",  # the chunk url: rule 1 ({{link:n}}) is a follow-up
-        "Apply at https://www.ssa.gov/other.",  # another url
-        "Apply at ssa.gov/apply.",  # the bare form of the chunk url
-        f"Apply at {URL}/ now.",
+        (f"You can apply online at {URL}.", "You can apply online at {{link:N}}."),
+        ("Apply at ssa.gov/apply.", "Apply at {{link:N}}."),  # the bare form of the chunk url
+        (f"Apply at {URL}/ now.", "Apply at {{link:N}} now."),  # trailing slash is part of the URL
     ],
 )
-def test_interim_any_url_in_the_reply_drops_the_grounded_row(reply: str) -> None:
-    """G.10 contract PR: until target rule 1 lands, any URL drops (``url_not_in_context``)."""
-    cands, rep = _url_cands(reply)
+def test_url_of_a_shown_supporting_chunk_becomes_the_placeholder(reply: str, target: str) -> None:
+    """Rule 1 (G.5): the URL is replaced by ``{{link:n}}``, nothing else changes."""
+    cands, _ = _url_cands(reply)
+    g = next(c for c in cands if c.variant == "grounded")
+    n = g.supports[0]
+    assert g.target == target.replace("{{link:N}}", "{{link:" + str(n) + "}}")
+    assert g.link is not None and g.link.mapped == 1 and g.link.appended is None
+
+
+def test_url_not_in_the_context_drops_the_grounded_row() -> None:
+    cands, rep = _url_cands("Apply at https://www.ssa.gov/other.")
     assert not any(c.variant == "grounded" for c in cands)
     assert rep.drops["grounded.url_not_in_context"] == 1
+
+
+def test_reply_without_url_gets_the_closing_line_when_the_main_chunk_is_linkable() -> None:
+    cands, rep = _url_cands("You can apply online.")
+    g = next(c for c in cands if c.variant == "grounded")
+    assert g.link is not None and g.link.appended is not None and g.link.mapped == 0
+    assert g.target is not None and g.target.startswith("You can apply online.\n")
+    assert g.target.count("{{link:") == 1
 
 
 def test_manifest_counts_urls_and_supports(tmp_path: Path) -> None:
@@ -367,6 +383,16 @@ def test_manifest_counts_urls_and_supports(tmp_path: Path) -> None:
     assert sum(u["chunks_by_link_source"].values()) == u["chunks_shown"]
     assert set(u["chunks_by_link_source"]) <= {"url", "source_page", "none"}
     assert metrics["variants.urls.chunks_linkable"] == float(u["chunks_linkable"])
+    # G.5: the fixture chunks have no url and no linkable source, so nothing is appended
+    lk = m["links"]
+    all_grounded = sum(per.get("grounded", 0) for per in m["rows"].values())
+    assert lk["mapped"] == 0 and lk["appended"] == 0 and all_grounded > 0
+    assert lk["appended_by_phrase"] == {} and lk["rows_with_mapped_link"] == 0
+    assert lk["main_not_linkable"] == all_grounded and lk["phrases"]
+    assert lk["chunks_linkable"] == u["chunks_linkable"]
+    assert set(lk["drops"]) == set(DROP_REASONS) and lk["phrases_sha256"]
+    assert metrics["variants.links.main_not_linkable"] == float(all_grounded)
+    assert metrics["variants.links.drop.url_not_in_context"] == 0.0
 
 
 def test_grounded_without_supports_is_dropped() -> None:
@@ -1220,3 +1246,20 @@ def test_dup_tie_break_prefers_gold_over_retrieval_rank() -> None:
     # without gold the better-ranked copy wins
     kept = vm.dedup_labels(meta["grounding_labels"]["1"], chunks, rec, [], VariantReport())
     assert "d2#1" in kept and "d1#1" not in kept
+
+
+def test_link_counts_are_over_written_rows() -> None:
+    from cx_voice.data.link_targets import LinkTarget
+
+    rep = VariantReport()
+    appended = LinkTarget("a\nL {{link:1}}", appended="L {{link:n}}", main_linkable=True)
+    vm._count_links(LinkTarget("a {{link:1}}", mapped=2, main_linkable=True), "train", rep)
+    vm._count_links(appended, "dev", rep)
+    vm._count_links(LinkTarget("plain", main_linkable=False), "train", rep)
+    vm._count_links(None, "train", rep)
+    vm._count_links(LinkTarget("long", append_skipped=True, main_linkable=True), "train", rep)
+    lk = rep.links_dict()
+    assert lk["append_skipped_too_long"] == 1
+    assert (lk["mapped"], lk["appended"], lk["rows_with_mapped_link"]) == (2, 1, 1)
+    assert lk["appended_by_phrase"] == {"L {{link:n}}": 1} and lk["main_not_linkable"] == 1
+    assert lk["by_split"] == {"dev": {"appended": 1}, "train": {"mapped": 1, "none": 2}}

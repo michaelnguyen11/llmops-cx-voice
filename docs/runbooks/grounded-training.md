@@ -20,11 +20,9 @@ and OPSD as GKD with `lmbda: 1`, `beta: 1`, `sft_alpha: 0` and the dynamic self-
 > again (new `vN`) and needs a retrain with these configs; the numbers below were measured on v0
 > with `[n]` markers and need measuring again (see the G.8 note below).
 >
-> **No grounded dataset is published with template v2 yet** (G.10 review): the prompt asks for
-> `{{link:n}}`, but target rule 3 (the appended link line, spec §2.2) is not built, so the targets
-> never link and training would teach the model not to. `cxv data build` without `--no-publish`
-> on a grounded config exits 3, and `publish` refuses such a build. Train on a local
-> `--no-publish` build for experiments; the target-building follow-up of G.10 lifts the guard.
+> **Link targets (G.5).** Grounded targets carry `{{link:n}}` (a URL of the real reply that matches a
+> shown chunk, or one mined closing line when the main supporting chunk is linkable, spec §2.2).
+> The N6 publish guard is gone. See "Link targets" below for the counts to check.
 
 ## How to run
 
@@ -279,6 +277,35 @@ The eval sha256 did not change between the two builds: the second build re-ran r
 `called_at`) and the freeze check kept the frozen bytes. The train, dev and OPSD hashes differ from
 the first build only because their rows carry the new retrieval time (`called_at` 13:xx UTC instead of
 12:xx UTC); counts are identical.
+
+## Link targets (G.5)
+
+`grounded/manifest.json` `links` (MLflow `variants.links.*`): `mapped` (rule 1), `appended` and
+`appended_by_phrase` (rule 3), `main_not_linkable` (nothing appended), `chunks_linkable` /
+`chunks_not_linkable`, `drops` (`url_not_in_context`, `url_not_supporting`, `too_many_links`,
+`link_malformed`, `link_line_not_identical`), `phrases` and `phrases_sha256`. The pilot's chunks are
+MultiDoc2Dial pages (no url), so rule 1 cannot fire there: every URL in a real reply drops the row
+(`url_not_in_context`) and every kept row gets a closing line. Re-mine the phrases (3 to 5 minutes,
+needs the raw ABCD file and the Twitter and Ubuntu HF datasets in the local cache):
+`uv run python -m cx_voice.data.link_mining --config configs/data/grounded-pilot.yaml`
+(writes `resources/link_phrases.json`; review the diff: every phrase must read like a generic link
+line). A new phrase list changes the targets, so it means a new dataset `vN`.
+
+A grounded build uses prompt template v2, so its eval is a new version: `--eval-version 2` writes
+`grounded/eval/eval-grounded-v2.jsonl` in a new directory (`<hash>-e2-...`); the frozen
+`eval-grounded-v1.jsonl` of the template-v1 build stays where it is and is never overwritten.
+
+### Result of the G.5 CPU build (2026-12-11, provisional, unscored, template v2)
+
+`--eval-version 2` with the G.9 command, MLflow run `13912790b8ae4fdea08b0652207b0758` (rebuilt at `7e02c65` after the phrase review; the first v2 file was deleted), directory
+`$CXV_CACHE_DIR/data/4bf059a15474-e2-unscored-lstrain+dev+eval/` (the `.stages` of the e1 build were
+copied in; redact still re-ran, the stage key moved with the code). Rows are those of the G.9 build
+(train 12,751 / 4,247 / 3,113, dev 706 / 235 / 235, eval 712 / 237 / 237). Links: mapped 0 (no
+MultiDoc2Dial chunk has a url), appended 14,169 (every kept grounded row, 1,147 to 1,297 per phrase, 12 phrases without "steps" or "how" claims), append skipped for length 0,
+main chunk not linkable 0, drops `url_not_in_context` 98 and 0 for the other four reasons.
+`eval/eval-grounded-v2.jsonl` (1,186 items) sha256
+`504c9da75ae1c6215353c3486b3fc462aa8db5f018273e846309aee87f125c2e`; `eval-grounded-v1.jsonl` is
+unchanged (`3e307cc7...`).
 
 ## Time estimates (before any GPU run)
 

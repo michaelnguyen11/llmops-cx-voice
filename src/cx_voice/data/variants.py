@@ -6,10 +6,10 @@ conversations of the plain build after clean / redact / de-macro (/ score): the 
 the plain format reads, never a second load. Output: rows for ``grounded/sft/{train,dev}.jsonl``,
 ``grounded/opsd/voice.jsonl`` and ``grounded/eval/eval-grounded-vE.jsonl`` plus a manifest.
 
-Targets are always real human agent text, never edited. Claude only labelled the chunks (G.3);
-nothing here writes, inserts or edits text yet. ADR-018 amendment 5 (G.10) will add
-``{{link:n}}`` placeholders to grounded targets (rules 1, 3 and 4, a follow-up PR); until then a
-grounded target holds no link.
+Targets are real human agent text. Claude only labelled the chunks (G.3); nothing here writes
+text. The only edits are the link rules of ADR-018 amendment 5 (G.5,
+:mod:`cx_voice.data.link_targets`): a URL that matches a shown chunk becomes ``{{link:n}}``, and a
+reply with no link gets one mined closing line when its main supporting chunk is linkable.
 
 Variants (spec 2.2, 2.7; owner rules)
 -------------------------------------
@@ -20,10 +20,11 @@ they neither back the reply nor are clearly irrelevant); when the turn has fewer
 than ``distractors.min``, cross-domain fillers (below) top it up. Order shuffled with a seeded RNG
 per row. The target is the real reply. Dropped: a reply with a bracketed number
 (:data:`BRACKET_MARKER_RE`, a MultiDoc2Dial span-id artifact: ``bracket_marker``), and a reply with
-a raw URL (``url_not_in_context``, :func:`~cx_voice.common.schemas.urls_in`). Interim rule
-(G.10 contract PR): any URL drops the row. Rule 1 of ADR-018 amendment 5 (a URL that matches a
-shown chunk's url becomes ``{{link:n}}``) comes with target building; MultiDoc2Dial chunks have no
-url, so no URL can match today and the interim rule drops the same rows.
+a URL the link rules cannot place (``url_not_in_context``, ``url_not_supporting``,
+``too_many_links``, ``link_malformed``, ``link_line_not_identical``:
+:data:`~cx_voice.data.link_targets.DROP_REASONS`). MultiDoc2Dial chunks have no url, so every URL
+in a MultiDoc2Dial reply is ``url_not_in_context`` and every kept row links through the closing
+line.
 
 ``not_covered``, two origins:
 
@@ -95,6 +96,7 @@ import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Final, cast
 
@@ -114,7 +116,6 @@ from cx_voice.common.schemas import (
     Source,
     Variant,
     jsonl_dict,
-    urls_in,
 )
 from cx_voice.data.format import (
     FrozenEvalError,
@@ -126,6 +127,9 @@ from cx_voice.data.format import (
     history_messages,
     split_of,
 )
+from cx_voice.data.link_mining import RESOURCE as LINK_PHRASES_PATH
+from cx_voice.data.link_mining import load_phrases
+from cx_voice.data.link_targets import DROP_REASONS, LinkTarget, build_link_target
 from cx_voice.data.retrieve import Retriever, build_query, last_customer_message
 from cx_voice.train.privileged import build_teacher_prompt
 
@@ -388,6 +392,17 @@ def history_recall(conv: Conversation, i: int, reply: str) -> float:
     return len(ref & hist) / len(ref)
 
 
+@lru_cache(maxsize=1)
+def default_link_phrases() -> tuple[str, ...]:
+    """The curated closing-line templates of ``resources/link_phrases.json`` (rule 3)."""
+    return tuple(load_phrases(LINK_PHRASES_PATH))
+
+
+def link_phrases_sha256(phrases: Sequence[str]) -> str:
+    """sha256 of the template list in use: the dataset depends on it, so the manifest records it."""
+    return hashlib.sha256("\n".join(phrases).encode("utf-8")).hexdigest()
+
+
 def _h(*parts: object) -> int:
     return int.from_bytes(hashlib.sha256(":".join(map(str, parts)).encode()).digest()[:8], "big")
 
@@ -451,6 +466,8 @@ class Candidate:
     """Earlier agent turns already cover the real reply (never converted)."""
     conv: Conversation | None = None
     turn: int = -1
+    link: LinkTarget | None = None
+    """How the grounded target was built from the real reply (link rules, G.5)."""
 
     def key(self, seed: int) -> int:
         return _h(seed, "pick", self.variant, self.row_id)
@@ -540,6 +557,20 @@ class VariantReport:
     ``source_page``, ``none`` = not linkable), ADR-018 amendment 5."""
     supports_shown: Counter[tuple[str, int]] = field(default_factory=Counter)
     """``(split, n)`` -> written grounded rows that show ``n`` supporting chunks."""
+    links_mapped: int = 0
+    """URLs of real replies turned into ``{{link:n}}`` (rule 1), over written grounded rows."""
+    links_mapped_rows: int = 0
+    """Written grounded rows with at least one mapped URL."""
+    links_appended: Counter[str] = field(default_factory=Counter)
+    """Closing-line template -> written grounded rows that got it (rule 3)."""
+    links_append_skipped: int = 0
+    """Written grounded rows that got no closing line because it would pass ``MAX_TARGET_CHARS``."""
+    main_not_linkable: int = 0
+    """Written grounded rows whose main supporting chunk is not linkable (nothing appended)."""
+    links_by_split: Counter[tuple[str, str]] = field(default_factory=Counter)
+    """``(split, "mapped" | "appended" | "none")`` -> written grounded rows."""
+    link_phrases_sha256: str = ""
+    link_phrases: list[str] = field(default_factory=list)
     """Variant -> written targets that hold a raw URL (0: the contract forbids them)."""
 
     def as_dict(self) -> dict[str, Any]:
@@ -632,12 +663,36 @@ class VariantReport:
                 "chunks_not_linkable": self.chunks_by_link_source.get("none", 0),
                 "chunks_by_link_source": dict(sorted(self.chunks_by_link_source.items())),
             },
+            "links": self.links_dict(),
             "supports_per_grounded_row": {
                 split: {
                     str(n): k for (sp, n), k in sorted(self.supports_shown.items()) if sp == split
                 }
                 for split in sorted({sp for sp, _ in self.supports_shown})
             },
+        }
+
+    def links_dict(self) -> dict[str, Any]:
+        """Link counts over written grounded rows and eval answer items, the drops by reason, the
+        shown chunks by linkability and the phrase list used (ADR-018 amendment 5, rules 1 to 4)."""
+        appended = sum(self.links_appended.values())
+        return {
+            "mapped": self.links_mapped,
+            "appended": appended,
+            "appended_by_phrase": dict(sorted(self.links_appended.items())),
+            "rows_with_mapped_link": self.links_mapped_rows,
+            "grounded_rows": sum(n for (_, v), n in self.rows.items() if v == "grounded"),
+            "main_not_linkable": self.main_not_linkable,
+            "append_skipped_too_long": self.links_append_skipped,
+            "chunks_linkable": sum(n for k, n in self.chunks_by_link_source.items() if k != "none"),
+            "chunks_not_linkable": self.chunks_by_link_source.get("none", 0),
+            "drops": {r: self.drops.get(f"grounded.{r}", 0) for r in DROP_REASONS},
+            "by_split": {
+                s: {k: n for (sp, k), n in sorted(self.links_by_split.items()) if sp == s}
+                for s in sorted({sp for sp, _ in self.links_by_split})
+            },
+            "phrases_sha256": self.link_phrases_sha256,
+            "phrases": list(self.link_phrases),
         }
 
     def filler_only(self) -> dict[str, Any]:
@@ -827,8 +882,10 @@ def _md2d_candidates(
     fillers: _Fillers,
     rep: VariantReport,
     sent: set[tuple[str, int]] | None,
+    phrases: Sequence[str] | None = None,
 ) -> list[Candidate]:
     assert cfg.grounded is not None
+    phrases = phrases if phrases is not None else default_link_phrases()
     seed = cfg.split.seed
     dmin, dmax = cfg.grounded.distractors.min, cfg.grounded.distractors.max
     meta = conv.meta or {}
@@ -952,16 +1009,20 @@ def _md2d_candidates(
             else:
                 shown = [*sup, *(chunks[c] for c in irr)]
                 rng.shuffle(shown)
-                if urls_in(reply):  # interim: rule 1 (URL -> {{link:n}}) is not built yet
-                    reason = "url_not_in_context"
-                elif _docs_chars(shown) > MAX_DOCS_CHARS:
+                sup_ids = set(supports)
+                rec = record.model_copy(
+                    update={"distractor_ids": [c.id for c in shown if c.id not in sup_ids]}
+                )
+                lt = build_link_target(
+                    reply, shown, rec, phrases, seed=seed, row_id=row_id, max_chars=MAX_TARGET_CHARS
+                )
+                if lt.drop is not None:
+                    reason = lt.drop
+                elif _docs_chars(shown) > MAX_DOCS_CHARS or len(lt.target or "") > MAX_TARGET_CHARS:
                     reason = "too_long"
                 else:
-                    sup_ids = set(supports)
-                    rec = record.model_copy(
-                        update={"distractor_ids": [c.id for c in shown if c.id not in sup_ids]}
-                    )
-                    g = _cand("grounded", conv, i, split, prompt, reply)
+                    g = _cand("grounded", conv, i, split, prompt, lt.target)
+                    g.link = lt
                     g.chunks, g.record, g.filler = shown, rec, filler
                     g.supports = [n for n, c in enumerate(shown, 1) if c.id in sup_ids]
                     # fillers are unlabelled: irrelevant by construction (another domain)
@@ -1504,6 +1565,7 @@ def build_variants(
     retriever: Retriever,
     sent: set[tuple[str, int]] | None = None,
     label_splits: Sequence[str] = ("train",),
+    link_phrases: Sequence[str] | None = None,
 ) -> VariantsResult:
     """Build every grounded row (module docstring). ``sent``: turns the label stage sent to the
     judge, so a missing label is ``label_failed`` rather than ``no_label``. ``label_splits``:
@@ -1519,12 +1581,14 @@ def build_variants(
     rep = VariantReport(top_k=g.retriever.top_k, min_share=g.min_grounded_share)
     rep.label_splits = [s for s in ("train", "dev", "eval") if s in label_splits]
     rep.share_splits = [s for s in ("train", "dev") if s in label_splits]
+    phrases = tuple(link_phrases) if link_phrases is not None else default_link_phrases()
+    rep.link_phrases, rep.link_phrases_sha256 = list(phrases), link_phrases_sha256(phrases)
     md2d = sorted(md2d_convs, key=lambda c: c.conversation_id)
     stamp = retrieved_at(md2d)
     fillers = _Fillers.build(md2d, chunks)
     cands: list[Candidate] = []
     for conv in md2d:
-        cands += _md2d_candidates(conv, cfg, chunks, fillers, rep, sent)
+        cands += _md2d_candidates(conv, cfg, chunks, fillers, rep, sent, phrases)
     holds: dict[str, list[tuple[str, str]]] = {}
     licenses = {c.conversation_id: c.license for c in filler_convs}
     for conv in sorted(filler_convs, key=lambda c: c.conversation_id):
@@ -1606,6 +1670,20 @@ def _finalise(
     return c.target
 
 
+def _count_links(lt: LinkTarget | None, split: str, rep: VariantReport) -> None:
+    """Link counts of one written grounded row (rules 1 and 3)."""
+    if lt is None:
+        return
+    rep.links_mapped += lt.mapped
+    rep.links_mapped_rows += lt.mapped > 0
+    if lt.appended is not None:
+        rep.links_appended[lt.appended] += 1
+    rep.main_not_linkable += lt.main_linkable is False
+    rep.links_append_skipped += lt.append_skipped
+    kind = "appended" if lt.appended else "mapped" if lt.mapped else "none"
+    rep.links_by_split[(split, kind)] += 1
+
+
 def _emit(
     c: Candidate, target: str, split: str, persona: str, out: VariantsResult, rep: VariantReport
 ) -> SFTRow | EvalItem:
@@ -1635,6 +1713,7 @@ def _emit(
     rep.gold_injected += c.gold_injected
     if c.variant == "grounded":
         rep.supports_shown[(split, len(c.supports))] += 1
+        _count_links(c.link, split, rep)
     rep.chunks_with_numbers += sum(bool(BRACKET_MARKER_RE.search(x.content)) for x in c.chunks)
     rep.chunks_shown += len(c.chunks)
     rep.chunks_with_url += sum(bool(x.url) for x in c.chunks)
@@ -1664,6 +1743,19 @@ def manifest_metrics(m: Mapping[str, Any]) -> dict[str, float]:
     for k in ("chunks_shown", "chunks_with_url", "chunks_linkable", "chunks_not_linkable"):
         if isinstance(urls.get(k), int):
             out[f"variants.urls.{k}"] = float(urls[k])
+    links = m.get("links") or {}
+    for k in (
+        "mapped",
+        "appended",
+        "main_not_linkable",
+        "append_skipped_too_long",
+        "rows_with_mapped_link",
+    ):
+        if isinstance(links.get(k), int):
+            out[f"variants.links.{k}"] = float(links[k])
+    out.update(
+        {f"variants.links.drop.{r}": float(n) for r, n in (links.get("drops") or {}).items()}
+    )
     out.update(
         {
             f"variants.urls.targets.{v}": float(n)
