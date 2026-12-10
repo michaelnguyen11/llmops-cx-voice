@@ -372,10 +372,9 @@ def render_markdown(report: Mapping[str, Any], meta: Mapping[str, Any]) -> str:
         "",
         "Limits (max violating items, module constants in `grounded_l1.HARD_LIMITS`): "
         + ", ".join(f"`{k}` {v}" for k, v in report["hard_limits"].items())
-        + ". URL provenance (ADR-018 amendment 3): every URL in a reply (one per "
-        "whitespace-separated token, bare domains included) must be the verbatim url of a chunk "
-        "shown for that item; an item whose chunks have no url fails on any URL. Replies carry "
-        "no citation markers.",
+        + ". URL provenance (interim, ADR-018 amendment 5): a reply writes no raw URL (one per "
+        "whitespace-separated token, bare domains included); the model links only through "
+        "`{{link:n}}`. Replies carry no citation markers.",
         "",
     ]  # fmt: skip
     rows = []

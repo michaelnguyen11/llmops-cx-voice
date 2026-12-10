@@ -10,33 +10,42 @@ Every grounded row, eval item and serving request renders chunks through this mo
 records :func:`template_info` (``id``, ``sha256``, ``provisional``) in the dataset manifest and the
 MLflow run, so a model is never used with a layout it was not trained on.
 
-Layout ``provisional-last-user-v1`` (v0 numbered chunks ``[n]`` and hid the url; v1 follows
-ADR-018 amendment 3: no citation markers, a link only by copying a shown url):
+Layout ``provisional-last-user-v2`` (ADR-018 amendment 5; v0 numbered chunks ``[n]`` and hid the
+url, v1 showed a ``URL:`` line to copy):
 
 - the student system message (spec 2.6) is unchanged;
-- the documents go in the LAST user message, before the customer text::
+- the documents go in the LAST user message, then the link instruction, then the customer text::
 
       <documents>
-      <document>
+      <document id="1" link="yes">
       Title: <title>
-      URL: <url>
       <content>
       </document>
 
-      <document>
-      Title: <title>
+      <document id="2">
       <content>
       </document>
       </documents>
+      <LINK_INSTRUCTION: "Share the relevant link like an agent would, using {{link:n}} ...">
 
       <customer message>
 
-- chunks are in ``rag_context`` order and carry NO number or ``[n]`` label, so nothing primes the
-  model to write citation markers;
-- the ``Title:`` line is left out when the title is empty, the ``URL:`` line when the chunk has no
-  url (the model then has no link to copy, and writes none);
+- chunks are in ``rag_context`` order; ``id`` is the 1-based position, the ``n`` of
+  ``{{link:n}}`` (:data:`cx_voice.common.schemas.LINK_RE`);
+- ``link="yes"`` marks a linkable chunk (:attr:`cx_voice.common.schemas.RagChunk.linkable`: it
+  has a url, or it comes from a public corpus whose documents are real pages, such as
+  MultiDoc2Dial); the attribute is left out otherwise. Only a ``link="yes"`` document may be
+  linked. The marker depends only on the chunk, so train and serve render it the same way;
+- the ``Title:`` line is left out when the title is empty;
+- **no url is ever shown** (nothing to copy; the serving layer puts it in,
+  :func:`cx_voice.common.links.render_links`);
 - no date or other metadata is shown;
-- an empty chunk list leaves the customer message unchanged (small talk).
+- an empty chunk list leaves the customer message unchanged (small talk): no documents and no
+  link instruction.
+
+The persona (``resources/persona.md``) stays teacher-only. The link instruction is part of the
+rendered last user message, so the OPSD teacher sees it too (its ``teacher_prompt`` contains that
+message, spec 2.3).
 
 Standard library plus the row contract (:mod:`cx_voice.common.schemas`) only: no ``swift``,
 ``vllm``, ``trl`` or ``anthropic``, so data, eval, serving and UAT code can all use it.
@@ -48,42 +57,59 @@ import hashlib
 import json
 from collections.abc import Sequence
 
-from cx_voice.common.schemas import Message, RagChunk
+from cx_voice.common.schemas import LINKABLE_SOURCE_SYSTEMS, Message, RagChunk
 
-TEMPLATE_ID = "provisional-last-user-v1"
+TEMPLATE_ID = "provisional-last-user-v2"
 PROVISIONAL = True
 """True until the owner confirms the production OSCAR layout (ADR-018)."""
 
 TITLE_LINE = "Title: {title}"
-URL_LINE = "URL: {url}"
-CHUNK_FORMAT = "<document>\n{lines}\n</document>"
-"""``lines``: the title line (if any title), the url line (if any url), then the content."""
+CHUNK_FORMAT = '<document id="{n}"{attrs}>\n{lines}\n</document>'
+"""``n``: 1-based position in ``rag_context``; ``attrs``: :data:`LINKABLE_ATTR` when the chunk
+is linkable, else empty; ``lines``: the title line (if any), then the content."""
+LINKABLE_ATTR = ' link="yes"'
 CHUNK_SEPARATOR = "\n\n"
 DOCUMENTS_FORMAT = "<documents>\n{chunks}\n</documents>"
-LAST_USER_FORMAT = "{documents}\n\n{customer}"
+LINK_INSTRUCTION = (
+    "Share the relevant link like an agent would, using {{link:n}} where n is the id of a "
+    'document marked link="yes"; never write URLs.'
+)
+"""The owner's instruction (ADR-018 amendment 5), with what ``n`` is and which documents."""
+LAST_USER_FORMAT = "{documents}\n{instruction}\n\n{customer}"
 
 
-def _render_chunk(chunk: RagChunk) -> str:
+def _render_chunk(n: int, chunk: RagChunk) -> str:
     lines = [TITLE_LINE.format(title=chunk.title)] if chunk.title else []
-    if chunk.url:
-        lines.append(URL_LINE.format(url=chunk.url))
     lines.append(chunk.content)
-    return CHUNK_FORMAT.format(lines="\n".join(lines))
+    attrs = LINKABLE_ATTR if chunk.linkable else ""
+    return CHUNK_FORMAT.format(n=n, attrs=attrs, lines="\n".join(lines))
 
 
 def render_documents(chunks: Sequence[RagChunk]) -> str:
     """The ``<documents>`` block for ``chunks``; ``""`` when there are none."""
     if not chunks:
         return ""
-    body = CHUNK_SEPARATOR.join(_render_chunk(c) for c in chunks)
+    body = CHUNK_SEPARATOR.join(_render_chunk(n, c) for n, c in enumerate(chunks, 1))
     return DOCUMENTS_FORMAT.format(chunks=body)
 
 
 def render_last_user(customer_text: str, chunks: Sequence[RagChunk]) -> str:
-    """The last user message: documents, a blank line, then the customer text unchanged."""
+    """The last user message: documents, the link instruction, a blank line, then the customer
+    text unchanged."""
     if not chunks:
         return customer_text
-    return LAST_USER_FORMAT.format(documents=render_documents(chunks), customer=customer_text)
+    return LAST_USER_FORMAT.format(
+        documents=render_documents(chunks), instruction=LINK_INSTRUCTION, customer=customer_text
+    )
+
+
+def strip_documents(last_user: str, chunks: Sequence[RagChunk]) -> str:
+    """The customer text of a last user message rendered by :func:`render_last_user` with
+    ``chunks``; ``last_user`` unchanged when it does not start with that rendering."""
+    if not chunks:
+        return last_user
+    prefix = render_last_user("", chunks)
+    return last_user[len(prefix) :] if last_user.startswith(prefix) else last_user
 
 
 def render_messages(messages: Sequence[Message], chunks: Sequence[RagChunk]) -> list[Message]:
@@ -105,14 +131,17 @@ def _canonical_description() -> str:
         {
             "id": TEMPLATE_ID,
             "title_line": TITLE_LINE,
-            "url_line": URL_LINE,
             "chunk_format": CHUNK_FORMAT,
-            "chunk_lines": "title line if title, url line if url, then content",
+            "chunk_lines": "title line if title, then content; never the url",
+            "link_attribute": f"{LINKABLE_ATTR} if the chunk is linkable, else nothing",
+            "linkable": "url, or source_system in LINKABLE_SOURCE_SYSTEMS "
+            + str(sorted(LINKABLE_SOURCE_SYSTEMS)),
             "chunk_separator": CHUNK_SEPARATOR,
             "documents_format": DOCUMENTS_FORMAT,
+            "link_instruction": LINK_INSTRUCTION,
             "last_user_format": LAST_USER_FORMAT,
             "placement": "last_user",
-            "order": "rag_context order, no numbering",
+            "order": "rag_context order, id = 1-based position",
             "empty": "customer message unchanged",
         },
         sort_keys=True,

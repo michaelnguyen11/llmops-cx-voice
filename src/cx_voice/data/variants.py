@@ -7,7 +7,9 @@ the plain format reads, never a second load. Output: rows for ``grounded/sft/{tr
 ``grounded/opsd/voice.jsonl`` and ``grounded/eval/eval-grounded-vE.jsonl`` plus a manifest.
 
 Targets are always real human agent text, never edited. Claude only labelled the chunks (G.3);
-nothing here writes, inserts or edits text (no citation markers, no URLs: ADR-018 amendment 3).
+nothing here writes, inserts or edits text yet. ADR-018 amendment 5 (G.10) will add
+``{{link:n}}`` placeholders to grounded targets (rules 1, 3 and 4, a follow-up PR); until then a
+grounded target holds no link.
 
 Variants (spec 2.2, 2.7; owner rules)
 -------------------------------------
@@ -18,9 +20,10 @@ they neither back the reply nor are clearly irrelevant); when the turn has fewer
 than ``distractors.min``, cross-domain fillers (below) top it up. Order shuffled with a seeded RNG
 per row. The target is the real reply. Dropped: a reply with a bracketed number
 (:data:`BRACKET_MARKER_RE`, a MultiDoc2Dial span-id artifact: ``bracket_marker``), and a reply with
-a URL that is not the verbatim ``url`` of a shown chunk (``url_not_in_chunks``,
-:func:`~cx_voice.common.schemas.unprovenanced_urls`; MultiDoc2Dial chunks have no url, so any URL
-drops the row).
+a raw URL (``url_not_in_context``, :func:`~cx_voice.common.schemas.urls_in`). Interim rule
+(G.10 contract PR): any URL drops the row. Rule 1 of ADR-018 amendment 5 (a URL that matches a
+shown chunk's url becomes ``{{link:n}}``) comes with target building; MultiDoc2Dial chunks have no
+url, so no URL can match today and the interim rule drops the same rows.
 
 ``not_covered``, two origins:
 
@@ -111,7 +114,7 @@ from cx_voice.common.schemas import (
     Source,
     Variant,
     jsonl_dict,
-    unprovenanced_urls,
+    urls_in,
 )
 from cx_voice.data.format import (
     FrozenEvalError,
@@ -530,11 +533,14 @@ class VariantReport:
     chunks_shown: int = 0
     """Chunks shown, summed over written rows (a chunk shown in two rows counts twice)."""
     chunks_with_url: int = 0
-    """Of :attr:`chunks_shown`, those with a ``url`` (the only links a target may hold)."""
+    """Of :attr:`chunks_shown`, those with a ``url`` (rendered for a ``{{link:n}}`` at serving)."""
     targets_with_url: Counter[str] = field(default_factory=Counter)
+    chunks_by_link_source: Counter[str] = field(default_factory=Counter)
+    """Chunks shown by :attr:`~cx_voice.common.schemas.RagChunk.link_source` (``url``,
+    ``source_page``, ``none`` = not linkable), ADR-018 amendment 5."""
     supports_shown: Counter[tuple[str, int]] = field(default_factory=Counter)
     """``(split, n)`` -> written grounded rows that show ``n`` supporting chunks."""
-    """Variant -> written targets that hold a URL (all verbatim chunk urls, by the drop rule)."""
+    """Variant -> written targets that hold a raw URL (0: the contract forbids them)."""
 
     def as_dict(self) -> dict[str, Any]:
         def nest2(c: Counter[tuple[str, str]]) -> dict[str, dict[str, int]]:
@@ -620,6 +626,11 @@ class VariantReport:
                 "chunks_shown": self.chunks_shown,
                 "chunks_with_url": self.chunks_with_url,
                 "targets_with_url": dict(sorted(self.targets_with_url.items())),
+                "chunks_linkable": sum(
+                    n for k, n in self.chunks_by_link_source.items() if k != "none"
+                ),
+                "chunks_not_linkable": self.chunks_by_link_source.get("none", 0),
+                "chunks_by_link_source": dict(sorted(self.chunks_by_link_source.items())),
             },
             "supports_per_grounded_row": {
                 split: {
@@ -941,8 +952,8 @@ def _md2d_candidates(
             else:
                 shown = [*sup, *(chunks[c] for c in irr)]
                 rng.shuffle(shown)
-                if unprovenanced_urls(reply, shown):  # a link the model could not copy
-                    reason = "url_not_in_chunks"
+                if urls_in(reply):  # interim: rule 1 (URL -> {{link:n}}) is not built yet
+                    reason = "url_not_in_context"
                 elif _docs_chars(shown) > MAX_DOCS_CHARS:
                     reason = "too_long"
                 else:
@@ -1627,6 +1638,7 @@ def _emit(
     rep.chunks_with_numbers += sum(bool(BRACKET_MARKER_RE.search(x.content)) for x in c.chunks)
     rep.chunks_shown += len(c.chunks)
     rep.chunks_with_url += sum(bool(x.url) for x in c.chunks)
+    rep.chunks_by_link_source.update(x.link_source or "none" for x in c.chunks)
     rep.targets_with_url[c.variant] += bool(URL_RE.search(target))
     return row
 
@@ -1649,7 +1661,7 @@ def manifest_metrics(m: Mapping[str, Any]) -> dict[str, float]:
         out.update({f"variants.rows.{split}.{v}": float(n) for v, n in per.items()})
     out.update({f"variants.drop.{k}": float(n) for k, n in m["drops"].items()})
     urls = m.get("urls") or {}
-    for k in ("chunks_shown", "chunks_with_url"):
+    for k in ("chunks_shown", "chunks_with_url", "chunks_linkable", "chunks_not_linkable"):
         if isinstance(urls.get(k), int):
             out[f"variants.urls.{k}"] = float(urls[k])
     out.update(

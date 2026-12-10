@@ -62,7 +62,7 @@ from cx_voice.common.judge import (
     make_client,
 )
 from cx_voice.common.judge_cli import DEFAULT_CONCURRENCY, DEFAULT_TIMEOUT_S, ClaudeCliJudge
-from cx_voice.common.rag_prompt import render_documents
+from cx_voice.common.rag_prompt import strip_documents
 from cx_voice.common.schemas import EvalItem, RagChunk
 
 RUBRIC_PATH: Final = Path(__file__).resolve().parents[3] / "resources" / "grounded_judge_rubric.md"
@@ -123,11 +123,7 @@ def _esc(text: str, limit: int) -> str:
 
 def customer_text(item: EvalItem) -> str:
     """The customer message of the last user turn, without the rendered documents block."""
-    last = item.context[-1].content
-    prefix = render_documents(item.rag_context or [])
-    if prefix and last.startswith(prefix + "\n\n"):
-        return last[len(prefix) + 2 :]
-    return last
+    return strip_documents(item.context[-1].content, item.rag_context or [])
 
 
 def _conversation(item: EvalItem) -> str:

@@ -468,14 +468,17 @@ def _hold_section(m: Mapping[str, Any]) -> list[str]:
 def _links_section(m: Mapping[str, Any]) -> list[str]:
     u = m.get("urls") or {}
     sp = m.get("supports_per_grounded_row") or {}
-    out = ["", "## Links and supporting chunks (ADR-018 amendment 3)", ""]
+    out = ["", "## Links and supporting chunks (ADR-018 amendment 5)", ""]
     out += [
-        "No citation markers. A target keeps a URL only when it is the verbatim `url` of a "
-        "chunk shown in that row; otherwise the row is dropped (`grounded.url_not_in_chunks`). "
-        "URLs are never inserted or edited. The prompt shows a chunk's url on a `URL:` line "
-        "only when it has one. A reply with a bracketed number such as `[25]` (a MultiDoc2Dial "
-        "span-id artifact) is dropped (`grounded.bracket_marker`), so the model does not learn "
-        "to write citation-like markers.",
+        "No citation markers and no raw URLs in targets: the model links a linkable chunk (a url, "
+        "or a MultiDoc2Dial page) with `{{link:n}}`, rendered to the url at serving. Interim "
+        "(G.10 contract): a grounded reply with any URL is dropped "
+        "(`grounded.url_not_in_context`); turning a URL that matches a shown chunk into "
+        "`{{link:n}}` and appending a link line come with target building. The prompt never "
+        'shows a url, only `link="yes"` on linkable documents. A reply with a bracketed number '
+        "such as `[25]` (a MultiDoc2Dial span-id "
+        "artifact) is dropped (`grounded.bracket_marker`), so the model does not learn to write "
+        "citation-like markers.",
         "",
     ]
     out += _table(
@@ -483,10 +486,13 @@ def _links_section(m: Mapping[str, Any]) -> list[str]:
         [
             ["chunks shown (summed over rows)", u.get("chunks_shown", "n/a")],
             ["of which with a url", u.get("chunks_with_url", "n/a")],
+            ["of which linkable", u.get("chunks_linkable", "n/a")],
+            ["of which not linkable", u.get("chunks_not_linkable", "n/a")],
+            ["chunks by link source", u.get("chunks_by_link_source") or "n/a"],
             ["targets with a URL, by variant", u.get("targets_with_url") or "none"],
             [
-                "rows dropped: URL not a shown chunk's url",
-                (m.get("drops") or {}).get("grounded.url_not_in_chunks", 0),
+                "rows dropped: URL in the reply (`url_not_in_context`)",
+                (m.get("drops") or {}).get("grounded.url_not_in_context", 0),
             ],
             [
                 "grounded rows by supporting chunks shown (split: {n: rows})",
@@ -574,9 +580,10 @@ def _open_items(m: Mapping[str, Any]) -> list[str]:
         "supports / partial chunk's (G.3 labels are about the reply, so a same-article chunk "
         "could still answer the question), else cross-domain fillers; customer turns that are "
         "no question or request are not used (`not_covered.nc_not_a_request`).",
-        "- **No links in the pilot**: MultiDoc2Dial chunks have no url, so the pilot model never "
-        "sees a link to copy; link copying needs Phase 0 OSCAR / `/search/mop` data. The risk "
-        "that the model invents links is caught by the eval hard limit `url_provenance`.",
+        "- **Links in the pilot**: MultiDoc2Dial chunks have no url but are linkable (real "
+        "public pages, ADR-018 amendment 5), so grounded targets may carry `{{link:n}}` once "
+        "target building lands; offline they cannot be rendered to a real URL (`link_no_url`). "
+        "A raw URL the model writes fails the eval hard limit `url_provenance`.",
         "- **Lineage of MultiDoc2Dial not_covered rows** (owner decision): `source` stays "
         "`multidoc2dial` (the prompt), `license` is the SPDX expression `Apache-2.0 AND MIT` "
         "(the target is an ABCD hold turn); the ABCD turn id is in `grounded/manifest.json` "

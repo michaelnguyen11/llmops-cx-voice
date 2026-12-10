@@ -44,10 +44,14 @@ TeacherId = Literal["voice", "base"]
 
 EvalKind = Literal["voice", "tool", "policy", "slop_negative"]
 Variant = Literal["grounded", "not_covered", "small_talk"]
-"""Grounded-row kind (spec 2.2, ADR-018): answer from the docs (a link only as a shown chunk's
-verbatim url); the docs do not cover it (abstain / "let me check"); small talk with no docs."""
+"""Grounded-row kind (spec 2.2, ADR-018): answer from the docs (a link only as a ``{{link:n}}``
+placeholder); the docs do not cover it (abstain / "let me check"); small talk with no docs."""
 ExpectedBehavior = Literal["answer", "abstain", "small_talk"]
 """What a grounded eval item expects (spec 2.4)."""
+LINKED_VARIANT: Variant = "grounded"
+"""The only variant whose target may hold ``{{link:n}}`` (spec 2.2, ADR-018 amendment 5)."""
+LINKED_BEHAVIOR: ExpectedBehavior = "answer"
+"""The only expected behaviour whose eval reference may hold ``{{link:n}}``."""
 FeedbackMode = Literal["blind_review", "draft_edit"]
 FeedbackDecision = Literal["prefer_model", "prefer_human", "tie", "send", "edit", "reject"]
 
@@ -58,65 +62,209 @@ DECISIONS_BY_MODE: dict[str, frozenset[str]] = {
 
 _EMAIL = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
 
-URL_TLDS = ("com", "org", "net", "gov", "edu", "io", "co", "us", "uk", "info", "biz", "mil")
+URL_TLDS = (
+    # generic
+    "com",
+    "org",
+    "net",
+    "gov",
+    "edu",
+    "mil",
+    "int",
+    "info",
+    "biz",
+    "io",
+    "ai",
+    "app",
+    "dev",
+    "co",
+    "ly",
+    "gl",
+    "tv",
+    "ws",
+    "fm",
+    "gg",
+    "xyz",
+    # country codes. Left out: two-letter English words ("in", "is", "it", "to", "me", "no",
+    # "so", "at", "be", "am", "pm", "my", "id", "do", "by", "as"; "us" is kept from the old
+    # list), because chat joins sentences without a space ("ok.so", "done.it") far more often
+    # than it writes such a bare domain, and file extensions ("pl", "cc", "sh", "py", "rs",
+    # "md"). With a path they still count (``youtu.be/x``, ``amzn.to/x``).
+    "us",
+    "uk",
+    "ca",
+    "au",
+    "nz",
+    "ie",
+    "eu",
+    "de",
+    "fr",
+    "es",
+    "nl",
+    "se",
+    "dk",
+    "fi",
+    "pt",
+    "ch",
+    "cz",
+    "gr",
+    "ru",
+    "jp",
+    "cn",
+    "kr",
+    "hk",
+    "sg",
+    "tw",
+    "vn",
+    "ph",
+    "ae",
+    "za",
+    "br",
+    "mx",
+    "ar",
+    "cl",
+)
+"""TLDs that make a bare domain WITHOUT a path a URL (``ssa.gov``, ``bit.ly``, ``t.co``). A bare
+domain WITH a path is a URL for any alphabetic TLD of 2 to 24 letters (``tinyurl.page/x``) that is
+not in :data:`FILE_SUFFIXES`."""
+# fmt: off
+FILE_SUFFIXES = (
+    "pdf", "doc", "docx", "txt", "rtf", "csv", "tsv", "xls", "xlsx", "ppt", "pptx", "odt",
+    "jpg", "jpeg", "png", "gif", "bmp", "svg", "webp", "mp3", "mp4",
+    "zip", "gz", "tgz", "bz2", "xz", "tar", "rar",
+    "conf", "cfg", "ini", "log", "json", "xml", "yml", "yaml", "toml",
+    "htm", "html", "php", "asp", "aspx", "sh", "py", "pl", "rb", "js", "ts",
+    "exe", "msi", "dmg", "deb", "rpm", "iso", "img", "bin", "dll", "so",
+    "local", "daily", "weekly", "monthly", "hourly", "allow", "deny", "d",
+)
+# fmt: on
+"""File and folder suffixes that are not TLDs in the path rule of :data:`URL_RE`: ``form.pdf/``,
+``cron.daily/``, ``hosts.allow/hosts.deny`` are file names, not links."""
+_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_DOMAIN = rf"(?<![/\\]){_LABEL}(?:\.{_LABEL})*\."
 URL_RE = re.compile(
     r"https?://"
     r"|\bwww\."
-    r"|\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:" + "|".join(URL_TLDS) + r")\b(?:/\S*)?",
+    rf"|\b{_DOMAIN}(?!(?:" + "|".join(FILE_SUFFIXES) + r")/)[a-z]{2,24}/"
+    rf"|\b{_DOMAIN}(?:" + "|".join(URL_TLDS) + r")\b",
     re.IGNORECASE | re.ASCII,
 )
-"""A URL in a reply: a scheme, ``www.`` at a word start, or a bare domain (word, dot, a common
-TLD from :data:`URL_TLDS`, optional path) at word boundaries. ``ssa.gov`` and
-``example.com/refund`` match; ``Awww.`` and ``e.g. this`` do not. A grounded target may contain
-one only as the verbatim ``url`` of a shown chunk (:func:`unprovenanced_urls`, ADR-018 amendment
-3)."""
+"""A raw URL (spec 2.2, ADR-018 amendment 5): a scheme; ``www.`` at a word start; a bare domain
+(dot-separated ``[a-z0-9-]`` labels, not right after ``/`` or ``\\``, so file paths such as
+``/etc/cron.daily/`` do not count) followed by ``/``, for any alphabetic TLD not in
+:data:`FILE_SUFFIXES`; or a bare domain without a path whose TLD is in :data:`URL_TLDS`.
+``ssa.gov``, ``bit.ly``, ``example.com/refund`` and ``youtu.be/x`` match; ``e.g.``, ``a.m.``,
+``U.S.``, ``3.50``, ``form.pdf``, ``node.js``, ``install.pl`` and ``ok.so`` do not. The domain of
+an e-mail address matches (``help@ssa.gov``): the model must not invent one either. No grounded
+target holds one: the model links only through ``{{link:n}}``."""
 URL_TRAILING = ".,;:!?)]}>\"'"
 """Punctuation that may follow a URL in running text (``see https://x/y.``); stripped from the end
-of a URL token, one character at a time, when matching it against chunk urls."""
+of a URL token, one character at a time."""
 
 
-def _url_tokens(text: str) -> list[str]:
-    """One string per whitespace-separated token that holds a :data:`URL_RE` match: the token from
-    its first match to its end (``(https://x/y).`` -> ``https://x/y).``)."""
-    out: list[str] = []
-    for tok in text.split():
-        m = URL_RE.search(tok)
-        if m is not None:
-            out.append(tok[m.start() :])
-    return out
-
-
-def urls_in(text: str) -> list[str]:
-    """Every URL in ``text``, in order (repeats kept), one per whitespace-separated token.
+def url_spans(text: str) -> list[tuple[int, int]]:
+    """``(start, end)`` of every raw URL in ``text``, in order, one per whitespace-separated token.
 
     A token counts once however many :data:`URL_RE` matches it holds (``https://www.ssa.gov/x``
     is one URL, ``ssa.gov or www.va.gov`` two); the URL runs from the token's first match to its
     end, without trailing :data:`URL_TRAILING` punctuation.
     """
-    return [t.rstrip(URL_TRAILING) for t in _url_tokens(text)]
+    out: list[tuple[int, int]] = []
+    for tok in re.finditer(r"\S+", text):
+        word = tok.group(0)
+        m = URL_RE.search(word)
+        if m is not None:
+            start = tok.start() + m.start()
+            end = start + len(word[m.start() :].rstrip(URL_TRAILING))
+            if end > start:
+                out.append((start, end))
+    return out
 
 
-def _provenanced(token: str, allowed: set[str]) -> bool:
-    """``token`` is a chunk url, possibly followed by trailing punctuation."""
-    t = token
-    while True:
-        if t in allowed:
-            return True
-        if not t or t[-1] not in URL_TRAILING:
-            return False
-        t = t[:-1]
+def urls_in(text: str) -> list[str]:
+    """Every raw URL in ``text`` (:func:`url_spans`), in order, repeats kept."""
+    return [text[s:e] for s, e in url_spans(text)]
 
 
-def unprovenanced_urls(text: str, chunks: Sequence[RagChunk]) -> list[str]:
-    """The URLs of ``text`` (:func:`urls_in`) that are not the verbatim ``url`` of a chunk.
+# --- link placeholders (spec 2.2, ADR-018 amendment 5) ---------------------------------------
 
-    Provenance rule (spec 2.2, ADR-018 amendment 3): the model may write a link only by copying
-    the ``url`` of a chunk it was shown, character for character (trailing sentence punctuation
-    after it is allowed). A bare domain, a shortened, re-cased or edited url, or any URL when no
-    chunk has a url (``[]``: small talk, or MultiDoc2Dial, which has no urls) is unprovenanced.
+MAX_LINKS = 2
+"""At most this many ``{{link:n}}`` placeholders in one reply (owner rule 4)."""
+LINK_RE = re.compile(r"\{\{link:([1-9][0-9]*)\}\}")
+"""The only way a reply links a document: exactly ``{{link:n}}``, ``n`` the 1-based position of a
+chunk in the row's ``rag_context``, shown as ``<document id="n" link="yes">`` (spec 2.7). Lower
+case, no spaces, no leading zero."""
+LINK_LIKE_RE = re.compile(r"\{\{?\s*link\b[^{}\n]*\}?\}", re.IGNORECASE)
+"""Anything that looks like a placeholder (``{{ link:1 }}``, ``{link:1}``, ``{{Link:2}}``,
+``{{link:0}}``, ``{{link:n}}``). One that is not an exact :data:`LINK_RE` match is malformed."""
+
+
+def link_placeholder(n: int) -> str:
+    """``{{link:n}}`` for the 1-based chunk position ``n``."""
+    if n < 1:
+        raise ValueError(f"link positions are 1-based, got {n}")
+    return "{{link:" + str(n) + "}}"
+
+
+def links_in(text: str) -> list[int]:
+    """The chunk positions of every exact ``{{link:n}}`` in ``text``, in order (repeats kept)."""
+    return [int(m.group(1)) for m in LINK_RE.finditer(text)]
+
+
+def malformed_links(text: str) -> list[str]:
+    """Placeholder look-alikes (:data:`LINK_LIKE_RE`) that are not an exact ``{{link:n}}``."""
+    return [m.group(0) for m in LINK_LIKE_RE.finditer(text) if not LINK_RE.fullmatch(m.group(0))]
+
+
+LinkSource = Literal["url", "source_page"]
+"""Why a chunk is linkable (:attr:`RagChunk.link_source`)."""
+LINKABLE_SOURCE_SYSTEMS: frozenset[str] = frozenset({"multidoc2dial"})
+"""``RagChunk.source_system`` values whose documents are real public pages, so a chunk from them
+is linkable without a stored url (ADR-018 amendment 5, owner: MultiDoc2Dial documents are real
+DMV / SSA / studentaid / VA pages). The model only picks ``n``; no url is ever invented: offline
+there is nothing to substitute, and at serving the url comes from ``/search/mop``. Only add a
+source whose every document is a public page."""
+
+LinkProblem = Literal[
+    "raw_url",
+    "malformed_link",
+    "links_not_allowed",
+    "unresolved_link",
+    "link_not_linkable",
+    "too_many_links",
+]
+"""Why a text breaks the link rules (:func:`link_problems`)."""
+
+
+def link_problems(
+    text: str, chunks: Sequence[RagChunk], *, links_allowed: bool
+) -> list[LinkProblem]:
+    """Every link rule ``text`` breaks (spec 2.2), in a fixed order; ``[]`` when none.
+
+    This is link **resolution** (validation), keyed on :attr:`RagChunk.linkable`; it never needs
+    a url. Rendering (substitution of the url) is :func:`cx_voice.common.links.render_links`.
+
+    ``raw_url``: a URL (:data:`URL_RE`) is written out; ``malformed_link``: a placeholder
+    look-alike; ``links_not_allowed``: a placeholder where none may be (``not_covered``,
+    ``small_talk``); ``unresolved_link``: an ``n`` greater than ``len(chunks)``;
+    ``link_not_linkable``: an ``n`` naming a chunk that is not linkable; ``too_many_links``: more
+    than :data:`MAX_LINKS` placeholders.
     """
-    allowed = {c.url for c in chunks if c.url}
-    return [t.rstrip(URL_TRAILING) for t in _url_tokens(text) if not _provenanced(t, allowed)]
+    out: list[LinkProblem] = []
+    if url_spans(text):
+        out.append("raw_url")
+    if malformed_links(text):
+        out.append("malformed_link")
+    ns = links_in(text)
+    if ns and not links_allowed:
+        out.append("links_not_allowed")
+    if any(n > len(chunks) for n in ns):
+        out.append("unresolved_link")
+    if any(n <= len(chunks) and not chunks[n - 1].linkable for n in ns):
+        out.append("link_not_linkable")
+    if len(ns) > MAX_LINKS:
+        out.append("too_many_links")
+    return out
 
 
 class RowModel(BaseModel):
@@ -239,9 +387,11 @@ def chunk_id_fallback(url: str | None, title: str, content: str) -> str:
 class RagChunk(RowModel):
     """One retrieved document chunk, stored raw on the row so the prompt can be re-rendered.
 
-    Field names follow the OSCAR data-service contract v3 (spec 2.2). ``title``, ``url`` (when
-    present) and ``content`` are shown to the model (spec 2.7); a reply may link a chunk only by
-    copying its ``url`` verbatim, and a chunk without a url gets no link (ADR-018 amendment 3).
+    Field names follow the OSCAR data-service contract v3 (spec 2.2). ``title`` and ``content``
+    are shown to the model (spec 2.7), the ``url`` never is, only whether the chunk is
+    :attr:`linkable` (``link="yes"``). A reply links a linkable chunk with ``{{link:n}}`` and the
+    serving layer puts the url in (:func:`cx_voice.common.links.render_links`, ADR-018
+    amendment 5); a chunk that is not linkable is never linked.
     """
 
     id: str = Field(min_length=1)
@@ -281,6 +431,26 @@ class RagChunk(RowModel):
     @classmethod
     def _iso(cls, v: str | None) -> str | None:
         return _check_iso_date(v)
+
+    @property
+    def link_source(self) -> LinkSource | None:
+        """Why the chunk may be linked (ADR-018 amendment 5): ``"url"`` when it has a url,
+        ``"source_page"`` when its ``source_system`` is in :data:`LINKABLE_SOURCE_SYSTEMS` (a
+        public corpus whose documents are real pages, but the row stores no url), else ``None``.
+        Derived, never stored: the JSONL wire format and every stored chunk are unchanged, and no
+        url string is ever invented."""
+        if self.url:
+            return "url"
+        if self.source_system is not None and self.source_system in LINKABLE_SOURCE_SYSTEMS:
+            return "source_page"
+        return None
+
+    @property
+    def linkable(self) -> bool:
+        """The model may link this chunk with ``{{link:n}}``: the prompt marks it
+        ``link="yes"``, the row contract and target rule 3 key on it. Rule 1 (an agent URL that
+        matches a chunk) and rendering key on :attr:`url` instead."""
+        return self.link_source is not None
 
 
 class RetrievalRecord(RowModel):
@@ -390,9 +560,10 @@ def _check_rag(
 ) -> None:
     """Shared grounded rules (spec 2.2): pairing, docs vs variant, unique ids, docs in the prompt.
 
-    ``prompt`` are the messages the model sees. Every chunk content must appear verbatim in at
-    least one of them, so the chunks really are shown (layout-agnostic: it holds for any rendering
-    of spec 2.7).
+    ``prompt`` are the messages the model sees. Every chunk content must appear verbatim in one
+    of them, all in the same message and in ``rag_context`` order, so the chunks really are shown
+    and position ``n`` (the ``{{link:n}}`` grammar, ADR-018 amendment 5) is the n-th document the
+    model saw. Layout-agnostic: it holds for any rendering of spec 2.7 that keeps the order.
     """
     if (variant is None) != (rag_context is None):
         raise ValueError(f"{what}: {variant_key} and rag_context are both present or both absent")
@@ -420,17 +591,36 @@ def _check_rag(
         raise ValueError(
             f"{what}: rag_context chunk(s) {unshown} (1-based) do not appear in any prompt message"
         )
+    if not any(_in_order(m.content, [c.content for c in rag_context]) for m in prompt):
+        raise ValueError(
+            f"{what}: the rag_context chunks must appear in one prompt message, in rag_context "
+            "order ({{link:n}} names the n-th chunk shown)"
+        )
+
+
+def _in_order(text: str, parts: Sequence[str]) -> bool:
+    """Every ``parts`` item occurs in ``text``, each after the end of the previous one."""
+    pos = 0
+    for p in parts:
+        i = text.find(p, pos)
+        if i < 0:
+            return False
+        pos = i + len(p)
+    return True
 
 
 def _check_grounded_target(
-    rag_context: Sequence[RagChunk], target: str, *, what: str = "target"
+    rag_context: Sequence[RagChunk], target: str, *, links_allowed: bool, what: str = "target"
 ) -> None:
-    """Target rule (spec 2.2, ADR-018 amendment 3): every URL is a shown chunk's verbatim url."""
-    bad = unprovenanced_urls(target, rag_context)
-    if bad:
+    """Target rules (spec 2.2, ADR-018 amendment 5): no raw URL, no malformed placeholder; a
+    ``{{link:n}}`` only on a ``grounded`` / ``answer`` target, naming a chunk of ``rag_context``
+    that is linkable, at most :data:`MAX_LINKS` of them."""
+    problems = link_problems(target, rag_context, links_allowed=links_allowed)
+    if problems:
         raise ValueError(
-            f"grounded {what} has {len(bad)} URL(s) that are not the verbatim url of a shown "
-            "chunk (copy a chunk's url or write no link)"
+            f"grounded {what} breaks the link rules {problems} (a link is only {{{{link:n}}}} "
+            f"with 1 <= n <= {len(rag_context)} naming a linkable chunk, at most "
+            f"{MAX_LINKS}, on grounded targets; never a written URL)"
         )
 
 
@@ -456,7 +646,11 @@ class SFTRow(LineageRow):
             self.variant, self.rag_context, self.retrieval, self.messages[:-1], what="SFT row"
         )
         if self.variant is not None and self.rag_context is not None:
-            _check_grounded_target(self.rag_context, self.messages[-1].content)
+            _check_grounded_target(
+                self.rag_context,
+                self.messages[-1].content,
+                links_allowed=self.variant == LINKED_VARIANT,
+            )
         return self
 
 
@@ -568,7 +762,12 @@ class EvalItem(LineageRow):
             variant_key="expected_behavior",
         )
         if self.expected_behavior is not None and self.rag_context is not None:
-            _check_grounded_target(self.rag_context, self.reference, what="reference")
+            _check_grounded_target(
+                self.rag_context,
+                self.reference,
+                links_allowed=self.expected_behavior == LINKED_BEHAVIOR,
+                what="reference",
+            )
         if self.context[-1].role == "assistant":
             raise ValueError("eval context must end before the agent turn (not with 'assistant')")
         if not self.id.startswith(f"{self.source}:"):
