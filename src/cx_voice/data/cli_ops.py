@@ -40,7 +40,7 @@ from cx_voice.data.label import (
     make_label_judge,
 )
 from cx_voice.data.loaders import LoaderError
-from cx_voice.data.publish import PublishRefused, approve, link_targets_refusal, publish
+from cx_voice.data.publish import PublishRefused, approve, publish
 from cx_voice.data.redact import Analyzer
 from cx_voice.data.resplit import DEV, EVAL
 from cx_voice.data.retrieve import RetrieverError
@@ -482,10 +482,6 @@ def _execute(
         refusal = label_guard(cfg, opts)
         if refusal:
             return _fail(EXIT_REFUSED, refusal)
-        if not opts.no_publish:  # before any judge call or the long pipeline
-            refusal = link_targets_refusal(cfg.grounded is not None and not opts.no_label)
-            if refusal:
-                return _fail(EXIT_REFUSED, refusal)
         cfg_hash = data_config_hash(cfg)
         # The loaders (`datasets`, gated xLAM) read HF_TOKEN from the process env; a token that
         # only lives in the repo .env would otherwise reach the Hub as an anonymous request.
