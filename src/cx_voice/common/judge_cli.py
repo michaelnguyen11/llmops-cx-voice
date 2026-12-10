@@ -244,6 +244,45 @@ class CallStats:
     latencies_s: tuple[float, ...] = ()
     fallback_items: int = 0
     """Items of a batch that were retried as single calls."""
+    retries: int = 0
+    """Extra single-item attempts after a failed first one (not counting batch fallbacks)."""
+    call_tokens: tuple[int, ...] = ()
+    """Total tokens (input + cache + output) of each real call, for per-call percentiles."""
+
+    def __add__(self, other: CallStats) -> CallStats:
+        """Sum of two runs (usage-limit resumes): counts add, per-call lists concatenate."""
+        return CallStats(
+            self.calls + other.calls,
+            self.usage + other.usage,
+            self.thinking_tokens + other.thinking_tokens,
+            (*self.latencies_s, *other.latencies_s),
+            self.fallback_items + other.fallback_items,
+            self.retries + other.retries,
+            (*self.call_tokens, *other.call_tokens),
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "calls": self.calls,
+            "usage": self.usage.to_json(),
+            "thinking_tokens": self.thinking_tokens,
+            "latencies_s": [round(x, 3) for x in self.latencies_s],
+            "fallback_items": self.fallback_items,
+            "retries": self.retries,
+            "call_tokens": list(self.call_tokens),
+        }
+
+    @classmethod
+    def from_json(cls, raw: Mapping[str, Any]) -> CallStats:
+        return cls(
+            int(raw["calls"]),
+            Usage.from_json(raw["usage"]),
+            int(raw["thinking_tokens"]),
+            tuple(float(x) for x in raw["latencies_s"]),
+            int(raw["fallback_items"]),
+            int(raw.get("retries", 0)),
+            tuple(int(x) for x in raw.get("call_tokens", ())),
+        )
 
 
 # --- batching --------------------------------------------------------------------------------
@@ -629,14 +668,11 @@ class ClaudeCliJudge:
             return self._stats
 
     def _count(self, out: CliOutcome, started: float) -> None:
+        u = out.usage
+        total = u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens + u.output_tokens
         with self._lock:
-            st = self._stats
-            self._stats = CallStats(
-                st.calls + 1,
-                st.usage + out.usage,
-                st.thinking_tokens + out.thinking_tokens,
-                (*st.latencies_s, time.monotonic() - started),
-                st.fallback_items,
+            self._stats += CallStats(
+                1, u, out.thinking_tokens, (time.monotonic() - started,), call_tokens=(total,)
             )
 
     def _invoke(
@@ -694,6 +730,9 @@ class ClaudeCliJudge:
                 break
             if self._stop.is_set():  # killed by an interrupt: not a real failure, store nothing
                 return None
+        if attempts > 1:
+            with self._lock:
+                self._stats += CallStats(retries=attempts - 1)
         if out.kind == "limit":
             self._stop_run(_limit_error(out.reset))
             return None
@@ -738,6 +777,7 @@ class ClaudeCliJudge:
         if self._stop.is_set():
             return []
         text, local = batch_user_text(group)
+        batch_id = "b" + secrets.token_hex(6)
         started = time.time_ns()
         argv = build_argv(
             self.spec,
@@ -751,6 +791,8 @@ class ClaudeCliJudge:
         except JudgeError as exc:
             self._stop_run(exc)
             return []
+        if out.kind != "ok":  # a failed call is a real call: trace it before any early return
+            self._note_batch_issue(batch_id, group, out, 0, started)
         if out.kind != "ok" and self._stop.is_set():  # an ok answer is kept, as in _one
             return []
         if out.kind == "limit":
@@ -762,13 +804,12 @@ class ClaudeCliJudge:
         raw = (out.payload or {}).get("verdicts", []) if out.kind == "ok" else []
         good = pick_verdicts(raw, local, self.spec.output_model)
         log.info("judge: batch of %d: %d valid, rest to single calls", len(group), len(good))
-        verdicts = self._batch_verdicts(local, good, out, started)
+        if out.kind == "ok" and len(good) < len(group):
+            self._note_batch_issue(batch_id, group, out, len(good), started)
+        verdicts = self._batch_verdicts(local, good, out, started, batch_id)
         redo = len(local) - len(good)
         with self._lock:
-            st = self._stats
-            self._stats = CallStats(
-                st.calls, st.usage, st.thinking_tokens, st.latencies_s, st.fallback_items + redo
-            )
+            self._stats += CallStats(fallback_items=redo)
         for lid, item in local.items():
             if lid not in good and not self._stop.is_set():
                 v = self._one(item)
@@ -776,12 +817,28 @@ class ClaudeCliJudge:
                     verdicts.append(v)
         return verdicts
 
+    def _note_batch_issue(
+        self, batch_id: str, group: Sequence[JudgeItem], out: CliOutcome, valid: int, started: int
+    ) -> None:
+        """Tell the observer about a batch call that failed or answered only some items."""
+        if self.observer is not None:
+            self.observer.record_batch_issue(
+                batch_id,
+                group,
+                out.detail or out.kind,
+                valid,
+                out.usage,
+                start_ns=started,
+                end_ns=time.time_ns(),
+            )
+
     def _batch_verdicts(
         self,
         local: Mapping[str, JudgeItem],
         good: Mapping[str, dict[str, Any]],
         out: CliOutcome,
         started: int,
+        batch_id: str | None = None,
     ) -> list[Verdict]:
         """Store the valid verdicts of a batch call, each with an even share of its usage.
 
@@ -796,7 +853,9 @@ class ClaudeCliJudge:
             share = CliOutcome("ok", payload, usages[lid], thinking[lid])
             v = self._finish(local[lid], share, batch_size=k)
             if self.observer is not None:
-                self.observer.record(local[lid], v, start_ns=started, attempts=1)
+                self.observer.record(
+                    local[lid], v, start_ns=started, attempts=1, batch_id=batch_id, batch_size=k
+                )
             verdicts.append(v)
         return verdicts
 

@@ -574,7 +574,23 @@ class CallObserver(Protocol):
         end_ns: int | None = None,
         attempts: int = 1,
         timed: bool = True,
+        batch_id: str | None = None,
+        batch_size: int = 1,
     ) -> None: ...
+
+    def record_batch_issue(
+        self,
+        batch_id: str,
+        items: Sequence[JudgeItem],
+        detail: str,
+        valid: int,
+        usage: Usage,
+        *,
+        start_ns: int,
+        end_ns: int,
+    ) -> None:
+        """A batch call that failed (``valid == 0``) or answered only ``valid`` of its items."""
+        ...
 
 
 class Scorer(Protocol):
