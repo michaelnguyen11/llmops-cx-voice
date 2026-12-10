@@ -21,6 +21,7 @@ import json
 import pickle
 from collections import Counter
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -71,20 +72,65 @@ def converted_ids(pkl: Path, rows: Sequence[SFTRow]) -> set[str]:
     return out
 
 
-def citation_split(rows: Sequence[SFTRow]) -> tuple[Counter[int], int, int]:
-    """Supporting chunks shown per grounded row, chunks with a url, rows with injected gold."""
-    per_row: Counter[int] = Counter()
-    urls = injected = 0
+@dataclass
+class CitationStats:
+    """Counts over the shown chunks of the train rows (CPU only)."""
+
+    per_row: Counter[int] = field(default_factory=Counter)
+    """Grounded rows by number of supporting chunk ids."""
+    per_row_distinct: Counter[int] = field(default_factory=Counter)
+    """Grounded rows by number of distinct supporting chunk texts."""
+    urls: int = 0
+    injected: int = 0
+    dup_rows: Counter[str] = field(default_factory=Counter)
+    """Rows (by variant) showing at least two chunks with identical text."""
+    multi_with_dup: int = 0
+    """Multi-support rows that contain a duplicated supporting chunk."""
+    multi_one_text: int = 0
+    """Multi-support rows whose supporting chunks all have the same text."""
+
+
+def citation_split(rows: Sequence[SFTRow]) -> CitationStats:
+    """Supporting chunks per grounded row (by id and by distinct text), url chunks, injected
+    gold, and rows that show the same chunk text twice (cross-doc_id copies)."""
+    st = CitationStats()
     for r in rows:
-        if r.variant != "grounded" or r.rag_context is None or r.retrieval is None:
+        if r.rag_context is None:
+            continue
+        texts = [c.content for c in r.rag_context]
+        if len(set(texts)) < len(texts):
+            st.dup_rows[r.variant or ""] += 1
+        if r.variant != "grounded" or r.retrieval is None:
             continue
         rt = r.retrieval
         distractors, retrieved = set(rt.distractor_ids or []), set(rt.retrieved_ids or [])
         sup = [c for c in r.rag_context if c.id not in distractors]
-        per_row[len(sup)] += 1
-        urls += sum(1 for c in r.rag_context if c.url)
-        injected += any(c.id not in retrieved for c in sup)
-    return per_row, urls, injected
+        distinct = len({c.content for c in sup})
+        st.per_row[len(sup)] += 1
+        st.per_row_distinct[distinct] += 1
+        if len(sup) > 1:
+            st.multi_with_dup += distinct < len(sup)
+            st.multi_one_text += distinct == 1
+        st.urls += sum(1 for c in r.rag_context if c.url)
+        st.injected += any(c.id not in retrieved for c in sup)
+    return st
+
+
+def _dup_note(row: SFTRow) -> list[str]:
+    """A note when two shown chunks have identical text (copies from sibling doc_ids)."""
+    seen: dict[str, int] = {}
+    pairs: list[str] = []
+    for n, c in enumerate(row.rag_context or [], 1):
+        if c.content in seen:
+            pairs.append(f"[{seen[c.content]}] and [{n}]")
+        seen.setdefault(c.content, n)
+    if not pairs:
+        return []
+    return [
+        "",
+        f"Note: chunks {', '.join(pairs)} have identical text (the same section under different "
+        "doc_ids; see the duplicate-chunk risk). Numbers follow the rag_context order.",
+    ]
 
 
 def _example(row: SFTRow, converted: set[str], hold: dict[str, str]) -> list[str]:
@@ -100,9 +146,10 @@ def _example(row: SFTRow, converted: set[str], hold: dict[str, str]) -> list[str
     if row.id in hold:
         tag += f"; target = ABCD hold turn `{hold[row.id]}`"
     earlier = sum(1 for m in row.messages[:-2] if m.role in ("user", "assistant"))
+    n_ch = len(row.rag_context or [])
     head = (
-        f"**`{row.id}`** ({row.variant}; {len(row.rag_context or [])} chunks; "
-        f"{earlier} earlier turns not shown{tag})"
+        f"**`{row.id}`** ({row.variant}; {n_ch} chunk{'' if n_ch == 1 else 's'}; "
+        f"{earlier} earlier turn{'' if earlier == 1 else 's'} not shown{tag})"
     )
     return [
         head,
@@ -114,6 +161,7 @@ def _example(row: SFTRow, converted: set[str], hold: dict[str, str]) -> list[str
         "Target:",
         "",
         *gr._fence(row.messages[-1].content),
+        *_dup_note(row),
     ]
 
 
@@ -129,8 +177,8 @@ def _examples_section(rows: Sequence[SFTRow], conv: set[str], m: dict[str, Any])
         "`[n]` list labels before each chunk title). G.8 changes it (no inline `[n]` citation "
         "markers; a chunk url is shown only when the chunk has one). Rows are re-rendered then.",
         "",
-        "Chunk text can contain its own `[n]` link marks (2,254 shown chunks); these are not "
-        "citations.",
+        f"Chunk text can contain its own `[n]` link marks ({m['chunks_with_bracket_numbers']:,} "
+        "shown chunks); these are not citations.",
     ]
     for variant in gr.VARIANTS:
         out += ["", f"### {variant}", ""]
@@ -156,7 +204,9 @@ def _labelling_section(lr: dict[str, Any], m: dict[str, Any]) -> list[str]:
         f"- Grounded-eligible: {elig:,} ({elig / lab_elig:.0%} of {lab_elig:,} labelled eligible "
         "turns), before conversion to not_covered.",
         f"- Turns with factual claims {lr['has_factual_claims']:,}; turns with all claims "
-        f"supported {lr['all_claims_supported']:,} (of {lr['labelled']:,}).",
+        f"supported {lr['all_claims_supported']:,} (of {lr['labelled']:,}; this includes turns "
+        "with no factual claims, which count as all-supported, so it is larger than the "
+        "claims count).",
         "",
         "Chunk labels (one label per chunk shown to the judge):",
         "",
@@ -204,16 +254,26 @@ def _variants_section(m: dict[str, Any]) -> list[str]:
     )
     out += [
         "",
-        "Available grounded 17,370 is before option (a); 3,263 are converted to not_covered, "
-        "leaving 14,107. Small talk binds: 3,113 available against a 4,702 target "
-        "(shortfall 1,589), after the 3-per-identical-exchange cap.",
+        f"Available grounded {tr['grounded']['available']:,} is before option (a); "
+        f"{tr['not_covered']['converted']:,} are converted to not_covered, leaving "
+        f"{tr['grounded']['realised']:,}. Small talk binds: {tr['small_talk']['available']:,} "
+        f"available against a {tr['small_talk']['target']:,} target (shortfall "
+        f"{tr['small_talk']['shortfall']:,}), after the {m['constants']['max_small_talk_dup']}-per-"
+        "identical-exchange cap.",
+        "",
+        f"not_covered: {tr['not_covered']['planned']:,} planned, "
+        f"{tr['not_covered']['realised']:,} realised, shortfall {tr['not_covered']['shortfall']} "
+        "(shortfall counts the mix, before the write-time drops). The gap of "
+        f"{tr['not_covered']['planned'] - tr['not_covered']['realised']} rows is the "
+        f"`not_covered.abcd_no_retrieval` drop ({m['drops'].get('not_covered.abcd_no_retrieval', 0)}): "
+        "ABCD-native rows whose retrieval returned no chunk.",
         "",
         f"- Share check (`min_grounded_share`): grounded share {gs['share']:.3f} against the "
         f"minimum {gs['min_grounded_share']} (ok: {gs['ok']}; measure: {gs['measure']}, "
         f"{gs['grounded_rows']:,} grounded rows over {gs['labelled_eligible_turns']:,} labelled "
         "eligible turns).",
-        "- Option (a) (owner decision 2026-12-10, ADR-018 amendment 2): 3,263 grounded-eligible "
-        "turns converted to not_covered, by domain: "
+        "- Option (a) (owner decision 2026-12-10, ADR-018 amendment 2): "
+        f"{cv['rows']:,} grounded-eligible turns converted to not_covered, by domain: "
         + ", ".join(f"{d} {n}" for d, n in sorted(cv["rows_by_split_domain"]["train"].items()))
         + ". Their target is an ABCD hold turn; supports and partial chunks are removed.",
         f"- Answer-in-context exclusions: {cv['answer_in_context_excluded']['train']:,} "
@@ -231,19 +291,32 @@ def _variants_section(m: dict[str, Any]) -> list[str]:
     return out
 
 
-def _citation_section(per_row: Counter[int], urls: int, injected: int) -> list[str]:
-    n = sum(per_row.values())
-    multi = n - per_row[1]
+def _citation_section(st: CitationStats, m: dict[str, Any]) -> list[str]:
+    n = sum(st.per_row.values())
+    multi = n - st.per_row[1]
+    d = st.per_row_distinct
+    d_multi = n - d[1]
+    nc = m["mix"]["train"]["not_covered"]["realised"]
     return [
         "",
         "## Citation split (measured CPU only on `sft/train.jsonl`)",
         "",
         f"- {n:,} grounded rows.",
-        f"- {per_row[1]:,} have exactly 1 supporting chunk; {multi:,} have several "
-        f"({per_row[2]:,} with 2, {per_row[3]:,} with 3, {per_row[4]:,} with 4).",
-        f"- {urls} chunks carry a url (MultiDoc2Dial has none).",
-        f"- {injected:,} grounded rows show a gold section the retriever did not return (gold "
-        "injected beyond retrieval; the manifest `gold_injected` is the same count).",
+        f"- By chunk id: {st.per_row[1]:,} have exactly 1 supporting chunk; {multi:,} have several "
+        f"({st.per_row[2]:,} with 2, {st.per_row[3]:,} with 3, {st.per_row[4]:,} with 4).",
+        f"- By distinct text (the same text under different doc_ids counts once): {d[1]:,} have "
+        f"1 distinct supporting text and {d_multi:,} have 2 or more ({d[2]:,} with 2, {d[3]:,} "
+        f"with 3, {d[4]:,} with 4). Of the {multi:,} multi-id rows, {st.multi_with_dup:,} contain a "
+        f"duplicated supporting chunk and in {st.multi_one_text:,} all supporting chunks have the "
+        "same text, so only one distinct source is shown. The id-based split overstates "
+        "multi-source rows.",
+        f"- Duplicate chunk text: {st.dup_rows['grounded']:,} of {n:,} grounded rows "
+        f"({st.dup_rows['grounded'] / n:.1%}) and {st.dup_rows['not_covered']:,} of {nc:,} "
+        "not_covered rows show at least two chunks with identical text (copies from sibling "
+        "MultiDoc2Dial doc_ids).",
+        f"- {st.urls} chunks carry a url (MultiDoc2Dial has none).",
+        f"- {st.injected:,} grounded rows show a gold section the retriever did not return (gold "
+        f"injected beyond retrieval; the manifest `gold_injected` is {m['gold_injected']:,}).",
         "",
         "Supporting chunks = shown chunks that are not distractors (`retrieval.distractor_ids`).",
         "",
@@ -303,9 +376,15 @@ RISKS = """
 - **Train/serve gap.** The fine-tuned Qwen replaces Sonnet 5.5 in the existing chatbot. The
   harness is unchanged and still calls `/search/mop`, which returns about 20 chunks (up to
   1,024 tokens each), while training uses `top_k` 3 plus 1-2 distractors. A 20-chunk prompt does
-  not fit `max_length` (3072 SFT, 4096 OPSD). In addition, 10,330 of 14,107 grounded rows (73.2%)
+  not fit `max_length` (3072 SFT, 4096 OPSD). In addition, @INJ@ of @NG@ grounded rows (@INJP@)
   show gold injected beyond retrieval (MultiDoc2Dial BM25 recall@3 is about 0.20), so the pilot
   over-represents "the answer is in the docs".
+- **Duplicate chunk text across doc_ids** (new in this report). @DG@ grounded rows and @DN@
+  not_covered rows show two chunks with identical text. The retrieve-stage fix 07c1e1c drops stale
+  versions within one `doc_id` only, so copies of a section under sibling `doc_id`s pass. The
+  model trains on repeated context, and the 1-vs-several supporting split overstates multi-source
+  rows (see Citation split). Follow-up, before any GPU run: dedupe by content text in the G.2
+  retrieve stage and rebuild.
 - **No links in training** (see Citations, G.8).
 - **The prompt layout is provisional** (`provisional-last-user-v0`); the owner deferred it. A
   model is only valid with the template sha256 it was trained on.
@@ -317,8 +396,8 @@ RISKS = """
   set (`val_dataset` is left out), and run a teacher-view pre-flight token check.
 - **Dev and eval labelling is open**: about 2.8k calls; it needs the owner. Until then dev and
   eval have no grounded rows, there is no eval during SFT and no grounded eval file.
-- **Small-talk shortfall and domain cue.** 3,113 realised against a 4,702 target (shortfall
-  1,589), and 3,109 of 3,113 small-talk rows are ABCD, so small talk is almost all ABCD: the
+- **Small-talk shortfall and domain cue.** @STR@ realised against a @STT@ target (shortfall
+  @STS@), and @STA@ of @STR@ small-talk rows are ABCD, so small talk is almost all ABCD: the
   model can learn "retail message means small talk or hold". The grounded rows are all
   MultiDoc2Dial domains. Watch abstention accuracy by domain in eval.
 - **The eval hedged-answer classifier is rule-based**; hand-audited precision is about 70-80%
@@ -337,12 +416,32 @@ RISKS = """
 """
 
 
+def _risks(m: dict[str, Any], st: CitationStats) -> str:
+    tr = m["mix"]["train"]
+    ng = sum(st.per_row.values())
+    fills = {
+        "@INJ@": f"{st.injected:,}",
+        "@NG@": f"{ng:,}",
+        "@INJP@": f"{st.injected / ng:.1%}",
+        "@STR@": f"{tr['small_talk']['realised']:,}",
+        "@STT@": f"{tr['small_talk']['target']:,}",
+        "@STS@": f"{tr['small_talk']['shortfall']:,}",
+        "@STA@": f"{m['domain_variant']['train']['abcd']['small_talk']:,}",
+        "@DG@": f"{st.dup_rows['grounded']:,}",
+        "@DN@": f"{st.dup_rows['not_covered']:,}",
+    }
+    out = RISKS
+    for k, v in fills.items():
+        out = out.replace(k, v)
+    return out
+
+
 def render(build: Path, label_report: Path, pkl: Path, sha: str) -> str:
     m = json.loads((build / GROUNDED_MANIFEST).read_text("utf-8"))
     lr = json.loads(label_report.read_text("utf-8"))
     rows = gr._read_rows(build / GROUNDED_SFT_TRAIN, SFTRow)
     conv = converted_ids(pkl, rows)
-    per_row, urls, injected = citation_split(rows)
+    st = citation_split(rows)
     out = [
         "# Grounded pilot report (task G.4, ADR-018)",
         "",
@@ -364,13 +463,14 @@ def render(build: Path, label_report: Path, pkl: Path, sha: str) -> str:
     out += gr._domain_section(m)
     out += [
         "",
-        "Cue: small talk is almost all ABCD (3,109 of 3,113 rows), grounded rows are all "
+        f"Cue: small talk is almost all ABCD ({m['domain_variant']['train']['abcd']['small_talk']:,} "
+        f"of {m['mix']['train']['small_talk']['realised']:,} rows), grounded rows are all "
         "MultiDoc2Dial, and ABCD has no grounded rows.",
     ]
-    out += _citation_section(per_row, urls, injected)
+    out += _citation_section(st, m)
     out += TOKENS_AND_TIME.splitlines()
     out += _examples_section(rows, conv, m)
-    out += RISKS.splitlines()
+    out += _risks(m, st).splitlines()
     out += [
         "",
         "## Next step",
