@@ -67,7 +67,7 @@ def test_phase_config_batches_the_scorer_only() -> None:
     cfg = load_data_config(
         ROOT / "configs/data/phase-minus-1.yaml", env={"CXV_JUDGE_MODEL": MODEL, "HF_ORG": "o"}
     )
-    assert cfg.score.judge.batch_size == 1
+    assert cfg.score.judge.batch_size == 5
     assert with_backend(cfg, "anthropic").score.judge.batch_size == 1
     assert with_backend(cfg, "claude_cli") is cfg
 
@@ -100,9 +100,9 @@ def test_with_judge_sets_model_and_batch_size() -> None:
     cfg = load_data_config(
         ROOT / "configs/data/phase-minus-1.yaml", env={"CXV_JUDGE_MODEL": MODEL, "HF_ORG": "o"}
     )
-    out = with_judge(cfg, "claude-sonnet-5-5", 5)
-    assert out.score.judge.model == "claude-sonnet-5-5" and out.score.judge.batch_size == 5
-    assert cfg.score.judge.batch_size == 1  # the original is untouched
+    out = with_judge(cfg, "claude-sonnet-5-5", 10)
+    assert out.score.judge.model == "claude-sonnet-5-5" and out.score.judge.batch_size == 10
+    assert cfg.score.judge.batch_size == 5  # the original is untouched
     assert build_spec(out.score).digest() != build_spec(cfg.score).digest()
 
 

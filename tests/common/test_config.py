@@ -379,7 +379,10 @@ def test_grounded_pilot_config_loads() -> None:
     # everything else is phase-minus-1 unchanged
     rest = {k: v for k, v in data.sources.items() if k != "multidoc2dial"}
     assert rest == plain.sources
-    assert data.model_dump(exclude={"sources", "grounded"}) == plain.model_dump(exclude={"sources"})
+    # the plain scorer batches 5 per call (ADR-019); the pilot's label judge stays at 1
+    assert (plain.score.judge.batch_size, data.score.judge.batch_size) == (5, 1)
+    exclude = {"sources": True, "grounded": True, "score": {"judge": {"batch_size"}}}
+    assert data.model_dump(exclude=exclude) == plain.model_dump(exclude=exclude)
 
 
 def test_grounded_defaults() -> None:

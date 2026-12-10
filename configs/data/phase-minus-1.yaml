@@ -25,9 +25,9 @@ data:
   score:
     # claude_cli = `claude -p` on the Claude subscription (no API key); anthropic = Batches API.
     # The model is the same as l2.judge; the L2 gate keeps backend: anthropic.
-    # batch_size: items per `claude -p` call. Stays 1 until the measured b1-vs-b20 experiment meets
-    # the acceptance bar of docs/adr/019-batched-judging.md; the switch is a follow-up.
-    judge: {backend: claude_cli, model: "${CXV_JUDGE_MODEL}", batch_size: 1}
+    # batch_size: items per `claude -p` call. 5 per owner decision 2026-12-10 after the 100-turn
+    # experiment (docs/adr/019-batched-judging.md, MLflow run judge-exp-claude-opus-5-5-b5-n100).
+    judge: {backend: claude_cli, model: "${CXV_JUDGE_MODEL}", batch_size: 5}
     min_score: 0.6      # fixed; not lowered to grow the set
     # Owner decision 2026-12-09: 75k = agent turns SENT to scoring (subscription budget), across
     # voice sources: abcd whole (55,471) + twitter and ubuntu sampled into the rest. The final

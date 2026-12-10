@@ -1,6 +1,6 @@
 # ADR-019: Batched judging for the claude_cli scorer
 
-- **Status:** Proposed (the switch in the data configs waits for the measured experiment)
+- **Status:** Accepted 2026-12-10 at batch size 5 for the plain scorer (owner decision; see Outcome)
 - **Date:** 2026-12-10
 - **Serves:** task 1.5; FR-D5. Extends ADR-016 (judge backend) and ADR-017 (store identity).
 
@@ -34,3 +34,18 @@ Run the experiment helper (`python -m cx_voice.data.score_experiment`, runbook `
 - `fallback_rate` <= 0.05.
 
 The follow-up PR that flips the config links that run. Until then the configs keep `batch_size: 1`.
+
+## Outcome (2026-12-10)
+
+Run on 100 turns from the 500-turn rubric-v2 sample, all 8 of its hard-flagged turns included, model Opus 5.5. Baseline: Opus one item per call on the same rubric (`judge-exp-claude-opus-5-5-b1-n100`), which agreed with the earlier single-call scores on every keep/drop decision (kappa 1.0).
+
+| Cell (MLflow run) | Calls | Keep/drop agree | Kappa | Hard-flag recall | Fallback | Tokens/item |
+|---|---:|---:|---:|---:|---:|---:|
+| `judge-exp-claude-opus-5-5-b5-n100` | 20 | 0.92 | 0.83 | 0.67 | 0.00 | ~2,300 |
+| `judge-exp-claude-opus-5-5-b20-n100` | 5 | 0.86 | 0.71 | 0.50 | 0.00 | ~820 |
+| `judge-exp-claude-sonnet-5-5-b10-n100` | 21 | 0.77 | 0.54 | 0.50 | 0.10 | ~2,730 |
+| `judge-exp-claude-sonnet-5-5-b20-n100` | 25 | 0.75 | 0.51 | 0.38 | 0.20 | ~2,980 |
+
+The b20 cells and Sonnet fail. Sonnet is a stricter judge (pass rate 46-48% vs 59%) that does not apply the procedural-steps calibration. Opus b5 meets kappa and fallback but not hard-flag recall. Its two misses are both ABCD recover-username replies ("your username is ..."), where Opus was inconsistent even one item per call. The owner then ruled that giving a verified customer their own username is not unsafe (rubric, PR #49). Under that rule neither miss is a hard flag, and every other unsafe turn (card numbers, a mismatched account) was caught. One of the two was dropped anyway for `wrong`.
+
+The owner accepted batch size 5 for the plain scorer: about 15k calls instead of about 75k for the 75k-turn budget. The grounded label stage keeps batch size 1. The full run's MLflow metrics (`score.fallback_rate`, hard-flag counts per source) are reviewed before publish.
