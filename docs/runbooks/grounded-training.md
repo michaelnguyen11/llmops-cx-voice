@@ -194,6 +194,16 @@ batch 16). Grounded SFT at worst-case length (4 × 3072) is ~48 GiB, realistic ~
 - **OPSD** stops at `max_steps: 500` × 16 prompts = 8,000 prompts in both runs (2.2 passes over a
   3.6k-row grounded prompt file).
 
+## Same-text chunks (`dup_text`, G.2-fix)
+
+MultiDoc2Dial repeats a section under several `doc_id`s (`...#1_0#8`, `...#2_0#8`). The variants
+stage drops a shown chunk whose casefolded, whitespace-collapsed text matches one already chosen
+(`variants.dedup_labels`, fillers, ABCD-native retrieval). It runs at row assembly, after labelling:
+the label stage's prompts and cache keys do not change, so no label is re-requested. Check
+`chunk_filters.dup_text.*` in `grounded/manifest.json`. Full-train mix: rows per variant unchanged
+(14,107 / 4,699 / 3,113), rows showing duplicate text 1,294 + 497 -> 0, one-support grounded rows
+12,028 -> 12,759, two or more 2,079 -> 1,348.
+
 ## Time estimates (before any GPU run)
 
 No 4B throughput has been measured on the GB10 yet; the R.8 smoke (0.8B, 10 steps) is too short to

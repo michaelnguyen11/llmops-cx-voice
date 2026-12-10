@@ -266,7 +266,9 @@ def _drops_section(m: Mapping[str, Any]) -> list[str]:
         out += [
             "",
             "Chunks taken out of rows that are still built (not drops): irrelevant chunks of an "
-            "article that holds a gold / supports / partial section.",
+            "article that holds a gold / supports / partial section; `dup_text.*`: chunks with the "
+            "same (casefolded, whitespace-collapsed) text as a shown chunk, dropped in assembly "
+            "(`label_disagreements`: copies with different labels, the stronger is used).",
             "",
         ]
         out += _table(["filter", "count"], sorted(cf.items()))
