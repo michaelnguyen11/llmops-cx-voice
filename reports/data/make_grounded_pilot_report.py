@@ -329,10 +329,11 @@ RISKS = """
 - **Split rename pending.** The owner decided to rename the splits to train / validation / test
   (dev becomes validation, the frozen eval becomes test). It lands in a separate PR; this report
   keeps the current names (train, dev, eval).
-- **eval-vE mixed-keys loading risk** (carried from the G.7 review). The grounded compare
-  tool reads `grounded/eval/eval-grounded-vE.jsonl` and keeps only items with
-  `expected_behavior`; a file that mixes item kinds or keys can load differently from what the
-  author expects. Not exercised yet: the eval file is empty.
+- **eval-vE mixed-keys loading risk** (pre-existing, plain pipeline). The HF `datasets` JSON
+  loader infers the schema from the first chunk of a file, so an eval-vE JSONL whose rows do not
+  share one key set (or whose nested fields change type) can fail to load or load with dropped
+  fields. Grounded rows avoid this (uniform keys, nested fields as JSON strings, see
+  `schemas.jsonl_dict`); the plain eval-vE file has not been checked the same way.
 """
 
 
