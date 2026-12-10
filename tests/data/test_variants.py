@@ -293,7 +293,7 @@ def test_grounded_shows_supports_and_irrelevant_only() -> None:
     [
         ({"all_supported": False}, "unsupported_claims"),
         ({"claims": False}, "no_factual_claims"),
-        ({"reply": "See ssa.gov for the form."}, "url_not_in_chunks"),  # no chunk has a url
+        ({"reply": "See ssa.gov for the form."}, "url_not_in_context"),  # no chunk has a url
         ({"reply": "Get a new card .s [25] Your card"}, "bracket_marker"),  # span-id artifact
         ({"reply": "x " * 600}, "too_long"),
     ],
@@ -324,28 +324,29 @@ def _url_cands(reply: str) -> tuple[list[vm.Candidate], VariantReport]:
     return vm._md2d_candidates(conv, make_cfg(), chunks, fillers, rep, None), rep
 
 
-def test_reply_copying_a_shown_chunk_url_is_kept_unchanged() -> None:
-    reply = f"You can apply online at {URL}."
-    cands, rep = _url_cands(reply)
+def test_grounded_prompt_marks_link_availability_but_never_shows_the_url() -> None:
+    """Prompt v2 (ADR-018 amendment 5): ``link="yes"`` on a url-bearing chunk, no url text."""
+    cands, _ = _url_cands("You can apply online.")
     g = next(c for c in cands if c.variant == "grounded")
-    assert g.target == reply  # never edited
-    row = vm._sft(g, reply)
-    assert URL in row.messages[-2].content  # the url line is shown to the model
-    assert not rep.drops
+    row = vm._sft(g, g.target or "")
+    prompt = row.messages[-2].content
+    assert URL not in prompt and 'link="yes"' in prompt
 
 
 @pytest.mark.parametrize(
     "reply",
     [
+        f"You can apply online at {URL}.",  # the chunk url: rule 1 ({{link:n}}) is a follow-up
         "Apply at https://www.ssa.gov/other.",  # another url
         "Apply at ssa.gov/apply.",  # the bare form of the chunk url
-        f"Apply at {URL}/ now.",  # edited
+        f"Apply at {URL}/ now.",
     ],
 )
-def test_reply_with_a_url_no_shown_chunk_has_is_dropped(reply: str) -> None:
+def test_interim_any_url_in_the_reply_drops_the_grounded_row(reply: str) -> None:
+    """G.10 contract PR: until target rule 1 lands, any URL drops (``url_not_in_context``)."""
     cands, rep = _url_cands(reply)
     assert not any(c.variant == "grounded" for c in cands)
-    assert rep.drops["grounded.url_not_in_chunks"] == 1
+    assert rep.drops["grounded.url_not_in_context"] == 1
 
 
 def test_manifest_counts_urls_and_supports(tmp_path: Path) -> None:
@@ -360,6 +361,12 @@ def test_manifest_counts_urls_and_supports(tmp_path: Path) -> None:
     metrics = vm.manifest_metrics(m)
     assert metrics["variants.urls.chunks_with_url"] == 0.0
     assert not any(k.startswith("cite.") for k in metrics)
+    # ADR-018 amendment 5: linkable / not linkable, by link source, sum to chunks shown
+    u = m["urls"]
+    assert u["chunks_linkable"] + u["chunks_not_linkable"] == u["chunks_shown"]
+    assert sum(u["chunks_by_link_source"].values()) == u["chunks_shown"]
+    assert set(u["chunks_by_link_source"]) <= {"url", "source_page", "none"}
+    assert metrics["variants.urls.chunks_linkable"] == float(u["chunks_linkable"])
 
 
 def test_grounded_without_supports_is_dropped() -> None:

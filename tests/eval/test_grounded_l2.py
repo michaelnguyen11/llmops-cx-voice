@@ -140,11 +140,20 @@ def test_prompt_has_docs_reference_reply_and_escapes_tags() -> None:
     assert "URL:" not in text  # no chunk of this item has a url
 
 
-def test_prompt_shows_a_chunk_url_when_there_is_one() -> None:
+def test_prompt_marks_linkable_documents_and_never_shows_urls() -> None:
+    """ADR-018 amendment 5: the judge sees ``Document n (linkable)``, never the url [G.10]."""
     it = item("a", urls={2: "https://dmv.example.gov/renew"})
-    text = l2.build_user_text(it, "Renew at https://dmv.example.gov/renew")
-    assert "Document 2: Doc 2\nURL: https://dmv.example.gov/renew\nRule number 2" in text
-    assert text.count("URL: ") == 1
+    text = l2.build_user_text(it, "Renew online. {{link:2}}")
+    assert "Document 2 (linkable): Doc 2\nRule number 2" in text
+    assert "Document 1: Doc 1\n" in text
+    assert "dmv.example.gov" not in text and "URL:" not in text
+    assert "{{link:2}}" in text
+
+
+def test_rubric_describes_link_placeholders() -> None:
+    rubric = l2.load_rubric()
+    assert "{{link:n}}" in rubric and "(linkable)" in rubric
+    assert "`URL:`" not in rubric
 
 
 def test_customer_text_drops_the_documents_block() -> None:

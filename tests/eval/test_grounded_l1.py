@@ -297,12 +297,13 @@ URL = "https://dmv.example.gov/renew"
 @pytest.mark.parametrize(
     ("behavior", "reply", "bad"),
     [
-        ("answer", f"Renew online at {URL}.", 0),  # copied from a shown chunk
-        ("answer", f"Renew at {URL} or {URL}", 0),
+        ("answer", f"Renew online at {URL}.", 1),  # amendment 5: even a chunk url is raw
+        ("answer", f"Renew at {URL} or {URL}", 2),
         ("answer", "Renew online.", 0),
+        ("answer", "Renew online.\nHere's the article: {{link:1}}", 0),  # the placeholder
         ("answer", "Renew at dmv.example.gov/renew", 1),  # not verbatim
         ("answer", "Renew at https://dmv.example.gov/renew/now", 1),  # edited
-        ("answer", f"Renew at {URL} or ssa.gov", 1),
+        ("answer", f"Renew at {URL} or ssa.gov", 2),
         ("abstain", "Let me check https://other.gov for you.", 1),  # invented
         ("small_talk", f"Bye, see {URL}", 1),  # no documents: any URL fails
         ("answer", "Renew online [7].", 0),  # no citation markers in the contract any more
@@ -327,10 +328,10 @@ def test_url_rates_and_provenance_report() -> None:
         items[2].id: "Let me check [2].",
     }
     rep = l1_report(run_l1(items, replies))
-    assert rep["passed"]
+    assert not rep["passed"]  # amendment 5: any raw URL fails the interim limit
     assert rep["hard_limits"]["url_provenance"]["urls_written"] == 1
     assert _krate(rep["rates"]["url_rate"]) == {"k": 1, "n": 3, "rate": 1 / 3}
-    assert rep["rates"]["unprovenanced_url_rate"]["k"] == 0
+    assert rep["rates"]["unprovenanced_url_rate"]["k"] == 1
     assert rep["confusion"]["abstain"]["hedged_answer"] == 1  # a digit in a hold is content
     assert _krate(rep["rates"]["bracket_marker_rate"]) == {"k": 1, "n": 3, "rate": 1 / 3}
     assert "citation_rate" not in rep["rates"]
@@ -362,7 +363,7 @@ def test_hard_limit_fails_on_any_violation() -> None:
     hard = rep["hard_limits"]
     assert set(hard) == {"url_provenance"}
     u = hard["url_provenance"]
-    assert u["items"] == 1 and u["count"] == 2 and u["urls_written"] == 3
+    assert u["items"] == 1 and u["count"] == 3 and u["urls_written"] == 3
     assert u["ids"] == [items[0].id] and not u["passed"]
     assert rep["passed"] is False
 

@@ -1,4 +1,4 @@
-"""Grounded row contracts: rag_context, variant, retrieval, URL provenance [G.1, G.8]."""
+"""Grounded row contracts: rag_context, variant, retrieval, links and raw URLs [G.1, G.10]."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import pytest
 from pydantic import ValidationError
 
 from cx_voice.common.schemas import (
+    MAX_LINKS,
     URL_RE,
     EvalItem,
     OPSDRow,
@@ -15,7 +16,13 @@ from cx_voice.common.schemas import (
     RetrievalRecord,
     SFTRow,
     chunk_id_fallback,
-    unprovenanced_urls,
+    link_placeholder,
+    link_problems,
+    links_in,
+    main_supporting_position,
+    malformed_links,
+    supporting_positions,
+    url_spans,
     urls_in,
 )
 
@@ -32,8 +39,8 @@ C2 = {"id": "c2", "title": "Fees", "content": "The renewal fee is 25 dollars."}
 DOCS_USER = {
     "role": "user",
     "content": (
-        "<documents>\n<document>\nTitle: Renew a licence\nURL: https://dmv.example.gov/renew\n"
-        "Renew online at least 30 days early.\n</document>\n\n<document>\nTitle: Fees\n"
+        '<documents>\n<document id="1">\nTitle: Renew a licence\n'
+        'Renew online at least 30 days early.\n</document>\n\n<document id="2">\nTitle: Fees\n'
         "The renewal fee is 25 dollars.\n</document>\n</documents>\n\nHow do I renew?"
     ),
 }
@@ -44,6 +51,7 @@ RETRIEVAL: dict[str, Any] = {
     "query": "How do I renew?",
     "top_k": 3,
     "called_at": "2026-12-09T10:00:00Z",
+    "distractor_ids": [],
 }
 
 
@@ -109,44 +117,42 @@ def _eval(**kw: Any) -> dict[str, Any]:
         ("ssa.gov or www.va.gov", ["ssa.gov", "www.va.gov"]),
         ("link:https://x.gov/a!", ["https://x.gov/a"]),
         ("e.g. this, U.S. citizens", []),
+        ("short: bit.ly/3xYz and t.co/abc", ["bit.ly/3xYz", "t.co/abc"]),
+        ("Here's the article: {{link:1}}", []),  # a placeholder is not a URL
+        ("ftp://files.x.org/a ok", ["x.org/a"]),  # rule 1 key: from the first match
     ],
 )
 def test_urls_in(text: str, urls: list[str]) -> None:
     assert urls_in(text) == urls
 
 
-SHOWN = [RagChunk.model_validate(C1), RagChunk.model_validate(C2)]
+def test_url_spans_point_into_the_text() -> None:
+    text = "See (https://x.gov/a). Or ssa.gov!"
+    spans = url_spans(text)
+    assert [text[s:e] for s, e in spans] == ["https://x.gov/a", "ssa.gov"]
+    assert spans[0] == (5, 20)
 
 
 @pytest.mark.parametrize(
-    ("text", "bad"),
+    ("text", "span"),
     [
-        ("Renew at https://dmv.example.gov/renew", []),  # verbatim chunk url
-        ("Renew at https://dmv.example.gov/renew.", []),  # sentence punctuation after it
-        ("(https://dmv.example.gov/renew)", []),
-        ("Renew online.", []),
-        ("Renew at dmv.example.gov/renew", ["dmv.example.gov/renew"]),  # not verbatim
-        ("Renew at https://dmv.example.gov/renew/", ["https://dmv.example.gov/renew/"]),  # edited
-        ("Renew at HTTPS://dmv.example.gov/renew", ["HTTPS://dmv.example.gov/renew"]),  # re-cased
-        ("Renew at https://dmv.example.gov", ["https://dmv.example.gov"]),  # shortened
-        ("See https://other.gov/x", ["https://other.gov/x"]),  # invented
-        ("Both https://dmv.example.gov/renew and ssa.gov", ["ssa.gov"]),
+        # review N2: a span is the whole token, so removing it leaves no partial URL
+        ("get ftp://files.x.org now", "ftp://files.x.org"),
+        ("cdn //cdn.example.com/x now", "//cdn.example.com/x"),
+        ("see link:https://x.gov/a!", "link:https://x.gov/a"),
+        # review B1: a glued placeholder goes with the URL, no "}}" survives
+        ("Go to https://x.com/{{link:1}} now", "https://x.com/{{link:1}}"),
+        ("Go to https://x.com/{{link:1}}}.", "https://x.com/{{link:1}}}"),
     ],
 )
-def test_unprovenanced_urls(text: str, bad: list[str]) -> None:
-    assert unprovenanced_urls(text, SHOWN) == bad
-
-
-def test_no_chunk_url_means_every_url_is_unprovenanced() -> None:
-    no_url = [RagChunk.model_validate(C2)]
-    assert unprovenanced_urls("see https://dmv.example.gov/renew", no_url) == [URL1]
-    assert unprovenanced_urls("see https://dmv.example.gov/renew", []) == [URL1]
-    assert unprovenanced_urls("no link", []) == []
+def test_url_spans_cover_the_whole_token(text: str, span: str) -> None:
+    assert [text[s:e] for s, e in url_spans(text)] == [span]
 
 
 @pytest.mark.parametrize(
     ("text", "hit"),
     [
+        # schemes, www, the old TLD list
         ("http://x.org", True),
         ("HTTPS://x", True),
         ("go to www.gov.uk", True),
@@ -155,17 +161,138 @@ def test_no_chunk_url_means_every_url_is_unprovenanced() -> None:
         ("example.com/refund", True),
         ("see Example.COM", True),
         ("forms at dmv.ny.gov/renew?x=1", True),
+        # the G.10 gap: shorteners and TLDs outside the old 12
+        ("bit.ly", True),
+        ("goo.gl/maps", True),
+        ("t.co/x", True),
+        ("youtu.be/abc", True),  # "be" needs a path
+        ("amzn.to/3abc", True),  # "to" needs a path
+        ("docs.opswat.io", True),
+        ("myapp.ai", True),
+        ("example.de", True),
+        ("shop.example.store/x", True),  # a URL_PATH_TLDS entry with a path
+        ("mail help@ssa.gov", True),  # an e-mail's domain: no invented contacts either
+        # not URLs
         ("Awww. sorry", False),
         ("e.g. this", False),
         ("i.e. that", False),
         ("U.S. citizens", False),
+        ("open 9 a.m. to 5 p.m.", False),
         ("version 2.0 is out", False),
         ("it costs 25.00 dollars", False),
         ("the end.Coffee", False),
+        ("ok.so what now", False),  # English two-letter TLD without a path
+        ("done.it works", False),
+        ("fill in form.pdf", False),  # file names are not URLs
+        ("upload form.pdf/scan", False),
+        ("run install.pl", False),
+        ("edit main.cc", False),
+        ("node.js and ASP.NET", True),  # "net" is a TLD; node.js is not
+        ("look in /etc/cron.daily/", False),  # a file path
+        ("C:\\files\\report.docx\\", False),
+        ("tar.gz/tar.bz2", False),
+        ("Ph.D./M.Sc.", False),
+        ("1.5/2 stars", False),
+        # review N2: chat abbreviations with a slash are not URLs (static path-TLD list)
+        ("from St.Louis/MO", False),
+        ("the Dept.of/Health", False),
+        ("Sr.Manager/Lead", False),
+        ("this vs.it/them", False),
+        # accepted false negatives (documented on URL_PATH_TLDS)
+        ("example.it", False),
+        ("example.it/x", False),
     ],
 )
 def test_url_re(text: str, hit: bool) -> None:
     assert bool(URL_RE.search(text)) is hit
+
+
+def test_node_js_alone_is_not_a_url() -> None:
+    assert urls_in("node.js") == []
+    assert urls_in("ASP.NET") == ["ASP.NET"]  # accepted false positive: .net is a real TLD
+
+
+@pytest.mark.parametrize(
+    ("text", "ns"),
+    [
+        ("no link", []),
+        ("Here's the article: {{link:1}}", [1]),
+        ("{{link:2}} and {{link:12}}.", [2, 12]),
+        ("({{link:1}}), [{{link:2}}].", [1, 2]),
+        ("{{link:1}}{{link:1}}", []),  # glued: malformed
+        ("{{link:1}}/extra x{{link:1}} {{link:1}}} {{link:1}}.com", []),  # glued: malformed
+        ("{{ link:1 }} {{link: 1}} {link:1} {{Link:1}} {{link:0}} {{link:01}} {{link:n}}", []),
+    ],
+)
+def test_links_in(text: str, ns: list[int]) -> None:
+    assert links_in(text) == ns
+
+
+def test_malformed_links() -> None:
+    text = "{{link:1}} {{ link:1 }} {link:2} {{Link:3}} {{link:0}} {{link:n}} {{linked}}"
+    assert malformed_links(text) == ["{{ link:1 }}", "{link:2}", "{{Link:3}}", "{{link:0}}",
+                                     "{{link:n}}"]  # fmt: skip
+    assert malformed_links("{{link:1}} plain {braces} {{name}} {{linked}}") == []
+    # review N1: unclosed, plural, extra brace, glued
+    assert malformed_links("{{link:1 then") == ["{{link:1"]
+    assert malformed_links("{{links:1}}") == ["{{links:1}}"]
+    assert malformed_links("{{link:1}}}") == ["{{link:1}}}"]
+    assert malformed_links("{{link:1}}/extra") == ["{{link:1}}"]
+
+
+def test_link_placeholder() -> None:
+    assert link_placeholder(1) == "{{link:1}}"
+    assert links_in(link_placeholder(12)) == [12]
+    with pytest.raises(ValueError, match="1-based"):
+        link_placeholder(0)
+
+
+@pytest.mark.parametrize(
+    ("text", "kinds", "allowed", "problems"),
+    [
+        # kinds: one letter per chunk, U = has a url, P = source page (linkable, no url),
+        # N = not linkable
+        ("Renew online. {{link:1}}", "UN", True, []),
+        ("Renew online. {{link:1}} {{link:2}}", "UU", True, []),
+        ("Renew online.", "", False, []),
+        ("Renew online.", "NN", True, []),  # no link on unlinkable chunks: fine
+        ("See {{link:1}}", "PN", True, []),  # a MultiDoc2Dial page resolves, no url
+        ("See https://x.gov", "UN", True, ["raw_url"]),
+        ("See {{link:1}}", "UN", False, ["links_not_allowed"]),
+        ("See {{link:3}}", "UN", True, ["unresolved_link"]),
+        ("See {{link:2}}", "UN", True, ["link_not_linkable"]),
+        ("See {{link:1 }}", "UN", True, ["malformed_link"]),
+        ("Check {{link:1}}/extra", "UN", True, ["malformed_link"]),  # review B1
+        ("Go to https://x.com/{{link:1}} now", "UN", True, ["raw_url", "malformed_link"]),
+        ("{{link:1}} {{link:1}} {{link:2}}", "UU", True, ["too_many_links"]),
+        (
+            "x.gov {{link:0}} {{link:5}} {{link:2}} {{link:1}}",
+            "UN",
+            False,
+            [
+                "raw_url",
+                "malformed_link",
+                "links_not_allowed",
+                "unresolved_link",
+                "link_not_linkable",
+                "too_many_links",
+            ],
+        ),
+    ],
+)
+def test_link_problems(text: str, kinds: str, allowed: bool, problems: list[str]) -> None:
+    chunks = [
+        RagChunk(
+            id=f"k{i}",
+            title="",
+            content="x",
+            url="https://x.example/a" if k == "U" else None,
+            source_system="multidoc2dial" if k == "P" else None,
+        )
+        for i, k in enumerate(kinds)
+    ]
+    assert link_problems(text, chunks, links_allowed=allowed) == problems
+    assert MAX_LINKS == 2
 
 
 def test_chunk_id_fallback() -> None:
@@ -269,7 +396,9 @@ def test_retrieval_record_required(key: str) -> None:
     ("variant", "target"),
     [
         ("grounded", "Renew online; it costs 25 dollars."),
-        ("grounded", f"Renew online at {URL1}."),  # a shown chunk's url, copied verbatim
+        ("grounded", "Renew online.\nHere's the article: {{link:1}}"),
+        ("grounded", "Renew online {{link:1}}. Fees: {{link:1}}"),  # the same chunk twice, max
+        ("grounded", "The fee is 25 dollars."),  # chunk 2 is not linkable: no link, fine
         ("grounded", "Renew online [1]."),  # a stray bracket is not a contract matter
         ("not_covered", "Let me check that for you."),
         ("small_talk", "I'm good, thanks! How can I help?"),
@@ -301,12 +430,21 @@ def test_plain_sft_row_unchanged() -> None:
         (_sft("small_talk", "hi", retrieval=RETRIEVAL), "must not have a retrieval"),
         (_sft(rag_context=[C1, {**C2, "id": "c1"}]), "ids must be unique"),
         (_sft(rag_context=[C1, {**C2, "content": "Not in the prompt."}]), "any prompt message"),
-        (_sft(target="See https://gov.example/renew"), "URL"),
-        (_sft(target="See www.gov.example"), "URL"),
-        (_sft(target="See dmv.example.gov/renew"), "URL"),  # bare form of a chunk url
-        (_sft(rag_context=[{**C1, "url": None}, C2], target=f"See {URL1}"), "URL"),
-        (_sft("not_covered", "Let me check https://gov.example/x."), "URL"),
-        (_sft("small_talk", f"Hello, see {URL1}"), "URL"),  # no chunks: any URL fails
+        (_sft(target=f"See {URL1}"), "raw_url"),  # even a shown chunk's url, verbatim
+        (_sft(target="See www.gov.example"), "raw_url"),
+        (_sft(target="See dmv.example.gov/renew"), "raw_url"),
+        (_sft(target="See bit.ly/abc"), "raw_url"),
+        (_sft("not_covered", "Let me check https://gov.example/x."), "raw_url"),
+        (_sft("small_talk", f"Hello, see {URL1}"), "raw_url"),
+        (_sft(target="See {{link:3}}"), "unresolved_link"),  # two chunks
+        (_sft(target="See {{ link:1 }}"), "malformed_link"),
+        (_sft(target="See {{link:0}}"), "malformed_link"),
+        (_sft(target="See {{link:n}}"), "malformed_link"),
+        (_sft(target="A {{link:1}} B {{link:1}} C {{link:1}}"), "too_many_links"),
+        (_sft(target="The fee is 25 dollars. {{link:2}}"), "link_not_linkable"),
+        (_sft("not_covered", "Let me check {{link:1}}"), "links_not_allowed"),
+        (_sft("small_talk", "Hi! {{link:1}}"), "links_not_allowed"),
+        (_sft(rag_context=[C2, C1]), "rag_context order"),  # {{link:n}} names the n-th chunk
         (_sft(variant="other"), "variant"),
     ],
 )
@@ -425,17 +563,25 @@ def test_multidoc2dial_conversation_id() -> None:
 # --- review fixes: order, timezone, lineage ids, eval reference --------------------------------
 
 
-def test_chunk_order_and_message_are_free() -> None:
-    """Without ``[n]`` markers, chunk order and the message that shows each chunk do not matter
-    (ADR-018 amendment 3); every chunk must still be shown somewhere in the prompt."""
-    SFTRow.model_validate(_sft(rag_context=[C2, C1]))
+def test_chunks_in_one_message_in_rag_context_order() -> None:
+    """``{{link:n}}`` names the n-th chunk, so the prompt must show the chunks in one message in
+    ``rag_context`` order (ADR-018 amendment 5; amendment 3 had made order and message free)."""
+    with pytest.raises(ValidationError, match="rag_context order"):
+        SFTRow.model_validate(_sft(rag_context=[C2, C1]))
     split = _sft()
     split["messages"] = [
         {"role": "system", "content": SYSTEM["content"] + "\n" + C1["content"]},
         {"role": "user", "content": C2["content"] + "\n\nHow do I renew?"},
         split["messages"][-1],
     ]
-    SFTRow.model_validate(split)
+    with pytest.raises(ValidationError, match="rag_context order"):
+        SFTRow.model_validate(split)
+    plain = _sft()  # any layout that keeps the order passes (layout-agnostic)
+    plain["messages"][1] = {
+        "role": "user",
+        "content": f"{C1['content']} / {C2['content']}\n\nHow do I renew?",
+    }
+    SFTRow.model_validate(plain)
 
 
 def test_called_at_needs_a_timezone() -> None:
@@ -463,9 +609,11 @@ def test_retrieval_lineage_ids() -> None:
 @pytest.mark.parametrize(
     ("behavior", "reference", "msg"),
     [
-        ("answer", "See https://gov.example/renew", "URL"),
-        ("answer", "See dmv.example.gov/renew", "URL"),
-        ("abstain", "Check ssa.gov", "URL"),
+        ("answer", "See https://gov.example/renew", "raw_url"),
+        ("answer", "See dmv.example.gov/renew", "raw_url"),
+        ("answer", "See {{link:9}}", "unresolved_link"),
+        ("abstain", "Check ssa.gov", "raw_url"),
+        ("abstain", "Let me check {{link:1}}", "links_not_allowed"),
     ],
 )
 def test_eval_reference_follows_target_rules(behavior: str, reference: str, msg: str) -> None:
@@ -474,5 +622,76 @@ def test_eval_reference_follows_target_rules(behavior: str, reference: str, msg:
 
 
 def test_eval_reference_ok() -> None:
-    EvalItem.model_validate(_eval(reference=f"Renew online at {URL1}, fee 25 dollars."))
+    EvalItem.model_validate(_eval(reference="Renew online, fee 25 dollars.\nMore: {{link:1}}"))
     EvalItem.model_validate(_eval(expected_behavior="abstain", reference="Let me check."))
+
+
+def test_linkable_is_derived_from_url_or_source_system() -> None:
+    """ADR-018 amendment 5: linkable = a url, or a source in LINKABLE_SOURCE_SYSTEMS."""
+    from cx_voice.common.schemas import LINKABLE_SOURCE_SYSTEMS
+    from cx_voice.data.loaders.multidoc2dial import SOURCE
+
+    assert SOURCE in LINKABLE_SOURCE_SYSTEMS
+    with_url = RagChunk.model_validate(C1)
+    plain = RagChunk.model_validate(C2)
+    md2d = RagChunk.model_validate({**C2, "source_system": "multidoc2dial"})
+    other = RagChunk.model_validate({**C2, "source_system": "confluence"})
+    assert (with_url.link_source, with_url.linkable) == ("url", True)
+    assert (md2d.link_source, md2d.linkable) == ("source_page", True)
+    assert md2d.url is None  # no url is invented
+    assert (plain.link_source, plain.linkable) == (None, False)
+    assert (other.link_source, other.linkable) == (None, False)
+    # derived, never stored: the wire format is unchanged
+    assert "linkable" not in md2d.model_dump() and "link_source" not in md2d.model_dump()
+
+
+def test_grounded_row_may_link_a_multidoc2dial_page() -> None:
+    md2d = {**C2, "source_system": "multidoc2dial"}
+    SFTRow.model_validate(
+        _sft(rag_context=[C1, md2d], target="The fee is 25 dollars.\nHere it is: {{link:2}}")
+    )
+
+
+def _rec(retrieved: list[str] | None, distractors: list[str] | None) -> RetrievalRecord:
+    return RetrievalRecord.model_validate(
+        {
+            **RETRIEVAL,
+            "retrieved_ids": retrieved,
+            "distractor_ids": distractors,
+        }
+    )
+
+
+def test_main_supporting_chunk_is_the_best_ranked_supporting_one() -> None:
+    """Review B3: one rule for target rule 3 and the eval L1 link checks [G.10]."""
+    chunks = [RagChunk(id=i, title="", content="x") for i in ("d", "s2", "gold", "s1")]
+    rec = _rec(["s1", "d", "s2"], ["d"])  # gold was injected, not retrieved
+    assert supporting_positions(chunks, rec) == [4, 2, 3]
+    assert main_supporting_position(chunks, rec) == 4
+    # no retrieval ranks: prompt order
+    assert main_supporting_position(chunks, _rec(None, ["d"])) == 2
+    # every shown chunk is a distractor, or no chunks
+    assert main_supporting_position(chunks, _rec(None, ["d", "s2", "gold", "s1"])) is None
+    assert main_supporting_position([], None) is None
+
+
+@pytest.mark.parametrize(
+    ("make", "model"),
+    [(_sft, SFTRow), (_opsd, OPSDRow), (_eval, EvalItem)],
+)
+def test_supporting_rows_need_distractor_ids(make: Any, model: Any) -> None:
+    """Re-review: a grounded row / answer item lists its distractors, all of them shown [G.10]."""
+    model.model_validate(make(retrieval={**RETRIEVAL, "distractor_ids": [C2["id"]]}))
+    without = {k: v for k, v in RETRIEVAL.items() if k != "distractor_ids"}
+    with pytest.raises(ValidationError, match="distractor_ids is required"):
+        model.model_validate(make(retrieval=without))
+    with pytest.raises(ValidationError, match="not in rag_context"):
+        model.model_validate(make(retrieval={**RETRIEVAL, "distractor_ids": ["ghost"]}))
+
+
+def test_not_covered_and_abstain_need_no_distractor_ids() -> None:
+    without = {k: v for k, v in RETRIEVAL.items() if k != "distractor_ids"}
+    SFTRow.model_validate(_sft("not_covered", "Let me check that for you.", retrieval=without))
+    EvalItem.model_validate(
+        _eval(expected_behavior="abstain", reference="Let me check.", retrieval=without)
+    )

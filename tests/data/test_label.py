@@ -323,6 +323,44 @@ def test_cli_guard_refuses_unlabelled_grounded_build(settings: Any, tmp_path: Pa
     assert cli_ops.run_build(settings, both, print)[0] == cli_ops.EXIT_REFUSED
 
 
+def test_cli_refuses_to_publish_a_grounded_build_before_link_targets(
+    settings: Any, tmp_path: Path
+) -> None:
+    """Review N6: prompt v2 asks for {{link:n}} but rule 3 is not built yet [G.10]."""
+    opts = cli_ops.BuildOptions(GROUNDED, label_all=True, label_splits=lb.LABEL_SPLITS)
+    code, out = cli_ops.run_build(settings, opts, print)
+    assert code == cli_ops.EXIT_REFUSED
+    assert "link target building" in out["error"] and "--no-publish" in out["error"]
+
+
+class _PastTheGuard(Exception):
+    """Raised by the first step after the link-target guard: the guard did not fire."""
+
+
+def test_link_target_guard_does_not_fire_for_plain_or_no_publish(
+    settings: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Re-review: the plain vN still publishes from a plain config or a --no-label grounded run,
+    and any grounded run builds with --no-publish [G.10]."""
+
+    def past(*_: Any, **__: Any) -> None:
+        raise _PastTheGuard
+
+    monkeypatch.setattr(cli_ops, "_preflight", past)  # publish path: right after the guard
+    monkeypatch.setattr(cli_ops, "git_state", past)  # --no-publish path
+    plain = Path(__file__).resolve().parents[2] / "configs" / "data" / "phase-minus-1.yaml"
+    runs = [
+        cli_ops.BuildOptions(plain, no_score=True),  # publishes the plain vN
+        cli_ops.BuildOptions(GROUNDED, no_score=True, no_label=True),  # plain only
+        cli_ops.BuildOptions(
+            GROUNDED, no_publish=True, no_score=True, label_all=True, label_splits=lb.LABEL_SPLITS
+        ),
+    ]
+    for opts in runs:
+        with pytest.raises(_PastTheGuard):
+            cli_ops.run_build(settings, opts, print, hub=object(), tracker=object())  # type: ignore[arg-type]
+
+
 def test_build_dataset_hook_labels_grounded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

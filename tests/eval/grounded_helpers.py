@@ -48,6 +48,7 @@ def item(
             "query": query,
             "top_k": 3,
             "called_at": "2026-12-09T10:00:00Z",
+            "distractor_ids": [],
         }
         if docs
         else None

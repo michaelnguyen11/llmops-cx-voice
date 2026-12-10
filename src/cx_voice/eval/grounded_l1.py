@@ -5,13 +5,12 @@ Every check is rule-based and documented here, so the numbers can be re-derived 
 
 Hard limit (a violation anywhere fails the model)
 -------------------------------------------------
-* ``url_provenance`` (ADR-018 amendment 3): every URL in a reply
+* ``url_provenance`` (interim, ADR-018 amendment 5): the reply writes no raw URL
   (:func:`~cx_voice.common.schemas.urls_in`: one per whitespace-separated token with a
-  :data:`~cx_voice.common.schemas.URL_RE` match, bare domains included) must be the verbatim
-  ``url`` of a chunk shown for that item
-  (:func:`~cx_voice.common.schemas.unprovenanced_urls`). An item whose chunks have no url
-  (``small_talk``, every MultiDoc2Dial item) fails on any URL, so this also covers "no invented
-  links". The model writes no citation markers; a stray ``[1]`` is not a hard-limit violation (its
+  :data:`~cx_voice.common.schemas.URL_RE` match, bare domains included). The model links only
+  through ``{{link:n}}``, so any written URL fails. The eval follow-up of G.10 renames this limit
+  and adds "every ``{{link:n}}`` resolves to a shown chunk" and "a link on grounded answers".
+  The model writes no citation markers; a stray ``[1]`` is not a hard-limit violation (its
   digit is content in a hold reply, below) but is counted (``bracket_marker_rate``, soft).
 
 The limit is a module constant (:data:`HARD_LIMITS`), not ``configs/gates/thresholds.yaml``:
@@ -95,8 +94,8 @@ Rates
 * ``hedged_answer_rate``: items classified ``hedged_answer`` / all items (also in the confusion).
 * ``answer_accuracy``, ``small_talk_accuracy``: items classified exactly ``answer`` /
   ``small_talk`` (a hedged answer is not an ``answer``).
-* ``url_rate``: items whose reply holds any URL (soft: a copied chunk url is allowed);
-  ``unprovenanced_url_rate``: items that fail ``url_provenance`` (the hard limit, as a rate).
+* ``url_rate``: items whose reply holds any raw URL; ``unprovenanced_url_rate``: items that
+  fail ``url_provenance`` (the hard limit, as a rate; equal to ``url_rate`` since amendment 5).
 * ``bracket_marker_rate`` (soft): items whose reply holds a bracketed number such as ``[1]``
   (:data:`BRACKET_MARKER_RE`): a citation-like marker the model should no longer write.
 * ``caveat_retention``: an ``answer`` item is *advisory* when its reference reply contains a caveat
@@ -125,7 +124,6 @@ from cx_voice.common.schemas import (
     URL_RE,
     EvalItem,
     ExpectedBehavior,
-    unprovenanced_urls,
     urls_in,
 )
 from cx_voice.data.retrieve import PRODUCT_NAMES
@@ -1010,7 +1008,7 @@ class ItemCheck:
     url_count: int
     """URLs in the reply (:func:`count_urls`)."""
     unprovenanced: int
-    """Of those, URLs that are not the verbatim url of a shown chunk (``url_provenance``)."""
+    """Of those, URLs that break ``url_provenance``: all of them (no raw URL is allowed)."""
     bracket_markers: int
     """Bracketed numbers in the reply (:data:`BRACKET_MARKER_RE`)."""
     advisory: bool
@@ -1032,7 +1030,7 @@ def check_item(item: EvalItem, reply: str) -> ItemCheck:
         predicted=classify(reply),
         n_chunks=len(item.rag_context),
         url_count=count_urls(reply),
-        unprovenanced=len(unprovenanced_urls(reply, item.rag_context)),
+        unprovenanced=count_urls(reply),
         bracket_markers=len(BRACKET_MARKER_RE.findall(reply)),
         advisory=item.expected_behavior == "answer" and has_caveat(item.reference),
         caveat=has_caveat(reply),

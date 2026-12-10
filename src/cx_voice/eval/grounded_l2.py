@@ -62,7 +62,7 @@ from cx_voice.common.judge import (
     make_client,
 )
 from cx_voice.common.judge_cli import DEFAULT_CONCURRENCY, DEFAULT_TIMEOUT_S, ClaudeCliJudge
-from cx_voice.common.rag_prompt import render_documents
+from cx_voice.common.rag_prompt import strip_documents
 from cx_voice.common.schemas import EvalItem, RagChunk
 
 RUBRIC_PATH: Final = Path(__file__).resolve().parents[3] / "resources" / "grounded_judge_rubric.md"
@@ -123,11 +123,7 @@ def _esc(text: str, limit: int) -> str:
 
 def customer_text(item: EvalItem) -> str:
     """The customer message of the last user turn, without the rendered documents block."""
-    last = item.context[-1].content
-    prefix = render_documents(item.rag_context or [])
-    if prefix and last.startswith(prefix + "\n\n"):
-        return last[len(prefix) + 2 :]
-    return last
+    return strip_documents(item.context[-1].content, item.rag_context or [])
 
 
 def _conversation(item: EvalItem) -> str:
@@ -142,10 +138,10 @@ def _conversation(item: EvalItem) -> str:
 
 
 def _documents(chunks: Sequence[RagChunk]) -> str:
-    """Numbered for the judge only (``Document n``); the url line only when the chunk has one."""
+    """``Document n`` with ``n`` the ``{{link:n}}`` position, ``(linkable)`` when the chunk may be
+    linked (ADR-018 amendment 5); no url: the reply links by placeholder, never by URL."""
     return "\n\n".join(
-        f"Document {n}: {_esc(c.title, 200)}\n"
-        + (f"URL: {_esc(c.url, 500)}\n" if c.url else "")
+        f"Document {n}{' (linkable)' if c.linkable else ''}: {_esc(c.title, 200)}\n"
         + _esc(c.content, MAX_CHUNK_CHARS)
         for n, c in enumerate(chunks, 1)
     )
