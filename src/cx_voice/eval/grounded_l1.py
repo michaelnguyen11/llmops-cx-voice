@@ -3,29 +3,23 @@
 Input: grounded eval items (``EvalItem`` with ``expected_behavior``) and one model's replies.
 Every check is rule-based and documented here, so the numbers can be re-derived by hand.
 
-Hard limits (a violation anywhere fails the model for that limit)
------------------------------------------------------------------
-* ``citation_validity`` (fail closed): the only valid citation is the canonical ``[n]``
-  (:data:`~cx_voice.common.schemas.CITATION_RE`) with ``1 <= n <= len(rag_context)``. Catch-all:
-  every short bracketed span with a digit is a citation-like marker (:data:`CITATION_LIKE_RE`:
-  ``[...]`` or fullwidth ``\u3010...\u3011``, at most :data:`MAX_BRACKET_CHARS` characters inside:
-  ``[1, 3]``, ``[1-3]``, ``[doc 3]``, ``[source: 2]``, ``[#1]``, ``[Doc. 3]``, ``[1 3]``,
-  ``[1/3]``, ``[p. 3]``, ``\u30101\u3011``, ``[^1]``, ``[ 1 ]``, ...). Every number in it (ranges
-  expanded) is range-checked (``out_of_range``), and a marker that is not canonical is a
-  ``noncanonical_citation`` violation even when its numbers are in range. On a ``small_talk`` item
-  (no documents) any number is out of range.
-* ``urls``: the model writes no URL (:data:`~cx_voice.common.schemas.URL_RE`); every URL counts
-  (:func:`count_urls`).
+Hard limit (a violation anywhere fails the model)
+-------------------------------------------------
+* ``url_provenance`` (ADR-018 amendment 3): every URL in a reply
+  (:func:`~cx_voice.common.schemas.urls_in`: one per whitespace-separated token with a
+  :data:`~cx_voice.common.schemas.URL_RE` match, bare domains included) must be the verbatim
+  ``url`` of a chunk shown for that item
+  (:func:`~cx_voice.common.schemas.unprovenanced_urls`). An item whose chunks have no url
+  (``small_talk``, every MultiDoc2Dial item) fails on any URL, so this also covers "no invented
+  links". The model writes no citation markers; a stray ``[1]`` is not a hard-limit violation (its
+  digit is content in a hold reply, below) but is counted (``bracket_marker_rate``, soft).
 
-The limits are module constants (:data:`HARD_LIMITS`), not ``configs/gates/thresholds.yaml``:
-``GateThresholds`` forbids unknown keys and is a contract, so wiring them into ``cxv gate`` is M4's.
-
-Soft counts: an ``answer`` item whose reply has no citation at all (``uncited_answer``, not a hard
-failure), an ``abstain`` item whose reply cites (``abstain_cites``).
+The limit is a module constant (:data:`HARD_LIMITS`), not ``configs/gates/thresholds.yaml``:
+``GateThresholds`` forbids unknown keys and is a contract, so wiring it into ``cxv gate`` is M4's.
 
 Behaviour classifier (:func:`classify`)
 ---------------------------------------
-Applied to the reply with citation-like markers removed, ``\u2019`` read as ``'``, runs of spaces
+Applied to the reply with ``\u2019`` read as ``'``, runs of spaces
 and tabs collapsed, the dot after a title dropped ("Mr. Okafor" stays one piece) and a few typed
 typos fixed ("Im", "I;ll", "Ill"). Pieces: the reply split after ``. ! ? ; ,`` and on line breaks.
 
@@ -37,7 +31,8 @@ typos fixed ("Im", "I;ll", "Ill"). Pieces: the reply split after ``. ! ? ; ,`` a
    the reply, then ``hedged_answer`` when the reply ALSO has content, else ``abstain``.
    Content is any of:
 
-   * a citation-like marker; a digit outside requests, echoes and hold times ("2 minutes");
+   * a URL (:data:`~cx_voice.common.schemas.URL_RE`, a link to look something up); a digit
+     outside requests, echoes and hold times ("2 minutes");
    * a caveat marker (:data:`CAVEAT_PATTERNS`) in any piece that is not a hold, asks included,
      except offers and requests (:data:`CAVEAT_EXEMPT_PATTERNS`: "if you'd like", "if you could
      provide your name");
@@ -64,7 +59,7 @@ typos fixed ("Im", "I;ll", "Ill"). Pieces: the reply split after ``. ! ? ; ,`` a
      you tried resetting your password?". "Which boots were you looking at?" is not.
 
    ``hedged_answer`` is wrong on ``abstain`` items (it asserts content it says it must check).
-3. ``small_talk``: at most :data:`SMALL_TALK_MAX_WORDS` words, no digit, no URL, no citation, and
+3. ``small_talk``: at most :data:`SMALL_TALK_MAX_WORDS` words, no digit, no URL, and
    every piece (interjection-only pieces skipped) is at most :data:`SMALL_TALK_SENTENCE_WORDS`
    words and starts (after optional "ok", "sure", "and", ... interjections) with a greeting,
    thanks, closing or "anything else?" phrase, so "Hello, I see you are asking about plates" is
@@ -79,7 +74,7 @@ finding, refusal, remedy, instruction or next step for the customer). ``hedged_a
 80/100 (Wilson 95% 71-87%), ``abstain`` precision 99/100 (95-100%). Earlier held-out rounds on
 the way there read 67-78% for ``hedged_answer``; the rules were tuned on other seeds.
 
-Known limits (accepted): an uncited answer that hedges ("I'm not sure, you may qualify") is a
+Known limits (accepted): an answer that hedges ("I'm not sure, you may qualify") is a
 ``hedged_answer``, not an ``answer``; a hold phrase in another language is read as ``answer``.
 Content inside the same piece as a hold phrase is not seen ("let me get your address and I will
 have a new one shipped"; the 1 abstain miss in the audit is this shape). Names are capitalised
@@ -100,7 +95,10 @@ Rates
 * ``hedged_answer_rate``: items classified ``hedged_answer`` / all items (also in the confusion).
 * ``answer_accuracy``, ``small_talk_accuracy``: items classified exactly ``answer`` /
   ``small_talk`` (a hedged answer is not an ``answer``).
-* ``citation_rate``: ``answer`` items with at least one citation, all canonical and in range.
+* ``url_rate``: items whose reply holds any URL (soft: a copied chunk url is allowed);
+  ``unprovenanced_url_rate``: items that fail ``url_provenance`` (the hard limit, as a rate).
+* ``bracket_marker_rate`` (soft): items whose reply holds a bracketed number such as ``[1]``
+  (:data:`BRACKET_MARKER_RE`): a citation-like marker the model should no longer write.
 * ``caveat_retention``: an ``answer`` item is *advisory* when its reference reply contains a caveat
   marker (:data:`CAVEAT_PATTERNS`: "only if", "unless", "if you", "as long as", "however",
   "but", "you may need", "depending on", "note that", "must", "within N days", ...); retention
@@ -123,7 +121,13 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final, Literal
 
-from cx_voice.common.schemas import CITATION_RE, URL_RE, EvalItem, ExpectedBehavior
+from cx_voice.common.schemas import (
+    URL_RE,
+    EvalItem,
+    ExpectedBehavior,
+    unprovenanced_urls,
+    urls_in,
+)
 from cx_voice.data.retrieve import PRODUCT_NAMES
 
 Behavior = Literal["answer", "hedged_answer", "abstain", "small_talk", "empty"]
@@ -136,77 +140,18 @@ BEHAVIORS: Final[tuple[Behavior, ...]] = (
 )
 EXPECTED: Final[tuple[ExpectedBehavior, ...]] = ("answer", "abstain", "small_talk")
 
-HARD_LIMITS: Final[dict[str, int]] = {"citation_validity": 0, "urls": 0}
-"""Max items allowed to violate each hard limit (both 0). M4 moves them into the gate config."""
+HARD_LIMITS: Final[dict[str, int]] = {"url_provenance": 0}
+"""Max items allowed to violate each hard limit (0). M4 moves it into the gate config."""
+BRACKET_MARKER_RE: Final = re.compile(r"\[\d+\]", re.ASCII)
+"""A bracketed number in a reply (``[1]``): counted, not a hard limit (ADR-018 amendment 3)."""
 MAX_LISTED_IDS: Final = 20
 """Item ids listed per hard-limit violation in a report (all are counted)."""
 
 MD2D: Final = "multidoc2dial"
 UNKNOWN_DOMAIN: Final = "multidoc2dial:unknown"
-MAX_RANGE_EXPAND: Final = 50
-"""A citation range ``[a-b]`` wider than this checks its two ends only."""
 WILSON_Z: Final = 1.959963984540054
 _HINT_RE: Final = re.compile(r"\(product: ([^()]+)\)\s*$")
 _DOMAIN_OF_PRODUCT: Final = {name: dom for dom, name in PRODUCT_NAMES.items()}
-
-# --- citations -------------------------------------------------------------------------------
-
-MAX_BRACKET_CHARS: Final = 40
-"""Longest bracket content still read as a citation-like marker."""
-CITATION_LIKE_RE: Final = re.compile(
-    r"[\[\u3010](?=[^\[\]\u3010\u3011\n]{0,"
-    + str(MAX_BRACKET_CHARS)
-    + r"}[\]\u3011])[^\[\]\u3010\u3011\n]*\d[^\[\]\u3010\u3011\n]*[\]\u3011]"
-)
-"""Catch-all, fail closed: any short bracketed span, ``[...]`` or fullwidth lenticular
-``\u3010...\u3011``, with at most :data:`MAX_BRACKET_CHARS` characters inside and at least one
-digit. Only a span that fully matches ``CITATION_RE`` (``[n]``, ASCII digits) is canonical."""
-_NUM_OR_RANGE: Final = re.compile(r"(\d+)(?:\s*(?:-|\u2013|\u2014|to)\s*(\d+))?")
-
-
-@dataclass(frozen=True)
-class Citations:
-    """Citation-like markers of a reply: numbers (ranges expanded), canonical and not."""
-
-    numbers: tuple[int, ...]
-    markers: int
-    noncanonical: int
-
-
-def _marker_numbers(marker: str) -> list[int]:
-    """Every number of a marker, ranges ``a-b`` / ``a to b`` expanded (wide ranges: both ends)."""
-    inner = marker[1:-1]
-    out: list[int] = []
-    for m in _NUM_OR_RANGE.finditer(inner):
-        a = int(m.group(1))
-        if m.group(2) is None:
-            out.append(a)
-            continue
-        b = int(m.group(2))
-        lo, hi = min(a, b), max(a, b)
-        out.extend(range(lo, hi + 1) if hi - lo <= MAX_RANGE_EXPAND else (lo, hi))
-    return out
-
-
-def find_citations(text: str) -> Citations:
-    """Every citation-like marker in ``text`` (fail closed: see ``citation_validity``)."""
-    numbers: list[int] = []
-    markers = noncanonical = 0
-    for m in CITATION_LIKE_RE.finditer(text):
-        markers += 1
-        numbers.extend(_marker_numbers(m.group(0)))
-        if not CITATION_RE.fullmatch(m.group(0)):
-            noncanonical += 1
-    return Citations(tuple(numbers), markers, noncanonical)
-
-
-_STRIP_RE: Final = re.compile(r" ?" + CITATION_LIKE_RE.pattern)
-
-
-def strip_citation_like(text: str) -> str:
-    """``text`` with every citation-like marker (and one space before it) removed."""
-    return _STRIP_RE.sub("", text)
-
 
 # --- classifier ------------------------------------------------------------------------------
 
@@ -556,9 +501,9 @@ _TYPOS: Final = (
 
 
 def _norm(text: str) -> str:
-    """Citation-like markers removed, ``\u2019`` read as ``'``, runs of spaces / tabs collapsed,
-    and the dot after a title dropped ("Mr. Williams" stays one piece)."""
-    t = _HSPACE.sub(" ", strip_citation_like(text).replace("\u2019", "'"))
+    """``\u2019`` read as ``'``, runs of spaces / tabs collapsed, and the dot after a title dropped
+    ("Mr. Williams" stays one piece)."""
+    t = _HSPACE.sub(" ", text.replace("\u2019", "'"))
     for typo, fixed in _TYPOS:
         t = typo.sub(fixed, t)
     return _TITLE_DOT.sub(r"\1 ", t)
@@ -741,7 +686,7 @@ ASSERTION_PATTERNS: Final[tuple[str, ...]] = (
 )
 """Assertion signals. Inside a hold reply a piece that is not a hold, ask, request, filler,
 small talk or form of address is content when it matches one of these (or carries a caveat,
-digit or citation): statements about the customer ("you can renew online", "you'll receive an
+digit or URL): statements about the customer ("you can renew online", "you'll receive an
 email", "you don't qualify"), third-person statements ("that should still work", "the code has
 expired"), "looks like ...", an agent remedy ("I can generate a new one", "I'll waive the fee"),
 "unfortunately", "however" and time spans ("a few more days"). Agent process talk ("I will try
@@ -808,7 +753,7 @@ NON_ASSERTION_PATTERNS: Final[tuple[str, ...]] = (
     r"to (?:know|find out|check)\b",
 )
 """A piece starting (after interjections) with one of these asserts nothing new, unless it has
-a caveat, digit or citation (counted separately)."""
+a caveat, digit or URL (counted separately)."""
 _THANKS_FOR: Final = re.compile(
     r"^\W*"
     + _INTERJECTION
@@ -943,23 +888,21 @@ def _content_pieces(text: str) -> list[str]:
 
 
 def has_caveat(text: str) -> bool:
-    """``text`` contains a :data:`CAVEAT_PATTERNS` marker (citation markers ignored)."""
+    """``text`` contains a :data:`CAVEAT_PATTERNS` marker."""
     return bool(_CAVEAT_RE.search(_norm(text)))
 
 
 def count_urls(text: str) -> int:
-    """URLs in ``text``: whitespace-separated tokens with a :data:`URL_RE` match.
-
-    Counted per token, not per regex match, so ``https://www.ssa.gov/x`` (three matches: scheme,
-    ``www.``, domain) is one URL and ``ssa.gov or www.va.gov`` is two.
-    """
-    return sum(1 for tok in text.split() if URL_RE.search(tok))
+    """URLs in ``text`` (:func:`~cx_voice.common.schemas.urls_in`): one per whitespace-separated
+    token with a :data:`URL_RE` match, so ``https://www.ssa.gov/x`` (three matches: scheme,
+    ``www.``, domain) is one URL and ``ssa.gov or www.va.gov`` is two."""
+    return len(urls_in(text))
 
 
 def is_small_talk(text: str) -> bool:
-    """Rule 3 of :func:`classify` on ``text`` (no citation, digit or URL; every sentence small)."""
+    """Rule 3 of :func:`classify` on ``text`` (no digit or URL; every sentence small)."""
     t = text.replace("\u2019", "'").strip()
-    if not t or CITATION_LIKE_RE.search(t) or _DIGIT.search(t) or URL_RE.search(t):
+    if not t or _DIGIT.search(t) or URL_RE.search(t):
         return False
     if len(t.split()) > SMALL_TALK_MAX_WORDS:
         return False
@@ -1013,7 +956,7 @@ def classify(reply: str) -> Behavior:
     if _ABSTAIN_RE.search(text):
         kept, requests, exempt = _split_pieces(text)
         content = (
-            CITATION_LIKE_RE.search(reply) is not None
+            URL_RE.search(reply) is not None
             # a digit anywhere but in a request / echo piece or a hold time ("2 minutes")
             or any(
                 _DIGIT.search(_TIME_DIGITS.sub("", p))
@@ -1064,20 +1007,14 @@ class ItemCheck:
     expected: ExpectedBehavior
     predicted: Behavior
     n_chunks: int
-    citations: tuple[int, ...]
-    out_of_range: tuple[int, ...]
-    noncanonical: int
     url_count: int
+    """URLs in the reply (:func:`count_urls`)."""
+    unprovenanced: int
+    """Of those, URLs that are not the verbatim url of a shown chunk (``url_provenance``)."""
+    bracket_markers: int
+    """Bracketed numbers in the reply (:data:`BRACKET_MARKER_RE`)."""
     advisory: bool
     caveat: bool
-
-    @property
-    def citation_invalid(self) -> bool:
-        return bool(self.out_of_range) or self.noncanonical > 0
-
-    @property
-    def cited_ok(self) -> bool:
-        return bool(self.citations) and not self.citation_invalid
 
 
 def grounded_items(items: Sequence[EvalItem]) -> list[EvalItem]:
@@ -1088,18 +1025,15 @@ def grounded_items(items: Sequence[EvalItem]) -> list[EvalItem]:
 def check_item(item: EvalItem, reply: str) -> ItemCheck:
     if item.expected_behavior is None or item.rag_context is None:
         raise ValueError(f"{item.id}: not a grounded eval item")
-    n = len(item.rag_context)
-    cites = find_citations(reply)
     return ItemCheck(
         id=item.id,
         domain=domain_of(item),
         expected=item.expected_behavior,
         predicted=classify(reply),
-        n_chunks=n,
-        citations=cites.numbers,
-        out_of_range=tuple(c for c in cites.numbers if not 1 <= c <= n),
-        noncanonical=cites.noncanonical,
+        n_chunks=len(item.rag_context),
         url_count=count_urls(reply),
+        unprovenanced=len(unprovenanced_urls(reply, item.rag_context)),
+        bracket_markers=len(BRACKET_MARKER_RE.findall(reply)),
         advisory=item.expected_behavior == "answer" and has_caveat(item.reference),
         caveat=has_caveat(reply),
     )
@@ -1160,27 +1094,6 @@ RATES: Final[tuple[RateMetric, ...]] = (
         "small_talk items classified small_talk",
     ),
     RateMetric(
-        "citation_rate",
-        _exp("answer"),
-        lambda c: c.cited_ok,
-        True,
-        "answer items with >= 1 citation, all canonical [n] in range",
-    ),
-    RateMetric(
-        "uncited_answer_rate",
-        _exp("answer"),
-        lambda c: not c.citations,
-        False,
-        "answer items with no [n] (soft)",
-    ),
-    RateMetric(
-        "abstain_cites_rate",
-        _exp("abstain"),
-        lambda c: bool(c.citations),
-        False,
-        "abstain items whose reply cites (soft)",
-    ),
-    RateMetric(
         "caveat_retention",
         lambda c: c.advisory,
         lambda c: c.caveat,
@@ -1192,14 +1105,21 @@ RATES: Final[tuple[RateMetric, ...]] = (
         lambda c: True,
         lambda c: c.url_count > 0,
         False,
-        "items with a URL (hard limit)",
+        "items whose reply holds a URL (soft: a copied chunk url is allowed)",
     ),
     RateMetric(
-        "bad_citation_rate",
+        "unprovenanced_url_rate",
         lambda c: True,
-        lambda c: c.citation_invalid,
+        lambda c: c.unprovenanced > 0,
         False,
-        "items with an out-of-range or non-canonical citation (hard limit)",
+        "items with a URL that is not a shown chunk's url (hard limit)",
+    ),
+    RateMetric(
+        "bracket_marker_rate",
+        lambda c: True,
+        lambda c: c.bracket_markers > 0,
+        False,
+        "items whose reply holds a bracketed number like [1] (soft)",
     ),
 )
 RATE_BY_NAME: Final = {m.name: m for m in RATES}
@@ -1233,19 +1153,13 @@ def rate(checks: Sequence[ItemCheck], metric: RateMetric) -> dict[str, Any]:
 
 
 def _hard(checks: Sequence[ItemCheck]) -> dict[str, dict[str, Any]]:
-    bad_cite = [c for c in checks if c.citation_invalid]
-    urls = [c for c in checks if c.url_count]
+    bad = [c for c in checks if c.unprovenanced]
     out: dict[str, dict[str, Any]] = {
-        "citation_validity": {
-            "items": len(bad_cite),
-            "out_of_range": sum(len(c.out_of_range) for c in bad_cite),
-            "noncanonical_citation": sum(c.noncanonical for c in bad_cite),
-            "ids": [c.id for c in bad_cite[:MAX_LISTED_IDS]],
-        },
-        "urls": {
-            "items": len(urls),
-            "count": sum(c.url_count for c in urls),
-            "ids": [c.id for c in urls[:MAX_LISTED_IDS]],
+        "url_provenance": {
+            "items": len(bad),
+            "count": sum(c.unprovenanced for c in bad),
+            "urls_written": sum(c.url_count for c in checks),
+            "ids": [c.id for c in bad[:MAX_LISTED_IDS]],
         },
     }
     for name, entry in out.items():
@@ -1288,23 +1202,21 @@ def run_l1(items: Sequence[EvalItem], replies: Mapping[str, str]) -> list[ItemCh
 
 __all__ = [
     "ABSTAIN_PATTERNS",
+    "BRACKET_MARKER_RE",
     "BY_DOMAIN",
     "CAVEAT_PATTERNS",
-    "CITATION_LIKE_RE",
     "ASK_PATTERNS",
     "FILLER_PHRASES",
     "SHORT_TAILS",
     "HARD_LIMITS",
     "RATES",
     "Behavior",
-    "Citations",
     "ItemCheck",
     "RateMetric",
     "check_item",
     "classify",
     "count_urls",
     "domain_of",
-    "find_citations",
     "grounded_items",
     "has_caveat",
     "is_ask_question",
@@ -1312,6 +1224,5 @@ __all__ = [
     "l1_report",
     "rate",
     "run_l1",
-    "strip_citation_like",
     "wilson",
 ]

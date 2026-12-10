@@ -44,8 +44,8 @@ TeacherId = Literal["voice", "base"]
 
 EvalKind = Literal["voice", "tool", "policy", "slop_negative"]
 Variant = Literal["grounded", "not_covered", "small_talk"]
-"""Grounded-row kind (spec 2.2, ADR-018): answer from the docs with ``[n]`` citations; the docs do
-not cover it (abstain / "let me check"); small talk with no docs."""
+"""Grounded-row kind (spec 2.2, ADR-018): answer from the docs (a link only as a shown chunk's
+verbatim url); the docs do not cover it (abstain / "let me check"); small talk with no docs."""
 ExpectedBehavior = Literal["answer", "abstain", "small_talk"]
 """What a grounded eval item expects (spec 2.4)."""
 FeedbackMode = Literal["blind_review", "draft_edit"]
@@ -58,9 +58,6 @@ DECISIONS_BY_MODE: dict[str, frozenset[str]] = {
 
 _EMAIL = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
 
-CITATION_RE = re.compile(r"\[(\d+)\]", re.ASCII)
-"""A citation marker ``[n]`` (spec 2.2): ``n`` (ASCII digits) is the 1-based position of a chunk
-in ``rag_context``."""
 URL_TLDS = ("com", "org", "net", "gov", "edu", "io", "co", "us", "uk", "info", "biz", "mil")
 URL_RE = re.compile(
     r"https?://"
@@ -70,27 +67,56 @@ URL_RE = re.compile(
 )
 """A URL in a reply: a scheme, ``www.`` at a word start, or a bare domain (word, dot, a common
 TLD from :data:`URL_TLDS`, optional path) at word boundaries. ``ssa.gov`` and
-``example.com/refund`` match; ``Awww.`` and ``e.g. this`` do not. Grounded targets never contain
-one: the app renders links from chunk metadata."""
-_MARKER_RE = re.compile(r" ?\[\d+\]", re.ASCII)
-"""What :func:`strip_citations` removes: ``[n]`` and at most one space right before it."""
+``example.com/refund`` match; ``Awww.`` and ``e.g. this`` do not. A grounded target may contain
+one only as the verbatim ``url`` of a shown chunk (:func:`unprovenanced_urls`, ADR-018 amendment
+3)."""
+URL_TRAILING = ".,;:!?)]}>\"'"
+"""Punctuation that may follow a URL in running text (``see https://x/y.``); stripped from the end
+of a URL token, one character at a time, when matching it against chunk urls."""
 
 
-def citation_numbers(text: str) -> list[int]:
-    """The ``n`` of every ``[n]`` marker in ``text``, in order of appearance (repeats kept)."""
-    return [int(m) for m in CITATION_RE.findall(text)]
+def _url_tokens(text: str) -> list[str]:
+    """One string per whitespace-separated token that holds a :data:`URL_RE` match: the token from
+    its first match to its end (``(https://x/y).`` -> ``https://x/y).``)."""
+    out: list[str] = []
+    for tok in text.split():
+        m = URL_RE.search(tok)
+        if m is not None:
+            out.append(tok[m.start() :])
+    return out
 
 
-def strip_citations(text: str) -> str:
-    """``text`` with every citation marker removed, and nothing else changed.
+def urls_in(text: str) -> list[str]:
+    """Every URL in ``text``, in order (repeats kept), one per whitespace-separated token.
 
-    A marker is ``[n]`` (``n`` one or more ASCII digits) together with at most one space
-    immediately before it: ``"refund [1]."`` -> ``"refund."``, ``"see [1][2]"`` -> ``"see"``,
-    ``"[1] Yes"`` -> ``" Yes"``. Other whitespace, punctuation and text are left as they are, so
-    stripping the markers inserted into a real agent reply (one space + ``[n]``) gives back that
-    reply exactly.
+    A token counts once however many :data:`URL_RE` matches it holds (``https://www.ssa.gov/x``
+    is one URL, ``ssa.gov or www.va.gov`` two); the URL runs from the token's first match to its
+    end, without trailing :data:`URL_TRAILING` punctuation.
     """
-    return _MARKER_RE.sub("", text)
+    return [t.rstrip(URL_TRAILING) for t in _url_tokens(text)]
+
+
+def _provenanced(token: str, allowed: set[str]) -> bool:
+    """``token`` is a chunk url, possibly followed by trailing punctuation."""
+    t = token
+    while True:
+        if t in allowed:
+            return True
+        if not t or t[-1] not in URL_TRAILING:
+            return False
+        t = t[:-1]
+
+
+def unprovenanced_urls(text: str, chunks: Sequence[RagChunk]) -> list[str]:
+    """The URLs of ``text`` (:func:`urls_in`) that are not the verbatim ``url`` of a chunk.
+
+    Provenance rule (spec 2.2, ADR-018 amendment 3): the model may write a link only by copying
+    the ``url`` of a chunk it was shown, character for character (trailing sentence punctuation
+    after it is allowed). A bare domain, a shortened, re-cased or edited url, or any URL when no
+    chunk has a url (``[]``: small talk, or MultiDoc2Dial, which has no urls) is unprovenanced.
+    """
+    allowed = {c.url for c in chunks if c.url}
+    return [t.rstrip(URL_TRAILING) for t in _url_tokens(text) if not _provenanced(t, allowed)]
 
 
 class RowModel(BaseModel):
@@ -213,9 +239,9 @@ def chunk_id_fallback(url: str | None, title: str, content: str) -> str:
 class RagChunk(RowModel):
     """One retrieved document chunk, stored raw on the row so the prompt can be re-rendered.
 
-    Field names follow the OSCAR data-service contract v3 (spec 2.2). Only ``title`` and
-    ``content`` are shown to the model (spec 2.7); the app renders a link for an ``[n]``
-    citation from ``url`` when there is one, and citations work without it.
+    Field names follow the OSCAR data-service contract v3 (spec 2.2). ``title``, ``url`` (when
+    present) and ``content`` are shown to the model (spec 2.7); a reply may link a chunk only by
+    copying its ``url`` verbatim, and a chunk without a url gets no link (ADR-018 amendment 3).
     """
 
     id: str = Field(min_length=1)
@@ -364,9 +390,9 @@ def _check_rag(
 ) -> None:
     """Shared grounded rules (spec 2.2): pairing, docs vs variant, unique ids, docs in the prompt.
 
-    ``prompt`` are the messages the model sees. All chunk contents must appear verbatim in ONE of
-    them, in ``rag_context`` order and without overlapping, so ``[n]`` really is the n-th chunk
-    shown (layout-agnostic: it holds for any rendering of spec 2.7).
+    ``prompt`` are the messages the model sees. Every chunk content must appear verbatim in at
+    least one of them, so the chunks really are shown (layout-agnostic: it holds for any rendering
+    of spec 2.7).
     """
     if (variant is None) != (rag_context is None):
         raise ValueError(f"{what}: {variant_key} and rag_context are both present or both absent")
@@ -387,39 +413,25 @@ def _check_rag(
     ids = [c.id for c in rag_context]
     if len(set(ids)) != len(ids):
         raise ValueError(f"{what}: rag_context chunk ids must be unique, got {ids}")
-    if not any(_shows_in_order(m.content, rag_context) for m in prompt):
+    unshown = [
+        n for n, c in enumerate(rag_context, 1) if not any(c.content in m.content for m in prompt)
+    ]
+    if unshown:
         raise ValueError(
-            f"{what}: the rag_context contents do not all appear in one prompt message, "
-            "in rag_context order"
+            f"{what}: rag_context chunk(s) {unshown} (1-based) do not appear in any prompt message"
         )
 
 
-def _shows_in_order(text: str, chunks: Sequence[RagChunk]) -> bool:
-    pos = 0
-    for c in chunks:
-        at = text.find(c.content, pos)
-        if at < 0:
-            return False
-        pos = at + len(c.content)
-    return True
-
-
-_TARGET_RULES_OF = {"answer": "grounded", "abstain": "not_covered", "small_talk": "small_talk"}
-"""Eval ``expected_behavior`` -> the variant whose target rules its ``reference`` follows."""
-
-
 def _check_grounded_target(
-    variant: str, n_chunks: int, target: str, *, what: str = "target"
+    rag_context: Sequence[RagChunk], target: str, *, what: str = "target"
 ) -> None:
-    """Target rules (spec 2.2): no URL; citations in range; none without grounding."""
-    if URL_RE.search(target):
-        raise ValueError(f"grounded {what} must not contain a URL (cite [n] instead)")
-    nums = citation_numbers(target)
-    if variant != "grounded" and nums:
-        raise ValueError(f"variant '{variant}' {what} must not contain [n] citations")
-    bad = sorted({n for n in nums if not 1 <= n <= n_chunks})
+    """Target rule (spec 2.2, ADR-018 amendment 3): every URL is a shown chunk's verbatim url."""
+    bad = unprovenanced_urls(target, rag_context)
     if bad:
-        raise ValueError(f"citation(s) {bad} out of range 1..{n_chunks} of rag_context")
+        raise ValueError(
+            f"grounded {what} has {len(bad)} URL(s) that are not the verbatim url of a shown "
+            "chunk (copy a chunk's url or write no link)"
+        )
 
 
 # --- 2.2 SFT row ----------------------------------------------------------------------------
@@ -444,7 +456,7 @@ class SFTRow(LineageRow):
             self.variant, self.rag_context, self.retrieval, self.messages[:-1], what="SFT row"
         )
         if self.variant is not None and self.rag_context is not None:
-            _check_grounded_target(self.variant, len(self.rag_context), self.messages[-1].content)
+            _check_grounded_target(self.rag_context, self.messages[-1].content)
         return self
 
 
@@ -556,12 +568,7 @@ class EvalItem(LineageRow):
             variant_key="expected_behavior",
         )
         if self.expected_behavior is not None and self.rag_context is not None:
-            _check_grounded_target(
-                _TARGET_RULES_OF[self.expected_behavior],
-                len(self.rag_context),
-                self.reference,
-                what="reference",
-            )
+            _check_grounded_target(self.rag_context, self.reference, what="reference")
         if self.context[-1].role == "assistant":
             raise ValueError("eval context must end before the agent turn (not with 'assistant')")
         if not self.id.startswith(f"{self.source}:"):

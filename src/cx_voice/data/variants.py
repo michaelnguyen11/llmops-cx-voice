@@ -6,8 +6,8 @@ conversations of the plain build after clean / redact / de-macro (/ score): the 
 the plain format reads, never a second load. Output: rows for ``grounded/sft/{train,dev}.jsonl``,
 ``grounded/opsd/voice.jsonl`` and ``grounded/eval/eval-grounded-vE.jsonl`` plus a manifest.
 
-Targets are always real human agent text. Claude only labelled the chunks (G.3); nothing here
-writes text. Citation markers come from G.5 through :class:`CiteHook` (train/dev grounded targets).
+Targets are always real human agent text, never edited. Claude only labelled the chunks (G.3);
+nothing here writes, inserts or edits text (no citation markers, no URLs: ADR-018 amendment 3).
 
 Variants (spec 2.2, 2.7; owner rules)
 -------------------------------------
@@ -16,7 +16,11 @@ Variants (spec 2.2, 2.7; owner rules)
 plus ``distractors.min..max`` chunks labelled ``irrelevant`` (``partial`` chunks are never shown:
 they neither back the reply nor are clearly irrelevant); when the turn has fewer irrelevant chunks
 than ``distractors.min``, cross-domain fillers (below) top it up. Order shuffled with a seeded RNG
-per row. The target is the real reply; a reply with a URL or a literal ``[n]`` is dropped.
+per row. The target is the real reply. Dropped: a reply with a bracketed number
+(:data:`BRACKET_MARKER_RE`, a MultiDoc2Dial span-id artifact: ``bracket_marker``), and a reply with
+a URL that is not the verbatim ``url`` of a shown chunk (``url_not_in_chunks``,
+:func:`~cx_voice.common.schemas.unprovenanced_urls`; MultiDoc2Dial chunks have no url, so any URL
+drops the row).
 
 ``not_covered``, two origins:
 
@@ -89,13 +93,12 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Final, Protocol, cast
+from typing import Any, Final, cast
 
 from cx_voice.common.config import DataConfig
 from cx_voice.common.prompts import student_system_sha256
 from cx_voice.common.rag_prompt import render_messages, template_info
 from cx_voice.common.schemas import (
-    CITATION_RE,
     URL_RE,
     Conversation,
     EvalItem,
@@ -108,6 +111,7 @@ from cx_voice.common.schemas import (
     Source,
     Variant,
     jsonl_dict,
+    unprovenanced_urls,
 )
 from cx_voice.data.format import (
     FrozenEvalError,
@@ -126,6 +130,11 @@ from cx_voice.train.privileged import build_teacher_prompt
 
 NC_MD2D_MIN_SHARE: Final = 0.7
 """Minimum share of MultiDoc2Dial rows among ``not_covered`` rows (domain-shortcut guard)."""
+BRACKET_MARKER_RE: Final = re.compile(r"\[\d+\]", re.ASCII)
+"""A bracketed number such as ``[25]``. MultiDoc2Dial replies and sections carry span-id artifacts
+of this form (``"... card .s [25] Your new card ..."``). A reply with one is not a grounded target
+(``grounded.bracket_marker``): the model must not learn to write citation-like markers (ADR-018
+amendment 3: no ``[n]``)."""
 MAX_HOLD_REUSE: Final = 10
 """Max uses of one ABCD hold text as a MultiDoc2Dial ``not_covered`` target, per split."""
 FILLER_MIN_CHARS: Final = 80
@@ -292,7 +301,8 @@ def is_generic_hold(text: str) -> bool:
 
     Hold phrasing (:data:`_HOLD_RE`); :data:`HOLD_MIN_WORDS`..:data:`HOLD_MAX_WORDS` words and at
     most :data:`HOLD_MAX_CHARS` characters; no question (it would ask for order or account data),
-    no digits or prices, no URL, no ``[n]``, no retail / product / account nouns, no names.
+    no digits or prices, no URL (a hold is reused with any chunks, so it can carry no chunk's url),
+    no retail / product / account nouns, no names.
     """
     t = text.strip()
     n = len(t.split())
@@ -303,7 +313,6 @@ def is_generic_hold(text: str) -> bool:
         and "?" not in t
         and not _DIGIT_RE.search(t)
         and not URL_RE.search(t)
-        and not CITATION_RE.search(t)
         and not _RETAIL_RE.search(t)
         and _names_ok(t)
     )
@@ -316,7 +325,6 @@ def is_small_talk_agent(text: str) -> bool:
         and _all_small(text, _ST_AGENT_LINE)
         and not _DIGIT_RE.search(text)
         and not URL_RE.search(text)
-        and not CITATION_RE.search(text)
         and not _RETAIL_RE.search(text)
         and _names_ok(text)
     )
@@ -361,57 +369,7 @@ def is_small_talk_pair(customer: str | None, agent: str) -> bool:
     return not _GREETING_RE.match(agent) or bool(_GREETING_RE.match(customer))
 
 
-# --- hooks and helpers -----------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class CiteRequest:
-    """One selected grounded train/dev row for the G.5 citation stage (``cite.CiteItem``).
-
-    ``chunks`` is the row's FINAL ``rag_context`` (after the seeded shuffle), so a ``[n]`` the
-    citation stage assigns is the n-th chunk the model is shown; ``labels`` maps each chunk id to
-    its G.3 label (cross-domain fillers: ``irrelevant``); ``context`` is the customer message.
-    """
-
-    key: str
-    reply: str
-    chunks: Sequence[RagChunk]
-    labels: Mapping[str, str]
-    context: str
-
-
-class CiteHook(Protocol):
-    """G.5 hook (:class:`cx_voice.data.grounded.CiteStage` wires ``cite.run_cite_stage``).
-
-    ``__call__`` runs once for all selected grounded train/dev rows: ``key -> cited target``
-    (only ``[n]`` markers inserted) or ``None`` to drop the row (counted
-    ``grounded.cite_dropped``; the stage keeps the reason). ``verify`` is called with each written
-    row's ``rag_context`` and raises unless it is the order the markers were assigned for
-    (``cite.assert_matches``). Eval references and OPSD prompts are never cited. Targets with a
-    URL or a literal ``[n]`` never reach it (dropped as ``has_url`` / ``preexisting_bracket``).
-    """
-
-    def __call__(self, items: Sequence[CiteRequest]) -> Mapping[str, str | None]: ...
-
-    def verify(self, key: str, rag_context: Sequence[RagChunk]) -> None: ...
-
-    def summary(self) -> dict[str, Any] | None: ...
-
-
-class NoCitations:
-    """Default hook: grounded targets stay the plain real reply (``--no-cite``, unit tests)."""
-
-    def __call__(self, items: Sequence[CiteRequest]) -> dict[str, str | None]:
-        return {it.key: it.reply for it in items}
-
-    def verify(self, key: str, rag_context: Sequence[RagChunk]) -> None:
-        return None
-
-    def summary(self) -> dict[str, Any] | None:
-        return None
-
-
-no_citations: Final = NoCitations()
+# --- helpers -----------------------------------------------------------------------
 
 
 def _content_words(text: str) -> set[str]:
@@ -471,9 +429,9 @@ class Candidate:
     chunks: list[RagChunk] = field(default_factory=list)
     record: RetrievalRecord | None = None
     supports: list[int] = field(default_factory=list)
-    """1-based positions of the supports chunks in ``chunks`` (grounded rows; for G.5)."""
+    """1-based positions of the supports chunks in ``chunks`` (grounded rows)."""
     labels: list[str] = field(default_factory=list)
-    """G.3 label of each shown chunk, in ``chunks`` order (grounded rows; for G.5)."""
+    """G.3 label of each shown chunk, in ``chunks`` order (grounded rows)."""
     filler: bool = False
     """Cross-domain fillers were used."""
     gold_injected: bool = False
@@ -530,7 +488,7 @@ class VariantReport:
     targets: Counter[tuple[str, str]] = field(default_factory=Counter)
     """``(split, variant)`` -> ``round(w_v / w_grounded * n_grounded)``."""
     planned: Counter[tuple[str, str]] = field(default_factory=Counter)
-    """``(split, variant)`` -> rows the mix selected (before hold / retrieval / cite drops)."""
+    """``(split, variant)`` -> rows the mix selected (before hold / retrieval drops)."""
     chunk_filters: Counter[str] = field(default_factory=Counter)
     """Chunks taken out of a row that is still built (not drops): turns and chunks."""
     small_talk_supply: dict[str, dict[str, int]] = field(default_factory=dict)
@@ -568,9 +526,15 @@ class VariantReport:
     doc_overlap: dict[str, Any] = field(default_factory=dict)
     top_k: int = 0
     chunks_with_numbers: int = 0
-    """Shown chunks whose content holds a literal ``[n]`` (clash with citation numbering)."""
-    cite: dict[str, Any] | None = None
-    """The citation stage summary (``None``: targets not cited)."""
+    """Shown chunks whose content holds a :data:`BRACKET_MARKER_RE` artifact (prompt noise)."""
+    chunks_shown: int = 0
+    """Chunks shown, summed over written rows (a chunk shown in two rows counts twice)."""
+    chunks_with_url: int = 0
+    """Of :attr:`chunks_shown`, those with a ``url`` (the only links a target may hold)."""
+    targets_with_url: Counter[str] = field(default_factory=Counter)
+    supports_shown: Counter[tuple[str, int]] = field(default_factory=Counter)
+    """``(split, n)`` -> written grounded rows that show ``n`` supporting chunks."""
+    """Variant -> written targets that hold a URL (all verbatim chunk urls, by the drop rule)."""
 
     def as_dict(self) -> dict[str, Any]:
         def nest2(c: Counter[tuple[str, str]]) -> dict[str, dict[str, int]]:
@@ -652,7 +616,17 @@ class VariantReport:
             "skipped_files": dict(sorted(self.skipped_files.items())),
             "doc_overlap": self.doc_overlap,
             "chunks_with_bracket_numbers": self.chunks_with_numbers,
-            "cite": self.cite,
+            "urls": {
+                "chunks_shown": self.chunks_shown,
+                "chunks_with_url": self.chunks_with_url,
+                "targets_with_url": dict(sorted(self.targets_with_url.items())),
+            },
+            "supports_per_grounded_row": {
+                split: {
+                    str(n): k for (sp, n), k in sorted(self.supports_shown.items()) if sp == split
+                }
+                for split in sorted({sp for sp, _ in self.supports_shown})
+            },
         }
 
     def filler_only(self) -> dict[str, Any]:
@@ -874,7 +848,9 @@ def _md2d_candidates(
             else:
                 shown = [*sup, *(chunks[c] for c in irr)]
                 rng.shuffle(shown)
-                if _docs_chars(shown) > MAX_DOCS_CHARS:
+                if unprovenanced_urls(reply, shown):  # a link the model could not copy
+                    reason = "url_not_in_chunks"
+                elif _docs_chars(shown) > MAX_DOCS_CHARS:
                     reason = "too_long"
                 else:
                     sup_ids = set(supports)
@@ -941,10 +917,8 @@ def _grounded_reason(reply: str, labels: Mapping[str, Any], supports: Sequence[s
     """Why a labelled turn cannot be a grounded row (``None``: it can, docs permitting)."""
     if not reply:
         return "empty_target"
-    if URL_RE.search(reply):
-        return "has_url"
-    if CITATION_RE.search(reply):
-        return "preexisting_bracket"
+    if BRACKET_MARKER_RE.search(reply):
+        return "bracket_marker"
     if len(reply) > MAX_TARGET_CHARS:
         return "too_long"
     if not labels.get("has_factual_claims"):
@@ -1399,7 +1373,6 @@ def build_variants(
     persona: str,
     retriever: Retriever,
     sent: set[tuple[str, int]] | None = None,
-    cite: CiteHook = no_citations,
     label_splits: Sequence[str] = ("train",),
 ) -> VariantsResult:
     """Build every grounded row (module docstring). ``sent``: turns the label stage sent to the
@@ -1435,7 +1408,6 @@ def build_variants(
     weights: dict[str, float] = {str(k): float(v) for k, v in g.variants.items()}
 
     out = VariantsResult([], [], [], [], rep)
-    ready: list[tuple[Candidate, str]] = []
     for split in ("train", "dev", "eval"):
         split_cands = [c for c in cands if c.split == split]
         for c in split_cands:
@@ -1446,30 +1418,7 @@ def build_variants(
                 c, pools.get(split), seed, retriever, g.retriever.top_k, stamp, rep, licenses
             )
             if target is not None:
-                ready.append((c, target))
-    requests = [
-        CiteRequest(
-            c.row_id,
-            t,
-            c.chunks,
-            {ch.id: lab for ch, lab in zip(c.chunks, c.labels, strict=True)},
-            last_customer_message(c.conv, c.turn) or "",
-        )
-        for c, t in ready
-        if c.variant == "grounded" and c.split != "eval" and c.conv is not None
-    ]
-    cited = cite(requests) if requests else {}
-    for c, target in ready:
-        if c.variant == "grounded" and c.split != "eval":  # eval references stay plain
-            got = cited.get(c.row_id)
-            if got is None:
-                rep.drops["grounded.cite_dropped"] += 1
-                continue
-            target = got
-        row = _emit(c, target, c.split, persona, out, rep)
-        if isinstance(row, SFTRow) and row.variant == "grounded":
-            cite.verify(row.id, row.rag_context or [])
-    rep.cite = cite.summary()
+                _emit(c, target, split, persona, out, rep)
     _share(rep, g.min_grounded_share)
     rep.doc_overlap = _doc_overlap(md2d)
     return out
@@ -1532,7 +1481,7 @@ def _emit(
     if split == "train":
         row = _sft(c, target)
         out.sft_train.append(row)
-        opsd = _opsd(c, persona)  # the prompt only: no target, no markers
+        opsd = _opsd(c, persona)  # the prompt only: no target
         if opsd_chars(opsd) > MAX_OPSD_CHARS:
             rep.drops[f"{c.variant}.opsd_too_long"] += 1
         else:
@@ -1552,7 +1501,12 @@ def _emit(
     rep.chunk_counts[(c.variant, len(c.chunks))] += 1
     rep.fillers[c.variant] += c.filler
     rep.gold_injected += c.gold_injected
-    rep.chunks_with_numbers += sum(bool(CITATION_RE.search(x.content)) for x in c.chunks)
+    if c.variant == "grounded":
+        rep.supports_shown[(split, len(c.supports))] += 1
+    rep.chunks_with_numbers += sum(bool(BRACKET_MARKER_RE.search(x.content)) for x in c.chunks)
+    rep.chunks_shown += len(c.chunks)
+    rep.chunks_with_url += sum(bool(x.url) for x in c.chunks)
+    rep.targets_with_url[c.variant] += bool(URL_RE.search(target))
     return row
 
 
@@ -1573,11 +1527,16 @@ def manifest_metrics(m: Mapping[str, Any]) -> dict[str, float]:
     for split, per in m["rows"].items():
         out.update({f"variants.rows.{split}.{v}": float(n) for v, n in per.items()})
     out.update({f"variants.drop.{k}": float(n) for k, n in m["drops"].items()})
-    cite = m.get("cite") or {}
-    for k in ("items", "sent", "cited", "not_sent", "sentences_cited_share", "wall_seconds"):
-        if isinstance(cite.get(k), int | float):
-            out[f"cite.{k}"] = float(cite[k])
-    out.update({f"cite.drop.{k}": float(n) for k, n in (cite.get("dropped") or {}).items()})
+    urls = m.get("urls") or {}
+    for k in ("chunks_shown", "chunks_with_url"):
+        if isinstance(urls.get(k), int):
+            out[f"variants.urls.{k}"] = float(urls[k])
+    out.update(
+        {
+            f"variants.urls.targets.{v}": float(n)
+            for v, n in (urls.get("targets_with_url") or {}).items()
+        }
+    )
     return out
 
 
@@ -1664,7 +1623,6 @@ __all__ = [
     "MAX_OPSD_CHARS",
     "opsd_chars",
     "Candidate",
-    "CiteHook",
     "GroundedShareError",
     "Plan",
     "VariantReport",
@@ -1675,10 +1633,9 @@ __all__ = [
     "manifest_metrics",
     "write_variants",
     "grounded_eval_path",
+    "BRACKET_MARKER_RE",
     "is_generic_hold",
     "is_request",
     "is_small_talk_pair",
-    "NoCitations",
-    "no_citations",
     "plan_counts",
 ]

@@ -1,4 +1,4 @@
-"""Grounded row contracts: rag_context, variant, retrieval, citations (spec 2.2-2.4) [G.1]."""
+"""Grounded row contracts: rag_context, variant, retrieval, URL provenance [G.1, G.8]."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ import pytest
 from pydantic import ValidationError
 
 from cx_voice.common.schemas import (
-    CITATION_RE,
     URL_RE,
     EvalItem,
     OPSDRow,
@@ -16,19 +15,26 @@ from cx_voice.common.schemas import (
     RetrievalRecord,
     SFTRow,
     chunk_id_fallback,
-    citation_numbers,
-    strip_citations,
+    unprovenanced_urls,
+    urls_in,
 )
 
 LINEAGE = {"id": "multidoc2dial:d1#3", "source": "multidoc2dial", "license": "Apache-2.0"}
 SYSTEM = {"role": "system", "content": "You are a customer support agent chatting with a customer."}
-C1 = {"id": "c1", "title": "Renew a licence", "content": "Renew online at least 30 days early."}
+URL1 = "https://dmv.example.gov/renew"
+C1 = {
+    "id": "c1",
+    "title": "Renew a licence",
+    "url": URL1,
+    "content": "Renew online at least 30 days early.",
+}
 C2 = {"id": "c2", "title": "Fees", "content": "The renewal fee is 25 dollars."}
 DOCS_USER = {
     "role": "user",
     "content": (
-        "<documents>\n[1] Renew a licence\nRenew online at least 30 days early.\n\n"
-        "[2] Fees\nThe renewal fee is 25 dollars.\n</documents>\n\nHow do I renew?"
+        "<documents>\n<document>\nTitle: Renew a licence\nURL: https://dmv.example.gov/renew\n"
+        "Renew online at least 30 days early.\n</document>\n\n<document>\nTitle: Fees\n"
+        "The renewal fee is 25 dollars.\n</document>\n</documents>\n\nHow do I renew?"
     ),
 }
 PLAIN_USER = {"role": "user", "content": "hi there, how are you?"}
@@ -42,7 +48,7 @@ RETRIEVAL: dict[str, Any] = {
 
 
 def _sft(
-    variant: str = "grounded", target: str = "Renew online [1]; it costs 25 dollars [2].", **kw: Any
+    variant: str = "grounded", target: str = "Renew online; it costs 25 dollars.", **kw: Any
 ) -> dict[str, Any]:
     docs = variant != "small_talk"
     row: dict[str, Any] = {
@@ -93,31 +99,49 @@ def _eval(**kw: Any) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize(
-    ("text", "nums", "stripped"),
+    ("text", "urls"),
     [
-        ("Renew online [1].", [1], "Renew online."),
-        ("see [1][2] now", [1, 2], "see now"),
-        ("see [1] [2] now", [1, 2], "see now"),
-        ("[1] Yes", [1], " Yes"),  # no space before the marker: only [1] goes
-        ("two  [3]", [3], "two "),  # exactly one preceding space is removed
-        ("cost [12] and [1]", [12, 1], "cost and"),
-        ("no markers here", [], "no markers here"),
-        ("not [a] marker [ 1] [1a] []", [], "not [a] marker [ 1] [1a] []"),
-        ("repeat [2] then [2]", [2, 2], "repeat then"),
-        ("line\n[1] next", [1], "line\n next"),  # a newline is not the removed space
-        ("arabic [\u0661] digit", [], "arabic [\u0661] digit"),  # ASCII digits only
+        ("no link here", []),
+        ("Renew at https://dmv.example.gov/renew.", ["https://dmv.example.gov/renew"]),
+        ("(see https://x.gov/a), then", ["https://x.gov/a"]),
+        ("<https://x.gov/a>", ["https://x.gov/a"]),
+        ("https://www.ssa.gov/x is one", ["https://www.ssa.gov/x"]),  # three matches, one token
+        ("ssa.gov or www.va.gov", ["ssa.gov", "www.va.gov"]),
+        ("link:https://x.gov/a!", ["https://x.gov/a"]),
+        ("e.g. this, U.S. citizens", []),
     ],
 )
-def test_citation_helpers(text: str, nums: list[int], stripped: str) -> None:
-    assert citation_numbers(text) == nums
-    assert strip_citations(text) == stripped
-    assert [int(m) for m in CITATION_RE.findall(text)] == nums
+def test_urls_in(text: str, urls: list[str]) -> None:
+    assert urls_in(text) == urls
 
 
-def test_strip_restores_a_reply_with_inserted_markers() -> None:
-    reply = "Sure, you can renew online. The fee is 25 dollars."
-    marked = "Sure, you can renew online [1]. The fee is 25 dollars [2]."
-    assert strip_citations(marked) == reply
+SHOWN = [RagChunk.model_validate(C1), RagChunk.model_validate(C2)]
+
+
+@pytest.mark.parametrize(
+    ("text", "bad"),
+    [
+        ("Renew at https://dmv.example.gov/renew", []),  # verbatim chunk url
+        ("Renew at https://dmv.example.gov/renew.", []),  # sentence punctuation after it
+        ("(https://dmv.example.gov/renew)", []),
+        ("Renew online.", []),
+        ("Renew at dmv.example.gov/renew", ["dmv.example.gov/renew"]),  # not verbatim
+        ("Renew at https://dmv.example.gov/renew/", ["https://dmv.example.gov/renew/"]),  # edited
+        ("Renew at HTTPS://dmv.example.gov/renew", ["HTTPS://dmv.example.gov/renew"]),  # re-cased
+        ("Renew at https://dmv.example.gov", ["https://dmv.example.gov"]),  # shortened
+        ("See https://other.gov/x", ["https://other.gov/x"]),  # invented
+        ("Both https://dmv.example.gov/renew and ssa.gov", ["ssa.gov"]),
+    ],
+)
+def test_unprovenanced_urls(text: str, bad: list[str]) -> None:
+    assert unprovenanced_urls(text, SHOWN) == bad
+
+
+def test_no_chunk_url_means_every_url_is_unprovenanced() -> None:
+    no_url = [RagChunk.model_validate(C2)]
+    assert unprovenanced_urls("see https://dmv.example.gov/renew", no_url) == [URL1]
+    assert unprovenanced_urls("see https://dmv.example.gov/renew", []) == [URL1]
+    assert unprovenanced_urls("no link", []) == []
 
 
 @pytest.mark.parametrize(
@@ -244,8 +268,9 @@ def test_retrieval_record_required(key: str) -> None:
 @pytest.mark.parametrize(
     ("variant", "target"),
     [
-        ("grounded", "Renew online [1]; it costs 25 dollars [2]."),
-        ("grounded", "Renew online, no citation needed."),
+        ("grounded", "Renew online; it costs 25 dollars."),
+        ("grounded", f"Renew online at {URL1}."),  # a shown chunk's url, copied verbatim
+        ("grounded", "Renew online [1]."),  # a stray bracket is not a contract matter
         ("not_covered", "Let me check that for you."),
         ("small_talk", "I'm good, thanks! How can I help?"),
     ],
@@ -275,13 +300,13 @@ def test_plain_sft_row_unchanged() -> None:
         (_sft("small_talk", "hi", rag_context=[C1]), "empty rag_context"),
         (_sft("small_talk", "hi", retrieval=RETRIEVAL), "must not have a retrieval"),
         (_sft(rag_context=[C1, {**C2, "id": "c1"}]), "ids must be unique"),
-        (_sft(rag_context=[C1, {**C2, "content": "Not in the prompt."}]), "one prompt message"),
-        (_sft(target="See https://gov.example/renew [1]"), "URL"),
-        (_sft(target="See www.gov.example [1]"), "URL"),
-        (_sft(target="Renew online [3]."), r"out of range"),
-        (_sft(target="Renew online [0]."), r"out of range"),
-        (_sft("not_covered", "Let me check [1]."), "must not contain"),
-        (_sft("small_talk", "Hello [1]"), "must not contain"),
+        (_sft(rag_context=[C1, {**C2, "content": "Not in the prompt."}]), "any prompt message"),
+        (_sft(target="See https://gov.example/renew"), "URL"),
+        (_sft(target="See www.gov.example"), "URL"),
+        (_sft(target="See dmv.example.gov/renew"), "URL"),  # bare form of a chunk url
+        (_sft(rag_context=[{**C1, "url": None}, C2], target=f"See {URL1}"), "URL"),
+        (_sft("not_covered", "Let me check https://gov.example/x."), "URL"),
+        (_sft("small_talk", f"Hello, see {URL1}"), "URL"),  # no chunks: any URL fails
         (_sft(variant="other"), "variant"),
     ],
 )
@@ -295,7 +320,7 @@ def test_sft_docs_only_in_target_do_not_count() -> None:
     target = "Renew online at least 30 days early. The renewal fee is 25 dollars."
     row = _sft(target=target)
     row["messages"][1] = {"role": "user", "content": "How do I renew?"}
-    with pytest.raises(ValidationError, match="one prompt message"):
+    with pytest.raises(ValidationError, match="any prompt message"):
         SFTRow.model_validate(row)
 
 
@@ -324,7 +349,7 @@ def test_opsd_grounded_ok() -> None:
         ({"teacher_id": "base", "teacher_prompt": None}, "teacher_id 'voice'"),
         ({"variant": None}, "both present or both absent"),
         ({"retrieval": None}, "needs a retrieval record"),
-        ({"rag_context": [C1, {**C2, "content": "elsewhere"}]}, "one prompt message"),
+        ({"rag_context": [C1, {**C2, "content": "elsewhere"}]}, "any prompt message"),
         ({"teacher_prompt": "Persona only"}, "contain the customer turn"),
     ],
 )
@@ -359,7 +384,7 @@ def test_eval_grounded_ok() -> None:
         ({"expected_behavior": "abstain", "rag_context": []}, "non-empty rag_context"),
         ({"expected_behavior": "small_talk"}, "empty rag_context"),
         ({"retrieval": None}, "needs a retrieval record"),
-        ({"context": [SYSTEM, PLAIN_USER]}, "one prompt message"),
+        ({"context": [SYSTEM, PLAIN_USER]}, "any prompt message"),
         ({"kind": "slop_negative"}, "voice items only"),
         ({"expected_behavior": "refuse"}, "expected_behavior"),
     ],
@@ -400,24 +425,17 @@ def test_multidoc2dial_conversation_id() -> None:
 # --- review fixes: order, timezone, lineage ids, eval reference --------------------------------
 
 
-def test_chunks_must_be_in_one_message_in_order() -> None:
-    swapped = _sft(rag_context=[C2, C1], target="It costs 25 dollars [1].")
-    with pytest.raises(ValidationError, match="one prompt message"):
-        SFTRow.model_validate(swapped)
+def test_chunk_order_and_message_are_free() -> None:
+    """Without ``[n]`` markers, chunk order and the message that shows each chunk do not matter
+    (ADR-018 amendment 3); every chunk must still be shown somewhere in the prompt."""
+    SFTRow.model_validate(_sft(rag_context=[C2, C1]))
     split = _sft()
     split["messages"] = [
         {"role": "system", "content": SYSTEM["content"] + "\n" + C1["content"]},
         {"role": "user", "content": C2["content"] + "\n\nHow do I renew?"},
         split["messages"][-1],
     ]
-    with pytest.raises(ValidationError, match="one prompt message"):
-        SFTRow.model_validate(split)
-
-
-def test_same_content_twice_needs_two_occurrences() -> None:
-    twin = {**C1, "id": "c9"}
-    with pytest.raises(ValidationError, match="one prompt message"):
-        SFTRow.model_validate(_sft(rag_context=[C1, twin], target="Renew online [1]."))
+    SFTRow.model_validate(split)
 
 
 def test_called_at_needs_a_timezone() -> None:
@@ -446,8 +464,7 @@ def test_retrieval_lineage_ids() -> None:
     ("behavior", "reference", "msg"),
     [
         ("answer", "See https://gov.example/renew", "URL"),
-        ("answer", "Renew online [3].", "out of range"),
-        ("abstain", "Let me check [1].", "must not contain"),
+        ("answer", "See dmv.example.gov/renew", "URL"),
         ("abstain", "Check ssa.gov", "URL"),
     ],
 )
@@ -457,5 +474,5 @@ def test_eval_reference_follows_target_rules(behavior: str, reference: str, msg:
 
 
 def test_eval_reference_ok() -> None:
-    EvalItem.model_validate(_eval(reference="Renew online [1], fee 25 dollars [2]."))
+    EvalItem.model_validate(_eval(reference=f"Renew online at {URL1}, fee 25 dollars."))
     EvalItem.model_validate(_eval(expected_behavior="abstain", reference="Let me check."))

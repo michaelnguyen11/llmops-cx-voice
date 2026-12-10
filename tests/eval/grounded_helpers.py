@@ -14,8 +14,10 @@ from cx_voice.common.schemas import EvalItem, Message, RagChunk, jsonl_dict
 PRODUCT = {"dmv": "DMV", "ssa": "Social Security", "va": "Veterans Affairs"}
 
 
-def chunk(n: int) -> RagChunk:
-    return RagChunk(id=f"c{n}", title=f"Doc {n}", content=f"Rule number {n} applies to renewals.")
+def chunk(n: int, url: str | None = None) -> RagChunk:
+    return RagChunk(
+        id=f"c{n}", title=f"Doc {n}", url=url, content=f"Rule number {n} applies to renewals."
+    )
 
 
 def item(
@@ -26,13 +28,15 @@ def item(
     reference: str | None = None,
     n_chunks: int = 2,
     customer: str = "How do I renew my licence?",
+    urls: Mapping[int, str] | None = None,
 ) -> EvalItem:
     """A valid grounded eval item; ``domain`` ``abcd`` makes an ABCD item."""
     source = "abcd" if domain == "abcd" else "multidoc2dial"
     docs = behavior != "small_talk"
-    chunks = [chunk(i) for i in range(1, n_chunks + 1)] if docs else []
+    urls = urls or {}
+    chunks = [chunk(i, urls.get(i)) for i in range(1, n_chunks + 1)] if docs else []
     default_ref = {
-        "answer": "You can renew online [1].",
+        "answer": "You can renew online.",
         "abstain": "Let me check that for you, one moment.",
         "small_talk": "You're welcome, have a great day!",
     }[behavior]

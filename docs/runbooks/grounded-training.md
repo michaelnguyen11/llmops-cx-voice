@@ -14,9 +14,10 @@ Everything else is unchanged and fixed by the owner: LoRA r64/α128 on all linea
 and OPSD as GKD with `lmbda: 1`, `beta: 1`, `sft_alpha: 0` and the dynamic self-teacher (no
 `teacher_model`): the student's own weights read `teacher_prompt`.
 
-> **The RAG layout is PROVISIONAL** (`provisional-last-user-v0`, spec §2.7). A layout change
-> renders the rows again (new `vN`) and needs a retrain with these configs; the numbers below then
-> need measuring again.
+> **The RAG layout is PROVISIONAL** (`provisional-last-user-v1`, spec §2.7; G.8 replaced v0's
+> `[n]` chunk numbers with `<document>` blocks and a `URL:` line). A layout change renders the rows
+> again (new `vN`) and needs a retrain with these configs; the numbers below were measured on v0
+> with `[n]` markers and need measuring again (see the G.8 note below).
 
 ## How to run
 
@@ -103,6 +104,14 @@ not materially how long they are. G.4's drop rules (target over 1,000 characters
 URL in the target) applied (8 dropped). The same procedure over the whole pool (24,475 turns)
 checks the tail. The 281 real G.4 rows (`reports/data/grounded-pilot-sample.md`, 170 grounded /
 54 not_covered / 57 small_talk) check the approximation: their p99 is within 3%.
+
+**G.8 layout change (not re-tokenised).** `provisional-last-user-v1` drops the `[n]` markers from
+targets and wraps each chunk in `<document>` / `Title:` lines (plus a `URL:` line when the chunk has
+a url; MultiDoc2Dial chunks have none). On the full-train G.8 mix (21,919 SFT rows, the same rows,
+targets and chunks as the v0 build) a row grows by 51.5 characters on average and at most 130
+(longest row 7,434 -> 7,512 characters), i.e. roughly 15-40 tokens. The measured maxima below
+(SFT 1,541, teacher view 1,630 + 128) keep more than 1,400 tokens of headroom against
+`max_length` 3072 / 4096, so the configs stand; re-measure with the tokenizer before the M2 run.
 
 | View | Sample | n | p50 | p90 | p99 | max |
 |---|---|---|---|---|---|---|
@@ -229,7 +238,7 @@ In OPSD, rollout and weight sync weigh about as much as the training, so the gap
   (~20k tokens), and the agentic mode merges sub-agents, so what the answering model sees is
   unknown (ADR-018 open item). A 20-chunk prompt would not fit `max_length` (3072 SFT, 4096 OPSD); if production
   k is confirmed, it needs a new data build, a new `max_length` and a new memory plan.
-- **Layout.** `provisional-last-user-v0` is a placeholder; a model is only valid with the template
+- **Layout.** `provisional-last-user-v1` is a placeholder; a model is only valid with the template
   sha256 it was trained on (spec §2.7).
 - **Columns.** With `remove_unused_columns: false`, `rag_context`, `retrieval` and `variant`
   (JSON strings) reach the trainer, go to `OnPolicySample.extra` (`swift/rl_core/data.py:158-182`)

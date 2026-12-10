@@ -31,7 +31,6 @@ from cx_voice.common.prompt_registry import sync_prompts
 from cx_voice.common.tracking import Tracker, TrackingError, TrackingServerError
 from cx_voice.data.build import BuildResult, build_dataset
 from cx_voice.data.build_tracking import BuildRecorder
-from cx_voice.data.cite import cite_run_name, make_cite_judge
 from cx_voice.data.format import FrozenEvalError, data_config_hash
 from cx_voice.data.label import LABEL_SPLITS, label_run_name, make_label_judge
 from cx_voice.data.loaders import LoaderError
@@ -75,13 +74,6 @@ class BuildOptions:
     """Redaction processes (default ``CXV_REDACT_WORKERS`` or ``min(8, cpus - 2)``; 1 = serial)."""
     no_stage_cache: bool = False
     """Recompute every stage instead of reusing ``<build_dir>/.stages``."""
-    cite_limit: int | None = None
-    """Grounded pilot: cite a seeded sample of N grounded train/dev rows (needs ``--no-publish``);
-    the other grounded rows are dropped (``not_sent``)."""
-    cite_all: bool = False
-    """Grounded: cite every grounded train/dev row (full run: a Claude run, owner approval)."""
-    no_cite: bool = False
-    """Grounded pilot: keep grounded targets without ``[n]`` markers (needs ``--no-publish``)."""
     label_splits: tuple[str, ...] = ("train",)
     """Grounded: splits the label stage labels (``--label-splits``; dev / eval: owner decision)."""
 
@@ -254,56 +246,6 @@ def label_guard(cfg: DataConfig, opts: BuildOptions) -> str | None:
     return None
 
 
-def cite_guard(cfg: DataConfig, opts: BuildOptions) -> str | None:
-    """Refusal text when a labelling grounded build did not choose how to cite (G.5 is opt-in)."""
-    wants = opts.cite_limit is not None or opts.cite_all or opts.no_cite
-    if cfg.grounded is None or opts.no_label:
-        return (
-            "--cite-limit, --cite-all and --no-cite need a labelling grounded build"
-            if wants
-            else None
-        )
-    if opts.no_cite:
-        return None
-    if opts.cite_limit is None and not opts.cite_all:
-        return (
-            "a grounded build cites every grounded train/dev target with the judge: pass "
-            "--cite-limit N (pilot, needs --no-publish), --cite-all (full run, owner approval) "
-            "or --no-cite"
-        )
-    return None
-
-
-def make_citer(
-    cfg: DataConfig,
-    settings: Settings,
-    concurrency: int | None,
-    log: Callable[[str], None],
-    judge: Scorer | None = None,
-) -> Scorer | None:
-    """Judge for the citation stage (G.5). Same backend and model as scoring."""
-    if cfg.grounded is None:
-        return None
-    run_dir = settings.cxv_runs_dir / "cite" / cite_run_name(cfg.score)
-    if judge is None:
-        if cfg.score.judge.backend == CLI_BACKEND:
-            judge = make_cite_judge(
-                cfg.score,
-                run_dir,
-                concurrency=concurrency or settings.cxv_judge_concurrency,
-                timeout_s=settings.cxv_claude_timeout_s,
-                claude=settings.cxv_claude_bin,
-            )
-        elif settings.anthropic_api_key is None:
-            raise PublishRefused("ANTHROPIC_API_KEY is not set; use --judge-backend claude_cli")
-        else:
-            client = make_client(settings.anthropic_api_key.get_secret_value())
-            judge = make_cite_judge(cfg.score, run_dir, client=client)
-    if isinstance(judge, ClaudeCliJudge):
-        log(f"cite judge: claude_cli {judge.check_ready().version}, store {run_dir.name}")
-    return judge
-
-
 def make_labeller(
     cfg: DataConfig,
     settings: Settings,
@@ -360,9 +302,6 @@ def local_dir(settings: Settings, opts: BuildOptions, cfg_hash: str) -> Path:
     sample = f"-limit{opts.limit}" if opts.limit is not None else ""
     sample += f"-score{opts.score_limit}" if opts.score_limit is not None else ""
     sample += f"-label{opts.label_limit}" if opts.label_limit is not None else ""
-    sample += f"-cite{opts.cite_limit}" if opts.cite_limit is not None else ""
-    sample += "-citeall" if opts.cite_all else ""
-    sample += "-nocite" if opts.no_cite else ""
     sample += f"-ls{'+'.join(opts.label_splits)}" if opts.label_splits != ("train",) else ""
     return settings.cxv_cache_dir / "data" / f"{cfg_hash}-e{opts.eval_version}-{kind}{sample}"
 
@@ -382,14 +321,6 @@ def _check_options(opts: BuildOptions) -> str | None:
         return "--label-limit must be >= 1"
     if sum([opts.label_limit is not None, opts.label_all, opts.no_label]) > 1:
         return "use only one of --label-limit, --label-all, --no-label"
-    if opts.cite_limit is not None and not opts.no_publish:
-        return "--cite-limit builds a pilot sample: use it with --no-publish"
-    if opts.cite_limit is not None and opts.cite_limit < 1:
-        return "--cite-limit must be >= 1"
-    if sum([opts.cite_limit is not None, opts.cite_all, opts.no_cite]) > 1:
-        return "use only one of --cite-limit, --cite-all, --no-cite"
-    if opts.no_cite and not opts.no_publish:
-        return "--no-cite builds a pilot (uncited grounded targets): use it with --no-publish"
     bad = [s for s in opts.label_splits if s not in LABEL_SPLITS]
     if not opts.label_splits or bad or len(set(opts.label_splits)) != len(opts.label_splits):
         return f"--label-splits takes distinct values of {','.join(LABEL_SPLITS)}"
@@ -424,9 +355,6 @@ def run_params(cfg: DataConfig, opts: BuildOptions, workers: int | None) -> dict
         "build.label_limit": opts.label_limit,
         "build.label_all": opts.label_all,
         "build.no_label": opts.no_label,
-        "build.cite_limit": opts.cite_limit,
-        "build.cite_all": opts.cite_all,
-        "build.no_cite": opts.no_cite,
         "build.label_splits": ",".join(opts.label_splits),
         "build.no_score": opts.no_score,
         "build.no_publish": opts.no_publish,
@@ -449,7 +377,6 @@ def run_build(
     scorer: Scorer | None = None,
     analyzer: Analyzer | None = None,
     label_judge: Scorer | None = None,
-    cite_judge: Scorer | None = None,
 ) -> Result:
     """Build (and publish unless ``--no-publish``). Returns ``(exit code, JSON payload)``.
 
@@ -463,7 +390,7 @@ def run_build(
     try:
         with signals_as_interrupt():  # SIGTERM/SIGHUP stop the run like Ctrl-C, at any stage
             code, payload = _execute(
-                settings, opts, log, rec, hub, tracker, scorer, analyzer, label_judge, cite_judge
+                settings, opts, log, rec, hub, tracker, scorer, analyzer, label_judge
             )
             rec.finish(code, payload)
     except (KeyboardInterrupt, SystemExit):  # SystemExit: redaction turns SIGTERM into it
@@ -487,14 +414,13 @@ def _execute(
     scorer: Scorer | None,
     analyzer: Analyzer | None,
     label_judge: Scorer | None,
-    cite_judge: Scorer | None = None,
 ) -> Result:
     try:
         cfg = with_backend(
             load_data_config(opts.config, env=config_env(settings, no_score=opts.no_score)),
             opts.judge_backend,
         )
-        refusal = label_guard(cfg, opts) or cite_guard(cfg, opts)
+        refusal = label_guard(cfg, opts)
         if refusal:
             return _fail(EXIT_REFUSED, refusal)
         cfg_hash = data_config_hash(cfg)
@@ -527,11 +453,6 @@ def _execute(
             if opts.no_label
             else make_labeller(cfg, settings, opts.judge_concurrency, log, label_judge)
         )
-        citer = (
-            None
-            if opts.no_label or opts.no_cite or cfg.grounded is None
-            else make_citer(cfg, settings, opts.judge_concurrency, log, cite_judge)
-        )
         result = build_dataset(
             cfg,
             local_dir(settings, opts, cfg_hash),
@@ -543,9 +464,6 @@ def _execute(
             label_limit=opts.label_limit,
             label_all=opts.label_all,
             label_splits=opts.label_splits,
-            cite_judge=citer,
-            cite_limit=opts.cite_limit,
-            cite_all=opts.cite_all,
             analyzer=analyzer,
             on_stage=lambda s: log(f"stage: {s}"),
             on_note=log,

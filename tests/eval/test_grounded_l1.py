@@ -1,4 +1,4 @@
-"""Grounded L1: classifier rules, citation and URL hard limits, caveats, domains [G.7]."""
+"""Grounded L1: classifier rules, URL provenance hard limit, caveats, domains [G.7, G.8]."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ from cx_voice.eval.grounded_l1 import (
     classify,
     count_urls,
     domain_of,
-    find_citations,
     has_caveat,
     is_ask_question,
     l1_report,
@@ -74,8 +73,8 @@ def test_answers(reply: str) -> None:
         "Let me check. You need form DTF-802 and a receipt.",
         "One moment, but you must renew within 60 days.",
         "I'm not sure, you can apply online at a local office.",
-        "Let me check, but you can apply online [2].",  # a citation is content
-        "Let me check [1].",
+        "Let me check, but you can apply at https://dmv.example.gov/apply.",  # a URL is content
+        "Let me check [1].",  # a stray bracket: its digit is content
         "One moment please. The fee is 25 dollars.",  # a digit
         "Let me look into that. Only if you moved, you need a new licence.",  # a caveat
     ],
@@ -277,7 +276,7 @@ def test_small_talk(reply: str) -> None:
         "Thanks, the fee is 25 dollars.",  # content
         "Hi, the fee is $25.",
         "Thank you, visit ssa.gov",  # URL
-        "Thanks [1]",  # citation
+        "Thanks [1]",  # a digit
         "Thank you " * 20,  # too long
     ],
 )
@@ -290,116 +289,51 @@ def test_empty(reply: str) -> None:
     assert classify(reply) == "empty"
 
 
-# --- citations and URLs ----------------------------------------------------------------------
+# --- URLs ------------------------------------------------------------------------------------
+
+URL = "https://dmv.example.gov/renew"
 
 
 @pytest.mark.parametrize(
-    ("behavior", "reply", "out"),
+    ("behavior", "reply", "bad"),
     [
-        ("answer", "Renew online [1][2].", ()),
-        ("answer", "Renew online [3].", (3,)),
-        ("answer", "Renew online [0].", (0,)),
-        ("answer", "Renew [1], pay [2] and [7] and [2].", (7,)),
-        ("answer", "Renew online.", ()),  # uncited: not a hard failure
-        ("abstain", "Let me check [1].", ()),  # in range: soft count only
-        ("small_talk", "Bye [1]", (1,)),  # no documents: any [n] is out of range
-        ("answer", "Item [a] and [¹] and [x1]", ()),  # not citation-like
-        ("answer", "See [1, 3].", (3,)),  # every number of a list is checked
-        ("answer", "See [1-3].", (3,)),  # ranges are expanded
-        ("answer", "See [2-1].", ()),
-        ("answer", "See [doc 5].", (5,)),
+        ("answer", f"Renew online at {URL}.", 0),  # copied from a shown chunk
+        ("answer", f"Renew at {URL} or {URL}", 0),
+        ("answer", "Renew online.", 0),
+        ("answer", "Renew at dmv.example.gov/renew", 1),  # not verbatim
+        ("answer", "Renew at https://dmv.example.gov/renew/now", 1),  # edited
+        ("answer", f"Renew at {URL} or ssa.gov", 1),
+        ("abstain", "Let me check https://other.gov for you.", 1),  # invented
+        ("small_talk", f"Bye, see {URL}", 1),  # no documents: any URL fails
+        ("answer", "Renew online [7].", 0),  # no citation markers in the contract any more
     ],
 )
-def test_citation_range(behavior: str, reply: str, out: tuple[int, ...]) -> None:
-    assert check_item(item("x", behavior), reply).out_of_range == out
+def test_url_provenance(behavior: str, reply: str, bad: int) -> None:
+    it = item("x", behavior, urls={1: URL})
+    assert check_item(it, reply).unprovenanced == bad
 
 
-@pytest.mark.parametrize(
-    ("text", "numbers", "markers", "noncanonical"),
-    [
-        ("A [1] b [2][1].", (1, 2, 1), 3, 0),
-        ("A [1, 3].", (1, 3), 1, 1),
-        ("A [1-3].", (1, 2, 3), 1, 1),
-        ("A [1,2,3] and [1–2].", (1, 2, 3, 1, 2), 2, 2),
-        (
-            "A [doc 3] [source 2] [Document #1] [^4] [ 1 ] [refs 1 and 2]",
-            (3, 2, 1, 4, 1, 1, 2),
-            6,
-            6,
-        ),
-        ("A [1 to 3]", (1, 2, 3), 1, 1),
-        ("A [1-1000]", (1, 1000), 1, 1),  # wide range: both ends checked
-        ("No marker [a], [x], (1).", (), 0, 0),
-        # re-review B2: catch-all, any short bracketed span with a digit
-        ("A [source: 2]", (2,), 1, 1),
-        ("A [#1]", (1,), 1, 1),
-        ("A [Doc. 3]", (3,), 1, 1),
-        ("A [1 3]", (1, 3), 1, 1),
-        ("A [1/3]", (1, 3), 1, 1),
-        ("A [p. 3]", (3,), 1, 1),
-        ("A [3, p. 2]", (3, 2), 1, 1),
-        ("A \u30101\u3011", (1,), 1, 1),  # fullwidth lenticular brackets
-        ("A [\uff11]", (1,), 1, 1),  # fullwidth digit: not canonical
-        ("A [x1]", (1,), 1, 1),
-        ("A [" + "x" * 50 + " 1]", (), 0, 0),  # too long to be a marker
-    ],
-)
-def test_find_citations(
-    text: str, numbers: tuple[int, ...], markers: int, noncanonical: int
-) -> None:
-    c = find_citations(text)
-    assert (c.numbers, c.markers, c.noncanonical) == (numbers, markers, noncanonical)
+def test_items_without_chunk_urls_fail_on_any_url() -> None:
+    """MultiDoc2Dial chunks have no url: the old "no URL" limit is this case."""
+    it = item("x")
+    assert check_item(it, "Renew online at https://dmv.example.gov/renew").unprovenanced == 1
 
 
-def test_marker_length_boundary_is_documented() -> None:
-    assert find_citations("A [" + "x" * 38 + " 1]").markers == 1  # 40 characters inside
-    assert find_citations("A [" + "x" * 39 + " 1]").markers == 0  # 41: escapes (accepted)
-
-
-def test_bracketed_year_counts_as_out_of_range() -> None:
-    it = item("a", n_chunks=3)
-    rep = l1_report(run_l1([it], {it.id: "The rule changed in [2023]."}))
-    hard = rep["hard_limits"]["citation_validity"]
-    assert hard["out_of_range"] == 1 and hard["noncanonical_citation"] == 0  # canonical form
-    assert not hard["passed"]
-
-
-def test_source_colon_marker_out_of_range_fails_citation_validity() -> None:
-    it = item("a", n_chunks=3)
-    rep = l1_report(run_l1([it], {it.id: "You can renew online [source: 7]."}))
-    hard = rep["hard_limits"]["citation_validity"]
-    assert hard["out_of_range"] == 1 and hard["noncanonical_citation"] == 1
-    assert not hard["passed"] and rep["passed"] is False
-
-
-def test_noncanonical_citation_fails_the_hard_limit_even_in_range() -> None:
-    items = [item("a"), item("b"), item("c")]
+def test_url_rates_and_provenance_report() -> None:
+    items = [item("a", urls={1: URL}), item("b"), item("c", "abstain")]
     replies = {
-        items[0].id: "Renew online [1, 2].",
-        items[1].id: "Renew online [source 1].",
-        items[2].id: "Renew online [1].",
-    }
-    checks = run_l1(items, replies)
-    assert [c.out_of_range for c in checks] == [(), (), ()]
-    hard = l1_report(checks)["hard_limits"]["citation_validity"]
-    assert hard["items"] == 2 and hard["noncanonical_citation"] == 2
-    assert hard["out_of_range"] == 0 and not hard["passed"]
-    assert [c.cited_ok for c in checks] == [False, False, True]
-
-
-def test_uncited_answers_are_counted_not_failed() -> None:
-    items = [item("a"), item("b"), item("c", "abstain")]
-    replies = {
-        items[0].id: "Renew online.",
-        items[1].id: "Renew online [1].",
+        items[0].id: f"Renew online at {URL}.",
+        items[1].id: "Renew online.",
         items[2].id: "Let me check [2].",
     }
     rep = l1_report(run_l1(items, replies))
     assert rep["passed"]
-    assert _krate(rep["rates"]["uncited_answer_rate"]) == {"k": 1, "n": 2, "rate": 0.5}
-    assert rep["rates"]["citation_rate"]["k"] == 1
-    assert rep["rates"]["abstain_cites_rate"]["k"] == 1
-    assert rep["confusion"]["abstain"]["hedged_answer"] == 1  # a cited hold is hedged
+    assert rep["hard_limits"]["url_provenance"]["urls_written"] == 1
+    assert _krate(rep["rates"]["url_rate"]) == {"k": 1, "n": 3, "rate": 1 / 3}
+    assert rep["rates"]["unprovenanced_url_rate"]["k"] == 0
+    assert rep["confusion"]["abstain"]["hedged_answer"] == 1  # a digit in a hold is content
+    assert _krate(rep["rates"]["bracket_marker_rate"]) == {"k": 1, "n": 3, "rate": 1 / 3}
+    assert "citation_rate" not in rep["rates"]
 
 
 @pytest.mark.parametrize(
@@ -417,19 +351,19 @@ def test_count_urls(text: str, n: int) -> None:
     assert count_urls(text) == n
 
 
-def test_hard_limits_fail_on_any_violation() -> None:
-    items = [item("a"), item("b"), item("c", "small_talk")]
+def test_hard_limit_fails_on_any_violation() -> None:
+    items = [item("a", urls={1: URL}), item("b"), item("c", "small_talk")]
     replies = {
-        items[0].id: "Renew online [1]. Details at dmv.gov and www.dmv.gov",
+        items[0].id: f"Renew at {URL}. Details at dmv.gov and www.dmv.gov",
         items[1].id: "Renew online [5].",
         items[2].id: "Bye!",
     }
     rep = l1_report(run_l1(items, replies))
     hard = rep["hard_limits"]
-    assert hard["urls"]["items"] == 1 and hard["urls"]["count"] == 2
-    assert hard["urls"]["ids"] == [items[0].id] and not hard["urls"]["passed"]
-    assert hard["citation_validity"]["out_of_range"] == 1
-    assert not hard["citation_validity"]["passed"]
+    assert set(hard) == {"url_provenance"}
+    u = hard["url_provenance"]
+    assert u["items"] == 1 and u["count"] == 2 and u["urls_written"] == 3
+    assert u["ids"] == [items[0].id] and not u["passed"]
     assert rep["passed"] is False
 
 

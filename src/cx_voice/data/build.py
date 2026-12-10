@@ -415,9 +415,6 @@ def build_dataset(
     label_limit: int | None = None,
     label_all: bool = False,
     label_splits: Sequence[str] = ("train",),
-    cite_judge: Scorer | None = None,
-    cite_limit: int | None = None,
-    cite_all: bool = False,
     analyzer: Analyzer | None = None,
     persona_path: Path = PERSONA_PATH,
     on_stage: Callable[[str], None] | None = None,
@@ -457,15 +454,9 @@ def build_dataset(
     stages: list[StageCount] = []
 
     note("load")
-    # a pilot build (--limit, --score-limit, --label-limit, --cite-limit, or a grounded build
-    # that labels but does not cite: --no-cite) is never published: publish() refuses it
-    pilot = (
-        limit is not None
-        or score_limit is not None
-        or label_limit is not None
-        or cite_limit is not None
-        or (cfg.grounded is not None and label_judge is not None and cite_judge is None)
-    )
+    # a pilot build (--limit, --score-limit, --label-limit) is never published. Grounded targets
+    # are the real replies, unchanged (ADR-018 amendment 3), so a --label-all build is a full one
+    pilot = limit is not None or score_limit is not None or label_limit is not None
     loaded = load_all(cfg, limit)
     stages.append(_count("load", None, loaded))
     stage_done("load", None, len(loaded))
@@ -636,9 +627,6 @@ def build_dataset(
                 persona=load_persona(persona_path),
                 eval_version=eval_version,
                 pilot=pilot,
-                cite_judge=cite_judge,
-                cite_limit=cite_limit,
-                cite_all=cite_all,
                 note=note,
             )
 
@@ -699,7 +687,7 @@ def build_dataset(
                     "grounded_share",
                     "files",
                     "skipped_files",
-                    "cite",
+                    "urls",
                 )
             }
     (out_dir / MANIFEST).write_text(

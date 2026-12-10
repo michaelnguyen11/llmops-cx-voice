@@ -31,9 +31,7 @@ from typing import Any
 
 from cx_voice.common import schemas as schemas_mod
 from cx_voice.common.config import DataConfig
-from cx_voice.common.judge import JudgeError, Scorer
 from cx_voice.common.schemas import Conversation, RagChunk, RetrievalRecord
-from cx_voice.data import cite as cite_mod
 from cx_voice.data import format as format_mod
 from cx_voice.data import label as label_mod
 from cx_voice.data import retrieve as retrieve_mod
@@ -50,7 +48,6 @@ from cx_voice.data.retrieve import (
     make_retriever,
     product_hint,
 )
-from cx_voice.data.score import custom_id_for
 from cx_voice.data.stage_cache import StageCache
 
 STAGE = "retrieve"
@@ -393,74 +390,6 @@ def sent_turns(
     return {(convs[t.conv].conversation_id, t.turn) for t in sent}
 
 
-def _cite_id(row_id: str) -> str:
-    """Judge cache id of a row ``<conversation_id>#<turn>`` (the label stage's id scheme)."""
-    conv_id, turn = row_id.rsplit("#", 1)
-    return custom_id_for(conv_id, int(turn))
-
-
-class CiteStage:
-    """G.5 citation stage as the variants :class:`~cx_voice.data.variants.CiteHook`.
-
-    Calls :func:`cx_voice.data.cite.run_cite_stage` once on the selected grounded train/dev rows,
-    in their final chunk order, with labels keyed by chunk id. ``limit`` cites a seeded sample of
-    N rows (the rest are dropped, ``not_sent``: a pilot); without it ``cite_all`` must be set (the
-    full cite run is a Claude run and an owner decision). Failures are dropped and counted by
-    reason. :meth:`verify` runs :func:`cx_voice.data.cite.assert_matches` on every written row.
-    """
-
-    def __init__(
-        self,
-        cfg: DataConfig,
-        judge: Scorer,
-        *,
-        limit: int | None = None,
-        cite_all: bool = False,
-        note: Callable[[str], None] | None = None,
-    ) -> None:
-        if limit is None and not cite_all:
-            raise JudgeError("the full cite run needs cite_all=True (--cite-all)")
-        self.cfg, self.judge, self.limit, self.cite_all = cfg, judge, limit, cite_all
-        self.note = note
-        self.results: dict[str, cite_mod.CiteResult] = {}
-        self.report: cite_mod.CiteReport | None = None
-        self.not_sent = 0
-
-    def __call__(self, items: Sequence[variants_mod.CiteRequest]) -> dict[str, str | None]:
-        seed = self.cfg.split.seed
-        ordered = sorted(
-            items, key=lambda it: hashlib.sha256(f"{seed}:cite:{it.key}".encode()).hexdigest()
-        )
-        sent = ordered if self.limit is None else ordered[: self.limit]
-        self.not_sent = len(items) - len(sent)
-        ids = {it.key: _cite_id(it.key) for it in sent}  # judge ids: [a-zA-Z0-9_-]{1,64}
-        cite_items = [
-            cite_mod.CiteItem(ids[it.key], it.reply, list(it.chunks), dict(it.labels), it.context)
-            for it in sent
-        ]
-        results, self.report = cite_mod.run_cite_stage(
-            cite_items, self.cfg.score, self.judge, on_plan=self.note
-        )
-        by_id = {r.key: r for r in results}
-        self.results = {key: by_id[cid] for key, cid in ids.items()}
-        return {
-            it.key: (self.results[it.key].cited if it.key in self.results else None) for it in items
-        }
-
-    def verify(self, key: str, rag_context: Sequence[RagChunk]) -> None:
-        cite_mod.assert_matches(self.results[key], rag_context)
-
-    def summary(self) -> dict[str, Any] | None:
-        if self.report is None:
-            return {"limit": self.limit, "cite_all": self.cite_all, "items": 0}
-        return {
-            **self.report.as_dict(),
-            "limit": self.limit,
-            "cite_all": self.cite_all,
-            "not_sent": self.not_sent,
-        }
-
-
 def run_variants(
     cfg: DataConfig,
     out_dir: Path,
@@ -471,40 +400,19 @@ def run_variants(
     eval_version: int,
     pilot: bool,
     retriever: Retriever | None = None,
-    cite: variants_mod.CiteHook | None = None,
-    cite_judge: Scorer | None = None,
-    cite_limit: int | None = None,
-    cite_all: bool = False,
     note: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Variants stage (G.4): build and write the grounded files; returns their manifest.
 
     ``filler_convs`` are the plain build's conversations after clean / redact / de-macro / score
-    (only ``filler_source`` ones are read). Grounded train/dev targets are cited by
-    :class:`CiteStage` when ``cite_judge`` is given (``cite_limit`` / ``cite_all``), else they
-    stay plain (``cite`` overrides the hook, for tests); the manifest records
-    ``cite.mode`` = ``none`` / ``limit`` / ``all``. Uncited output is a pilot (the caller sets
-    ``pilot``). Refuses a full build under ``min_grounded_share`` (:class:`GroundedShareError`,
-    measured on supply over the labelled train/dev splits); a pilot build only warns.
+    (only ``filler_source`` ones are read). Targets are the real replies, unchanged (ADR-018
+    amendment 3: no citation markers). Refuses a full build under ``min_grounded_share``
+    (:class:`GroundedShareError`, measured on supply over the labelled train/dev splits); a pilot
+    build only warns.
     """
     assert cfg.grounded is not None
     say = note or (lambda _m: None)
     say("variants")
-    mode = (
-        "none"
-        if cite_judge is None and (cite is None or cite is variants_mod.no_citations)
-        else "limit"
-        if cite_limit is not None
-        else "all"
-        if cite_all
-        else "hook"
-    )
-    if cite is None:
-        cite = (
-            CiteStage(cfg, cite_judge, limit=cite_limit, cite_all=cite_all, note=say)
-            if cite_judge is not None
-            else variants_mod.no_citations
-        )
     chunks = label_mod.with_gold_chunks(grounded.chunks, grounded.convs)
     sent = (
         sent_turns(grounded.convs, grounded.label, cfg.split.seed)
@@ -520,11 +428,9 @@ def run_variants(
         persona=persona,
         retriever=retriever or _default_retriever(cfg),
         sent=sent,
-        cite=cite,
         label_splits=splits,
     )
     rep = res.report
-    rep.cite = {"mode": mode, **(rep.cite or {})}
     if not rep.share_ok:
         projected = "n/a" if rep.projected_share is None else f"{rep.projected_share:.3f}"
         msg = (
@@ -540,4 +446,4 @@ def run_variants(
     return variants_mod.write_variants(res, out_dir, eval_version, pilot=pilot, note=say)
 
 
-__all__ = ["CiteStage", "GroundedResult", "RetrieveReport", "run_retrieve", "run_variants"]
+__all__ = ["GroundedResult", "RetrieveReport", "run_retrieve", "run_variants"]
