@@ -26,6 +26,7 @@ from typing import Any, Final
 
 from cx_voice.common.schemas import EvalItem, SFTRow
 from cx_voice.data.variants import (
+    ANSWER_IN_CONTEXT_MIN,
     GROUNDED_MANIFEST,
     GROUNDED_SFT_DEV,
     GROUNDED_SFT_TRAIN,
@@ -38,6 +39,12 @@ EXAMPLE_SEED: Final = 1
 MAX_EXAMPLE_CHARS: Final = 4000
 """An example's user message longer than this is cut in the REPORT only (marked)."""
 PRODUCTION_TOP_K: Final = 20
+
+
+def _fo(m: Mapping[str, Any], which: str) -> str:
+    fo = (m.get("converted") or {}).get("filler_only") or {}
+    n, d = fo.get(f"{which}_filler_rows", 0), fo.get(f"{which}_rows", 0)
+    return f"{n} ({_pct(n, d)})"
 
 
 def _pct(n: float, d: float) -> str:
@@ -328,6 +335,13 @@ def _planned_section(m: Mapping[str, Any]) -> list[str]:
             ["split", "domain", "converted (planned)", "converted (rows)"],
             [[s, d, planned[s][d], (written.get(s) or {}).get(d, 0)] for s, d in keys],
         )
+        out += [
+            "",
+            "Convertible turns left out because earlier agent turns already cover at least "
+            f"{ANSWER_IN_CONTEXT_MIN:.0%} of the real reply's content words: "
+            f"{conv.get('answer_in_context_excluded') or {}}. Within a domain, turns that keep a "
+            "same-domain irrelevant chunk are converted first.",
+        ]
     return out
 
 
@@ -395,6 +409,10 @@ def _mix_section(m: Mapping[str, Any]) -> list[str]:
             [
                 "MultiDoc2Dial not_covered with cross-domain fillers (no such in-domain chunk)",
                 f"{fill.get('not_covered', 0)} ({_pct(fill.get('not_covered', 0), md_nc)})",
+            ],
+            [
+                "converted rows with cross-domain fillers only (compare with grounded below)",
+                _fo(m, "converted"),
             ],
             [
                 "grounded rows topped up with cross-domain fillers (< distractors.min labelled "

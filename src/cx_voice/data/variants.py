@@ -130,6 +130,46 @@ MAX_HOLD_REUSE: Final = 10
 """Max uses of one ABCD hold text as a MultiDoc2Dial ``not_covered`` target, per split."""
 FILLER_MIN_CHARS: Final = 80
 """Cross-domain filler chunks shorter than this are not used (title-only sections)."""
+ANSWER_IN_CONTEXT_MIN = 0.5
+"""A turn is not converted when earlier agent turns cover at least this share of the real reply's
+content words (the conversation already answered; a hold target would contradict it)."""
+_STOP = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "and",
+        "or",
+        "of",
+        "to",
+        "in",
+        "for",
+        "on",
+        "is",
+        "are",
+        "be",
+        "you",
+        "your",
+        "it",
+        "that",
+        "this",
+        "if",
+        "can",
+        "with",
+        "as",
+        "at",
+        "by",
+        "from",
+        "not",
+        "will",
+        "may",
+        "i",
+        "we",
+        "do",
+        "have",
+        "has",
+    }
+)
 MAX_TARGET_CHARS: Final = 1000
 """Longer real replies are dropped (``too_long``); MultiDoc2Dial p99 is ~330 characters."""
 MAX_DOCS_CHARS: Final = 8000
@@ -374,6 +414,19 @@ class NoCitations:
 no_citations: Final = NoCitations()
 
 
+def _content_words(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9]+", text.lower()) if w not in _STOP and len(w) > 2}
+
+
+def history_recall(conv: Conversation, i: int, reply: str) -> float:
+    """Share of the reply's content words that earlier agent turns already use."""
+    ref = _content_words(reply)
+    if not ref:
+        return 0.0
+    hist = _content_words(" ".join(t.text for t in conv.turns[:i] if t.role == "agent"))
+    return len(ref & hist) / len(ref)
+
+
 def _h(*parts: object) -> int:
     return int.from_bytes(hashlib.sha256(":".join(map(str, parts)).encode()).digest()[:8], "big")
 
@@ -433,6 +486,8 @@ class Candidate:
     """The target is a de-macro-flagged agent turn (allowed for small talk only)."""
     converted: bool = False
     """A grounded-eligible turn converted to not_covered (option (a))."""
+    answer_in_context: bool = False
+    """Earlier agent turns already cover the real reply (never converted)."""
     conv: Conversation | None = None
     turn: int = -1
 
@@ -481,6 +536,7 @@ class VariantReport:
     small_talk_supply: dict[str, dict[str, int]] = field(default_factory=dict)
     """Split -> ``{"cap<k>", "cap<k>_no_macro", "raw", "raw_no_macro"}`` small-talk candidates."""
     macro_small_talk: Counter[tuple[str, str]] = field(default_factory=Counter)
+    """``(split, origin)`` -> small-talk candidates whose target is a de-macro-flagged turn."""
     converted: Counter[tuple[str, str]] = field(default_factory=Counter)
     """``(split, domain)`` -> grounded-eligible turns converted to not_covered (option (a))."""
     converted_rows: Counter[tuple[str, str]] = field(default_factory=Counter)
@@ -489,7 +545,11 @@ class VariantReport:
     """Split -> grounded-eligible turns with a not_covered twin (could be converted)."""
     grounded_supply_before: int = 0
     """Grounded candidates before conversion (the share uses the supply after it)."""
-    """``(split, origin)`` -> small-talk candidates whose target is a de-macro-flagged turn."""
+    answer_in_context: Counter[str] = field(default_factory=Counter)
+    """Split -> convertible turns left out of conversion: earlier agent turns already cover the
+    real reply (:data:`ANSWER_IN_CONTEXT_MIN` of its content words)."""
+    converted_filler_rows: int = 0
+    """Converted rows (all splits) whose shown chunks are cross-domain fillers only."""
     label_splits: list[str] = field(default_factory=lambda: ["train"])
     share_splits: list[str] = field(default_factory=lambda: ["train"])
     """Splits counted in ``min_grounded_share`` (the labelled ones among train and dev)."""
@@ -564,6 +624,8 @@ class VariantReport:
                 "convertible_by_split": dict(sorted(self.convertible.items())),
                 "planned": sum(self.converted.values()),
                 "rows": sum(self.converted_rows.values()),
+                "answer_in_context_excluded": dict(sorted(self.answer_in_context.items())),
+                "filler_only": self.filler_only(),
             },
             "chunk_filters": dict(sorted(self.chunk_filters.items())),
             "small_talk_supply": {
@@ -591,6 +653,21 @@ class VariantReport:
             "doc_overlap": self.doc_overlap,
             "chunks_with_bracket_numbers": self.chunks_with_numbers,
             "cite": self.cite,
+        }
+
+    def filler_only(self) -> dict[str, Any]:
+        """Rows (all splits) whose shown chunks are cross-domain fillers only, converted vs grounded
+        (a converted row with more fillers than grounded teaches "no chunk of my domain: hold")."""
+        n_conv = sum(self.converted_rows.values())
+        n_gr = sum(n for (_, v), n in self.rows.items() if v == "grounded")
+        f_gr = self.fillers.get("grounded", 0)
+        return {
+            "converted_rows": n_conv,
+            "converted_filler_rows": self.converted_filler_rows,
+            "converted_share": round(self.converted_filler_rows / n_conv, 4) if n_conv else None,
+            "grounded_rows": n_gr,
+            "grounded_filler_rows": f_gr,
+            "grounded_share": round(f_gr / n_gr, 4) if n_gr else None,
         }
 
     def mix(self) -> dict[str, dict[str, Any]]:
@@ -772,6 +849,7 @@ def _md2d_candidates(
                 )
                 nc = _cand("not_covered", conv, i, split, prompt, None)
                 nc.chunks, nc.record, nc.filler = shown, rec, filler
+                nc.answer_in_context = history_recall(conv, i, reply) >= ANSWER_IN_CONTEXT_MIN
         elif not has_claims:
             rep.drops["not_covered.no_factual_claims"] += 1
         else:
@@ -1065,11 +1143,14 @@ def _select(
     g_all = [c for c in cands if c.variant == "grounded"]
     # a grounded-eligible turn stays grounded unless converted (its not_covered twin: the same
     # question with supports and partial chunks removed and an ABCD hold target)
-    twins = {
-        c.row_id: c
+    all_twins = [
+        c
         for c in cands
         if c.variant == "not_covered" and c.origin == "md2d" and c.grounded_eligible
-    }
+    ]
+    twins = {c.row_id: c for c in all_twins if not c.answer_in_context}
+    if len(twins) < len(all_twins):
+        rep.answer_in_context[split] += len(all_twins) - len(twins)
     nc_md = [
         c
         for c in cands
@@ -1142,7 +1223,9 @@ def _convert(
     """``n`` grounded-eligible turns to convert to not_covered (option (a)), spread over the
     domains in proportion to their grounded supply; seeded order within a domain. Only turns
     with a not_covered twin qualify (a request; supports and partial chunks removed; shown
-    chunks found; the target is an ABCD hold text, never the real reply)."""
+    chunks found; the target is an ABCD hold text, never the real reply). Within a domain, turns
+    that still show a same-domain irrelevant chunk come before filler-only ones (production never
+    shows only chunks from another domain), then the seeded order."""
     if n <= 0:
         return []
     supply = Counter(c.domain for c in g_all)
@@ -1152,7 +1235,8 @@ def _convert(
     share = allocate_by_domain(n, supply, {d: len(v) for d, v in by_domain.items()})
     out: list[Candidate] = []
     for d in sorted(share):
-        picks = _top(by_domain.get(d, []), share[d], seed)
+        ranked = sorted(by_domain.get(d, []), key=lambda c: (c.filler, c.key(seed)))
+        picks = ranked[: share[d]]
         for c in picks:
             c.converted = True
         rep.converted[(split, d)] += len(picks)
@@ -1462,6 +1546,7 @@ def _emit(
     rep.rows[(split, c.variant)] += 1
     if c.converted:
         rep.converted_rows[(split, c.domain)] += 1
+        rep.converted_filler_rows += c.filler
     rep.domain_variant[(split, c.domain, c.variant)] += 1
     rep.origin_variant[(split, c.origin, c.variant)] += 1
     rep.chunk_counts[(c.variant, len(c.chunks))] += 1
