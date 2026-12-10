@@ -697,12 +697,12 @@ def _record(conv: Conversation, i: int) -> RetrievalRecord | None:
 class _Fillers:
     """Cross-domain filler chunks per split: ``(domain, chunk id)`` sorted by id."""
 
-    by_split: dict[str, list[tuple[str, str, str]]]
-    """Split -> ``(domain, chunk id, doc id)``."""
+    by_split: dict[str, list[tuple[str, str, str, str]]]
+    """Split -> ``(domain, chunk id, doc id, normalised text)``."""
 
     @classmethod
     def build(cls, convs: Sequence[Conversation], chunks: Mapping[str, RagChunk]) -> _Fillers:
-        seen: dict[str, set[tuple[str, str, str]]] = {}
+        seen: dict[str, set[tuple[str, str, str, str]]] = {}
         for conv in convs:
             split = str((conv.meta or {}).get("assigned_split") or "")
             for r in ((conv.meta or {}).get("retrieval") or {}).values():
@@ -710,7 +710,9 @@ class _Fillers:
                     c = chunks.get(cid)
                     if c is None or len(c.content) < FILLER_MIN_CHARS:
                         continue
-                    seen.setdefault(split, set()).add((c.knowledge_domain or "", cid, _doc_of(c)))
+                    seen.setdefault(split, set()).add(
+                        (c.knowledge_domain or "", cid, _doc_of(c), norm_text(c.content))
+                    )
         return cls({s: sorted(v, key=lambda t: t[1]) for s, v in seen.items()})
 
     def pick(
@@ -721,13 +723,84 @@ class _Fillers:
         rng: random.Random,
         avoid: set[str],
         avoid_docs: frozenset[str] | set[str] = frozenset(),
+        avoid_texts: frozenset[str] | set[str] = frozenset(),
     ) -> list[str]:
+        """``n`` filler ids: none in ``avoid`` / ``avoid_docs``, none with a text of
+        ``avoid_texts`` (normalised), and no two with the same text (``dup_text``)."""
         pool = [
-            cid
-            for d, cid, doc in self.by_split.get(split, [])
-            if d != domain and cid not in avoid and doc not in avoid_docs
+            (cid, txt)
+            for d, cid, doc, txt in self.by_split.get(split, [])
+            if d != domain and cid not in avoid and doc not in avoid_docs and txt not in avoid_texts
         ]
-        return rng.sample(pool, min(n, len(pool)))
+        out: list[str] = []
+        seen: set[str] = set()
+        for cid, txt in rng.sample(pool, min(len(pool), n * 4)):  # surplus covers same texts
+            if txt not in seen:
+                seen.add(txt)
+                out.append(cid)
+                if len(out) == n:
+                    break
+        return out
+
+
+def norm_text(text: str) -> str:
+    """Chunk text key for ``dup_text``: casefolded, whitespace collapsed."""
+    return " ".join(text.casefold().split())
+
+
+_LABEL_STRENGTH: Final = {"supports": 0, "partial": 1, "irrelevant": 2}
+
+
+def dedup_labels(
+    labels: Mapping[str, Any],
+    chunks: Mapping[str, RagChunk],
+    record: RetrievalRecord,
+    gold: Iterable[str],
+    rep: VariantReport,
+) -> dict[str, str]:
+    """Chunk id -> label with one id per distinct chunk text (``dup_text``, G.2-fix).
+
+    Row assembly only: the label stage already ran on every candidate, so its prompt and cache
+    keys are untouched. Of ids with the same normalised content the kept one is the one labelled
+    strongest (``supports`` > ``partial`` > ``irrelevant``), then a gold section, then the
+    better retrieval rank; it takes the strongest label of the group (a disagreement is
+    counted). Ids without a chunk text are kept as they are. Counts go to ``rep.chunk_filters``
+    (``dup_text.chunks`` dropped, ``dup_text.turns``, ``dup_text.label_disagreements``).
+    """
+    ranks = {cid: n for n, cid in enumerate(record.retrieved_ids or [])}
+    gold_ids = set(gold)
+    groups: dict[str, list[str]] = {}
+    out: dict[str, str] = {}
+    for cid, lab in labels["chunks"].items():
+        c = chunks.get(cid)
+        if c is None:
+            out[cid] = str(lab)
+        else:
+            groups.setdefault(norm_text(c.content), []).append(cid)
+    dropped = 0
+    for ids in groups.values():
+        labs = {cid: str(labels["chunks"][cid]) for cid in ids}
+
+        def order(cid: str, labs: dict[str, str] = labs) -> tuple[int, int, int, str]:
+            return (
+                _LABEL_STRENGTH.get(labs[cid], 3),
+                0 if cid in gold_ids else 1,
+                ranks.get(cid, len(ranks)),
+                cid,
+            )
+
+        keep = min(ids, key=order)
+        out[keep] = labs[keep]
+        if len(ids) > 1:
+            dropped += len(ids) - 1
+            rep.chunk_filters["dup_text.chunks"] += len(ids) - 1
+            if len(set(labs.values())) > 1:
+                strongest = min(labs.values(), key=lambda x: _LABEL_STRENGTH.get(x, 3))
+                out[keep] = strongest
+                rep.chunk_filters["dup_text.label_disagreements"] += 1
+    if dropped:
+        rep.chunk_filters["dup_text.turns"] += 1
+    return {cid: out[cid] for cid in labels["chunks"] if cid in out}  # label-stage order
 
 
 def _md2d_candidates(
@@ -771,13 +844,17 @@ def _md2d_candidates(
             rep.drops["md2d.label_failed" if failed else "md2d.no_label"] += 1
             continue
         rep.labelled_eligible[split] += 1
-        by_label: dict[str, list[str]] = {"supports": [], "partial": [], "irrelevant": []}
-        for cid, lab in labels["chunks"].items():
-            by_label.setdefault(str(lab), []).append(cid)
         record = _record(conv, i)
         if record is None:
             rep.drops["md2d.no_retrieval"] += 1
             continue
+        raw: dict[str, list[str]] = {"supports": [], "partial": [], "irrelevant": []}
+        for cid, lab in labels["chunks"].items():
+            raw.setdefault(str(lab), []).append(cid)
+        kept = dedup_labels(labels, chunks, record, _gold_ids(conv, i), rep)
+        by_label: dict[str, list[str]] = {"supports": [], "partial": [], "irrelevant": []}
+        for cid, lab in kept.items():
+            by_label.setdefault(lab, []).append(cid)
         retrieved = set(record.retrieved_ids or [])
         has_claims = bool(labels.get("has_factual_claims"))
         supports = by_label["supports"]
@@ -789,9 +866,9 @@ def _md2d_candidates(
             rng = _rng(seed, "not_covered", row_id)
             # an abstain row never shows a doc that could answer: no chunk of a gold article or
             # of an article that holds a supports / partial chunk (labels are about the reply)
+            hidden = [*raw["supports"], *raw["partial"]]  # incl. same-text copies
             banned = _gold_docs(conv, i, chunks) | {
-                _doc_of(chunks[c]) if c in chunks else c.split("#", 1)[0]
-                for c in [*supports, *by_label["partial"]]
+                _doc_of(chunks[c]) if c in chunks else c.split("#", 1)[0] for c in hidden
             }
             known = [c for c in by_label["irrelevant"] if c in chunks]
             keep = [cid for cid in known if _doc_of(chunks[cid]) not in banned]
@@ -802,8 +879,9 @@ def _md2d_candidates(
             n_show = rng.randint(dmin, dmax) + 1
             filler = False
             if not keep:
-                removed = set(supports) | set(by_label["partial"])
-                keep = fillers.pick(split, domain, n_show, rng, removed, banned)
+                keep = fillers.pick(
+                    split, domain, n_show, rng, set(hidden), banned, _texts(chunks, hidden)
+                )
                 filler = True
             else:
                 keep = keep[:n_show]
@@ -817,7 +895,7 @@ def _md2d_candidates(
                 added = [c.id for c in shown if c.id not in retrieved]
                 rec = record.model_copy(
                     update={
-                        "removed_ids": [*supports, *by_label["partial"]],
+                        "removed_ids": hidden,
                         "distractor_ids": added or None,
                     }
                 )
@@ -837,8 +915,17 @@ def _md2d_candidates(
             irr = [c for c in by_label["irrelevant"] if c in chunks][:want]
             filler = False
             if len(irr) < dmin:
-                avoid = set(supports) | set(by_label["partial"]) | set(irr)
-                irr += fillers.pick(split, domain, dmin - len(irr), rng, avoid)
+                avoid = set(raw["supports"]) | set(raw["partial"]) | set(irr)
+                shown_ids = [*supports, *irr]
+                irr += fillers.pick(
+                    split,
+                    domain,
+                    dmin - len(irr),
+                    rng,
+                    avoid,
+                    frozenset(),
+                    _texts(chunks, [*shown_ids, *raw["partial"]]),
+                )
                 filler = True
             sup = [chunks[c] for c in supports if c in chunks]
             if len(sup) < len(supports):  # a backing chunk the model would not see
@@ -861,7 +948,7 @@ def _md2d_candidates(
                     g.chunks, g.record, g.filler = shown, rec, filler
                     g.supports = [n for n, c in enumerate(shown, 1) if c.id in sup_ids]
                     # fillers are unlabelled: irrelevant by construction (another domain)
-                    g.labels = [str(labels["chunks"].get(c.id, "irrelevant")) for c in shown]
+                    g.labels = [kept.get(c.id, "irrelevant") for c in shown]
                     g.gold_injected = any(c not in retrieved for c in supports)
         if g is not None:
             out.append(g)
@@ -900,6 +987,18 @@ def _cand(
 def _doc_of(c: RagChunk) -> str:
     """The article of a chunk (``doc_id``; MultiDoc2Dial ids are ``<doc_id>#<section>``)."""
     return c.doc_id or c.id.split("#", 1)[0]
+
+
+def _texts(chunks: Mapping[str, RagChunk], ids: Iterable[str]) -> set[str]:
+    return {norm_text(chunks[c].content) for c in ids if c in chunks}
+
+
+def _gold_ids(conv: Conversation, i: int) -> set[str]:
+    """Section ids the dataset marks as gold for the turn."""
+    meta = conv.meta or {}
+    g = (meta.get("grounding") or {}).get(str(i)) or {}
+    r = (meta.get("retrieval") or {}).get(str(i)) or {}
+    return {str(c) for c in [*(g.get("gold_sections") or []), *(r.get("gold_sections") or [])]}
 
 
 def _gold_docs(conv: Conversation, i: int, chunks: Mapping[str, RagChunk]) -> set[str]:
@@ -1249,7 +1348,13 @@ def _hold_pools(holds: Mapping[str, list[tuple[str, str]]]) -> dict[str, _HoldPo
     return out
 
 
-def _retrieve_abcd(c: Candidate, retriever: Retriever, top_k: int, called_at: str | None) -> bool:
+def _retrieve_abcd(
+    c: Candidate,
+    retriever: Retriever,
+    top_k: int,
+    called_at: str | None,
+    filters: Counter[str] | None = None,
+) -> bool:
     """Chunks of the grounded retriever for an ABCD customer message (assumed irrelevant).
 
     ``called_at`` is the retrieve stage's last call time (:func:`retrieved_at`), not the wall
@@ -1266,8 +1371,13 @@ def _retrieve_abcd(c: Candidate, retriever: Retriever, top_k: int, called_at: st
     dropped = dict(Counter(retriever.drops) - before)
     shown: list[RagChunk] = []
     for x in found:
-        if all(x.id != y.id for y in shown):
-            shown.append(x)
+        if any(x.id == y.id for y in shown):
+            continue
+        if any(norm_text(x.content) == norm_text(y.content) for y in shown):
+            if filters is not None:
+                filters["dup_text.chunks"] += 1
+            continue
+        shown.append(x)
     if not shown or _docs_chars(shown) > MAX_DOCS_CHARS:
         return False
     c.chunks = shown
@@ -1468,7 +1578,9 @@ def _finalise(
         hold_license = hold_licenses.get(got[1].rsplit("#", 1)[0], "unknown")
         if hold_license != c.license:
             c.license = f"{c.license} AND {hold_license}"
-    elif c.variant == "not_covered" and not _retrieve_abcd(c, retriever, top_k, called_at):
+    elif c.variant == "not_covered" and not _retrieve_abcd(
+        c, retriever, top_k, called_at, rep.chunk_filters
+    ):
         rep.drops["not_covered.abcd_no_retrieval"] += 1
         return None
     return c.target

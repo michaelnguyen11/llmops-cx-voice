@@ -1025,3 +1025,117 @@ def test_history_recall_uses_content_words_of_agent_turns_only() -> None:
     assert vm.history_recall(conv, 1, reply) == 0.0  # the turn itself is not history
     assert vm.history_recall(md_conv("y", GOOD), 1, reply) == 0.0  # no earlier agent turn
     assert vm.history_recall(conv, 3, "the of to") == 0.0  # no content words
+
+
+# --- dup_text (G.2-fix): one chunk per distinct text -----------------------------------------
+
+SAME = "Apply online.   Within TEN days. " + "x" * 90
+
+
+def _dup_cands(
+    labels: dict[str, str], texts: dict[str, str], retrieved: Sequence[str] | None = None
+) -> tuple[list[vm.Candidate], VariantReport, dict[str, RagChunk]]:
+    rep = VariantReport()
+    conv = md_conv("a", labels, retrieved=retrieved)
+    filler = md_conv("filler", None, domain="va", retrieved=["va1#1", "va2#1", "va3#1"])
+    chunks = chunks_for([conv, filler])
+    for cid, txt in texts.items():
+        chunks[cid] = chunk(cid, "ssa", txt)
+    fillers = vm._Fillers.build([conv, filler], chunks)
+    return vm._md2d_candidates(conv, make_cfg(), chunks, fillers, rep, None), rep, chunks
+
+
+def test_norm_text_casefolds_and_collapses_whitespace() -> None:
+    assert vm.norm_text("Apply\n ONLINE  now") == vm.norm_text("apply online now")
+
+
+def test_grounded_drops_same_text_supports_and_keeps_the_label() -> None:
+    labels = {
+        "d1#1_0#8": "supports",
+        "d1#2_0#8": "supports",
+        "i1": "irrelevant",
+        "i2": "irrelevant",
+    }
+    texts = {"d1#1_0#8": SAME, "d1#2_0#8": SAME.upper()}
+    cands, rep, _ = _dup_cands(labels, texts)
+    g = next(c for c in cands if c.variant == "grounded")
+    ids = [c.id for c in g.chunks]
+    assert sum(i.startswith("d1#") for i in ids) == 1
+    assert len(g.supports) == 1
+    assert rep.chunk_filters["dup_text.chunks"] == 1
+
+
+def test_dup_group_takes_the_stronger_label_and_counts_disagreement() -> None:
+    labels = {"d1#1": "irrelevant", "d2#1": "supports", "i1": "irrelevant", "i2": "irrelevant"}
+    cands, rep, chunks = _dup_cands(labels, {"d1#1": SAME, "d2#1": SAME})
+    g = next(c for c in cands if c.variant == "grounded")
+    assert "d2#1" in [c.id for c in g.chunks] and "d1#1" not in [c.id for c in g.chunks]
+    assert rep.chunk_filters["dup_text.label_disagreements"] == 1
+    nc = next(c for c in cands if c.variant == "not_covered")
+    # the answer text is hidden even though one copy was labelled irrelevant
+    assert all(vm.norm_text(c.content) != vm.norm_text(SAME) for c in nc.chunks)
+
+
+def test_kept_copy_is_the_better_ranked_one_without_a_stronger_label() -> None:
+    labels = {"d1#1": "irrelevant", "d2#1": "irrelevant", "s1": "supports", "i2": "irrelevant"}
+    cands, _, _ = _dup_cands(
+        labels, {"d1#1": SAME, "d2#1": SAME}, retrieved=["s1", "d2#1", "d1#1", "i2"]
+    )
+    for c in cands:
+        ids = [x.id for x in c.chunks]
+        assert not ({"d1#1", "d2#1"} <= set(ids))
+    g = next(c for c in cands if c.variant == "grounded")
+    assert "d1#1" not in [x.id for x in g.chunks]  # d2#1 outranks d1#1
+
+
+def test_no_shown_row_repeats_a_text_and_fillers_avoid_shown_text() -> None:
+    labels = {"s1": "supports", "d1#1": "irrelevant"}
+    cands, _, chunks = _dup_cands(labels, {"s1": SAME, "d1#1": SAME})
+    # only one distinct text is left, so fillers must top the row up, never with SAME
+    for c in cands:
+        texts = [vm.norm_text(x.content) for x in c.chunks]
+        assert len(texts) == len(set(texts))
+    g = next(c for c in cands if c.variant == "grounded")
+    assert g.filler and len(g.chunks) >= 2
+
+
+def test_fillers_pick_skips_same_text_among_themselves() -> None:
+    import random
+
+    chunks = {f"x{k}#1": chunk(f"x{k}#1", "va", SAME) for k in range(5)}
+    chunks["y#1"] = chunk("y#1", "va")
+    conv = md_conv("f", None, domain="va", retrieved=list(chunks))
+    f = vm._Fillers.build([conv], chunks)
+    got = f.pick("train", "ssa", 3, random.Random(1), set())
+    assert len(got) == 2 and "y#1" in got
+
+
+def test_dedup_leaves_label_stage_input_alone() -> None:
+    labels = {"s1": "supports", "d1#1": "irrelevant"}
+    conv = md_conv("a", labels)
+    before = json.dumps(conv.meta, sort_keys=True)
+    _dup_cands(labels, {"s1": SAME, "d1#1": SAME})
+    assert json.dumps(conv.meta, sort_keys=True) == before
+
+
+def test_abcd_native_retrieval_drops_same_text() -> None:
+    c = vm.Candidate(
+        variant="not_covered",
+        origin="abcd",
+        split="train",
+        domain="abcd",
+        row_id="abcd:x#1",
+        source="abcd",
+        license="MIT",
+        prompt=[],
+        target="hold",
+        conv=abcd_conv("x", "I have a problem, can you help?", "One moment."),
+        turn=1,
+    )
+    retr = FakeRetriever(
+        [chunk("g1#1", "dmv", SAME), chunk("g2#1", "dmv", SAME), chunk("g3#1", "dmv")]
+    )
+    filters: Counter[str] = Counter()
+    assert vm._retrieve_abcd(c, retr, 5, CLOCK(), filters)
+    assert [x.id for x in c.chunks] == ["g1#1", "g3#1"]
+    assert filters["dup_text.chunks"] == 1
