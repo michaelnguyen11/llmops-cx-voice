@@ -10,24 +10,32 @@ Every grounded row, eval item and serving request renders chunks through this mo
 records :func:`template_info` (``id``, ``sha256``, ``provisional``) in the dataset manifest and the
 MLflow run, so a model is never used with a layout it was not trained on.
 
-Layout ``provisional-last-user-v0``:
+Layout ``provisional-last-user-v1`` (v0 numbered chunks ``[n]`` and hid the url; v1 follows
+ADR-018 amendment 3: no citation markers, a link only by copying a shown url):
 
 - the student system message (spec 2.6) is unchanged;
 - the documents go in the LAST user message, before the customer text::
 
       <documents>
-      [1] <title>
+      <document>
+      Title: <title>
+      URL: <url>
       <content>
+      </document>
 
-      [2] <title>
+      <document>
+      Title: <title>
       <content>
+      </document>
       </documents>
 
       <customer message>
 
-- ``n`` is the 1-based position of the chunk in ``rag_context``, the number the model cites as
-  ``[n]``. A chunk with an empty title renders its header as ``[n]`` alone;
-- no URL and no date is shown (the app renders links from chunk metadata, when a url exists);
+- chunks are in ``rag_context`` order and carry NO number or ``[n]`` label, so nothing primes the
+  model to write citation markers;
+- the ``Title:`` line is left out when the title is empty, the ``URL:`` line when the chunk has no
+  url (the model then has no link to copy, and writes none);
+- no date or other metadata is shown;
 - an empty chunk list leaves the customer message unchanged (small talk).
 
 Standard library plus the row contract (:mod:`cx_voice.common.schemas`) only: no ``swift``,
@@ -42,32 +50,32 @@ from collections.abc import Sequence
 
 from cx_voice.common.schemas import Message, RagChunk
 
-TEMPLATE_ID = "provisional-last-user-v0"
+TEMPLATE_ID = "provisional-last-user-v1"
 PROVISIONAL = True
 """True until the owner confirms the production OSCAR layout (ADR-018)."""
 
-CHUNK_HEADER = "[{n}] {title}"
-CHUNK_HEADER_NO_TITLE = "[{n}]"
-CHUNK_FORMAT = "{header}\n{content}"
+TITLE_LINE = "Title: {title}"
+URL_LINE = "URL: {url}"
+CHUNK_FORMAT = "<document>\n{lines}\n</document>"
+"""``lines``: the title line (if any title), the url line (if any url), then the content."""
 CHUNK_SEPARATOR = "\n\n"
 DOCUMENTS_FORMAT = "<documents>\n{chunks}\n</documents>"
 LAST_USER_FORMAT = "{documents}\n\n{customer}"
 
 
-def _render_chunk(n: int, chunk: RagChunk) -> str:
-    header = (
-        CHUNK_HEADER.format(n=n, title=chunk.title)
-        if chunk.title
-        else CHUNK_HEADER_NO_TITLE.format(n=n)
-    )
-    return CHUNK_FORMAT.format(header=header, content=chunk.content)
+def _render_chunk(chunk: RagChunk) -> str:
+    lines = [TITLE_LINE.format(title=chunk.title)] if chunk.title else []
+    if chunk.url:
+        lines.append(URL_LINE.format(url=chunk.url))
+    lines.append(chunk.content)
+    return CHUNK_FORMAT.format(lines="\n".join(lines))
 
 
 def render_documents(chunks: Sequence[RagChunk]) -> str:
     """The ``<documents>`` block for ``chunks``; ``""`` when there are none."""
     if not chunks:
         return ""
-    body = CHUNK_SEPARATOR.join(_render_chunk(i, c) for i, c in enumerate(chunks, start=1))
+    body = CHUNK_SEPARATOR.join(_render_chunk(c) for c in chunks)
     return DOCUMENTS_FORMAT.format(chunks=body)
 
 
@@ -96,14 +104,15 @@ def _canonical_description() -> str:
     return json.dumps(
         {
             "id": TEMPLATE_ID,
-            "chunk_header": CHUNK_HEADER,
-            "chunk_header_no_title": CHUNK_HEADER_NO_TITLE,
+            "title_line": TITLE_LINE,
+            "url_line": URL_LINE,
             "chunk_format": CHUNK_FORMAT,
+            "chunk_lines": "title line if title, url line if url, then content",
             "chunk_separator": CHUNK_SEPARATOR,
             "documents_format": DOCUMENTS_FORMAT,
             "last_user_format": LAST_USER_FORMAT,
             "placement": "last_user",
-            "numbering": "1-based position in rag_context",
+            "order": "rag_context order, no numbering",
             "empty": "customer message unchanged",
         },
         sort_keys=True,

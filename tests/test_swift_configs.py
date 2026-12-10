@@ -157,7 +157,7 @@ def test_grounded_config_differs_only_where_measured(stem: str) -> None:
 MEASURED_TEACHER_VIEW_MAX = 1630
 """Longest OPSD teacher view (persona + docs + customer message), in tokens."""
 MEASURED_GROUNDED_SFT_ROW_MAX = 1541
-"""Longest grounded SFT row (prompt + target with citation markers), in tokens."""
+"""Longest grounded SFT row (prompt + target), in tokens; measured on v0 with [n] markers."""
 
 
 def test_grounded_opsd_teacher_view_fits() -> None:

@@ -37,41 +37,31 @@ print(res.report.as_dict())
 After `retrieve`, `cxv data build` on a grounded config asks the judge (same backend and model as `score.judge`, `claude_cli` on the subscription, thinking off) to label each candidate chunk of each train-split agent turn against the REAL agent reply. Claude only labels; it never writes a target.
 
 - Flags (grounded config only; exactly one is required, otherwise the build is refused with exit 3): `--label-limit N` (pilot: first N turns of a seeded stratified sample, needs `--no-publish`), `--label-all` (full run: owner approval first), `--no-label` (retrieve only). Labelling works with `--no-score` (the label stage has its own judge) but needs a real judge model: `CXV_JUDGE_MODEL` must be set, not `none`. The flags are refused (exit 3) on a config without a `grounded` block.
-- Candidates per turn: gold sections first, then retrieved ids, deduped, at most 6 (gold is never cut). The judge sees them in a seeded shuffled order (`random.Random("<seed>|<conversation_id>|<turn>")`) so position gives no hint; the `n -> chunk id` map is kept. Gold sections outside the top-k are read from the MultiDoc2Dial docs (the retrieve chunk store holds only retrieved chunks). Chunk text may contain its own `[1]` link markers; the judge ignores them (G.4: do not confuse them with the prompt numbering).
+- Candidates per turn: gold sections first, then retrieved ids, deduped, at most 6 (gold is never cut). The judge sees them in a seeded shuffled order (`random.Random("<seed>|<conversation_id>|<turn>")`) so position gives no hint; the `n -> chunk id` map is kept. Gold sections outside the top-k are read from the MultiDoc2Dial docs (the retrieve chunk store holds only retrieved chunks). Chunk text may contain its own `[1]` link markers; the judge ignores them (the label prompt numbers chunks for the judge only; the training layout has no numbers).
 - Sample: train split only, stratified by domain x dialogue act (`respond_solution*`, `query_condition`, other) with `split.seed`; every prefix is proportional, so `--label-limit` N is a stratified sample.
 - Output: `meta["grounding_labels"]["<turn idx>"] = {chunks: {id: supports|partial|irrelevant}, has_factual_claims, all_claims_supported, unsupported_claims}`. A verdict that misses, repeats or invents a chunk number, is malformed or contradicts itself is counted under `label.failure.<reason>` and the turn gets no entry (fail closed).
 - Judge store: `$CXV_RUNS_DIR/label/judge-<digest>`; the digest covers model, `resources/grounding_rubric.md`, schema, effort and max tokens, so a rubric edit starts a new store. Re-runs and resumes reuse finished verdicts; a usage limit stops the run and it resumes later.
 - Plan line before the run: number of calls and the wall-time estimate (10 s/call assumed, `--judge-concurrency` way). Metrics `label.*` (labelled, failures by reason, chunk label counts, tokens, wall seconds) go to the manifest (`build.grounded.label`) and MLflow.
-- Changing the distractor seed or the chunk order changes the prompts and throws the cite cache away (full re-run).
-- Also dropped: `has_url` (reply matches `URL_RE`, no call), `bad_verdict` (a sentence listed twice); chunk lists must be non-empty and the verdict is strictly typed (`"1"` or `true` is `schema_invalid`).
 - Pilot numbers: `reports/data/grounded-label-sample.md`.
 
-## Citation markers (task G.5, ADR-018)
+## Links, no citation markers (task G.8, ADR-018 amendment 3)
 
-`cx_voice.data.cite` puts `[n]` markers on grounded SFT targets (real human replies). `cxv data build` runs it from the G.4 variants stage (below).
+Owner decision (2026-12-10): no `[n]` citation markers. The G.5 citation stage (`cx_voice.data.cite`, `resources/citation_rubric.md`, `--cite-limit` / `--cite-all` / `--no-cite`) is removed. Targets are the real replies, unchanged.
 
-- Claude never returns reply text. Code splits the reply into sentences (`split_sentences`, exact offsets; no split inside `2.0`, after `U.S.`, `e.g.`, `Dr.`, single initials or a leading list number; `!`, `?` and line breaks always split), Claude returns `{"citations": [{"sentence": i, "chunks": [n, ...]}]}`, code inserts the markers (`insert_markers`).
-- Marker form: one space then `[n]` per chunk before the sentence's closing punctuation: `"... online [1][2]."`. `strip_citations` removes exactly that, so the reply comes back byte for byte (checked on every row).
-- Only `supports` chunks may be cited (labels from G.3, passed with the chunks in `rag_context` order). Eval references keep the plain human reply; only training targets get markers.
-- Drops, counted by reason: `preexisting_bracket` (the reply already matches `[n]`; no call made), `no_supports`, `no_sentences`, `schema_invalid`, `bad_sentence`, `chunk_out_of_range`, `cites_unsupported`, `no_citation`, `marker_check_failed`, plus the judge's own failure reason (timeout, ...).
-- Call from G.4: build `CiteItem(key, reply, rag_context, labels_by_chunk_id, context)` per grounded target, built AFTER the final shuffle of supports and distractors (`key` unique, batch-safe, e.g. `score.custom_id_for`), `judge = make_cite_judge(cfg.score, runs_dir / "cite" / cite_run_name(cfg.score), ...)`, `results, report = run_cite_stage(items, cfg.score, judge, on_plan=log)`; keep rows whose `result.cited` is not `None` and call `assert_matches(result, row.rag_context)` on each (it raises if the chunk order differs from the one Claude saw, which would make `[n]` point at the wrong chunk); log `report.as_metrics()` (`cite.*`).
-- Judge store `$CXV_RUNS_DIR/cite/judge-<digest>` (digest covers model, `resources/citation_rubric.md`, schema); re-runs reuse finished verdicts. Same backend as the scorer (`claude_cli`, thinking off).
-- Pilot numbers: `reports/data/grounded-cite-sample.md`.
+- The prompt shows each chunk's url on a `URL:` line when it has one (`provisional-last-user-v1`, spec §2.7). A target may hold a URL only when it is the verbatim url of a chunk shown in that row (`cx_voice.common.schemas.unprovenanced_urls`); otherwise the grounded candidate is dropped as `grounded.url_not_in_chunks`. URLs are never inserted or edited.
+- MultiDoc2Dial chunks have no url, so every reply with a URL is dropped and the pilot shows no link. Link copying needs Phase 0 OSCAR / `/search/mop` data.
+- Manifest: `urls` (`chunks_shown`, `chunks_with_url`, `targets_with_url`) and `supports_per_grounded_row`.
 
 ## Variants stage and flags (task G.4, ADR-018 amendment 1)
 
 ```bash
-# pilot: 300 labelled turns, cite every resulting grounded train row (sample-sized Claude run)
-uv run cxv data build --config configs/data/grounded-pilot.yaml --no-publish \
-  --label-limit 300 --cite-limit 300
-# uncited pilot (no cite calls): also needs --no-publish
-uv run cxv data build --config configs/data/grounded-pilot.yaml --no-publish --label-limit 300 --no-cite
+# pilot: 300 labelled turns (needs --no-publish)
+uv run cxv data build --config configs/data/grounded-pilot.yaml --no-publish --label-limit 300
 uv run python -m cx_voice.data.grounded_report <build dir> reports/data/grounded-pilot-sample.md
 ```
 
-- Flags, exactly one of each pair is required on a labelling grounded build (exit 3 otherwise): label `--label-limit N` / `--label-all` / `--no-label`; cite `--cite-limit N` / `--cite-all` / `--no-cite`. `--label-limit`, `--cite-limit` and `--no-cite` need `--no-publish` (exit 3). The cite flags are refused with `--no-label` or without a `grounded` block. `--label-all` and `--cite-all` are Claude runs: owner approval first.
+- Flags, exactly one is required on a grounded build (exit 3 otherwise): `--label-limit N` / `--label-all` / `--no-label`. `--label-limit` needs `--no-publish` (exit 3). `--label-all` is a Claude run (owner approval first) and makes a full, publishable build (no cite stage any more).
 - `--label-splits train,dev,eval` (default `train`): splits the label stage labels. Dev/eval calls are an owner decision. Train order and cached train verdicts are unchanged when dev/eval are added.
 - Output under the build dir: `grounded/sft/{train,dev}.jsonl`, `grounded/opsd/voice.jsonl`, `grounded/eval/eval-grounded-vE.jsonl` (frozen per E; a full build skips it while empty) and `grounded/manifest.json`.
-- Read in the manifest: `mix` (available / target / planned / realised per split and variant; `converted`: grounded-eligible turns turned into not_covered, option (a); a `shortfall` means a scarce variant), `converted` (by split and domain), `grounded_share` (`share` on supply after conversion over the labelled train/dev splits, `projected_share` for a full label run), `small_talk_supply` (caps 3 / 10 / 25, with and without macro targets), `drops`, `chunk_filters`, `cite.mode` (`none` / `limit` / `all`), `skipped_files`.
+- Read in the manifest: `mix` (available / target / planned / realised per split and variant; `converted`: grounded-eligible turns turned into not_covered, option (a); a `shortfall` means a scarce variant), `converted` (by split and domain), `grounded_share` (`share` on supply after conversion over the labelled train/dev splits, `projected_share` for a full label run), `small_talk_supply` (caps 3 / 10 / 25, with and without macro targets), `drops` (incl. `grounded.url_not_in_chunks`), `chunk_filters`, `urls`, `supports_per_grounded_row`, `skipped_files`.
 - Length guards: documents block at most 8,000 characters (`too_long`); OPSD rows with `teacher_prompt` + other message contents over 12,000 characters are not written (`<variant>.opsd_too_long`; the SFT row stays), under the G.6 OPSD `max_length` 4096.
-- A usage-limit pause in the cite stage exits like scoring (`paused_usage_limit`); finished verdicts are in `$CXV_RUNS_DIR/cite/judge-<digest>`, so re-running the same command resumes.

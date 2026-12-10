@@ -6,8 +6,9 @@ each named on the command line (``--replies plain=... --replies grounded=...``; 
 e.g. Phase 0 hosted RAG answers, uses the same format). Every model was given the same rendered
 prompts (documents in the last user message, spec 2.7); generation is not done here.
 
-Output: ``<out>/grounded-compare-<name>.md`` and ``.json``: per model the L1 hard limits (flagged),
-abstention accuracy overall and by domain, false-abstain rate, caveat retention, citation rate,
+Output: ``<out>/grounded-compare-<name>.md`` and ``.json``: per model the L1 hard limit
+(``url_provenance``, flagged), abstention accuracy overall and by domain, false-abstain rate,
+caveat retention, URL rates,
 the behaviour confusion per ``expected_behavior``, optional L2 judge means, and the deltas of every
 other model against the FIRST one with paired bootstrap 95% intervals over items
 (:data:`BOOTSTRAP_RESAMPLES` resamples, seeded, deterministic).
@@ -61,10 +62,10 @@ L1_DELTAS: Final = (
     "hedged_answer_rate",
     "answer_accuracy",
     "small_talk_accuracy",
-    "citation_rate",
     "caveat_retention",
     "url_rate",
-    "bad_citation_rate",
+    "unprovenanced_url_rate",
+    "bracket_marker_rate",
 )
 L2_DELTAS: Final = ("faithful", "human_likeness", "correctness")
 EXIT_OK, EXIT_ERROR, EXIT_GATE_FAILED, EXIT_REFUSED = 0, 1, 2, 3
@@ -240,9 +241,7 @@ def compare(
         rep["hard_by_expected"] = {
             e: {
                 "urls": sum(1 for c in checks[m] if c.expected == e and c.url_count),
-                "citation_validity": sum(
-                    1 for c in checks[m] if c.expected == e and c.citation_invalid
-                ),
+                "url_provenance": sum(1 for c in checks[m] if c.expected == e and c.unprovenanced),
             }
             for e in EXPECTED
         }
@@ -331,10 +330,9 @@ _MAIN_RATES: Final = (
     "hedged_answer_rate",
     "answer_accuracy",
     "small_talk_accuracy",
-    "citation_rate",
-    "uncited_answer_rate",
-    "abstain_cites_rate",
     "caveat_retention",
+    "url_rate",
+    "bracket_marker_rate",
 )
 _PCT_METRICS: Final = frozenset((*L1_DELTAS, "faithful"))
 
@@ -374,35 +372,33 @@ def render_markdown(report: Mapping[str, Any], meta: Mapping[str, Any]) -> str:
         "",
         "Limits (max violating items, module constants in `grounded_l1.HARD_LIMITS`): "
         + ", ".join(f"`{k}` {v}" for k, v in report["hard_limits"].items())
-        + ". Citation validity (fail closed): every citation-like marker counts; a number with "
-        "n < 1 or n > number of documents is out of range (any number on a small-talk item), and "
-        "a marker other than a plain `[n]` (`[1, 3]`, `[1-3]`, `[doc 3]`, `[source 2]`, ...) is a "
-        "`noncanonical_citation`. URLs are counted per whitespace-separated token.",
+        + ". URL provenance (ADR-018 amendment 3): every URL in a reply (one per "
+        "whitespace-separated token, bare domains included) must be the verbatim url of a chunk "
+        "shown for that item; an item whose chunks have no url fails on any URL. Replies carry "
+        "no citation markers.",
         "",
     ]  # fmt: skip
     rows = []
     for m in names:
         h = report["models"][m]["l1"]["hard_limits"]
-        u, c = h["urls"], h["citation_validity"]
+        u = h["url_provenance"]
         rows.append(
             [
                 f"`{m}`",
+                u["urls_written"],
                 f"{u['items']} items, {u['count']} URLs" + ("" if u["passed"] else " **FAIL**"),
-                f"{c['items']} items: {c['out_of_range']} out of range, "
-                f"{c['noncanonical_citation']} non-canonical"
-                + ("" if c["passed"] else " **FAIL**"),
                 "pass" if report["models"][m]["l1"]["passed"] else "**FAIL**",
             ]
         )
-    out += _table(["model", "URLs written", "citation validity", "result"], rows)
+    out += _table(["model", "URLs written", "not a shown chunk's url", "result"], rows)
     for m in failed:
         h = report["models"][m]["l1"]["hard_limits"]
-        for k in ("urls", "citation_validity"):
+        for k in HARD_LIMITS:
             if h[k]["ids"]:
                 out += [f"- `{m}` {k}: first ids " + ", ".join(f"`{i}`" for i in h[k]["ids"][:5])]
     if failed:
         out += [""]
-    out += ["## Behaviour and citations (L1)", ""]
+    out += ["## Behaviour and links (L1)", ""]
     out += _table(
         ["metric", *[f"`{m}`" for m in names]],
         [[k, *[_r(report["models"][m]["l1"]["rates"][k]) for m in names]] for k in _MAIN_RATES],
@@ -427,11 +423,11 @@ def render_markdown(report: Mapping[str, Any], meta: Mapping[str, Any]) -> str:
         l1 = report["models"][m]["l1"]
         out += [f"`{m}`", ""]
         out += _table(
-            ["expected", *BEHAVIORS, "URL items", "invalid-citation items"],
+            ["expected", *BEHAVIORS, "URL items", "unprovenanced-URL items"],
             [
                 [e, *[l1["confusion"][e][b] for b in BEHAVIORS],
                  l1["hard_by_expected"][e]["urls"],
-                 l1["hard_by_expected"][e]["citation_validity"]]
+                 l1["hard_by_expected"][e]["url_provenance"]]
                 for e in EXPECTED
             ],
         )  # fmt: skip
@@ -443,8 +439,7 @@ def render_markdown(report: Mapping[str, Any], meta: Mapping[str, Any]) -> str:
         out += [
             "Fail closed: rates and means are over the sampled items, a failed verdict counting "
             "as not faithful and 1/5; the valid-only value follows in brackets. `faithful`: every "
-            "claim backed by any shown document (the plain model cannot cite). `cited-unbacked`: "
-            "share of judged replies that cite with a claim its cited chunk does not back.",
+            "claim (a link included) backed by a shown document.",
             "",
         ]
         rows = []
@@ -456,7 +451,6 @@ def render_markdown(report: Mapping[str, Any], meta: Mapping[str, Any]) -> str:
                  f"{_f(l2['human_likeness_mean'], False)} "
                  f"({_f(l2['human_likeness_mean_valid'], False)})",
                  f"{_f(l2['correctness_mean'], False)} ({_f(l2['correctness_mean_valid'], False)})",
-                 f"{_f(l2['unbacked_by_cited_chunk_rate'])} of {l2['cited_replies']}",
                  ", ".join(f"{k} {v}" for k, v in l2["failed_by_reason"].items()) or "none"]
             )  # fmt: skip
         out += _table(
@@ -467,7 +461,6 @@ def render_markdown(report: Mapping[str, Any], meta: Mapping[str, Any]) -> str:
                 "faithful (valid)",
                 "human-likeness 1-5 (valid)",
                 "correctness 1-5 (valid)",
-                "cited-unbacked",
                 "failures by reason",
             ],
             rows,
@@ -509,7 +502,7 @@ def render_markdown(report: Mapping[str, Any], meta: Mapping[str, Any]) -> str:
     out += [f"- {n}" for n in meta.get("notes", [])]
     out += [
         "- The behaviour classifier is rule-based: a hold / check / no-information / escalation "
-        "phrase is `abstain`, or `hedged_answer` when the reply also has content (a citation, a "
+        "phrase is `abstain`, or `hedged_answer` when the reply also has content (a URL, a "
         "digit, a caveat, an instruction or offer, or a statement that is not an ask or request "
         "for the customer's details, filler, small talk, a form of address, an echo or the "
         "agent's own process); greeting / thanks / closing only is `small_talk`. "
@@ -593,7 +586,7 @@ def run(opts: CompareOptions, judge: JudgeFn | None = None) -> tuple[int, dict[s
                 "passed": v["l1"]["passed"],
                 "abstention_accuracy": v["l1"]["rates"]["abstention_accuracy"]["rate"],
                 "false_abstain_rate": v["l1"]["rates"]["false_abstain_rate"]["rate"],
-                "citation_rate": v["l1"]["rates"]["citation_rate"]["rate"],
+                "url_rate": v["l1"]["rates"]["url_rate"]["rate"],
                 "caveat_retention": v["l1"]["rates"]["caveat_retention"]["rate"],
             }
             for m, v in report["models"].items()

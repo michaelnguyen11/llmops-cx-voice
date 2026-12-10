@@ -1,4 +1,4 @@
-"""Provisional RAG prompt template (spec 2.7, ADR-018) [G.1]."""
+"""Provisional RAG prompt template (spec 2.7, ADR-018 amendment 3) [G.1, G.8]."""
 
 from __future__ import annotations
 
@@ -32,21 +32,26 @@ CHUNKS = [
 
 GOLDEN_LAST_USER = (
     "<documents>\n"
-    "[1] Renew a licence\n"
+    "<document>\n"
+    "Title: Renew a licence\n"
+    "URL: https://gov.example/renew\n"
     "Renew online at least 30 days early.\n"
+    "</document>\n"
     "\n"
-    "[2] Fees\n"
+    "<document>\n"
+    "Title: Fees\n"
     "The renewal fee is 25 dollars.\n"
+    "</document>\n"
     "</documents>\n"
     "\n"
     "How do I renew?"
 )
 # Pinned: changing the layout needs a new TEMPLATE_ID, a new dataset vN and a retrain.
-GOLDEN_SHA256 = "014c28c37862ac126edb53ab7d5567425b72a7254330d021c805b857576234c9"
+GOLDEN_SHA256 = "6b0d7f3c8b2112d0f945a616473bb82681590e9761fc382e7ec06cb219a76c28"
 
 
 def test_identity() -> None:
-    assert TEMPLATE_ID == "provisional-last-user-v0"
+    assert TEMPLATE_ID == "provisional-last-user-v1"
     assert PROVISIONAL is True
     assert "production OSCAR prompt layout is not known" in (rag_prompt.__doc__ or "")
     assert template_info() == {"id": TEMPLATE_ID, "sha256": template_sha256(), "provisional": True}
@@ -68,9 +73,16 @@ def test_two_chunk_golden() -> None:
     assert render_documents(CHUNKS) == GOLDEN_LAST_USER.rsplit("\n\n", 1)[0]
 
 
-def test_no_url_or_date_in_the_prompt() -> None:
+def test_url_line_only_when_the_chunk_has_one_and_no_date() -> None:
     text = render_last_user("How do I renew?", CHUNKS)
-    assert "https://" not in text and "2026-11-30" not in text
+    assert text.count("URL: ") == 1 and "URL: https://gov.example/renew\n" in text
+    assert "2026-11-30" not in text
+    assert "URL:" not in render_documents([CHUNKS[1]])
+
+
+def test_no_chunk_numbers_that_prime_citation_markers() -> None:
+    text = render_documents(CHUNKS)
+    assert "[1]" not in text and "[2]" not in text
 
 
 def test_empty_chunks_leave_the_message_unchanged() -> None:
@@ -82,7 +94,7 @@ def test_empty_chunks_leave_the_message_unchanged() -> None:
 
 def test_empty_title_header() -> None:
     chunk = RagChunk(id="x", title="", content="Body.")
-    assert render_documents([chunk]) == "<documents>\n[1]\nBody.\n</documents>"
+    assert render_documents([chunk]) == "<documents>\n<document>\nBody.\n</document>\n</documents>"
 
 
 def test_render_messages_touches_the_last_user_only() -> None:
@@ -118,7 +130,10 @@ def test_rendered_row_passes_the_contract() -> None:
         license="Apache-2.0",
         messages=[
             *prompt,
-            Message(role="assistant", content="Renew online [1] for 25 dollars [2]."),
+            Message(
+                role="assistant",
+                content="Renew online at https://gov.example/renew for 25 dollars.",
+            ),
         ],
         variant="grounded",
         rag_context=CHUNKS,

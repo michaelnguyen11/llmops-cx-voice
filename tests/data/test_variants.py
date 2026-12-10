@@ -1,10 +1,9 @@
-"""Variants stage: grounded / not_covered / small_talk construction, mix, refusal, files [G.4]."""
+"""Variants stage: grounded / not_covered / small_talk rows, mix, refusal, files [G.4, G.8]."""
 
 from __future__ import annotations
 
 import json
 import math
-import re
 from collections import Counter
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -15,7 +14,6 @@ from build_helpers import DATA
 from build_helpers import PERSONA as PERSONA_PATH
 
 from cx_voice.common.config import DataConfig
-from cx_voice.common.judge import JudgeItem, Usage, Verdict
 from cx_voice.common.rag_prompt import render_documents, template_info
 from cx_voice.common.schemas import (
     GROUNDED_JSONL_KEYS,
@@ -26,15 +24,12 @@ from cx_voice.common.schemas import (
     RetrievalRecord,
     SFTRow,
     Turn,
-    citation_numbers,
-    strip_citations,
 )
 from cx_voice.data import variants as vm
 from cx_voice.data.format import MixError, load_persona, split_of
 from cx_voice.data.grounded import GroundedResult, RetrieveReport, run_variants
-from cx_voice.data.score import custom_id_for
+from cx_voice.data.label import TRAIN_SPLIT
 from cx_voice.data.variants import (
-    CiteRequest,
     VariantReport,
     build_variants,
     is_generic_hold,
@@ -298,8 +293,8 @@ def test_grounded_shows_supports_and_irrelevant_only() -> None:
     [
         ({"all_supported": False}, "unsupported_claims"),
         ({"claims": False}, "no_factual_claims"),
-        ({"reply": "See ssa.gov for the form."}, "has_url"),
-        ({"reply": "Fill in the form [2] and send it."}, "preexisting_bracket"),
+        ({"reply": "See ssa.gov for the form."}, "url_not_in_chunks"),  # no chunk has a url
+        ({"reply": "Get a new card .s [25] Your card"}, "bracket_marker"),  # span-id artifact
         ({"reply": "x " * 600}, "too_long"),
     ],
 )
@@ -313,6 +308,58 @@ def test_grounded_drops_never_pair_unsupported_answers(kw: dict[str, Any], reaso
     )
     assert not any(c.variant == "grounded" for c in cands)
     assert rep.drops[f"grounded.{reason}"] == 1
+
+
+URL = "https://www.ssa.gov/apply"
+
+
+def _url_cands(reply: str) -> tuple[list[vm.Candidate], VariantReport]:
+    """Candidates of a turn whose supports chunk ``s1`` has the url :data:`URL`."""
+    rep = VariantReport()
+    conv = md_conv("a", GOOD, reply=reply)
+    filler = md_conv("filler", None, domain="va", retrieved=["va1#1"])
+    chunks = chunks_for([conv, filler])
+    chunks["s1"] = chunks["s1"].model_copy(update={"url": URL})
+    fillers = vm._Fillers.build([conv, filler], chunks)
+    return vm._md2d_candidates(conv, make_cfg(), chunks, fillers, rep, None), rep
+
+
+def test_reply_copying_a_shown_chunk_url_is_kept_unchanged() -> None:
+    reply = f"You can apply online at {URL}."
+    cands, rep = _url_cands(reply)
+    g = next(c for c in cands if c.variant == "grounded")
+    assert g.target == reply  # never edited
+    row = vm._sft(g, reply)
+    assert URL in row.messages[-2].content  # the url line is shown to the model
+    assert not rep.drops
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "Apply at https://www.ssa.gov/other.",  # another url
+        "Apply at ssa.gov/apply.",  # the bare form of the chunk url
+        f"Apply at {URL}/ now.",  # edited
+    ],
+)
+def test_reply_with_a_url_no_shown_chunk_has_is_dropped(reply: str) -> None:
+    cands, rep = _url_cands(reply)
+    assert not any(c.variant == "grounded" for c in cands)
+    assert rep.drops["grounded.url_not_in_chunks"] == 1
+
+
+def test_manifest_counts_urls_and_supports(tmp_path: Path) -> None:
+    md = [*(md_conv(f"g{k}", GOOD) for k in range(6)), *free_nc(2)]
+    kw = {"persona": PERSONA, "eval_version": 1, "retriever": FakeRetriever(GOV)}
+    m = run_variants(make_cfg(), tmp_path, _grounded_result(md), abcd_pool(), pilot=True, **kw)
+    assert m["urls"]["chunks_with_url"] == 0 and m["urls"]["chunks_shown"] > 0
+    assert sum(m["urls"]["targets_with_url"].values()) == 0
+    n_grounded = m["rows"][TRAIN_SPLIT]["grounded"]
+    assert m["supports_per_grounded_row"][TRAIN_SPLIT] == {"1": n_grounded}
+    assert "cite" not in m and m["chunks_with_bracket_numbers"] == 0
+    metrics = vm.manifest_metrics(m)
+    assert metrics["variants.urls.chunks_with_url"] == 0.0
+    assert not any(k.startswith("cite.") for k in metrics)
 
 
 def test_grounded_without_supports_is_dropped() -> None:
@@ -494,12 +541,10 @@ def test_min_grounded_share_refuses_a_full_build(tmp_path: Path) -> None:
     assert gs["projected_share"] == pytest.approx(2 / 3)  # of 3 labelled eligible turns
 
 
-def test_share_counts_supply_not_rows() -> None:
-    """Cite drops lower the rows, not the measured supply."""
+def test_share_counts_supply() -> None:
     md = [*(md_conv(f"g{k}", GOOD) for k in range(6)), *free_nc(2)]  # no conversion needed
-    res = build(md, abcd_pool(), cite=RecordingCite())
-    rep = res.report
-    assert rep.grounded_supply == 6 and rep.grounded_rows == 5 and not rep.converted
+    rep = build(md, abcd_pool()).report
+    assert rep.grounded_supply == 6 and rep.grounded_rows == 6 and not rep.converted
     assert rep.share == pytest.approx(6 / 9)  # + 2 not_covered turns + the filler conversation
 
 
@@ -541,42 +586,6 @@ def test_label_failed_vs_no_label() -> None:
     sent = {(conv.conversation_id, 1)}
     vm._md2d_candidates(conv, make_cfg(), chunks, vm._Fillers.build([conv], chunks), rep, sent)
     assert rep.drops["md2d.label_failed"] == 1 and rep.drops["md2d.no_label"] == 0
-
-
-class RecordingCite(vm.NoCitations):
-    """Cites the supports chunk of every row except the first; records requests and checks."""
-
-    def __init__(self) -> None:
-        self.seen: list[CiteRequest] = []
-        self.verified: list[str] = []
-
-    def __call__(self, items: Sequence[CiteRequest]) -> dict[str, str | None]:
-        self.seen.extend(items)
-        out: dict[str, str | None] = {}
-        for k, it in enumerate(items):
-            n = [c.id for c in it.chunks].index("s1") + 1
-            out[it.key] = None if k == 0 else f"{it.reply} [{n}]"
-        return out
-
-    def verify(self, key: str, rag_context: Sequence[RagChunk]) -> None:
-        req = next(s for s in self.seen if s.key == key)
-        assert [c.id for c in req.chunks] == [c.id for c in rag_context]
-        self.verified.append(key)
-
-
-def test_cite_hook_gets_final_order_and_can_drop() -> None:
-    cite = RecordingCite()
-    res = build([md_conv(f"g{k}", GOOD) for k in range(6)], abcd_pool(), cite=cite)
-    g = [r for r in res.sft_train if r.variant == "grounded"]
-    assert cite.seen and len(g) == len(cite.seen) - 1
-    assert sorted(cite.verified) == sorted(r.id for r in g)
-    assert res.report.drops["grounded.cite_dropped"] == 1
-    for r in g:
-        req = next(s for s in cite.seen if s.key == r.id)
-        assert dict(req.labels) == {c.id: GOOD.get(c.id, "irrelevant") for c in req.chunks}
-        n = [c.id for c in req.chunks].index("s1") + 1
-        assert r.messages[-1].content.endswith(f"[{n}]")
-        assert (r.rag_context or [])[n - 1].id == "s1"
 
 
 def test_files_have_uniform_keys_and_are_deterministic(tmp_path: Path) -> None:
@@ -641,7 +650,7 @@ def test_chunk_text_with_brackets_is_accepted() -> None:
         conv, make_cfg(), chunks, vm._Fillers.build([conv, filler], chunks), VariantReport(), None
     )
     g = next(c for c in cands if c.variant == "grounded")
-    vm._sft(g, g.target or "")  # validates: chunk content may hold [n]
+    vm._sft(g, g.target or "")  # validates: chunk content may hold bracketed numbers
     assert res.report is not None
 
 
@@ -739,116 +748,6 @@ def test_not_covered_md2d_rows_carry_both_licences() -> None:
         for r in res.sft_train
         if r.variant == "not_covered" and r.source == "multidoc2dial"
     )
-
-
-# --- G.5 citation stage -----------------------------------------------------------------------
-
-
-class FakeCiteJudge:
-    """Cites sentence 1 with the chunk the prompt labels ``supports``; ``fail`` keys get none."""
-
-    backend = "claude_cli"
-    concurrency = 4
-
-    def __init__(self, fail: Sequence[str] = ()) -> None:
-        self.fail = set(fail)
-        self.seen: list[JudgeItem] = []
-
-    def run(self, items: Sequence[JudgeItem], *, mode: str = "batch") -> dict[str, Verdict]:
-        self.seen += list(items)
-        out: dict[str, Verdict] = {}
-        for it in items:
-            if it.custom_id in self.fail:
-                out[it.custom_id] = Verdict(it.custom_id, None, reason="timeout: slow")
-                continue
-            n = int(re.search(r"^C(\d+) \(supports\)", it.user_text, re.M).group(1))  # type: ignore[union-attr]
-            payload = {"citations": [{"sentence": 1, "chunks": [n]}]}
-            out[it.custom_id] = Verdict(it.custom_id, payload, usage=Usage())
-        return out
-
-
-def _cite_run(tmp_path: Path, judge: FakeCiteJudge, **kw: Any) -> dict[str, Any]:
-    md = [md_conv(f"g{k}", GOOD) for k in range(12)]
-    md += [md_conv(f"e{k}", GOOD, split="eval") for k in range(12)]
-    return run_variants(
-        make_cfg(),
-        tmp_path,
-        _grounded_result(md),
-        abcd_pool(8, 20),
-        persona=PERSONA,
-        eval_version=1,
-        retriever=FakeRetriever(GOV),
-        pilot=True,
-        cite_judge=judge,  # type: ignore[arg-type]
-        **kw,
-    )
-
-
-def test_cite_stage_marks_train_targets_only(tmp_path: Path) -> None:
-    judge = FakeCiteJudge()
-    m = _cite_run(tmp_path, judge, cite_all=True)
-    rows = [SFTRow.model_validate_json(x) for x in (tmp_path / vm.GROUNDED_SFT_TRAIN).open()]
-    g = [r for r in rows if r.variant == "grounded"]
-    assert g and m["cite"]["cited"] == len(g) and m["cite"]["not_sent"] == 0
-    for r in g:
-        t = r.messages[-1].content
-        n = citation_numbers(t)
-        assert n and (r.rag_context or [])[n[0] - 1].id == "s1"
-        assert strip_citations(t) == "You can apply online within ten days."
-    for r in rows:
-        if r.variant != "grounded":
-            assert not citation_numbers(r.messages[-1].content)
-    evals = (tmp_path / vm.grounded_eval_path(1)).read_text().splitlines()
-    assert evals and not any(citation_numbers(json.loads(x)["reference"]) for x in evals)
-    opsd = (tmp_path / vm.GROUNDED_OPSD_VOICE).read_text()
-    assert "within ten days [" not in opsd
-    sent = {it.custom_id for it in judge.seen}
-    assert sent == {custom_id_for(r.id.split("#")[0], 1) for r in g}  # eval rows never sent
-
-
-def test_cite_limit_and_failures_drop_rows(tmp_path: Path) -> None:
-    judge = FakeCiteJudge()
-    m = _cite_run(tmp_path / "a", judge, cite_limit=2)
-    assert m["cite"]["sent"] == 2 and m["cite"]["not_sent"] > 0
-    assert m["rows"]["train"]["grounded"] == 2
-    assert m["drops"]["grounded.cite_dropped"] == m["cite"]["not_sent"]
-    first = judge.seen[0].custom_id
-    m2 = _cite_run(tmp_path / "b", FakeCiteJudge(fail=[first]), cite_limit=2)
-    assert m2["rows"]["train"]["grounded"] == 1 and m2["cite"]["dropped"] == {"timeout": 1}
-
-
-def test_cite_stage_checks_the_row_order_and_needs_a_choice() -> None:
-    from cx_voice.common.judge import JudgeError
-    from cx_voice.data.grounded import CiteStage
-
-    with pytest.raises(JudgeError, match="cite-all"):
-        CiteStage(make_cfg(), FakeCiteJudge())  # type: ignore[arg-type]
-    stage = CiteStage(make_cfg(), FakeCiteJudge(), cite_all=True)  # type: ignore[arg-type]
-    chunks = [chunk("s1"), chunk("i1")]
-    req = CiteRequest(
-        "multidoc2dial:x#1", "You can apply.", chunks, {"s1": "supports", "i1": "irrelevant"}, "q"
-    )
-    assert stage([req]) == {"multidoc2dial:x#1": "You can apply [1]."}
-    stage.verify("multidoc2dial:x#1", chunks)
-    with pytest.raises(ValueError, match="order"):
-        stage.verify("multidoc2dial:x#1", chunks[::-1])
-
-
-def test_cite_flags_guard() -> None:
-    from cx_voice.data import cli_ops
-
-    g = make_cfg()
-    opts = cli_ops.BuildOptions
-    cfg_path = Path("x.yaml")
-    assert "--cite-limit N" in (cli_ops.cite_guard(g, opts(cfg_path, label_limit=5)) or "")
-    assert cli_ops.cite_guard(g, opts(cfg_path, label_limit=5, cite_limit=3)) is None
-    assert cli_ops.cite_guard(g, opts(cfg_path, label_limit=5, no_cite=True)) is None
-    assert cli_ops.cite_guard(g, opts(cfg_path, no_label=True)) is None
-    assert cli_ops.cite_guard(g, opts(cfg_path, no_label=True, cite_all=True))
-    check = cli_ops._check_options
-    assert "--no-publish" in (check(opts(cfg_path, cite_limit=3)) or "")
-    assert ">= 1" in (check(opts(cfg_path, no_publish=True, cite_limit=0)) or "")
-    assert "only one" in (check(opts(cfg_path, no_publish=True, cite_limit=1, cite_all=True)) or "")
 
 
 def test_only_turns_with_a_not_covered_twin_are_converted() -> None:
@@ -954,26 +853,15 @@ def test_hold_pool_texts_never_cross_splits() -> None:
             assert other == split or not (t & texts[split])
 
 
-def test_cite_mode_is_recorded(tmp_path: Path) -> None:
-    m = _cite_run(tmp_path / "a", FakeCiteJudge(), cite_limit=2)
-    assert m["cite"]["mode"] == "limit"
-    assert _cite_run(tmp_path / "b", FakeCiteJudge(), cite_all=True)["cite"]["mode"] == "all"
-    md = [md_conv(f"g{k}", GOOD) for k in range(6)]
-    kw = {"persona": PERSONA, "eval_version": 1, "retriever": FakeRetriever(GOV)}
-    m3 = run_variants(
-        make_cfg(), tmp_path / "c", _grounded_result(md), abcd_pool(), pilot=True, **kw
-    )
-    assert m3["cite"] == {"mode": "none"}
-
-
-def test_no_cite_is_a_pilot_and_label_splits_are_checked() -> None:
+def test_label_splits_are_checked() -> None:
     from cx_voice.data import cli_ops
 
     opts = cli_ops.BuildOptions
     p = Path("x.yaml")
     check = cli_ops._check_options
-    assert "--no-publish" in (check(opts(p, label_limit=5, no_cite=True)) or "")
-    assert check(opts(p, no_publish=True, label_limit=5, no_cite=True)) is None
+    assert "--no-publish" in (check(opts(p, label_limit=5)) or "")
+    assert check(opts(p, no_publish=True, label_limit=5)) is None
+    assert check(opts(p, label_all=True)) is None  # a full label run may publish (no cite stage)
     assert "--label-splits" in (check(opts(p, no_publish=True, label_splits=("test",))) or "")
     assert check(opts(p, no_publish=True, label_splits=("train", "train"))) is not None
     assert check(opts(p, no_publish=True, label_splits=("train", "dev", "eval"))) is None
@@ -985,8 +873,7 @@ def test_no_cite_is_a_pilot_and_label_splits_are_checked() -> None:
 
     s = Settings.model_construct(cxv_cache_dir=Path("/c"))
     name = lambda **kw: cli_ops.local_dir(s, opts(p, **kw), "h").name  # noqa: E731
-    assert name(cite_all=True).endswith("-citeall") and name(no_cite=True).endswith("-nocite")
-    assert name(cite_limit=3).endswith("-cite3")
+    assert name(label_limit=3).endswith("-label3")
     assert name(label_splits=("train", "dev")).endswith("-lstrain+dev")
 
 

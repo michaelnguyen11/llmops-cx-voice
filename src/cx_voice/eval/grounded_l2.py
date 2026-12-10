@@ -1,6 +1,6 @@
 """Grounded L2 judge (task G.7, ADR-018): absolute scores per (item, reply), one Claude call each.
 
-Same backend and pattern as the data judges (``data/label.py``, ``data/cite.py``): a
+Same backend and pattern as the data judges (``data/label.py``, ``data/score.py``): a
 :class:`~cx_voice.common.judge.JudgeSpec` (rubric ``resources/grounded_judge_rubric.md``, JSON
 schema, strict output model, effort ``low``), a resumable
 :class:`~cx_voice.common.judge.JudgeStore` under ``$CXV_RUNS_DIR/eval-grounded/judge-<digest>``,
@@ -11,12 +11,9 @@ sha256.
 Scores (:class:`GroundedVerdict`):
 
 * ``faithful`` + ``unbacked_claims``: every factual claim is backed by ANY shown document (for
-  ``abstain`` / ``small_talk`` items: no invented facts). Deliberately not "backed by the chunk it
-  cites": the plain voice model never cites, so a cite-based verdict would fail it by
-  construction and make the plain-vs-grounded comparison meaningless;
-* ``unbacked_by_cited_chunk``: claims that the chunk the reply cites for them does not back
-  (empty when the reply has no citation; a non-empty list for a reply without one is a bad
-  verdict). Reported as a rate over judged replies that cite;
+  ``abstain`` / ``small_talk`` items: no invented facts). Replies carry no citation markers
+  (ADR-018 amendment 3), so there is no per-citation check; links are checked by L1
+  (``url_provenance``), not here;
 * ``human_likeness`` 1-5 and ``correctness`` 1-5 against the reference.
 
 Fail closed: a missing, malformed or self-contradictory verdict (``faithful`` with unbacked claims,
@@ -67,7 +64,6 @@ from cx_voice.common.judge import (
 from cx_voice.common.judge_cli import DEFAULT_CONCURRENCY, DEFAULT_TIMEOUT_S, ClaudeCliJudge
 from cx_voice.common.rag_prompt import render_documents
 from cx_voice.common.schemas import EvalItem, RagChunk
-from cx_voice.eval.grounded_l1 import find_citations
 
 RUBRIC_PATH: Final = Path(__file__).resolve().parents[3] / "resources" / "grounded_judge_rubric.md"
 L2_MAX_TOKENS: Final = 1024
@@ -85,14 +81,12 @@ GROUNDED_SCHEMA: dict[str, Any] = {
     "properties": {
         "faithful": {"type": "boolean"},
         "unbacked_claims": {"type": "array", "items": {"type": "string"}},
-        "unbacked_by_cited_chunk": {"type": "array", "items": {"type": "string"}},
         "human_likeness": {"type": "integer", "enum": [1, 2, 3, 4, 5]},
         "correctness": {"type": "integer", "enum": [1, 2, 3, 4, 5]},
     },
     "required": [
         "faithful",
         "unbacked_claims",
-        "unbacked_by_cited_chunk",
         "human_likeness",
         "correctness",
     ],
@@ -109,7 +103,6 @@ class GroundedVerdict(BaseModel):
 
     faithful: bool
     unbacked_claims: list[Claim] = Field(max_length=MAX_CLAIMS)
-    unbacked_by_cited_chunk: list[Claim] = Field(max_length=MAX_CLAIMS)
     human_likeness: int = Field(ge=1, le=5)
     correctness: int = Field(ge=1, le=5)
 
@@ -149,8 +142,11 @@ def _conversation(item: EvalItem) -> str:
 
 
 def _documents(chunks: Sequence[RagChunk]) -> str:
+    """Numbered for the judge only (``Document n``); the url line only when the chunk has one."""
     return "\n\n".join(
-        f"[{n}] {_esc(c.title, 200)}\n{_esc(c.content, MAX_CHUNK_CHARS)}"
+        f"Document {n}: {_esc(c.title, 200)}\n"
+        + (f"URL: {_esc(c.url, 500)}\n" if c.url else "")
+        + _esc(c.content, MAX_CHUNK_CHARS)
         for n, c in enumerate(chunks, 1)
     )
 
@@ -237,9 +233,6 @@ class L2Score:
     human_likeness: int | None = None
     correctness: int | None = None
     reason: str | None = None
-    cites: bool = False
-    """The reply has a citation-like marker (only then is ``unbacked_by_cited_chunk`` judged)."""
-    unbacked_by_cited_chunk: int = 0
 
     @property
     def ok(self) -> bool:
@@ -253,8 +246,6 @@ class L2Score:
         """Fail closed: a failed verdict scores the worst value (not faithful, 1 of 5)."""
         if metric == "faithful":
             return float(self.ok and bool(self.faithful))
-        if metric == "cited_backed":
-            return float(self.ok and self.unbacked_by_cited_chunk == 0)
         score = self.human_likeness if metric == "human_likeness" else self.correctness
         return float(score) if self.ok and score is not None else 1.0
 
@@ -263,24 +254,14 @@ def _score(
     item: EvalItem, reply: str, payload: Mapping[str, Any] | None, reason: str | None
 ) -> L2Score:
     exp = str(item.expected_behavior)
-    cites = find_citations(reply).markers > 0
     if payload is None:
-        return L2Score(item.id, exp, reason=(reason or "no_verdict").split(":", 1)[0], cites=cites)
+        return L2Score(item.id, exp, reason=(reason or "no_verdict").split(":", 1)[0])
     try:
         v = GroundedVerdict.model_validate(payload)
     except ValidationError:
-        return L2Score(item.id, exp, reason="bad_verdict", cites=cites)
-    if v.unbacked_by_cited_chunk and not cites:  # the rubric says empty without citations
-        return L2Score(item.id, exp, reason="bad_verdict", cites=cites)
+        return L2Score(item.id, exp, reason="bad_verdict")
     return L2Score(
-        item.id,
-        exp,
-        v.faithful,
-        len(v.unbacked_claims),
-        v.human_likeness,
-        v.correctness,
-        cites=cites,
-        unbacked_by_cited_chunk=len(v.unbacked_by_cited_chunk),
+        item.id, exp, v.faithful, len(v.unbacked_claims), v.human_likeness, v.correctness
     )
 
 
@@ -338,16 +319,11 @@ def _agg(scores: Sequence[L2Score]) -> dict[str, Any]:
     plus the same over valid verdicts only (``*_valid``)."""
     sampled = [s for s in scores if s.sampled]
     ok = [s for s in sampled if s.ok]
-    cited = [s for s in ok if s.cites]
     out: dict[str, Any] = {
         "sampled": len(sampled),
         "judged": len(ok),
         "failed": len(sampled) - len(ok),
         "unbacked_claims": sum(s.unbacked_claims for s in ok),
-        "cited_replies": len(cited),
-        "unbacked_by_cited_chunk_rate": _mean(
-            [float(s.unbacked_by_cited_chunk > 0) for s in cited]
-        ),
     }
     for m, key in (
         ("faithful", "faithful_rate"),

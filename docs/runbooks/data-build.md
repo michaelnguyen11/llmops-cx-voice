@@ -77,9 +77,8 @@ just before redaction (not on a cache hit) and logs the available GB. Workers ru
 | `--judge-backend {claude_cli,anthropic}` | Override `score.judge.backend` (default `claude_cli`). `anthropic` needs `ANTHROPIC_API_KEY` |
 | `--score-limit N` | Pilot: score only the first N eligible turns. Needs `--no-publish`; a pilot is never published (`publish` also refuses it) |
 | `--judge-concurrency N` | Parallel `claude -p` calls (default `CXV_JUDGE_CONCURRENCY` or 4) |
-| `--out-dir` | Local directory (default `$CXV_CACHE_DIR/data/<config hash>-e<E>-<scored\|unscored>[-limit<N>][-score<N>][-label<N>][-cite<N>\|-citeall\|-nocite][-ls<splits>]`; a sample never shares a directory with a full build) |
+| `--out-dir` | Local directory (default `$CXV_CACHE_DIR/data/<config hash>-e<E>-<scored\|unscored>[-limit<N>][-score<N>][-label<N>][-ls<splits>]`; a sample never shares a directory with a full build) |
 | `--label-limit N` / `--label-all` / `--no-label`, `--label-splits` | Grounded config only: label stage (G.3). See `docs/runbooks/grounded-retrieve.md` |
-| `--cite-limit N` / `--cite-all` / `--no-cite` | Grounded labelling build: exactly one (exit 3 otherwise); `--cite-limit` and `--no-cite` need `--no-publish`. Output `grounded/{sft,opsd,eval}` + `grounded/manifest.json`; see `docs/runbooks/grounded-retrieve.md` |
 
 With `backend: anthropic`, no `--no-score` and no `ANTHROPIC_API_KEY`, the build is refused (exit 3) and names
 `--judge-backend claude_cli` and `--no-score`. The `anthropic` backend uses the Batches API with a resumable store in `$CXV_RUNS_DIR/score/<config

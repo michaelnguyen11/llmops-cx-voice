@@ -124,12 +124,15 @@ def test_compare_flags_hard_limits_and_deltas() -> None:
     bad = {**good, items[0].id: "See dmv.gov [9]."}
     rep = compare(items, {"good": good, "bad": bad})
     assert rep["failed_models"] == ["bad"]
+    assert rep["hard_limits"] == {"url_provenance": 0}
     assert rep["models"]["bad"]["l1"]["hard_by_expected"]["answer"] == {
         "urls": 1,
-        "citation_validity": 1,
+        "url_provenance": 1,
     }
     d = rep["deltas"]["bad"]
     assert d["url_rate"]["delta"] == pytest.approx(0.2)
+    assert d["unprovenanced_url_rate"]["delta"] == pytest.approx(0.2)
+    assert "citation_rate" not in d
     assert d["abstention_accuracy"]["delta"] == 0.0
     assert rep["by_domain"] == {"abcd": 2, "dmv": 1, "ssa": 1, "va": 1}
 

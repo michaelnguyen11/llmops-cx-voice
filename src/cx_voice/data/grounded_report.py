@@ -131,8 +131,9 @@ def render_report(
     out: list[str] = [f"# {title}", ""]
     out += [
         "Rows built by the variants stage (ADR-018, spec 2.2-2.4, 2.7). Every target is real "
-        "human agent text; Claude only labelled chunks (G.3) and chose where `[n]` markers go "
-        "in grounded train/dev targets (G.5, section Citations).",
+        "human agent text, unchanged; Claude only labelled chunks (G.3). Targets carry no "
+        "citation markers; a URL is kept only when it is a shown chunk's verbatim url "
+        "(ADR-018 amendment 3, section Links).",
         "",
     ]
     if t.get("provisional"):
@@ -191,7 +192,7 @@ def render_report(
     out += _drops_section(m)
     out += _mix_section(m)
     out += _hold_section(m)
-    out += _cite_section(m)
+    out += _links_section(m)
     out += _share_section(m)
     out += ["", "## Examples", ""]
     out += [
@@ -282,7 +283,7 @@ def _planned_section(m: Mapping[str, Any]) -> list[str]:
         "converted (option (a), owner decision 2026-12-10: supports and partial chunks removed, "
         "ABCD hold target), the fewest that meet the target; grounded is trimmed only by them "
         "(`converted`: minus on grounded, plus on not_covered). `planned` = selected by the mix; "
-        "`realised` = rows written (after hold-text, ABCD retrieval and citation drops).",
+        "`realised` = rows written (after hold-text and ABCD retrieval drops).",
         "",
     ]
     rows = []
@@ -425,8 +426,8 @@ def _mix_section(m: Mapping[str, Any]) -> list[str]:
             ],
             ["small_talk from MultiDoc2Dial / ABCD", f"{md_st} / {ab_st}"],
             [
-                "shown chunks containing a literal `[n]` in their content",
-                m["chunks_with_bracket_numbers"],
+                "shown chunks containing a bracketed number (MultiDoc2Dial span-id artifact)",
+                m.get("chunks_with_bracket_numbers", "n/a"),
             ],
         ],
     )
@@ -445,7 +446,7 @@ def _hold_section(m: Mapping[str, Any]) -> list[str]:
     out = ["", "## Hold-text reuse (MultiDoc2Dial not_covered targets)", ""]
     out += [
         "Pool: real ABCD agent turns of the same split with hold / check / escalate phrasing, "
-        "3-20 words, no question, digits, URL, `[n]`, retail / account nouns or names, and a "
+        "3-20 words, no question, digits, URL, retail / account nouns or names, and a "
         "target under the plain rules (not a macro, not hard-flagged, scored >= min_score when "
         "scored). Pick: seeded hash of the row id into the sorted distinct texts, next text "
         f"when one is used {m['constants']['max_hold_reuse']} times.",
@@ -462,43 +463,32 @@ def _hold_section(m: Mapping[str, Any]) -> list[str]:
     return out
 
 
-def _cite_section(m: Mapping[str, Any]) -> list[str]:
-    c = m.get("cite")
-    out = ["", "## Citations (G.5)", ""]
-    if not c:
-        return [*out, "Not cited (`--no-cite` or no citation judge): grounded targets are plain."]
+def _links_section(m: Mapping[str, Any]) -> list[str]:
+    u = m.get("urls") or {}
+    sp = m.get("supports_per_grounded_row") or {}
+    out = ["", "## Links and supporting chunks (ADR-018 amendment 3)", ""]
     out += [
-        "Grounded SFT train/dev targets get `[n]` markers from the G.5 citation stage, run after "
-        "the final chunk shuffle (every kept row is checked with `cite.assert_matches` against "
-        "its `rag_context`). Claude picks which sentence cites which `supports` chunk; code "
-        "inserts the markers, so stripping them gives the real reply back. Eval references and "
-        "OPSD prompts are not cited. Dropped rows are left out of the files.",
+        "No citation markers. A target keeps a URL only when it is the verbatim `url` of a "
+        "chunk shown in that row; otherwise the row is dropped (`grounded.url_not_in_chunks`). "
+        "URLs are never inserted or edited. The prompt shows a chunk's url on a `URL:` line "
+        "only when it has one. A reply with a bracketed number such as `[25]` (a MultiDoc2Dial "
+        "span-id artifact) is dropped (`grounded.bracket_marker`), so the model does not learn "
+        "to write citation-like markers.",
         "",
     ]
     out += _table(
         ["", "value"],
         [
+            ["chunks shown (summed over rows)", u.get("chunks_shown", "n/a")],
+            ["of which with a url", u.get("chunks_with_url", "n/a")],
+            ["targets with a URL, by variant", u.get("targets_with_url") or "none"],
             [
-                "judge",
-                f"{c.get('backend')} {c.get('model')} (CLI {c.get('cli_version')}), "
-                f"spec `{c.get('judge_digest')}`",
-            ],
-            ["limit / cite_all", f"{c.get('limit')} / {c.get('cite_all')}"],
-            [
-                "grounded train/dev rows / sent / cited / not sent",
-                f"{c.get('items')} / {c.get('sent', 0)} / {c.get('cited', 0)} / "
-                f"{c.get('not_sent', 0)}",
-            ],
-            ["dropped by reason", c.get("dropped") or "none"],
-            ["markers per kept row (markers: rows)", c.get("markers_per_row")],
-            [
-                "sentences cited (kept rows)",
-                f"{c.get('sentences_cited', 0)} / {c.get('sentences', 0)} "
-                f"({c.get('sentences_cited_share', 0):.1%})",
+                "rows dropped: URL not a shown chunk's url",
+                (m.get("drops") or {}).get("grounded.url_not_in_chunks", 0),
             ],
             [
-                "wall seconds, thinking tokens",
-                f"{c.get('wall_seconds')}, {c.get('thinking_tokens')}",
+                "grounded rows by supporting chunks shown (split: {n: rows})",
+                sp or "n/a",
             ],
         ],
     )
@@ -523,7 +513,7 @@ def _share_section(m: Mapping[str, Any]) -> list[str]:
         "",
         f"Projected for a full label run (grounded candidates / LABELLED eligible turns "
         f"{s['labelled_eligible_turns']}): **{'n/a' if proj is None else f'{proj:.4f}'}**. "
-        f"Grounded rows written: {s['grounded_rows']} (supply minus citation drops). Eligible "
+        f"Grounded rows written: {s['grounded_rows']}. Eligible "
         f"turns by split: {s.get('eligible_by_split')}; labelled: "
         f"{s.get('labelled_eligible_by_split')}.",
         "",
@@ -545,7 +535,8 @@ def _gap_section(m: Mapping[str, Any]) -> list[str]:
         "tokens each (~20k tokens), and the agentic mode merges per-source sub-agents, so what "
         "the answering model sees in production is unknown (ADR-018 open item).",
         f"- **Layout**: `{m['template']['id']}` is PROVISIONAL (docs in the last user message, "
-        "`[n] title` + content, no url or date). OSCAR's real layout is not known; a change "
+        "one `<document>` per chunk: title, url when present, content; no number or date). "
+        "OSCAR's real layout is not known; a change "
         "re-renders the rows (raw chunks are kept), never relabels them.",
         f"- **Supports beyond top-k**: {gold} show a gold section the retriever did not return "
         "(kept by owner decision: a grounded row has a supporting chunk by construction). "
@@ -581,9 +572,9 @@ def _open_items(m: Mapping[str, Any]) -> list[str]:
         "supports / partial chunk's (G.3 labels are about the reply, so a same-article chunk "
         "could still answer the question), else cross-domain fillers; customer turns that are "
         "no question or request are not used (`not_covered.nc_not_a_request`).",
-        "- **`[n]` inside chunk content**: MultiDoc2Dial sections carry their own link markers "
-        "(`[1]`, `[10]`); they only reach the prompt (targets with a literal `[n]` are dropped), "
-        "but they can be confused with the `[n]` chunk numbering.",
+        "- **No links in the pilot**: MultiDoc2Dial chunks have no url, so the pilot model never "
+        "sees a link to copy; link copying needs Phase 0 OSCAR / `/search/mop` data. The risk "
+        "that the model invents links is caught by the eval hard limit `url_provenance`.",
         "- **Lineage of MultiDoc2Dial not_covered rows** (owner decision): `source` stays "
         "`multidoc2dial` (the prompt), `license` is the SPDX expression `Apache-2.0 AND MIT` "
         "(the target is an ABCD hold turn); the ABCD turn id is in `grounded/manifest.json` "
