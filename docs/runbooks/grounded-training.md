@@ -214,6 +214,25 @@ are not used. Build with `--label-splits train,dev,eval`: moved conversations ke
 eval file is frozen like `eval-grounded-v1`; a different plan needs a new eval version. Dev / eval
 documents also appear in train (ADR-018 amendment 4, accepted).
 
+## Full CPU build with no judge call (G.9)
+
+`cxv data build --config configs/data/grounded-pilot.yaml --no-score --no-publish --label-all
+--label-splits train,dev,eval --label-cache-only` runs load, clean, redact, de-macro, sample, format,
+retrieve, label (store only), variants and write, and logs one MLflow run. What can call `claude`:
+
+- **score** (v1 scoring, `claude_cli`): skipped with `--no-score`. The score stores hold about a
+  thousand verdicts, far from the 75k turns the budget sends, so they cannot be reused. Without
+  scores the ABCD filler conversations are not filtered by `min_score`, and the plain files are
+  unscored (not published: `--no-publish`).
+- **label**: `--label-cache-only` builds a `CacheOnlyJudge` over `$CXV_RUNS_DIR/label/judge-<digest>`;
+  it starts no process (not even `claude auth status`) and raises `LabelCacheMiss` on any turn
+  without a stored verdict. A dry run is the same call without the rest of the build.
+- Redact has no cache hit after the redact library list changed (the cache key covers library
+  versions): expect about 45 minutes for 797k conversations on 8 workers. It needs
+  `uv sync --extra dev --extra data` (Presidio, spaCy model).
+- The Hub freeze check does not cover grounded files (open item); the local one ignores
+  `retrieval.called_at`.
+
 ## Time estimates (before any GPU run)
 
 No 4B throughput has been measured on the GB10 yet; the R.8 smoke (0.8B, 10 steps) is too short to

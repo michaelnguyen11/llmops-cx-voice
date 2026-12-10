@@ -429,3 +429,87 @@ def test_label_splits_widen_the_pool_without_reordering_train() -> None:
     )
     assert rep.splits == ["train", "dev"] and rep.as_dict()["label_splits"] == ["train", "dev"]
     assert rep.pool == 48 + 1
+
+
+# --- --label-cache-only: the store is read, a judge is never started ----------------------------
+
+
+def _store_with(tmp_path: Path, items: Sequence[JudgeItem]) -> Path:
+    from cx_voice.common.judge import JudgeStore
+
+    run_dir = tmp_path / "label" / lb.label_run_name(SCORE)
+    store = JudgeStore(run_dir, lb.build_label_spec(SCORE))
+    for it in items:
+        payload = {
+            "chunks": [{"n": 1, "label": "supports"}],
+            "has_factual_claims": True,
+            "all_claims_supported": True,
+            "unsupported_claims": [],
+        }
+        store.put(it.content_sha, Verdict(it.custom_id, payload, None, Usage(1, 1), False))
+    return run_dir
+
+
+def test_cache_only_judge_returns_hits_and_fails_on_a_miss(tmp_path: Path) -> None:
+    a, b = JudgeItem("t1", "text a"), JudgeItem("t2", "text b")
+    run_dir = _store_with(tmp_path, [a])
+    judge = lb.make_cache_only_judge(SCORE, run_dir)
+    assert set(judge.run([a])) == {"t1"} and (judge.hits, judge.misses) == (1, 0)
+    with pytest.raises(lb.LabelCacheMiss, match="1 of 2 labels are not in the label store"):
+        judge.run([a, b])
+    assert (judge.hits, judge.misses) == (1, 1)
+    changed = JudgeItem("t1", "text a, other prompt")  # same id, different prompt: a miss
+    with pytest.raises(lb.LabelCacheMiss):
+        judge.run([changed])
+
+
+def test_cache_only_label_stage_reads_the_store(tmp_path: Path) -> None:
+    c = conv("a")
+    from cx_voice.common.judge import JudgeItem as JI
+
+    seen = FakeJudge()
+    lb.label_conversations([c], CHUNKS, SCORE, seen, seed=42, label_all=True)
+    items: list[JI] = seen.seen
+    from cx_voice.common.judge import JudgeStore
+
+    run_dir = tmp_path / "label" / lb.label_run_name(SCORE)
+    store = JudgeStore(run_dir, lb.build_label_spec(SCORE))
+    for it, v in zip(items, seen.run(items).values(), strict=True):
+        store.put(it.content_sha, v)
+    judge = lb.make_cache_only_judge(SCORE, run_dir)
+    out, rep = lb.label_conversations([c], CHUNKS, SCORE, judge, seed=42, label_all=True)
+    assert rep.sent == 1 and judge.misses == 0 and "grounding_labels" in (out[0].meta or {})
+    empty = lb.make_cache_only_judge(SCORE, tmp_path / "other" / lb.label_run_name(SCORE))
+    with pytest.raises(lb.LabelCacheMiss):
+        lb.label_conversations([c], CHUNKS, SCORE, empty, seed=42, label_all=True)
+
+
+def test_make_labeller_cache_only_starts_no_claude(
+    settings: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from cx_voice.common import judge_cli
+    from cx_voice.common.config import load_data_config
+
+    def boom(*a: Any, **k: Any) -> None:
+        raise AssertionError("a process was started")
+
+    monkeypatch.setattr(subprocess, "Popen", boom)
+    monkeypatch.setattr(subprocess, "run", boom)
+    monkeypatch.setattr(judge_cli.ClaudeCliJudge, "check_ready", boom)
+    cfg = load_data_config(GROUNDED, env=cli_ops.config_env(settings))
+    judge = cli_ops.make_labeller(cfg, settings, None, print, cache_only=True)
+    assert isinstance(judge, lb.CacheOnlyJudge) and judge.backend == cfg.score.judge.backend
+
+
+def test_label_cache_only_flag_rules() -> None:
+    p = Path("x.yaml")
+    check, opts = cli_ops._check_options, cli_ops.BuildOptions
+    assert "--label-all" in (check(opts(p, no_publish=True, label_cache_only=True)) or "")
+    assert check(opts(p, no_publish=True, label_all=True, label_cache_only=True)) is None
+    plain = Path(__file__).resolve().parents[2] / "configs" / "data" / "phase-minus-1.yaml"
+    from cx_voice.common.config import load_data_config
+
+    cfg = load_data_config(plain, env={"HF_ORG": "o", "CXV_JUDGE_MODEL": "m"})
+    assert "grounded block" in (cli_ops.label_guard(cfg, opts(p, label_cache_only=True)) or "")

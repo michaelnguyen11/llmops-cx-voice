@@ -227,3 +227,33 @@ def test_a_dialogue_key_moves_whole_across_domains_and_without_agent_turns() -> 
     assert plan.assign and all(len(v) == 1 for v in seen.values())
     moved_convs = len(plan.assign)
     assert sum(plan.moved.values()) == moved_convs  # each unit counted once, in one domain
+
+
+def test_freeze_ignores_retrieval_called_at(tmp_path: Path) -> None:
+    from cx_voice.data.variants import freeze_digest
+
+    c = make_cfg(eval_=0.999)
+    abcd = [x for x in abcd_pool(8, 20) if split_of(x, c.split) == EVAL]
+    md = [md_conv(f"g{k}", GOOD, split=EVAL) for k in range(12)] + free_nc(3, split=EVAL)
+    res = build(md, abcd, c)
+    write_variants(res, tmp_path, 1, pilot=False)
+    path = tmp_path / "grounded" / "eval" / "eval-grounded-v1.jsonl"
+    first = path.read_bytes()
+    assert b"called_at" in first and b"2026-12-09T10:00:00" in first  # the timestamp is in the file
+    # a rebuild after a re-run of retrieval: the same items with new call times
+    later = first.replace(b"2026-12-09T10:00:00", b"2027-01-01T00:00:00")
+    assert later != first and freeze_digest(later) == freeze_digest(first)
+    for item in res.eval_items:
+        if item.retrieval is not None:
+            item.retrieval = item.retrieval.model_copy(
+                update={"called_at": "2027-01-01T00:00:00+00:00"}
+            )
+    man = write_variants(res, tmp_path, 1, pilot=False)  # no FrozenEvalError
+    assert path.read_bytes() == first  # the frozen bytes stay
+    assert man["files"]["grounded/eval/eval-grounded-v1.jsonl"]["sha256"] == (
+        __import__("hashlib").sha256(first).hexdigest()
+    )
+    # a content change is still refused, whatever the time stamps
+    res.eval_items[0].reference = res.eval_items[0].reference + " changed"
+    with pytest.raises(FrozenEvalError):
+        write_variants(res, tmp_path, 1, pilot=False)

@@ -133,6 +133,13 @@ def data_build(
         str,
         typer.Option(help="Grounded: splits to label, comma-separated of train,dev,eval"),
     ] = "train",
+    label_cache_only: Annotated[
+        bool,
+        typer.Option(
+            help="Grounded: read labels from the label store, fail on the first miss, "
+            "start no judge (no claude call)"
+        ),
+    ] = False,
 ) -> None:
     """Load, clean, redact, de-macro, score, format, split, publish (Hub tag vN)."""
     from cx_voice.data import cli_ops
@@ -156,6 +163,7 @@ def data_build(
         redact_workers,
         no_stage_cache,
         tuple(s.strip() for s in label_splits.split(",") if s.strip()),
+        label_cache_only,
     )
     code, payload = cli_ops.run_build(settings, opts, _err)
     _emit(payload, code)

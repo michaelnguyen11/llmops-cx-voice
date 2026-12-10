@@ -50,6 +50,7 @@ from cx_voice.common.judge import (
     JudgeItem,
     JudgeSpec,
     JudgeStore,
+    Mode,
     Scorer,
     Usage,
     Verdict,
@@ -414,6 +415,49 @@ def make_label_judge(
     return Judge(client or make_client(), spec, store=store)
 
 
+class LabelCacheMiss(JudgeError):
+    """``--label-cache-only``: a label is not in the store (nothing was sent to a judge)."""
+
+
+class CacheOnlyJudge:
+    """Reads verdicts from the label store and never calls a judge (``--label-cache-only``).
+
+    Starts no process and makes no request (no ``claude``, not even ``claude auth status``). A
+    turn whose verdict is absent, or stored for a different prompt (``content_sha``), is a miss:
+    :meth:`run` raises :class:`LabelCacheMiss` with the miss count and the first ``custom_id``,
+    before any result is used. Hits are counted in ``hits``.
+    """
+
+    cache_only = True
+
+    def __init__(self, cfg: ScoreConfig, run_dir: Path) -> None:
+        self.backend = cfg.judge.backend
+        self.store = JudgeStore(run_dir, build_label_spec(cfg))
+        self.hits = 0
+        self.misses = 0
+
+    def run(self, items: Sequence[JudgeItem], *, mode: Mode = "batch") -> dict[str, Verdict]:
+        out: dict[str, Verdict] = {}
+        missing: list[str] = []
+        for item in items:
+            got = self.store.get(item)
+            if got is None:
+                missing.append(item.custom_id)
+            else:
+                out[item.custom_id] = got
+        self.hits, self.misses = len(out), len(missing)
+        if missing:
+            raise LabelCacheMiss(
+                f"--label-cache-only: {len(missing)} of {len(items)} labels are not in the "
+                f"label store (first custom_id {missing[0]}); nothing was sent to a judge"
+            )
+        return out
+
+
+def make_cache_only_judge(cfg: ScoreConfig, run_dir: Path) -> CacheOnlyJudge:
+    return CacheOnlyJudge(cfg, run_dir)
+
+
 # --- stage -----------------------------------------------------------------------------------
 
 
@@ -425,6 +469,8 @@ class _Item:
 
 
 def _plan_text(backend: str, n_calls: int, judge: Scorer) -> str:
+    if getattr(judge, "cache_only", False):
+        return f"label: {n_calls} turns, read from the label store only (--label-cache-only)"
     if backend == CLI_BACKEND:
         conc = int(getattr(judge, "concurrency", DEFAULT_CONCURRENCY))
         return "label: " + estimate_cli_run(n_calls, conc).describe()

@@ -1672,6 +1672,24 @@ def _jsonl(rows: Sequence[SFTRow | OPSDRow | EvalItem]) -> bytes:
 SKIP_EMPTY_EVAL: Final = "empty_eval_full_build"
 
 
+def freeze_digest(blob: bytes) -> str:
+    """SHA-256 of an eval file's content with every ``retrieval.called_at`` left out.
+
+    The freeze check compares this, not the raw bytes: a re-run of the retrieve stage changes
+    the call time of every record but not what the eval item says (G.9 review).
+    """
+    h = hashlib.sha256()
+    for line in blob.splitlines():
+        row = json.loads(line)
+        ret = row.get("retrieval")
+        rec = json.loads(ret) if isinstance(ret, str) else ret
+        if isinstance(rec, dict):
+            rec.pop("called_at", None)
+            row["retrieval"] = rec
+        h.update(json.dumps(row, sort_keys=True, ensure_ascii=False).encode("utf-8") + b"\n")
+    return h.hexdigest()
+
+
 def write_variants(
     res: VariantsResult,
     out_dir: Path,
@@ -1683,9 +1701,11 @@ def write_variants(
     """Write the grounded files and ``grounded/manifest.json``; returns the manifest.
 
     The grounded eval file is frozen like the plain one: an existing file of this version with
-    different bytes raises :class:`~cx_voice.data.format.FrozenEvalError`. A full (non-pilot)
-    build never writes or freezes an EMPTY eval file (eval turns not labelled): it is skipped,
-    warned about and counted (``skipped_files``, metric ``variants.skipped_files``).
+    different content raises :class:`~cx_voice.data.format.FrozenEvalError`; content is compared
+    with :func:`freeze_digest` (``retrieval.called_at`` ignored), and when it is equal the
+    existing file is kept byte for byte, so a rebuild never changes the frozen sha256. A full
+    (non-pilot) build never writes or freezes an EMPTY eval file (eval turns not labelled): it is
+    skipped, warned about and counted (``skipped_files``, metric ``variants.skipped_files``).
     """
     eval_name = grounded_eval_path(eval_version)
     files: dict[str, Sequence[SFTRow | OPSDRow | EvalItem]] = {
@@ -1704,8 +1724,11 @@ def write_variants(
             )
     blobs = {name: _jsonl(rows) for name, rows in files.items()}
     frozen = out_dir / eval_name
-    if eval_name in blobs and frozen.exists() and frozen.read_bytes() != blobs[eval_name]:
-        raise FrozenEvalError(f"{frozen} exists with different content; bump the eval version")
+    if eval_name in blobs and frozen.exists():
+        kept = frozen.read_bytes()
+        if freeze_digest(kept) != freeze_digest(blobs[eval_name]):
+            raise FrozenEvalError(f"{frozen} exists with different content; bump the eval version")
+        blobs[eval_name] = kept  # same content: keep the frozen bytes (and their sha256)
     entries: dict[str, Any] = {}
     for name, rows in files.items():
         path = out_dir / name
@@ -1753,6 +1776,7 @@ __all__ = [
     "small_talk_supply",
     "manifest_metrics",
     "write_variants",
+    "freeze_digest",
     "grounded_eval_path",
     "BRACKET_MARKER_RE",
     "is_generic_hold",
