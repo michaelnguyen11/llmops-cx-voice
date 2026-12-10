@@ -187,6 +187,10 @@ tag `eval-vE` (when new) and then `vN`. The commit is pinned to the `main` sha r
   grounded build (a config with a `grounded` block, unless `--no-label`) without `--no-publish`
   exits 3 before any judge call, and `publish` refuses a build whose manifest has grounded rows
   with that template. Use `--no-publish` until the follow-up removes the guard.
+  This also means **the plain `vN` cannot be published from a grounded-config run that
+  labels** (`--label-limit` / `--label-all`) until rule 3 lands: publish the plain dataset
+  from the plain config (`configs/data/phase-minus-1.yaml`) or from the grounded config with
+  `--no-label`; neither is refused.
 - **eval-vE is frozen.** If tag `eval-vE` exists and its `eval/eval-vE.jsonl` sha256 differs from
   this build, the publish is refused before anything is pushed; rebuild with `--eval-version E+1`.
   If it is identical, the file is uploaded again (no change) and the tag is left where it is. A re-score can

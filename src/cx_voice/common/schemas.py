@@ -703,6 +703,21 @@ def main_supporting_position(
     return sup[0] if sup else None
 
 
+def _check_distractors(
+    rag_context: Sequence[RagChunk], retrieval: RetrievalRecord | None, *, what: str
+) -> None:
+    """A ``grounded`` row or an ``answer`` item lists its shown non-supporting chunks:
+    ``retrieval.distractor_ids`` is present (``[]`` when every shown chunk supports) and names
+    only chunks of ``rag_context``, so :func:`supporting_positions` never silently treats every
+    chunk as supporting (G.10 re-review)."""
+    ids = retrieval.distractor_ids if retrieval is not None else None
+    if ids is None:
+        raise ValueError(f"{what}: retrieval.distractor_ids is required (use [] for none)")
+    unknown = set(ids) - {c.id for c in rag_context}
+    if unknown:
+        raise ValueError(f"{what}: retrieval.distractor_ids not in rag_context: {sorted(unknown)}")
+
+
 def _check_grounded_target(
     rag_context: Sequence[RagChunk], target: str, *, links_allowed: bool, what: str = "target"
 ) -> None:
@@ -745,6 +760,8 @@ class SFTRow(LineageRow):
                 self.messages[-1].content,
                 links_allowed=self.variant == LINKED_VARIANT,
             )
+        if self.variant == LINKED_VARIANT and self.rag_context is not None:
+            _check_distractors(self.rag_context, self.retrieval, what="SFT row")
         return self
 
 
@@ -772,6 +789,8 @@ class OPSDRow(LineageRow):
     def _shape(self) -> OPSDRow:
         _check_messages(self.messages, last="user", what="OPSD row messages")
         _check_rag(self.variant, self.rag_context, self.retrieval, self.messages, what="OPSD row")
+        if self.variant == LINKED_VARIANT and self.rag_context is not None:
+            _check_distractors(self.rag_context, self.retrieval, what="OPSD row")
         if self.variant is not None and self.teacher_id != "voice":
             raise ValueError("grounded OPSD rows (variant set) must have teacher_id 'voice'")
         if self.teacher_id == "voice":
@@ -862,6 +881,8 @@ class EvalItem(LineageRow):
                 links_allowed=self.expected_behavior == LINKED_BEHAVIOR,
                 what="reference",
             )
+        if self.expected_behavior == LINKED_BEHAVIOR and self.rag_context is not None:
+            _check_distractors(self.rag_context, self.retrieval, what="eval item")
         if self.context[-1].role == "assistant":
             raise ValueError("eval context must end before the agent turn (not with 'assistant')")
         if not self.id.startswith(f"{self.source}:"):

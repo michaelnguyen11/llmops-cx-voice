@@ -47,6 +47,7 @@ def _retrieval(i: int, rich: bool) -> dict[str, Any]:
         "query": f"q{i}",
         "top_k": 3,
         "called_at": "2026-12-09T10:00:00Z",
+        "distractor_ids": [],
     }
     if rich:
         rec.update(filters={"knowledgeDomain": ["A", "B"]}, retrieved_ids=["r"], dropped={"x": 1})

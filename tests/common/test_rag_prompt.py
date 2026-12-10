@@ -176,6 +176,7 @@ def test_rendered_row_passes_the_contract() -> None:
             "query": "How do I renew?",
             "top_k": 2,
             "called_at": "2026-12-09T10:00:00Z",
+            "distractor_ids": [],
         },
     )
 

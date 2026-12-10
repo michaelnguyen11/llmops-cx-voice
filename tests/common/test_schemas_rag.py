@@ -51,6 +51,7 @@ RETRIEVAL: dict[str, Any] = {
     "query": "How do I renew?",
     "top_k": 3,
     "called_at": "2026-12-09T10:00:00Z",
+    "distractor_ids": [],
 }
 
 
@@ -672,3 +673,25 @@ def test_main_supporting_chunk_is_the_best_ranked_supporting_one() -> None:
     # every shown chunk is a distractor, or no chunks
     assert main_supporting_position(chunks, _rec(None, ["d", "s2", "gold", "s1"])) is None
     assert main_supporting_position([], None) is None
+
+
+@pytest.mark.parametrize(
+    ("make", "model"),
+    [(_sft, SFTRow), (_opsd, OPSDRow), (_eval, EvalItem)],
+)
+def test_supporting_rows_need_distractor_ids(make: Any, model: Any) -> None:
+    """Re-review: a grounded row / answer item lists its distractors, all of them shown [G.10]."""
+    model.model_validate(make(retrieval={**RETRIEVAL, "distractor_ids": [C2["id"]]}))
+    without = {k: v for k, v in RETRIEVAL.items() if k != "distractor_ids"}
+    with pytest.raises(ValidationError, match="distractor_ids is required"):
+        model.model_validate(make(retrieval=without))
+    with pytest.raises(ValidationError, match="not in rag_context"):
+        model.model_validate(make(retrieval={**RETRIEVAL, "distractor_ids": ["ghost"]}))
+
+
+def test_not_covered_and_abstain_need_no_distractor_ids() -> None:
+    without = {k: v for k, v in RETRIEVAL.items() if k != "distractor_ids"}
+    SFTRow.model_validate(_sft("not_covered", "Let me check that for you.", retrieval=without))
+    EvalItem.model_validate(
+        _eval(expected_behavior="abstain", reference="Let me check.", retrieval=without)
+    )

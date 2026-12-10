@@ -45,17 +45,20 @@ Every removal (steps 1-5) is flagged, and tidies its line so no dangling lead-in
 customer:
 
 * when the link ends its sentence (only closing punctuation after it on the line) and the clause
-  before it, from the last sentence end on that line, is a *lead-in* (it is empty, ends with
-  ``:`` or a dash, or has at most :data:`LEAD_IN_MAX_WORDS` words one of which is a
-  :data:`LEAD_IN_WORDS` word: "See", "Here you go", "Check it out"), the whole clause goes:
+  before it, from the last sentence end on that line, is a *lead-in* (it holds no other
+  placeholder, and it is empty, ends with ``:`` or a dash, or has at most
+  :data:`LEAD_IN_MAX_WORDS` words, no comma, and ends with a :data:`LEAD_IN_WORDS` word: "See",
+  "Here you go", "Check it out"), the whole clause goes:
   ``"Hope that helps. Here's the article: {{link:9}}"`` becomes ``"Hope that helps."``, and a
   line left empty is removed with its line break;
 * when the clause is not a lead-in but its last comma- or semicolon-separated part is (``"You can
   renew online, see {{link:2}}"``), that part goes with its comma: ``"You can renew online"``;
 * otherwise only the link goes, with the space before it, a ``:`` right before it, an empty
-  ``()`` around it, and an ``and`` / ``or`` left right after a lead-in (``"See {{link:2}} and
-  {{link:1}}"`` keeps ``"See {{link:1}}"``): ``"You can apply on the SSA website {{link:2}}"``
-  becomes ``"You can apply on the SSA website"``.
+  ``()`` around it, a ``,`` / ``;`` left before punctuation, and an ``and`` / ``or`` only when it
+  joined the removed link to another link (``"See {{link:2}} and {{link:1}}"`` and ``"See
+  {{link:1}} and {{link:2}}"`` keep ``"See {{link:1}}"``; ``"Here you go {{link:2}} or call
+  555-1234."`` keeps its ``or``): ``"You can apply on the SSA website {{link:2}}"`` becomes
+  ``"You can apply on the SSA website"``.
 
 A reply that is empty after removal is flagged ``empty_reply``. A reply with nothing to render
 is returned unchanged, byte for byte.
@@ -122,9 +125,10 @@ LEAD_IN_WORDS: Final[frozenset[str]] = frozenset(
         "more",
     }
 )
-"""Words that make a short colon-less clause a lead-in ("See {{link:1}}", "Here you go
-{{link:1}}", "Check it out {{link:1}}", "Read more here {{link:1}}"). Not "at": "Apply online
-at {{link:1}}" carries content, so only the link goes."""
+"""The LAST word of a short colon-less lead-in ("See {{link:1}}", "Here you go {{link:1}}",
+"Check it out {{link:1}}", "Read more here {{link:1}}"). Only the last word counts: "I'll check
+that, {{link:3}}" is content. Not "at": "Apply online at {{link:1}}" carries content, so only
+the link goes."""
 LEAD_IN_MAX_WORDS: Final = 3
 """A colon-less clause longer than this is content, not a lead-in, and is kept ("You can apply
 for benefits on the SSA website {{link:2}}" keeps everything but the link)."""
@@ -160,11 +164,42 @@ def _sentence_start(left: str) -> int:
 
 
 def _is_lead_in(clause: str) -> bool:
+    """Empty, ends with ``:`` or a dash, or at most :data:`LEAD_IN_MAX_WORDS` words, no comma or
+    semicolon, ending with a :data:`LEAD_IN_WORDS` word. A clause holding another placeholder is
+    never a lead-in (removing it would drop a valid link)."""
     c = clause.strip()
+    if LINK_RE.search(c):
+        return False
     if not c or c.endswith(_LEAD_IN_END):
         return True
-    words = [w.strip(".,;!?\"'()").casefold() for w in c.split()]
-    return len(words) <= LEAD_IN_MAX_WORDS and any(w in LEAD_IN_WORDS for w in words)
+    if "," in c or ";" in c:  # "Renew online, see": the part after the comma is tested alone
+        return False
+    words = [w.strip(".!?\"'()").casefold() for w in c.split()]
+    return len(words) <= LEAD_IN_MAX_WORDS and words[-1] in LEAD_IN_WORDS
+
+
+_CONJ_AFTER_LINK = re.compile(r"(\}\})\s+(?:and|or)\s*$")
+"""``... {{link:1}} and`` at the end of a head: the conjunction joined the removed link."""
+_CONJ_BEFORE_LINK = re.compile(r"(?:and|or)\s+(?=\{\{link:)")
+"""``and {{link:1}}`` at the start of a tail: the conjunction joined the removed link."""
+
+
+def _join(head: str, tail: str) -> str:
+    """``head`` and ``tail`` around a removed link: a ``:`` before it and an ``and`` / ``or``
+    that only joined it to another link go; a ``,`` / ``;`` before punctuation goes."""
+    head = head.rstrip()
+    if head.endswith(":"):
+        head = head[:-1].rstrip()
+    tail = tail.lstrip()
+    conj = _CONJ_BEFORE_LINK.match(tail)
+    if conj and LINK_RE.search(tail):
+        tail = tail[conj.end() :]
+    elif not tail[:1].isalnum():
+        head = _CONJ_AFTER_LINK.sub(r"\1", head)
+    if not tail or tail[:1] in tuple(".,;:!?)"):
+        head = head.rstrip(",;").rstrip()
+        return head + tail
+    return head + (" " if head else "") + tail
 
 
 def _remove(text: str, start: int, end: int) -> str:
@@ -185,20 +220,9 @@ def _remove(text: str, start: int, end: int) -> str:
         elif part >= 0 and clause[part + 1 :].strip() and _is_lead_in(clause[part + 1 :]):
             line = left[: cut + part].rstrip() + right.strip()
         else:
-            head = left.rstrip()
-            if head.endswith(":"):
-                head = head[:-1].rstrip()
-            line = head + right.strip()
+            line = _join(left, right.strip())
     else:
-        head = left.rstrip()
-        if head.endswith(":"):
-            head = head[:-1].rstrip()
-        tail = right.lstrip()
-        conj = re.match(r"(?:and|or)\s+", tail)
-        if conj and head and _is_lead_in(head[_sentence_start(head) :]):
-            tail = tail[conj.end() :]
-        sep = "" if not head or tail[:1] in tuple(".,;:!?)") else " "
-        line = head + sep + tail
+        line = _join(left, right)
     if line.strip():
         return text[:line_start] + line + text[line_end:]
     if line_end < len(text):  # drop the line and its line break

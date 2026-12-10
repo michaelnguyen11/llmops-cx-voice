@@ -114,6 +114,31 @@ def test_adjacent_placeholder_takes_the_conjunction() -> None:
     assert out.flags == ("link_not_linkable",)
 
 
+def test_a_clause_holding_a_valid_link_is_never_a_lead_in() -> None:
+    """Re-review R1: removing the MultiDoc2Dial link must not take the valid link with it."""
+    out = render_links("See {{link:1}} and {{link:2}}", [WITH_URL, MD2D])
+    assert out.text == f"See {URL1}" and out.linked == (1,)
+    assert out.flags == ("link_no_url",)
+
+
+@pytest.mark.parametrize(
+    ("reply", "text"),
+    [
+        # re-review R1: only the LAST word makes a short clause a lead-in
+        ("I'll check that, {{link:2}}", "I'll check that"),
+        ("Check that today {{link:2}}", "Check that today"),
+        # re-review: a comma left before punctuation goes
+        ("More info here, {{link:2}}. Thanks!", "More info here. Thanks!"),
+        # re-review: and / or stays before ordinary text
+        ("Here you go {{link:2}} or call 555-1234.", "Here you go or call 555-1234."),
+        ("Install {{link:1}} or {{link:2}}.", f"Install {URL1}."),
+    ],
+)
+def test_tidy_keeps_content(reply: str, text: str) -> None:
+    out = _r(reply)
+    assert out.text == text and out.flags == ("link_not_linkable",)
+
+
 def test_urlless_and_resolvable_in_one_reply() -> None:
     out = _r("Install it {{link:1}}.\nRenewal article: {{link:2}}")
     assert out.text == f"Install it {URL1}."
