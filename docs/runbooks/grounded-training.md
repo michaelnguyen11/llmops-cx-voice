@@ -297,14 +297,14 @@ A grounded build uses prompt template v2, so its eval is a new version: `--eval-
 
 ### Result of the G.5 CPU build (2026-12-11, provisional, unscored, template v2)
 
-`--eval-version 2` with the G.9 command, MLflow run `293adc2a178242ceb5483411e434259e`, directory
+`--eval-version 2` with the G.9 command, MLflow run `13912790b8ae4fdea08b0652207b0758` (rebuilt at `7e02c65` after the phrase review; the first v2 file was deleted), directory
 `$CXV_CACHE_DIR/data/4bf059a15474-e2-unscored-lstrain+dev+eval/` (the `.stages` of the e1 build were
 copied in; redact still re-ran, the stage key moved with the code). Rows are those of the G.9 build
 (train 12,751 / 4,247 / 3,113, dev 706 / 235 / 235, eval 712 / 237 / 237). Links: mapped 0 (no
-MultiDoc2Dial chunk has a url), appended 14,169 (every kept grounded row, 11 to 12% per phrase),
+MultiDoc2Dial chunk has a url), appended 14,169 (every kept grounded row, 1,147 to 1,297 per phrase, 12 phrases without "steps" or "how" claims), append skipped for length 0,
 main chunk not linkable 0, drops `url_not_in_context` 98 and 0 for the other four reasons.
 `eval/eval-grounded-v2.jsonl` (1,186 items) sha256
-`932936e98a3471c536e00997c007c6f1a83fd5656a8767a94635f6c21b99821d`; `eval-grounded-v1.jsonl` is
+`504c9da75ae1c6215353c3486b3fc462aa8db5f018273e846309aee87f125c2e`; `eval-grounded-v1.jsonl` is
 unchanged (`3e307cc7...`).
 
 ## Time estimates (before any GPU run)
