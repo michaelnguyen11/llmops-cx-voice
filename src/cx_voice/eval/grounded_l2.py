@@ -13,7 +13,7 @@ Scores (:class:`GroundedVerdict`):
 * ``faithful`` + ``unbacked_claims``: every factual claim is backed by ANY shown document (for
   ``abstain`` / ``small_talk`` items: no invented facts). Replies carry no citation markers
   (ADR-018 amendment 3), so there is no per-citation check; links are checked by L1
-  (``url_provenance``), not here;
+  (``raw_url`` / ``bad_link``), not here;
 * ``human_likeness`` 1-5 and ``correctness`` 1-5 against the reference.
 
 Fail closed: a missing, malformed or self-contradictory verdict (``faithful`` with unbacked claims,
