@@ -22,12 +22,13 @@ import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from cx_voice.common import schemas as schemas_mod
 from cx_voice.common.config import DataConfig, SourceRole
-from cx_voice.common.judge import Scorer
+from cx_voice.common.judge import JudgeItem, Scorer
 from cx_voice.common.schemas import Conversation
 from cx_voice.data import clean as clean_mod
 from cx_voice.data import demacro as demacro_mod
@@ -81,6 +82,8 @@ WorkerCount = int | Callable[[], int]
 StageMetrics = Callable[[Mapping[str, float], int], None]
 """``(metrics, step)``: logged live as each stage ends (step = stage number)."""
 ProgressMetric = Callable[[str, int, int], None]
+StageItems = Callable[[str, Sequence[JudgeItem]], None]
+"""``(stage, items)``: the judge items of the ``score`` or ``label`` stage, before they run."""
 """``(stage, done, total)`` conversations."""
 
 
@@ -425,6 +428,7 @@ def build_dataset(
     analyzer_id: str | None = None,
     on_metrics: StageMetrics | None = None,
     on_progress: ProgressMetric | None = None,
+    on_items: StageItems | None = None,
 ) -> BuildResult:
     """Run the stages in order and write ``out_dir``. ``scorer=None`` means no scores.
 
@@ -572,6 +576,7 @@ def build_dataset(
             report=score_rep,
             score_limit=score_limit,
             on_plan=emit,
+            on_items=None if on_items is None else partial(on_items, "score"),
         )
     )
     stages.append(
@@ -615,6 +620,7 @@ def build_dataset(
                 label_all=label_all,
                 splits=label_splits,
                 on_plan=emit,
+                on_items=None if on_items is None else partial(on_items, "label"),
             )
             grounded = replace(grounded, convs=labelled, label=lrep)
             # G.4: variants need labels; ABCD fillers are the plain build's own conversations

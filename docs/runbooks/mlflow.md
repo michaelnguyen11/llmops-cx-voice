@@ -206,18 +206,45 @@ Every build gets a run from its first second, published or not (`--no-publish`, 
 |---|---|---|
 | Run, status, tags `cxv.kind`, `cxv.config_hash`, `cxv.git_sha`, `cxv.publish`, `cxv.status` | Model training, Runs table | `cxv.kind` is `data_build` for builds (train, eval, gate and serve runs will use their own kind) |
 | Params: resolved data config (`sources.*`, `score.*`, ...), flags `build.*`, `judge.model`, `judge.rubric_sha` | Run page, Overview and Parameters | the config is also the artifact `resolved.yaml` |
-| Live metrics: `stage.<name>.in/out/seconds`, `redact.progress` (step = conversations done), `redact.entities.*`, `demacro.*`, `clean.*`, `score.*`, `judge.*` | Run page, Model metrics; chart a metric across runs on the Runs page | `judge.latency_p50_s`, `judge.latency_p95_s`, `judge.calls`, `judge.thinking_tokens`, `judge.usage_pauses` |
+| Live metrics: `stage.<name>.in/out/seconds`, `redact.progress` (step = conversations done), `redact.entities.*`, `demacro.*`, `clean.*`, `score.*`, `judge.*` | Run page, Model metrics; chart a metric across runs on the Runs page | `judge.calls`, `judge.latency_p50_s`, `judge.latency_p95_s`, `judge.fallback_items`, `judge.retries`, `judge.thinking_tokens`, `judge.usage_pauses`; the label stage has its own `judge.label.*` and `label.*`. Calls, latency and tokens count **real `claude` calls** (a batch call once, failed and fallback calls included), not items |
 | System metrics `system/*` (CPU, memory, disk, network) | Run page, System metrics | sampled every 10 s |
 | Artifacts: `manifest.json`, `stage_summary.json`, `score_distribution.json` | Run page, Artifacts | |
 | Review table `review_sample.json`: 50 random scored turns (redacted text only) | Run page, Artifacts (table view) | look at it before `cxv data approve` |
-| Judge calls | GenAI, Traces (filter by run, or open the run and its Traces tab) | one trace `judge.score_turn` per sampled call: input = the redacted turn text, model, backend, rubric sha; output = the scores or the unscored reason; attributes `latency_s`, `input_tokens`, `output_tokens`, `thinking_tokens`, `attempts`; an unscored call has status ERROR |
+| Judge calls | GenAI, Traces (filter by run, or open the run and its Traces tab) | one trace `judge.score_turn` per sampled verdict (`judge.label_turn` for labels): input = the redacted turn text, model, backend, rubric sha; output = the scores or the unscored reason; attributes `latency_s`, `input_tokens`, `output_tokens`, `thinking_tokens`, `attempts`, `batch_size` and (batched) `batch_id`, the same for every item of one batch call; an unscored call has status ERROR. A batch call that failed or answered only some items also gets one `judge.score_batch` trace (status ERROR; ids and content hashes of its items, the reason, `valid_items`), found by the same `batch_id` |
 | Prompts | GenAI, Prompts; the run page lists the linked prompt versions | see Prompts below |
 
-Trace sampling: `CXV_TRACE_SAMPLE` (0 to 1). Default `1.0` with `--score-limit` (pilots), `0.02` otherwise; the sample is deterministic per `custom_id`. Aggregate `judge.*` metrics cover every call whatever the sample. Traces never hold raw (pre-redaction) text, environment values or credentials; a tracing error logs one warning and scoring continues.
+Trace sampling: `CXV_TRACE_SAMPLE` (0 to 1). Default `1.0` with `--score-limit` (pilots), `0.02` otherwise; the sample is deterministic per `custom_id` (per `batch_id` for `judge.score_batch`). **Full scoring runs set `CXV_TRACE_SAMPLE=1.0` in `.env`** so every call and every failed batch is traced (`.env.example` says so). Aggregate `judge.*` metrics cover every call whatever the sample. Traces never hold raw (pre-redaction) text, environment values or credentials; a tracing error logs one warning and scoring continues.
 
 If MLflow is unreachable: a publishing build fails fast (exit 3); with `--no-publish` the build warns once and runs without a tracking run. If it goes away mid-build, logging stops after one warning, tracing is switched off, the trace flush is skipped (otherwise bounded to 15 s) and HTTP retries are short, so the build still ends. `--no-publish` does **create the `cx-voice` experiment if it is missing** (it never touches other experiments); a build run needs it.
 
 Signals: SIGTERM and SIGHUP stop a build like Ctrl-C at any stage and the run ends KILLED (`cxv.status=interrupted`).
+
+The final `result.metrics` of the build are logged when the build ends (not only at publish), so a `--no-publish` run has them too. They are logged at a step after every stage step, so the run page shows them as the latest values. `judge.batch_size` is a param (items per `claude` call).
+
+### Usage-limit resumes: one attempt group
+
+A full scoring run (about 15k judge calls) spans several Claude usage-limit windows. **Approach: one MLflow run per attempt, linked by a tag.** A KILLED run is never reopened (a changed param is rejected, publish renames the run); each `cxv data build` that is re-run after a reset opens a new run:
+
+| Tag | Meaning |
+|---|---|
+| `cxv.attempt_group` | `sha256(build config hash, judge-store name, pilot flags)[:16]`. The same command resumes the same group; a `--score-limit` / `--limit` / `--label-limit` pilot is another group. After an attempt ends `completed`, the next build starts a new cycle `<group>-c2`, so a rebuild does not inherit the counters of a finished run |
+| `cxv.attempt` | 1, 2, ... within the group |
+| `cxv.stop_reason` | `completed`, `usage_limit`, `error` (or `interrupted` for Ctrl-C / SIGTERM) |
+| `cxv.limit_reset` | the reset time from the CLI text, when it had one (`usage_limit` only) |
+| `cxv.stop_stage` | `score` or `label`: where the limit hit |
+| `cxv.prev_attempt_run` | run id of the previous attempt (a link to walk back) |
+
+Find a whole run: `tags.cxv.attempt_group = '<group>'`, order by `cxv.attempt`. The published dataset names it: `manifest.json` `build.mlflow_run_id` and `build.attempt_group` (also in the dataset card) point from a Hub revision to the final run, which holds the cumulative figures.
+
+On a usage limit the attempt logs, before it ends KILLED: partial `score.*` (or `label.*`) call metrics (`calls`, `latency_p50_s`, `latency_p95_s`, `fallback_items`, `fallback_rate`, `retries`, `tokens_per_call_p50/p95`, `cli.*`, token counters), the store progress `score.items_done`, `score.items_total`, `score.progress`, and `judge.usage_pauses`.
+
+**Cumulative counters.** The judge resets its real-call counters on every run, so they are persisted per attempt in `$CXV_RUNS_DIR/score/judge-<digest>/attempts.json` (counters, run ids, stop reasons and reset text; no prompts or row text). Every run in a group logs `judge.*`, `judge.label.*`, `score.*` and `label.*` call metrics as the **sum over all attempts so far**, and `attempt.<n>.score.*` / `attempt.<n>.label.*` (`calls`, `input_tokens`, `output_tokens`, `thinking_tokens`, `fallback_items`, `retries`) for each attempt on its own. The final run's `judge.calls` is therefore the total number of real calls of the whole scoring run. An attempt killed hard (SIGKILL, power loss) leaves a ledger entry without a stop reason; its verdicts are in the store but its call counters are lost. Deleting `attempts.json` only resets the cumulative counters.
+
+### Judge experiment runs
+
+`python -m cx_voice.data.score_experiment` logs one run `judge-exp-<model>-b<size>-n<N>` per cell (`cxv.kind=experiment`), with `cxv.git_sha`, `cxv.git_dirty` and the scoring prompt (`cxv.prompt.cx-voice-judge-turn-score`, linked on the run page). A cell stopped by a usage limit (or a judge error) logs a **KILLED** run with `cxv.stop_reason`, `cxv.limit_reset`, the partial call counters, the verdicts stored so far and `n_planned`.
+
+GPU job runs (`queue-<job id>`) carry `cxv.git_sha` / `cxv.git_dirty` params from `CXV_GIT_COMMIT` / `CXV_GIT_DIRTY`.
 
 ### Search filters and comparing runs
 
@@ -227,6 +254,8 @@ Runs page, search box:
 tags.cxv.kind = 'data_build'
 tags.cxv.kind = 'data_build' and tags.cxv.publish = 'true'
 tags.cxv.status = 'paused_usage_limit'
+tags.cxv.stop_reason = 'usage_limit'
+tags.cxv.attempt_group = '<group>'
 tags.cxv.config_hash = '<hash>'
 params.judge.rubric_sha = '<sha>'
 metrics.judge.latency_p95_s > 30

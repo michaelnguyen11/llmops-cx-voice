@@ -19,15 +19,18 @@ import hashlib
 import logging
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from cx_voice.common.judge import JudgeItem, Verdict
+from cx_voice.common.judge import JudgeItem, Usage, Verdict
+from cx_voice.common.judge_cli import CallStats
+from cx_voice.common.judge_stats import input_tokens, percentile, stats_metrics
 
 log = logging.getLogger(__name__)
 
 TRACE_NAME = "judge.score_turn"
+BATCH_TRACE_NAME = "judge.score_batch"
 _SAMPLE_BUCKETS = 10_000
 
 
@@ -102,20 +105,23 @@ def sampled(custom_id: str, fraction: float) -> bool:
     return int.from_bytes(digest[:4], "big") % _SAMPLE_BUCKETS < fraction * _SAMPLE_BUCKETS
 
 
-def _percentile(values: list[float], q: float) -> float:
-    ordered = sorted(values)
-    return ordered[min(len(ordered) - 1, int(q * len(ordered)))]
-
-
 @dataclass
 class JudgeObserver:
-    """Stats for every judge call plus sampled traces. One per build."""
+    """Stats for every judge call plus sampled traces. One per judge (score, label) per build.
+
+    ``stats`` (the judge's ``call_stats``, possibly summed with earlier attempts) is the source of
+    ``<prefix>.calls``, latency and tokens when given: per-item records only hold shares of a
+    batch call and never see a failed one. Without it the per-item records are used.
+    """
 
     model: str
     backend: str
     rubric_sha: str
     sample: float = 0.0
     sink: TraceSink | None = None
+    prefix: str = "judge"
+    trace_name: str = TRACE_NAME
+    stats: Callable[[], CallStats] | None = None
     calls: int = 0
     traces: int = 0
     retried: int = 0
@@ -135,8 +141,10 @@ class JudgeObserver:
         end_ns: int | None = None,
         attempts: int = 1,
         timed: bool = True,
+        batch_id: str | None = None,
+        batch_size: int = 1,
     ) -> None:
-        """Count one call and trace it if sampled. Never raises."""
+        """Count one verdict and trace it if sampled. Never raises."""
         end = end_ns if end_ns is not None else time.time_ns()
         latency = (end - start_ns) / 1e9
         u = verdict.usage
@@ -152,7 +160,10 @@ class JudgeObserver:
         if sink is None or not sampled(item.custom_id, self.sample):
             return
         try:
-            self._emit(sink, item, verdict, start_ns, end, latency if timed else None, attempts)
+            self._emit(
+                sink, item, verdict, start_ns, end, latency if timed else None, attempts,
+                batch_id, batch_size,
+            )  # fmt: skip
         except Exception as exc:  # tracing must never fail scoring
             self._disable(type(exc).__name__)
 
@@ -165,14 +176,19 @@ class JudgeObserver:
         end_ns: int,
         latency: float | None,
         attempts: int,
+        batch_id: str | None,
+        batch_size: int,
     ) -> None:
         u = verdict.usage
         attributes: dict[str, Any] = {
             "attempts": attempts,
+            "batch_size": batch_size,
             "input_tokens": u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens,
             "output_tokens": u.output_tokens,
             "thinking_tokens": verdict.thinking_tokens,
         }
+        if batch_id is not None:
+            attributes["batch_id"] = batch_id
         if latency is not None:
             attributes["latency_s"] = round(latency, 3)
         outputs: dict[str, Any] = (
@@ -181,7 +197,7 @@ class JudgeObserver:
             else {"unscored_reason": verdict.reason or "unknown"}
         )
         sink.emit(
-            TRACE_NAME,
+            self.trace_name,
             inputs={
                 "custom_id": item.custom_id,
                 "content_sha": item.content_sha,
@@ -200,6 +216,58 @@ class JudgeObserver:
         with self._lock:
             self.traces += 1
 
+    def record_batch_issue(
+        self,
+        batch_id: str,
+        items: Sequence[JudgeItem],
+        detail: str,
+        valid: int,
+        usage: Usage,
+        *,
+        start_ns: int,
+        end_ns: int,
+    ) -> None:
+        """Trace a batch call that failed (``valid == 0``) or answered only ``valid`` items.
+
+        Ids and content hashes only (the items' text is in their own traces). Never raises.
+        """
+        with self._lock:
+            sink = self.sink
+        if sink is None or not sampled(batch_id, self.sample):
+            return
+        try:
+            sink.emit(
+                BATCH_TRACE_NAME,
+                inputs={
+                    "batch_id": batch_id,
+                    "custom_ids": [i.custom_id for i in items],
+                    "content_shas": [i.content_sha for i in items],
+                    "rubric_sha": self.rubric_sha,
+                    "model": self.model,
+                    "backend": self.backend,
+                },
+                outputs={"unscored_reason": detail, "valid": valid, "fallback": len(items) - valid},
+                attributes={
+                    "batch_id": batch_id,
+                    "batch_size": len(items),
+                    "valid_items": valid,
+                    "latency_s": round((end_ns - start_ns) / 1e9, 3),
+                    "input_tokens": usage.input_tokens
+                    + usage.cache_read_tokens
+                    + usage.cache_creation_tokens,
+                    "output_tokens": usage.output_tokens,
+                },
+                tags={"cxv.backend": self.backend, "cxv.scored": "false"},
+                start_ns=start_ns,
+                end_ns=end_ns,
+                ok=False,
+            )
+        except Exception as exc:  # tracing must never fail scoring
+            self._disable(type(exc).__name__)
+            return
+        with self._lock:
+            self.traces += 1
+
     def disable(self, error: str = "disabled") -> None:
         """Stop tracing (stats continue); one warning in total."""
         self._disable(error)
@@ -215,17 +283,25 @@ class JudgeObserver:
             )
 
     def metrics(self) -> dict[str, float]:
-        """Aggregates for the build run (``judge.*``)."""
+        """Aggregates for the run (``<prefix>.*``): real calls when ``stats`` is set."""
+        p = self.prefix
+        real = self.stats() if self.stats is not None else None
         with self._lock:
             out: dict[str, float] = {
-                "judge.calls": float(self.calls),
-                "judge.retried_calls": float(self.retried),
-                "judge.thinking_tokens": float(self.thinking_tokens),
-                "judge.input_tokens": float(self.input_tokens),
-                "judge.output_tokens": float(self.output_tokens),
-                "judge.traces": float(self.traces),
+                f"{p}.retried_calls": float(self.retried),
+                f"{p}.traces": float(self.traces),
             }
+            if real is not None:
+                out.update(stats_metrics(p, real))
+                out[f"{p}.thinking_tokens"] = float(real.thinking_tokens)
+                out[f"{p}.input_tokens"] = float(input_tokens(real))
+                out[f"{p}.output_tokens"] = float(real.usage.output_tokens)
+                return out
+            out[f"{p}.calls"] = float(self.calls)
+            out[f"{p}.thinking_tokens"] = float(self.thinking_tokens)
+            out[f"{p}.input_tokens"] = float(self.input_tokens)
+            out[f"{p}.output_tokens"] = float(self.output_tokens)
             if self.latencies_s:
-                out["judge.latency_p50_s"] = _percentile(self.latencies_s, 0.50)
-                out["judge.latency_p95_s"] = _percentile(self.latencies_s, 0.95)
+                out[f"{p}.latency_p50_s"] = percentile(self.latencies_s, 0.50)
+                out[f"{p}.latency_p95_s"] = percentile(self.latencies_s, 0.95)
         return out

@@ -13,6 +13,7 @@ Host code only; the Hub and MLflow clients come from ``cx_voice.common``.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -182,6 +183,16 @@ def budget_lines(build: dict[str, Any]) -> list[str]:
     return lines
 
 
+def _mlflow_lines(build: dict[str, Any]) -> list[str]:
+    """Card lines linking the Hub dataset to its MLflow run (empty for a pre-link manifest)."""
+    out: list[str] = []
+    if build.get("mlflow_run_id"):
+        out.append(f"- MLflow run: `{build['mlflow_run_id']}`")
+    if build.get("attempt_group"):
+        out.append(f"- MLflow attempt group: `{build['attempt_group']}`")
+    return out
+
+
 def render_card(
     cfg: DataConfig,
     result: BuildResult,
@@ -215,6 +226,7 @@ def render_card(
         f"- Config hash: `{m['config_hash']}`; seed: {m['seed']}; eval version: "
         f"`eval-v{m['eval_version']}`",
         f"- `student_system_sha256`: `{m['student_system_sha256']}`",
+        *_mlflow_lines(m.get("build", {})),
         "",
         "## Sources and licences",
         "",
@@ -310,6 +322,7 @@ def publish(
     version: str | None = None,
     freeze_unscored_eval: bool = False,
     run_id: str | None = None,
+    attempt_group: str | None = None,
 ) -> Published:
     """Check, push one commit, tag, and log the MLflow run. Raises :class:`PublishRefused`.
 
@@ -319,6 +332,9 @@ def publish(
 
     An unscored build would freeze an eval set that a later scored build cannot reproduce (spec
     2.4), so it may only create a new ``eval-vE`` tag with ``freeze_unscored_eval``.
+
+    The run id and ``attempt_group`` (the usage-limit resume group of the build) go into
+    ``manifest["build"]`` and the dataset card, so a Hub revision names its MLflow run.
     """
     repo = cfg.output_repo
     if result.score_limit is not None:
@@ -344,8 +360,6 @@ def publish(
             "accept that."
         )
     head = hub.resolve_revision(repo, "dataset", "main")  # the commit this build sits on
-    card = render_card(cfg, result, version, git_commit=git[0], git_dirty=git[1])
-    (result.out_dir / CARD).write_text(card, encoding="utf-8")
     name = f"{RUN_NAME_PREFIX}-{version}"
     own_run = run_id is None
     with default_http_retries():  # not the build's fast-fail: no lineage may be lost to a blip
@@ -354,6 +368,7 @@ def publish(
         else:
             tracker.rename_run(run_id, name)
     try:
+        card = _link_run(cfg, result, version, git, run_id, attempt_group)
         revision = _push(hub, repo, result, version, ev, eval_state, head)
         with default_http_retries():
             _log_run(tracker, run_id, cfg, result, version, revision, git, eval_state, card)
@@ -364,6 +379,27 @@ def publish(
     if own_run:
         tracker.finish_run(run_id)
     return Published(version, repo, revision, run_id, eval_state, result.scored)
+
+
+def _link_run(
+    cfg: DataConfig,
+    result: BuildResult,
+    version: str,
+    git: tuple[str, bool],
+    run_id: str,
+    attempt_group: str | None,
+) -> str:
+    """Add the MLflow links to the manifest (file and dict), then write the card; returns it."""
+    build = result.manifest["build"]
+    build["mlflow_run_id"] = run_id
+    build["attempt_group"] = attempt_group
+    (result.out_dir / MANIFEST).write_text(
+        json.dumps(result.manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    card = render_card(cfg, result, version, git_commit=git[0], git_dirty=git[1])
+    (result.out_dir / CARD).write_text(card, encoding="utf-8")
+    return card
 
 
 def _push(

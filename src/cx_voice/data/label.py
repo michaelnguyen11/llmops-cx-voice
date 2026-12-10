@@ -33,7 +33,7 @@ import random
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final, Literal
 
@@ -61,9 +61,11 @@ from cx_voice.common.judge import (
 from cx_voice.common.judge_cli import (
     DEFAULT_CONCURRENCY,
     DEFAULT_TIMEOUT_S,
+    CallStats,
     ClaudeCliJudge,
     estimate_cli_run,
 )
+from cx_voice.common.judge_stats import call_stats_of, stats_metrics
 from cx_voice.common.schemas import Conversation, RagChunk
 from cx_voice.data.loaders import multidoc2dial as md2d
 from cx_voice.data.score import (
@@ -327,6 +329,8 @@ class LabelReport:
     ``usage`` are zero (the stored verdicts' historical cost is not this run's)."""
     store_hits: int = 0
     """Verdicts read from the store (cache-only runs)."""
+    stats: CallStats = field(default_factory=CallStats)
+    """Real ``claude`` calls of this run (latency, retries, per-call tokens); see ``calls``."""
 
     def as_metrics(self) -> dict[str, float]:
         out: dict[str, float] = {
@@ -346,6 +350,9 @@ class LabelReport:
             "label.cache_only": float(self.cache_only),
             "label.store_hits": self.store_hits,
         }
+        calls = replace(self.stats, calls=self.calls)
+        out.update(stats_metrics("label", calls, self.sent))
+        out["label.failed_items"] = sum(self.failures.values())
         out.update({f"label.failure.{k}": v for k, v in sorted(self.failures.items())})
         out.update({f"label.chunk.{k}": v for k, v in sorted(self.chunk_labels.items())})
         out.update({f"label.gold.{k}": v for k, v in sorted(self.gold_labels.items())})
@@ -514,12 +521,14 @@ def label_conversations(
     splits: Sequence[str] = (TRAIN_SPLIT,),
     report: LabelReport | None = None,
     on_plan: Callable[[str], None] | None = None,
+    on_items: Callable[[Sequence[JudgeItem]], None] | None = None,
 ) -> tuple[list[Conversation], LabelReport]:
     """Label the sampled turns and add ``meta["grounding_labels"]`` (see the module docstring).
 
     ``limit`` labels the first N turns of the stratified order; without it ``label_all`` must be
     set (the full run is an explicit owner decision). ``splits``: the splits to label (default
     train; dev / eval are an owner decision). Conversations are returned whole, in order.
+    ``on_items`` receives the items about to be judged (progress for the build recorder).
     """
     if limit is None and not label_all:
         raise JudgeError("the full label run needs label_all=True (--label-all)")
@@ -541,11 +550,18 @@ def label_conversations(
         items.append(_Item(t, cands, item))
     if on_plan is not None:
         on_plan(_plan_text(rep.backend, len(items), judge))
+    if on_items is not None:
+        on_items([i.item for i in items])
     started = time.monotonic()
     verdicts = judge.run([i.item for i in items], mode="sync")
     rep.wall_seconds = time.monotonic() - started
     sync, batch = total_usage(verdicts.values())
     cli, rep.calls, rep.thinking_tokens = cli_usage(verdicts.values())
+    real = call_stats_of(judge)
+    if real is not None and real.calls:  # real calls of this run, retries and failures included
+        cli, rep.calls, rep.thinking_tokens, rep.stats = (
+            real.usage, real.calls, real.thinking_tokens, real,
+        )  # fmt: skip
     rep.usage = sync + batch + cli
     if getattr(judge, "cache_only", False):  # nothing was called: the stored cost is not this run's
         rep.cache_only, rep.store_hits = True, len(verdicts)

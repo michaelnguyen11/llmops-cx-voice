@@ -14,15 +14,18 @@ is not part of ``cxv data build`` and nothing in the build imports it.
   eligible turn of the input is an error (nothing is scored).
 * ``--model`` and ``--batch-size`` override the config's ``score.judge`` (backend stays
   ``claude_cli``). Both are part of the judge-store digest, so every grid cell has its own store
-  under ``<out>/store/`` and cells never mix. Re-running a cell resumes it; a usage limit stops it
-  cleanly with the same exit code as a build (1) and logs no MLflow run.
+  under ``<out>/store/`` and cells never mix. Re-running a cell resumes it; a usage limit (or any
+  judge error) stops it cleanly with the same exit code as a build (1) and logs a KILLED MLflow
+  run with the partial call counters and the verdicts stored so far.
 * Output: ``<out>/results-<model>-b<size>.json`` (per-item custom_id, source, score, flags,
   the judge's reasons, batch size, per-item token share, plus the run summary; never turn text)
   and a one-line JSON
   summary on stdout.
 * MLflow (unless ``--no-mlflow``): one run in the ``cx-voice`` experiment named
   ``judge-exp-<model>-b<size>-n<N>``, tags ``cxv.kind=experiment`` and
-  ``cxv.experiment=judge-batch-model``, params, metrics (:func:`summary_metrics`) and the results
+  ``cxv.experiment=judge-batch-model``, ``cxv.git_sha`` / ``cxv.git_dirty``, the scoring prompt
+  version (``cxv.prompt.*`` tag and link, as in a build), params, metrics
+  (:func:`summary_metrics`) and the results
   as the artifact ``results.json``. ``--baseline`` (a ``results-*.json`` of another cell) adds
   ``vs_baseline.*`` metrics (:func:`compare_to_baseline`).
 
@@ -44,9 +47,10 @@ from typing import Any
 from cx_voice.common.config import DataConfig, JudgeConfig, load_data_config
 from cx_voice.common.env import load_settings
 from cx_voice.common.judge import JudgeError, JudgeItem, JudgeStore, Verdict
-from cx_voice.common.judge_cli import CallStats, ClaudeCliJudge
+from cx_voice.common.judge_cli import CallStats, ClaudeCliJudge, JudgeLimitReached
+from cx_voice.common.prompt_registry import JUDGE_TURN_SCORE, PromptDef, prompt_tags, sync_prompts
 from cx_voice.common.schemas import Conversation
-from cx_voice.common.tracking import Tracker
+from cx_voice.common.tracking import Tracker, TrackingError
 from cx_voice.data.clean import roles_by_source
 from cx_voice.data.cli_ops import config_env
 from cx_voice.data.score import (
@@ -57,8 +61,10 @@ from cx_voice.data.score import (
     ScoreVerdict,
     _collect_targets,
     build_spec,
+    load_rubric,
     rubric_sha,
 )
+from cx_voice.ops.launcher import git_state
 
 DEFAULT_CONFIG = "configs/data/phase-minus-1.yaml"
 EXPERIMENT_TAGS = {"cxv.kind": "experiment", "cxv.experiment": "judge-batch-model"}
@@ -90,6 +96,26 @@ def select_items(
     return [by_id[i] for i in ids]
 
 
+class ExperimentStopped(JudgeError):
+    """The judge stopped the cell (usage limit, auth, repeated failures).
+
+    ``verdicts``: what the store holds for the cell's items; ``stats``: the real calls made;
+    ``reset``: the limit's reset time when the text had one.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        verdicts: dict[str, Verdict],
+        stats: CallStats,
+        *,
+        limit: bool,
+        reset: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.verdicts, self.stats, self.limit, self.reset = verdicts, stats, limit, reset
+
+
 def run_experiment(
     items: Sequence[JudgeItem],
     cfg: DataConfig,
@@ -99,13 +125,25 @@ def run_experiment(
     timeout_s: float,
     claude: str,
 ) -> tuple[dict[str, Verdict], CallStats]:
-    """Verdicts and the real-call stats of this run; the store is ``store_dir``."""
+    """Verdicts and the real-call stats of this run; the store is ``store_dir``.
+
+    Raises :class:`ExperimentStopped` (a ``JudgeError``) with the partial verdicts and stats when
+    the judge stops.
+    """
     spec = build_spec(cfg.score)
     store = JudgeStore(store_dir / f"judge-{spec.digest()}", spec)
     judge = ClaudeCliJudge(
         spec, store=store, concurrency=concurrency, timeout_s=timeout_s, claude=claude
     )
-    verdicts = judge.run(list(items))
+    try:
+        verdicts = judge.run(list(items))
+    except JudgeError as exc:
+        stored = {i.custom_id: v for i in items if (v := store.get(i)) is not None}
+        reset = exc.reset if isinstance(exc, JudgeLimitReached) else None
+        raise ExperimentStopped(
+            str(exc), stored, judge.call_stats(), limit=isinstance(exc, JudgeLimitReached),
+            reset=reset,
+        ) from exc  # fmt: skip
     return verdicts, judge.call_stats()
 
 
@@ -250,11 +288,26 @@ def log_experiment(
     digest: str,
     rows: Sequence[Mapping[str, Any]],
     metrics: Mapping[str, float],
+    git: tuple[str, bool] | None = None,
+    stop_reason: str = "completed",
+    reset: str | None = None,
 ) -> str:
-    """One FINISHED run in the tracker's experiment; returns its id. Params carry no secrets."""
+    """One run in the tracker's experiment; returns its id. Params carry no secrets.
+
+    FINISHED for ``stop_reason="completed"``, else KILLED (a usage limit or judge error: the rows
+    and metrics are the partial ones). ``git`` adds ``cxv.git_sha`` / ``cxv.git_dirty`` and the
+    scoring-prompt link, as a build does.
+    """
     n = len(rows)
-    run_id = tracker.create_child_run(run_name(model, batch_size, n), tags=EXPERIMENT_TAGS)
+    tags = {**EXPERIMENT_TAGS, "cxv.stop_reason": stop_reason}
+    if reset:
+        tags["cxv.limit_reset"] = reset[:100]
+    if git is not None:
+        tags.update({"cxv.git_sha": git[0], "cxv.git_dirty": str(git[1]).lower()})
+    run_id = tracker.create_child_run(run_name(model, batch_size, n), tags=tags)
     try:
+        if git is not None:
+            _link_prompt(tracker, run_id, git)
         tracker.log_params(
             run_id,
             {
@@ -272,8 +325,23 @@ def log_experiment(
     except BaseException:
         tracker.finish_run(run_id, ok=False)
         raise
-    tracker.finish_run(run_id)
+    tracker.end_run(run_id, "FINISHED" if stop_reason == "completed" else "KILLED")
     return run_id
+
+
+def _link_prompt(tracker: Tracker, run_id: str, git: tuple[str, bool]) -> None:
+    """Tag the run with the scoring-prompt version and link it; never fails the run."""
+    try:
+        synced = sync_prompts(
+            tracker, git, [PromptDef(JUDGE_TURN_SCORE, load_rubric())],
+            create=not git[1], move_alias=False,
+        )  # fmt: skip
+        tracker.set_tags(run_id, prompt_tags(synced))
+        for p in synced.values():
+            if p.version is not None:
+                tracker.link_prompt_to_run(run_id, p.name, p.version)
+    except TrackingError as exc:
+        print(f"score_experiment: prompt link skipped ({type(exc).__name__})", file=sys.stderr)
 
 
 # --- command line ----------------------------------------------------------------------------
@@ -323,6 +391,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             timeout_s=settings.cxv_claude_timeout_s,
             claude=settings.cxv_claude_bin,
         )
+    except ExperimentStopped as exc:
+        print(f"score_experiment: {exc}", file=sys.stderr)
+        if not args.no_mlflow:
+            _log_stopped(args, cfg, settings, picked, exc, concurrency, time.monotonic() - started)
+        return 1
     except JudgeError as exc:
         print(f"score_experiment: {exc}", file=sys.stderr)
         return 1
@@ -353,9 +426,41 @@ def main(argv: Sequence[str] | None = None) -> int:
             digest=spec.digest(),
             rows=rows,
             metrics=metrics,
+            git=git_state(Path(__file__).resolve().parents[3]),
         )
     print(json.dumps(metrics, sort_keys=True))
     return 0
+
+
+def _log_stopped(
+    args: argparse.Namespace,
+    cfg: DataConfig,
+    settings: Any,
+    picked: Sequence[tuple[JudgeItem, str]],
+    exc: ExperimentStopped,
+    concurrency: int,
+    wall_seconds: float,
+) -> None:
+    """KILLED run with the partial verdicts and call counters. Never raises."""
+    rows = result_rows(
+        exc.verdicts, {i.custom_id: s for i, s in picked}, [i.custom_id for i, _ in picked]
+    )
+    metrics = summary_metrics(
+        rows, exc.stats, batch_size=args.batch_size, min_score=cfg.score.min_score,
+        wall_seconds=wall_seconds,
+    )  # fmt: skip
+    metrics["n_planned"] = float(len(picked))
+    try:
+        tracker = Tracker(settings)
+        tracker.check_server()
+        log_experiment(
+            tracker, model=args.model, batch_size=args.batch_size, concurrency=concurrency,
+            rubric=rubric_sha(), digest=build_spec(cfg.score).digest(), rows=rows,
+            metrics=metrics, git=git_state(Path(__file__).resolve().parents[3]),
+            stop_reason="usage_limit" if exc.limit else "error", reset=exc.reset,
+        )  # fmt: skip
+    except Exception as err:  # the experiment's own failure stays the exit code
+        print(f"score_experiment: MLflow run not logged ({type(err).__name__})", file=sys.stderr)
 
 
 if __name__ == "__main__":
