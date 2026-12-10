@@ -54,6 +54,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -93,6 +94,8 @@ MAX_ATTEMPTS = 2
 MAX_CONSECUTIVE_FAILURES = 10
 SYSTEM_FILE = "system-prompt.md"
 BATCH_SYSTEM_FILE = "system-prompt-batch.md"
+TIMEOUT_PER_EXTRA_ITEM_S = 15.0
+"""Call timeout grows by this per extra item of a batch (``timeout_s + 15 s * (k - 1)``)."""
 SECONDS_PER_EXTRA_ITEM = 3.0
 """Assumed extra latency per additional item in a batched call (estimate only)."""
 BATCH_PREAMBLE = """
@@ -147,6 +150,7 @@ _LIMIT_TEXT = re.compile(
     r"hit your|usage limit|limit reached|rate.?limit|out of (extra )?usage", re.I
 )
 _RESET_TEXT = re.compile(r"resets?\s*(?:at|in|on)?\s*([^\n.]{1,60})", re.I)
+_FORGES_ITEM = re.compile(r"</?item\b", re.I)
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$")
 
 OutcomeKind = Literal["ok", "limit", "auth", "malformed", "error"]
@@ -229,6 +233,19 @@ class Runner(Protocol):
     ) -> subprocess.CompletedProcess[str]: ...
 
 
+@dataclass(frozen=True)
+class CallStats:
+    """Real ``claude`` calls of one :meth:`ClaudeCliJudge.run`: batch, fallback and retry calls,
+    each counted once with its own usage (a verdict's usage is only a per-item share)."""
+
+    calls: int = 0
+    usage: Usage = Usage()
+    thinking_tokens: int = 0
+    latencies_s: tuple[float, ...] = ()
+    fallback_items: int = 0
+    """Items of a batch that were retried as single calls."""
+
+
 # --- batching --------------------------------------------------------------------------------
 
 
@@ -254,16 +271,26 @@ def batch_schema(item_schema: Mapping[str, Any]) -> dict[str, Any]:
 
 def batch_groups(items: Sequence[JudgeItem], size: int, seed: str) -> list[list[JudgeItem]]:
     """Deterministic batches: items ordered by a seeded hash of ``custom_id`` (so a batch mixes
-    sources and positions, whatever the input order), then cut into runs of ``size``."""
+    sources and positions, whatever the input order), then cut into runs of ``size``. An item
+    whose text holds ``<item`` or ``</item`` (any case) is never batched: it goes alone, so it
+    cannot forge a delimiter and is sent exactly as a single call would send it."""
     ordered = sorted(
         items, key=lambda i: hashlib.sha256(f"{seed}:{i.custom_id}".encode()).hexdigest()
     )
-    return [ordered[k : k + size] for k in range(0, len(ordered), size)]
+    safe = [i for i in ordered if not _FORGES_ITEM.search(i.user_text)]
+    solo = [[i] for i in ordered if _FORGES_ITEM.search(i.user_text)]
+    return [safe[k : k + size] for k in range(0, len(safe), size)] + solo
 
 
 def batch_user_text(group: Sequence[JudgeItem]) -> tuple[str, dict[str, JudgeItem]]:
-    """User message and ``local id -> item`` map (ids ``i1``, ``i2``, ...)."""
-    local = {f"i{n}": item for n, item in enumerate(group, 1)}
+    """User message and ``local id -> item`` map. Ids are random per call (``x`` + 8 hex), so
+    neither the text of an item nor a model answer can rely on guessable ids."""
+    local: dict[str, JudgeItem] = {}
+    for item in group:
+        lid = "x" + secrets.token_hex(4)
+        while lid in local:
+            lid = "x" + secrets.token_hex(4)
+        local[lid] = item
     body = "\n".join(f'<item id="{lid}">\n{it.user_text}\n</item>' for lid, it in local.items())
     return body, local
 
@@ -468,6 +495,7 @@ class ClaudeCliJudge:
         self._stop = threading.Event()
         self._stop_error: JudgeError | None = None
         self._failures = 0
+        self._stats = CallStats()
         self.info: CliInfo | None = None
         self.observer: CallObserver | None = None
 
@@ -595,14 +623,42 @@ class ClaudeCliJudge:
             self.spec.output_model,
         )
 
-    def _invoke(self, argv: list[str], text: str, model: type[BaseModel]) -> CliOutcome:
+    def call_stats(self) -> CallStats:
+        """Snapshot of the real calls made since the last :meth:`run` started."""
+        with self._lock:
+            return self._stats
+
+    def _count(self, out: CliOutcome, started: float) -> None:
+        with self._lock:
+            st = self._stats
+            self._stats = CallStats(
+                st.calls + 1,
+                st.usage + out.usage,
+                st.thinking_tokens + out.thinking_tokens,
+                (*st.latencies_s, time.monotonic() - started),
+                st.fallback_items,
+            )
+
+    def _invoke(
+        self, argv: list[str], text: str, model: type[BaseModel], timeout: float | None = None
+    ) -> CliOutcome:
+        """One ``claude`` call, counted once (usage, latency) in :meth:`call_stats`."""
+        started = time.monotonic()
+        out = self._invoke_raw(argv, text, model, timeout)
+        if out.kind != "auth" or out.detail != "claude_missing":
+            self._count(out, started)
+        return out
+
+    def _invoke_raw(
+        self, argv: list[str], text: str, model: type[BaseModel], timeout: float | None
+    ) -> CliOutcome:
         try:
             proc = self._runner(
                 argv,
                 input=text,
                 env=child_env(self._environ),
                 cwd=self._tmp.name,
-                timeout=self.timeout_s,
+                timeout=self.timeout_s if timeout is None else timeout,
             )
         except subprocess.TimeoutExpired:
             return CliOutcome("error", detail="timeout")
@@ -690,11 +746,12 @@ class ClaudeCliJudge:
             batch_schema(self.spec.canonical_schema()),
         )
         try:
-            out = self._invoke(argv, text, BatchOut)
+            extra = TIMEOUT_PER_EXTRA_ITEM_S * (len(group) - 1)
+            out = self._invoke(argv, text, BatchOut, self.timeout_s + extra)
         except JudgeError as exc:
             self._stop_run(exc)
             return []
-        if self._stop.is_set():
+        if out.kind != "ok" and self._stop.is_set():  # an ok answer is kept, as in _one
             return []
         if out.kind == "limit":
             self._stop_run(_limit_error(out.reset))
@@ -706,6 +763,12 @@ class ClaudeCliJudge:
         good = pick_verdicts(raw, local, self.spec.output_model)
         log.info("judge: batch of %d: %d valid, rest to single calls", len(group), len(good))
         verdicts = self._batch_verdicts(local, good, out, started)
+        redo = len(local) - len(good)
+        with self._lock:
+            st = self._stats
+            self._stats = CallStats(
+                st.calls, st.usage, st.thinking_tokens, st.latencies_s, st.fallback_items + redo
+            )
         for lid, item in local.items():
             if lid not in good and not self._stop.is_set():
                 v = self._one(item)
@@ -722,8 +785,8 @@ class ClaudeCliJudge:
     ) -> list[Verdict]:
         """Store the valid verdicts of a batch call, each with an even share of its usage.
 
-        The share of an item the call did not answer is not attributed to anyone (the single
-        call that replaces it records its own usage), so the report undercounts by that share.
+        This is the per-item view. Call counts and total usage come from :meth:`call_stats`,
+        which also covers the share of items the call did not answer.
         """
         k = len(local)
         usages = dict(zip(local, split_usage(out.usage, k), strict=True))
@@ -779,6 +842,8 @@ class ClaudeCliJudge:
             self._stop.clear()
             self._stop_error = None
             self._failures = 0
+            with self._lock:
+                self._stats = CallStats()
             done = 0
             pool = ThreadPoolExecutor(max_workers=self.concurrency)
             groups = (
@@ -789,11 +854,12 @@ class ClaudeCliJudge:
             try:
                 futures = [pool.submit(self._unit, g) for g in groups]
                 for fut in as_completed(futures):
-                    for v in fut.result():
+                    got = fut.result()
+                    for v in got:
                         results[v.custom_id] = v
-                    done += 1
-                    if done % 100 == 0:
-                        log.info("judge: claude_cli %d/%d calls finished", done, len(pending))
+                    before, done = done, done + len(got)
+                    if done // 100 != before // 100:
+                        log.info("judge: claude_cli %d/%d items finished", done, len(pending))
             except BaseException:  # Ctrl-C, SIGTERM or a bug: no new children, kill running ones
                 self._stop.set()
                 self._kill_children()

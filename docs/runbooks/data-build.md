@@ -130,8 +130,8 @@ The manifest, dataset card and MLflow run record the backend and `claude --versi
 
 ## Batched judging
 
-`score.judge.batch_size: 20` in `configs/data/phase-minus-1.yaml` sends 20 turns per `claude -p`
-call, so the ~7.7k-token rubric is read once per 20 turns, and `reasons` are capped at 80
+`score.judge.batch_size: 20` (the data configs keep 1 until the experiment below passes the bar of
+`docs/adr/019-batched-judging.md`) sends 20 turns per `claude -p` call, so the ~7.7k-token rubric is read once per 20 turns, and `reasons` are capped at 80
 characters (both cut subscription tokens). Label and cite keep one turn per call.
 
 - The judge store is separate from single-turn runs (`batch_size` is part of the spec digest; the
@@ -143,7 +143,11 @@ characters (both cut subscription tokens). Label and cite keep one turn per call
   (`--score-limit 200`).
 - Resume after a usage limit works as before: verdicts are stored per turn as each batch lands, a
   limited batch stores nothing and is sent again.
-- Per-turn tokens in the report are an even share of the call (integer split).
+- Per-turn tokens in the verdicts are an even share of the call (integer split); `score.cli.calls`
+  and the token metrics count every real call once, failed batches and fallbacks included.
+- `--judge-backend anthropic` on a batched config uses batch size 1, hence a different store: the
+  batched verdicts are not reused there.
+- A turn whose text contains `<item` or `</item` is never batched.
 
 ### Experiment grid (not part of the build)
 

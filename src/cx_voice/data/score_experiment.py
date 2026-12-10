@@ -17,7 +17,8 @@ is not part of ``cxv data build`` and nothing in the build imports it.
   under ``<out>/store/`` and cells never mix. Re-running a cell resumes it; a usage limit stops it
   cleanly with the same exit code as a build (1) and logs no MLflow run.
 * Output: ``<out>/results-<model>-b<size>.json`` (per-item custom_id, source, score, flags,
-  reasons, batch size, token usage, plus the run summary; never turn text) and a one-line JSON
+  the judge's reasons, batch size, per-item token share, plus the run summary; never turn text)
+  and a one-line JSON
   summary on stdout.
 * MLflow (unless ``--no-mlflow``): one run in the ``cx-voice`` experiment named
   ``judge-exp-<model>-b<size>-n<N>``, tags ``cxv.kind=experiment`` and
@@ -34,7 +35,6 @@ import argparse
 import json
 import math
 import sys
-import threading
 import time
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
@@ -43,8 +43,8 @@ from typing import Any
 
 from cx_voice.common.config import DataConfig, JudgeConfig, load_data_config
 from cx_voice.common.env import load_settings
-from cx_voice.common.judge import JudgeError, JudgeItem, JudgeStore, Verdict, cli_usage
-from cx_voice.common.judge_cli import ClaudeCliJudge
+from cx_voice.common.judge import JudgeError, JudgeItem, JudgeStore, Verdict
+from cx_voice.common.judge_cli import CallStats, ClaudeCliJudge
 from cx_voice.common.schemas import Conversation
 from cx_voice.common.tracking import Tracker
 from cx_voice.data.clean import roles_by_source
@@ -90,28 +90,6 @@ def select_items(
     return [by_id[i] for i in ids]
 
 
-class CallTimer:
-    """``CallObserver`` that keeps start/end times per call (one call can serve many items)."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self.calls: dict[int, float] = {}  # start_ns -> latency seconds
-
-    def record(
-        self,
-        item: JudgeItem,
-        verdict: Verdict,
-        *,
-        start_ns: int,
-        end_ns: int | None = None,
-        attempts: int = 1,
-        timed: bool = True,
-    ) -> None:
-        end = end_ns if end_ns is not None else time.time_ns()
-        with self._lock:
-            self.calls[start_ns] = max(self.calls.get(start_ns, 0.0), (end - start_ns) / 1e9)
-
-
 def run_experiment(
     items: Sequence[JudgeItem],
     cfg: DataConfig,
@@ -120,16 +98,15 @@ def run_experiment(
     concurrency: int,
     timeout_s: float,
     claude: str,
-    timer: CallTimer | None = None,
-) -> dict[str, Verdict]:
-    """Score ``items`` with the judge ``cfg.score`` describes; the store is ``store_dir``."""
+) -> tuple[dict[str, Verdict], CallStats]:
+    """Verdicts and the real-call stats of this run; the store is ``store_dir``."""
     spec = build_spec(cfg.score)
     store = JudgeStore(store_dir / f"judge-{spec.digest()}", spec)
     judge = ClaudeCliJudge(
         spec, store=store, concurrency=concurrency, timeout_s=timeout_s, claude=claude
     )
-    judge.observer = timer
-    return judge.run(list(items))
+    verdicts = judge.run(list(items))
+    return verdicts, judge.call_stats()
 
 
 # --- results ---------------------------------------------------------------------------------
@@ -175,22 +152,22 @@ def _percentile(values: Sequence[float], q: float) -> float:
 
 def summary_metrics(
     rows: Sequence[Mapping[str, Any]],
-    verdicts: Mapping[str, Verdict],
+    stats: CallStats,
     *,
     batch_size: int,
     min_score: float,
-    call_latencies_s: Sequence[float],
     wall_seconds: float,
 ) -> dict[str, float]:
     """MLflow metrics of one cell.
 
-    ``fallback_items``: verdicts from a single-item call in a batched run (a failed or partial
-    batch; the last short group of a run also counts, at most one item per worker-free group).
-    ``tokens_per_call`` is over real calls (a batch is one call).
+    ``calls``, ``tokens_*`` and latency come from ``stats``: every real call this run made
+    (batch, fallback and retry calls, failed ones included), counted once. A cell resumed from
+    its store reports only the calls of the resumed part. ``fallback_items``: items of a batch
+    that were retried as single calls.
     """
     n = len(rows)
     scored = [r for r in rows if r["scored"]]
-    usage, calls, _ = cli_usage(verdicts.values())
+    usage, calls = stats.usage, stats.calls
     total = usage.input_tokens + usage.cache_read_tokens + usage.cache_creation_tokens
     total += usage.output_tokens
     by_source: dict[str, list[bool]] = defaultdict(list)
@@ -203,14 +180,15 @@ def summary_metrics(
         "hard_flags": float(sum(bool(r["hard_flag"]) for r in rows)),
         "mean_score": sum(float(r["score"]) for r in scored) / len(scored) if scored else 0.0,
         "pass_rate": sum(keep(r, min_score) for r in rows) / n if n else 0.0,
-        "fallback_items": float(sum(r["batch_size"] == 1 for r in rows) if batch_size > 1 else 0),
+        "fallback_items": float(stats.fallback_items),
+        "fallback_rate": stats.fallback_items / n if n else 0.0,
         "calls": float(calls),
         "tokens_total": float(total),
         "tokens_output": float(usage.output_tokens),
         "tokens_per_item": total / n if n else 0.0,
         "tokens_per_call": total / calls if calls else 0.0,
-        "latency_p50_s": _percentile(call_latencies_s, 0.5),
-        "latency_p95_s": _percentile(call_latencies_s, 0.95),
+        "latency_p50_s": _percentile(stats.latencies_s, 0.5),
+        "latency_p95_s": _percentile(stats.latencies_s, 0.95),
         "wall_seconds": wall_seconds,
     }
     for source, flags in by_source.items():
@@ -333,18 +311,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     ]
     ids = [ln.strip() for ln in args.ids.read_text("utf-8").splitlines() if ln.strip()]
     concurrency = args.concurrency or settings.cxv_judge_concurrency
-    timer, started = CallTimer(), time.monotonic()
+    started = time.monotonic()
     try:
         picked = select_items(convs, cfg, ids)
         args.out.mkdir(parents=True, exist_ok=True)
-        verdicts = run_experiment(
+        verdicts, stats = run_experiment(
             [i for i, _ in picked],
             cfg,
             args.out / "store",
             concurrency=concurrency,
             timeout_s=settings.cxv_claude_timeout_s,
             claude=settings.cxv_claude_bin,
-            timer=timer,
         )
     except JudgeError as exc:
         print(f"score_experiment: {exc}", file=sys.stderr)
@@ -352,10 +329,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     rows = result_rows(verdicts, {i.custom_id: s for i, s in picked}, ids)
     metrics = summary_metrics(
         rows,
-        verdicts,
+        stats,
         batch_size=args.batch_size,
         min_score=cfg.score.min_score,
-        call_latencies_s=list(timer.calls.values()),
         wall_seconds=time.monotonic() - started,
     )
     if args.baseline is not None:

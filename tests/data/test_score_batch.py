@@ -9,9 +9,15 @@ import pytest
 from pydantic import ValidationError
 from test_score import conv
 
-from cx_voice.common.config import JudgeConfig, ScoreConfig, load_data_config
+from cx_voice.common.config import (
+    JudgeConfig,
+    ScoreConfig,
+    config_hash,
+    load_data_config,
+)
 from cx_voice.common.env import Settings
 from cx_voice.common.judge import JudgeError, JudgeStore, Usage, Verdict
+from cx_voice.common.judge_cli import CallStats
 from cx_voice.common.tracking import Tracker
 from cx_voice.data.cli_ops import with_backend
 from cx_voice.data.score import (
@@ -61,7 +67,7 @@ def test_phase_config_batches_the_scorer_only() -> None:
     cfg = load_data_config(
         ROOT / "configs/data/phase-minus-1.yaml", env={"CXV_JUDGE_MODEL": MODEL, "HF_ORG": "o"}
     )
-    assert cfg.score.judge.batch_size == 20
+    assert cfg.score.judge.batch_size == 1
     assert with_backend(cfg, "anthropic").score.judge.batch_size == 1
     assert with_backend(cfg, "claude_cli") is cfg
 
@@ -96,7 +102,7 @@ def test_with_judge_sets_model_and_batch_size() -> None:
     )
     out = with_judge(cfg, "claude-sonnet-5-5", 5)
     assert out.score.judge.model == "claude-sonnet-5-5" and out.score.judge.batch_size == 5
-    assert cfg.score.judge.batch_size == 20  # the original is untouched
+    assert cfg.score.judge.batch_size == 1  # the original is untouched
     assert build_spec(out.score).digest() != build_spec(cfg.score).digest()
 
 
@@ -126,19 +132,16 @@ def cell(scores: dict[str, float | None], flags: dict[str, list[str]] | None = N
 def test_rows_have_no_text_and_metrics_cover_the_cell() -> None:
     vs, rows = cell({"a": 0.9, "b": 0.3, "c": 0.8, "d": None}, {"c": ["claims_human"]}, size=4)
     assert rows[3]["scored"] is False and rows[2]["hard_flag"] is True
-    m = summary_metrics(
-        rows, vs, batch_size=4, min_score=0.6, call_latencies_s=[2.0, 4.0], wall_seconds=9.0
-    )
+    stats = CallStats(1, Usage(40, 80, 0, 20), 4, (2.0, 4.0), 0)
+    m = summary_metrics(rows, stats, batch_size=4, min_score=0.6, wall_seconds=9.0)
     assert m["pass_rate.abcd"] == 0.5 and m["pass_rate.twitter"] == 0.0
     assert m["hard_flags"] == 1 and m["failed_items"] == 1 and m["fallback_items"] == 0
     assert m["mean_score"] == pytest.approx((0.9 + 0.3 + 0.8) / 3)
     assert m["calls"] == 1 and m["tokens_total"] == 140 and m["tokens_per_item"] == 35
     assert m["tokens_per_call"] == 140 and m["latency_p95_s"] == 4.0 and m["wall_seconds"] == 9.0
-    one, _ = cell({"a": 0.9}, size=1)
-    assert summary_metrics(
-        result_rows(one, {"a": "x"}, ["a"]), one, batch_size=4, min_score=0.6,
-        call_latencies_s=[], wall_seconds=0,
-    )["fallback_items"] == 1  # fmt: skip
+    redo = CallStats(2, Usage(), 0, (1.0, 1.0), 1)
+    again = summary_metrics(rows, redo, batch_size=4, min_score=0.6, wall_seconds=0)
+    assert again["fallback_items"] == 1 and again["fallback_rate"] == 0.25 and again["calls"] == 2
 
 
 def test_cohen_kappa() -> None:
@@ -160,9 +163,8 @@ def test_compare_to_baseline() -> None:
 
 def test_log_experiment_to_a_local_store(settings: Settings, tracker: Tracker) -> None:
     vs, rows = cell({"a": 0.9, "b": 0.3, "c": 0.8}, size=3)
-    metrics = summary_metrics(
-        rows, vs, batch_size=3, min_score=0.6, call_latencies_s=[1.0], wall_seconds=2.0
-    )
+    stats = CallStats(1, Usage(40, 80, 0, 20), 0, (1.0,), 0)
+    metrics = summary_metrics(rows, stats, batch_size=3, min_score=0.6, wall_seconds=2.0)
     run_id = log_experiment(
         tracker, model="claude-x", batch_size=3, concurrency=4, rubric="rsha", digest="dig",
         rows=rows, metrics=metrics,
@@ -174,7 +176,29 @@ def test_log_experiment_to_a_local_store(settings: Settings, tracker: Tracker) -
     p: dict[str, Any] = run.data.params
     assert p["model"] == "claude-x" and p["batch_size"] == "3" and p["n"] == "3"
     assert p["rubric_sha"] == "rsha" and p["judge_digest"] == "dig" and p["seed"] == "dig"
-    assert run.data.metrics["tokens_per_item"] == 35 and run.data.metrics["pass_rate.abcd"] == 0.5
+    assert (
+        run.data.metrics["tokens_per_item"] == 140 / 3 and run.data.metrics["pass_rate.abcd"] == 0.5
+    )
     arts = [a.path for a in tracker.client.list_artifacts(run_id)]
     assert "results.json" in arts
     assert settings.mlflow_experiment_name == "cx-voice"
+
+
+def test_config_without_batch_size_keeps_its_dump_and_hashes() -> None:
+    plain = JudgeConfig(backend="claude_cli", model="m")
+    assert "batch_size" not in plain.model_dump(mode="json")
+    assert (
+        "batch_size" not in JudgeConfig(backend="claude_cli", model="m", batch_size=1).model_dump()
+    )
+    assert (
+        JudgeConfig(backend="claude_cli", model="m", batch_size=5).model_dump()["batch_size"] == 5
+    )
+    fixture = ROOT / "tests/fixtures/configs/data.yaml"
+    cfg = load_data_config(fixture, env={"HF_ORG": "o", "CXV_JUDGE_MODEL": MODEL})
+    assert "batch_size" not in cfg.model_dump(mode="json")["score"]["judge"]
+    same = cfg.model_copy(
+        update={"score": cfg.score.model_copy(update={"judge": cfg.score.judge.model_copy()})}
+    )
+    assert config_hash(same) == config_hash(cfg)  # the golden run_config_hash test pins the value
+    batched = with_judge(cfg, cfg.score.judge.model, 5)
+    assert config_hash(batched) != config_hash(cfg)  # a batched config does change the hash

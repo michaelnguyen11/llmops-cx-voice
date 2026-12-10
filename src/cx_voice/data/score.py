@@ -432,7 +432,13 @@ def score_conversations(
         on_plan(_plan_text(rep.backend, len(sent), judge))
     verdicts = judge.run([t.item for t in sent], mode=mode)
     rep.sync_usage, rep.batch_usage = total_usage(verdicts.values())
-    rep.cli_usage, rep.cli_calls, rep.cli_thinking_tokens = cli_usage(verdicts.values())
+    stats = getattr(judge, "call_stats", None)
+    real = stats() if callable(stats) else None
+    if real is not None and real.calls:  # real calls of this run: batch, fallback and retries
+        rep.cli_usage, rep.cli_calls = real.usage, real.calls
+        rep.cli_thinking_tokens = real.thinking_tokens
+    else:  # nothing was called (all stored) or no call counter: from the stored verdicts
+        rep.cli_usage, rep.cli_calls, rep.cli_thinking_tokens = cli_usage(verdicts.values())
     rep.cli_version = str(getattr(judge, "cli_version", lambda: "")())
     seen = sorted({v.backend for v in verdicts.values()})
     if seen:  # a resumed run can mix backends: say so
