@@ -25,7 +25,8 @@ data:
   score:
     # claude_cli = `claude -p` on the Claude subscription (no API key); anthropic = Batches API.
     # The model is the same as l2.judge; the L2 gate keeps backend: anthropic.
-    judge: {backend: claude_cli, model: "${CXV_JUDGE_MODEL}"}
+    # batch_size 20: items per `claude -p` call (amortises the rubric read; own judge store).
+    judge: {backend: claude_cli, model: "${CXV_JUDGE_MODEL}", batch_size: 20}
     min_score: 0.6      # fixed; not lowered to grow the set
     # Owner decision 2026-12-09: 75k = agent turns SENT to scoring (subscription budget), across
     # voice sources: abcd whole (55,471) + twitter and ubuntu sampled into the rest. The final

@@ -49,6 +49,7 @@ Privacy: logs carry counts and ids only; never prompts, never env values.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -77,6 +78,8 @@ from cx_voice.common.judge import (
     Mode,
     Usage,
     Verdict,
+    split_int,
+    split_usage,
 )
 
 log = logging.getLogger(__name__)
@@ -89,6 +92,18 @@ SECONDS_PER_CALL = 10.0
 MAX_ATTEMPTS = 2
 MAX_CONSECUTIVE_FAILURES = 10
 SYSTEM_FILE = "system-prompt.md"
+BATCH_SYSTEM_FILE = "system-prompt-batch.md"
+SECONDS_PER_EXTRA_ITEM = 3.0
+"""Assumed extra latency per additional item in a batched call (estimate only)."""
+BATCH_PREAMBLE = """
+
+# Batched request
+
+The user message holds several independent items, each wrapped as `<item id="...">...</item>`.
+Rate each item independently, as if it were the only one. Return exactly one verdict per id, in
+the field `verdicts`, each with its `id` and the fields the output schema asks for. Never let one
+item affect another: no comparing, no calibrating against the others, no shared context.
+"""
 SUBSCRIPTION_AUTH = "claude.ai"
 """The only ``authMethod`` accepted: a Claude subscription login (see :meth:`check_ready`)."""
 FIRST_PARTY = "firstParty"
@@ -168,11 +183,16 @@ def auth_mode_intended(environ: Mapping[str, str]) -> tuple[str, list[str]]:
     return "subscription", dropped
 
 
-def build_argv(spec: JudgeSpec, system_file: str, claude: str = CLAUDE_BIN) -> list[str]:
+def build_argv(
+    spec: JudgeSpec,
+    system_file: str,
+    claude: str = CLAUDE_BIN,
+    schema: Mapping[str, Any] | None = None,
+) -> list[str]:
     """Argument list for one scoring call (prompt on stdin). Never contains ``--bare``.
 
     The rubric is read from ``system_file`` (``--system-prompt-file``), so its size is not
-    limited by the command-line length.
+    limited by the command-line length. ``schema`` replaces the spec's (batched calls).
     """
     return [
         claude,
@@ -180,7 +200,11 @@ def build_argv(spec: JudgeSpec, system_file: str, claude: str = CLAUDE_BIN) -> l
         "--output-format",
         "json",
         "--json-schema",
-        json.dumps(spec.canonical_schema(), separators=(",", ":")),
+        json.dumps(
+            spec.canonical_schema() if schema is None else schema,
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
         "--model",
         spec.model,
         "--system-prompt-file",
@@ -203,6 +227,62 @@ class Runner(Protocol):
     def __call__(
         self, argv: Sequence[str], *, input: str, env: Mapping[str, str], cwd: str, timeout: float
     ) -> subprocess.CompletedProcess[str]: ...
+
+
+# --- batching --------------------------------------------------------------------------------
+
+
+class BatchOut(BaseModel):
+    """Envelope of a batched answer; each entry is validated on its own (one bad verdict must
+    not cost the others)."""
+
+    verdicts: list[Any]
+
+
+def batch_schema(item_schema: Mapping[str, Any]) -> dict[str, Any]:
+    """``{"verdicts": [item schema + id]}`` from a per-item object schema."""
+    item: dict[str, Any] = json.loads(json.dumps(item_schema, sort_keys=True))
+    item["properties"] = {"id": {"type": "string"}, **item.get("properties", {})}
+    item["required"] = ["id", *item.get("required", [])]
+    return {
+        "type": "object",
+        "properties": {"verdicts": {"type": "array", "items": item}},
+        "required": ["verdicts"],
+        "additionalProperties": False,
+    }
+
+
+def batch_groups(items: Sequence[JudgeItem], size: int, seed: str) -> list[list[JudgeItem]]:
+    """Deterministic batches: items ordered by a seeded hash of ``custom_id`` (so a batch mixes
+    sources and positions, whatever the input order), then cut into runs of ``size``."""
+    ordered = sorted(
+        items, key=lambda i: hashlib.sha256(f"{seed}:{i.custom_id}".encode()).hexdigest()
+    )
+    return [ordered[k : k + size] for k in range(0, len(ordered), size)]
+
+
+def batch_user_text(group: Sequence[JudgeItem]) -> tuple[str, dict[str, JudgeItem]]:
+    """User message and ``local id -> item`` map (ids ``i1``, ``i2``, ...)."""
+    local = {f"i{n}": item for n, item in enumerate(group, 1)}
+    body = "\n".join(f'<item id="{lid}">\n{it.user_text}\n</item>' for lid, it in local.items())
+    return body, local
+
+
+def pick_verdicts(
+    raw: Sequence[Any], local: Mapping[str, JudgeItem], output_model: type[BaseModel]
+) -> dict[str, dict[str, Any]]:
+    """``local id -> payload`` for ids that appear exactly once, are known and validate."""
+    ids = [r.get("id") if isinstance(r, dict) else None for r in raw]
+    good: dict[str, dict[str, Any]] = {}
+    for lid, r in zip(ids, raw, strict=True):
+        if not isinstance(lid, str) or lid not in local or ids.count(lid) != 1:
+            continue
+        body = {k: v for k, v in r.items() if k != "id"}
+        try:
+            good[lid] = output_model.model_validate(body).model_dump(mode="json")
+        except ValidationError:
+            continue
+    return good
 
 
 # --- envelope --------------------------------------------------------------------------------
@@ -313,6 +393,8 @@ class CliEstimate:
     n_calls: int
     concurrency: int
     seconds_per_call: float = SECONDS_PER_CALL
+    n_items: int = 0
+    batch_size: int = 1
 
     @property
     def wall_seconds(self) -> float:
@@ -320,8 +402,14 @@ class CliEstimate:
 
     def describe(self) -> str:
         hours = self.wall_seconds / 3600.0
+        batched = (
+            f" ({self.n_items} items in batches of {self.batch_size})"
+            if self.batch_size > 1
+            else ""
+        )
         return (
-            f"claude_cli: subscription, no API charge; {self.n_calls} calls; expected wall time "
+            f"claude_cli: subscription, no API charge; {self.n_calls} calls{batched}; "
+            f"expected wall time "
             f"~{hours:.1f} h at {self.concurrency}-way concurrency (assumed "
             f"{self.seconds_per_call:g} s/call; a --score-limit pilot measures it). A large run "
             "can span several usage-limit windows and resumes where it stopped."
@@ -329,9 +417,16 @@ class CliEstimate:
 
 
 def estimate_cli_run(
-    n_calls: int, concurrency: int = DEFAULT_CONCURRENCY, seconds_per_call: float = SECONDS_PER_CALL
+    n_items: int,
+    concurrency: int = DEFAULT_CONCURRENCY,
+    seconds_per_call: float = SECONDS_PER_CALL,
+    batch_size: int = 1,
 ) -> CliEstimate:
-    return CliEstimate(n_calls, concurrency, seconds_per_call)
+    """Calls = ``ceil(n_items / batch_size)``; a batched call is assumed slower by
+    ``SECONDS_PER_EXTRA_ITEM`` per extra item (a pilot measures the real figure)."""
+    calls = -(-n_items // batch_size)
+    per_call = seconds_per_call + SECONDS_PER_EXTRA_ITEM * (min(batch_size, n_items or 1) - 1)
+    return CliEstimate(calls, concurrency, per_call, n_items, batch_size)
 
 
 # --- judge -----------------------------------------------------------------------------------
@@ -365,6 +460,9 @@ class ClaudeCliJudge:
         self._tmp = tempfile.TemporaryDirectory(prefix="cxv-claude-")  # neutral cwd, not the repo
         self._system_file = str(Path(self._tmp.name) / SYSTEM_FILE)
         Path(self._system_file).write_text(spec.system, encoding="utf-8")
+        self._batch_system_file = str(Path(self._tmp.name) / BATCH_SYSTEM_FILE)
+        if spec.batch_size > 1:
+            Path(self._batch_system_file).write_text(spec.system + BATCH_PREAMBLE, encoding="utf-8")
         self._children: set[subprocess.Popen[str]] = set()
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -491,10 +589,17 @@ class ClaudeCliJudge:
     # -- one call ---------------------------------------------------------------------------
 
     def _call(self, item: JudgeItem) -> CliOutcome:
+        return self._invoke(
+            build_argv(self.spec, self._system_file, self.claude),
+            item.user_text,
+            self.spec.output_model,
+        )
+
+    def _invoke(self, argv: list[str], text: str, model: type[BaseModel]) -> CliOutcome:
         try:
             proc = self._runner(
-                build_argv(self.spec, self._system_file, self.claude),
-                input=item.user_text,
+                argv,
+                input=text,
                 env=child_env(self._environ),
                 cwd=self._tmp.name,
                 timeout=self.timeout_s,
@@ -505,7 +610,7 @@ class ClaudeCliJudge:
             return CliOutcome("auth", detail="claude_missing")
         except OSError as exc:  # permissions, resource limits: not worth retrying
             raise JudgeError(f"cannot start `{self.claude}`: {type(exc).__name__}") from None
-        out = parse_envelope(proc.stdout or "", self.spec.output_model)
+        out = parse_envelope(proc.stdout or "", model)
         if out.kind == "malformed" and proc.returncode != 0 and not (proc.stdout or "").strip():
             return CliOutcome("error", detail=f"exit_{proc.returncode}")
         return out
@@ -544,7 +649,7 @@ class ClaudeCliJudge:
             self.observer.record(item, verdict, start_ns=started, attempts=attempts)
         return verdict
 
-    def _finish(self, item: JudgeItem, out: CliOutcome) -> Verdict:
+    def _finish(self, item: JudgeItem, out: CliOutcome, batch_size: int = 1) -> Verdict:
         scored = out.kind == "ok"
         v = Verdict(
             item.custom_id,
@@ -555,6 +660,7 @@ class ClaudeCliJudge:
             retryable=out.kind == "error",
             backend=CLI_BACKEND,
             thinking_tokens=out.thinking_tokens,
+            batch_size=batch_size,
         )
         with self._lock:
             self._failures = 0 if scored else self._failures + 1
@@ -570,10 +676,81 @@ class ClaudeCliJudge:
             )
         return v
 
+    def _batch(self, group: list[JudgeItem]) -> list[Verdict]:
+        """One call for the group. Items the call did not answer validly fall back to single
+        calls (:meth:`_one`, which retries once more and then stores an unscored verdict)."""
+        if self._stop.is_set():
+            return []
+        text, local = batch_user_text(group)
+        started = time.time_ns()
+        argv = build_argv(
+            self.spec,
+            self._batch_system_file,
+            self.claude,
+            batch_schema(self.spec.canonical_schema()),
+        )
+        try:
+            out = self._invoke(argv, text, BatchOut)
+        except JudgeError as exc:
+            self._stop_run(exc)
+            return []
+        if self._stop.is_set():
+            return []
+        if out.kind == "limit":
+            self._stop_run(_limit_error(out.reset))
+            return []
+        if out.kind == "auth":
+            self._stop_run(JudgeAuthError(f"claude is not logged in or missing: {LOGIN_HINT}"))
+            return []
+        raw = (out.payload or {}).get("verdicts", []) if out.kind == "ok" else []
+        good = pick_verdicts(raw, local, self.spec.output_model)
+        log.info("judge: batch of %d: %d valid, rest to single calls", len(group), len(good))
+        verdicts = self._batch_verdicts(local, good, out, started)
+        for lid, item in local.items():
+            if lid not in good and not self._stop.is_set():
+                v = self._one(item)
+                if v is not None:
+                    verdicts.append(v)
+        return verdicts
+
+    def _batch_verdicts(
+        self,
+        local: Mapping[str, JudgeItem],
+        good: Mapping[str, dict[str, Any]],
+        out: CliOutcome,
+        started: int,
+    ) -> list[Verdict]:
+        """Store the valid verdicts of a batch call, each with an even share of its usage.
+
+        The share of an item the call did not answer is not attributed to anyone (the single
+        call that replaces it records its own usage), so the report undercounts by that share.
+        """
+        k = len(local)
+        usages = dict(zip(local, split_usage(out.usage, k), strict=True))
+        thinking = dict(zip(local, split_int(out.thinking_tokens, k), strict=True))
+        verdicts: list[Verdict] = []
+        for lid, payload in good.items():
+            share = CliOutcome("ok", payload, usages[lid], thinking[lid])
+            v = self._finish(local[lid], share, batch_size=k)
+            if self.observer is not None:
+                self.observer.record(local[lid], v, start_ns=started, attempts=1)
+            verdicts.append(v)
+        return verdicts
+
+    def _unit(self, group: list[JudgeItem]) -> list[Verdict]:
+        if len(group) == 1:
+            v = self._one(group[0])
+            return [] if v is None else [v]
+        return self._batch(group)
+
     # -- run --------------------------------------------------------------------------------
 
     def run(self, items: Sequence[JudgeItem], *, mode: Mode = "batch") -> dict[str, Verdict]:
         """One verdict per item (``mode`` is ignored: there is no batch API for the CLI).
+
+        With ``spec.batch_size > 1`` pending items go out in deterministic batches, one call per
+        batch (:func:`batch_groups`); items a batch does not answer validly are retried as single
+        calls.
 
         Raises :class:`JudgeLimitReached` / :class:`JudgeAuthError` / :class:`JudgeError` when the
         run must stop; verdicts finished before that are already in the store.
@@ -604,11 +781,15 @@ class ClaudeCliJudge:
             self._failures = 0
             done = 0
             pool = ThreadPoolExecutor(max_workers=self.concurrency)
+            groups = (
+                batch_groups(pending, self.spec.batch_size, self.spec.digest())
+                if self.spec.batch_size > 1
+                else [[i] for i in pending]
+            )
             try:
-                futures = [pool.submit(self._one, i) for i in pending]
+                futures = [pool.submit(self._unit, g) for g in groups]
                 for fut in as_completed(futures):
-                    v = fut.result()
-                    if v is not None:
+                    for v in fut.result():
                         results[v.custom_id] = v
                     done += 1
                     if done % 100 == 0:

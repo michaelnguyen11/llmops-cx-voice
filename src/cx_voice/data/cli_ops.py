@@ -115,7 +115,8 @@ def with_backend(cfg: DataConfig, backend: JudgeBackend | None) -> DataConfig:
     """``cfg`` with ``score.judge.backend`` replaced (``--judge-backend``); no-op for ``None``."""
     if backend is None or backend == cfg.score.judge.backend:
         return cfg
-    judge = JudgeConfig(backend=backend, model=cfg.score.judge.model)
+    size = cfg.score.judge.batch_size if backend == "claude_cli" else 1
+    judge = JudgeConfig(backend=backend, model=cfg.score.judge.model, batch_size=size)
     return cfg.model_copy(update={"score": cfg.score.model_copy(update={"judge": judge})})
 
 

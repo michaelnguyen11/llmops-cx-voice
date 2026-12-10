@@ -90,14 +90,14 @@ SCORE_MAX_TOKENS = 4096
 HARD_FLAGS = frozenset({"claims_human", "unsafe"})
 Flag = Literal["macro", "rude", "wrong", "unsafe", "claims_human", "off_topic"]
 FLAGS: tuple[str, ...] = ("macro", "rude", "wrong", "unsafe", "claims_human", "off_topic")
-REASONS_MAX = 200
+REASONS_MAX = 80
 SCORE_BINS = 10
 
 SCORE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "score": {"type": "number", "description": "Quality from 0.0 to 1.0."},
-        "reasons": {"type": "string", "description": "At most 200 characters."},
+        "reasons": {"type": "string", "description": "At most 80 characters, one sentence."},
         "flags": {"type": "array", "items": {"type": "string", "enum": list(FLAGS)}},
     },
     "required": ["score", "reasons", "flags"],
@@ -310,6 +310,7 @@ def build_spec(
         output_model=ScoreVerdict,
         effort=effort,
         max_tokens=SCORE_MAX_TOKENS,
+        batch_size=cfg.judge.batch_size if cfg.judge.backend == CLI_BACKEND else 1,
     )
 
 
@@ -508,7 +509,8 @@ def rubric_sha(rubric: str | None = None) -> str:
 def _plan_text(backend: str, n_calls: int, judge: Scorer) -> str:
     if backend == CLI_BACKEND:
         conc = int(getattr(judge, "concurrency", DEFAULT_CONCURRENCY))
-        return estimate_cli_run(n_calls, conc).describe()
+        size = int(getattr(getattr(judge, "spec", None), "batch_size", 1))
+        return estimate_cli_run(n_calls, conc, batch_size=size).describe()
     return f"{backend}: {n_calls} turns to score (cost lands in score.cost_usd)"
 
 
