@@ -58,5 +58,5 @@ data:
     # Owner decision 2026-12-10 (ADR-018 amendment 4, option C): 5% of the labelled train
     # conversations (per domain, whole conversations, seed 42) become validation and 5% the
     # frozen test split. The corpus's own dev / eval conversations are not used (unlabelled).
-    # Build with --label-splits train,dev,eval so the moved conversations' labels are read.
+    # Build with --label-splits train,dev,eval (enforced, exit 3) so the moved conversations' labels are read.
     resplit: {from: train, dev: 0.05, eval: 0.05, seed: 42}

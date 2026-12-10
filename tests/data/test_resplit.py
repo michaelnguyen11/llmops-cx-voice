@@ -13,9 +13,9 @@ from test_label import conv as label_conv
 from test_variants import GOOD, abcd_pool, build, free_nc, make_cfg, md_conv
 
 from cx_voice.common.config import ConfigModel, DataConfig, ResplitConfig
-from cx_voice.common.schemas import Conversation
+from cx_voice.common.schemas import Conversation, Turn
 from cx_voice.data import label as lb
-from cx_voice.data.format import FrozenEvalError, split_of
+from cx_voice.data.format import FrozenEvalError, split_key, split_of
 from cx_voice.data.grounded import RetrieveReport, retrieve_all
 from cx_voice.data.resplit import DEV, EVAL, TRAIN, plan_resplit
 from cx_voice.data.score import custom_id_for
@@ -25,12 +25,12 @@ DOMAINS = ("dmv", "ssa", "studentaid", "va")
 
 
 def corpus(n: int = 400) -> list[Conversation]:
-    """``n`` one-question conversations over four domains; every 4th pair shares a dialogue."""
+    """``n`` one-question conversations over four domains, paired into same-domain dialogues."""
     out = []
     for k in range(n):
         c = label_conv(f"c{k}", domain=DOMAINS[k % 4])
         meta = dict(c.meta or {})
-        meta["dialogue_key"] = f"d{k // 2}" if k % 4 < 2 else f"solo{k}"
+        meta["dialogue_key"] = f"d{k // 8}-{k % 4}"  # k and k + 4: same domain
         out.append(c.model_copy(update={"meta": meta}))
     return out
 
@@ -180,3 +180,50 @@ def test_eval_file_is_frozen(tmp_path: Path) -> None:
         write_variants(changed, tmp_path, 1, pilot=False)
     assert path.read_bytes() == first
     json.loads(first.splitlines()[0])
+
+
+def test_label_guard_requires_dev_and_eval_with_a_resplit() -> None:
+    from cx_voice.data import cli_ops
+
+    opts, p = cli_ops.BuildOptions, Path("x.yaml")
+    c = cfg()
+    for splits in (("train",), ("train", "dev"), ("train", "eval")):
+        msg = cli_ops.label_guard(c, opts(p, label_all=True, label_splits=splits)) or ""
+        assert "--label-splits train,dev,eval" in msg and "resplit" in msg
+    assert cli_ops.label_guard(c, opts(p, label_all=True, label_splits=lb.LABEL_SPLITS)) is None
+    assert cli_ops.label_guard(c, opts(p, label_limit=5, label_splits=("eval", "dev"))) is None
+    # no resplit: train only stays valid; --no-label is not a labelling run
+    assert cli_ops.label_guard(make_cfg(), opts(p, label_all=True)) is None
+    assert cli_ops.label_guard(c, opts(p, no_label=True)) is None
+
+
+def test_exit_code_of_the_guard_is_refused() -> None:
+    from cx_voice.data import cli_ops
+
+    assert cli_ops.EXIT_REFUSED == 3
+
+
+def _conv_in(cid: str, domain: str, key: str, *, agent: bool = True) -> Conversation:
+    c = label_conv(cid, domain=domain)
+    if not agent:
+        c = c.model_copy(update={"turns": [Turn(role="customer", text="hi")]})
+    return c.model_copy(update={"meta": {**(c.meta or {}), "dialogue_key": key}})
+
+
+def test_a_dialogue_key_moves_whole_across_domains_and_without_agent_turns() -> None:
+    c = cfg(dev=0.2, eval_=0.2)
+    train_keys = [f"k{k}" for k in range(200) if True]
+    cs: list[Conversation] = []
+    for n, key in enumerate(train_keys):
+        cs.append(_conv_in(f"{key}a", DOMAINS[n % 4], key))
+        cs.append(_conv_in(f"{key}b", DOMAINS[(n + 1) % 4], key))  # another domain, same key
+        cs.append(_conv_in(f"{key}c", DOMAINS[n % 4], key, agent=False))  # no agent turn
+    plan = plan_resplit(cs, c)
+    seen: dict[str, set[str]] = {}
+    for x in cs:
+        if x.conversation_id in plan.unused:
+            continue
+        seen.setdefault(split_key(x), set()).add(plan.split_of(x, c))
+    assert plan.assign and all(len(v) == 1 for v in seen.values())
+    moved_convs = len(plan.assign)
+    assert sum(plan.moved.values()) == moved_convs  # each unit counted once, in one domain

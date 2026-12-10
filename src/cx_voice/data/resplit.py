@@ -16,13 +16,16 @@ import hashlib
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import get_args
 
 from cx_voice.common.config import DataConfig, ResplitConfig
 from cx_voice.common.schemas import Conversation
 from cx_voice.data.format import Split, split_key, split_of
 
-TRAIN, DEV, EVAL = get_args(Split)
+TRAIN: Split = "train"
+DEV: Split = "dev"
+EVAL: Split = "eval"
+"""Typed split names (mypy checks them against :data:`~cx_voice.data.format.Split`; no order
+dependence)."""
 
 
 @dataclass
@@ -59,16 +62,22 @@ def plan_resplit(convs: Sequence[Conversation], cfg: DataConfig) -> ResplitPlan:
     rs: ResplitConfig | None = cfg.grounded.resplit if cfg.grounded else None
     if rs is None:
         return plan
-    units: dict[str, dict[str, list[Conversation]]] = defaultdict(lambda: defaultdict(list))
+    # a unit is every conversation of one ``split_key`` (``dialogue_key`` group): it moves whole,
+    # also its conversations without an agent turn, and is counted under ONE domain
+    units: dict[str, list[Conversation]] = defaultdict(list)
     for conv in convs:
         original = split_of(conv, cfg.split)
         if original != rs.from_:
             plan.unused.add(conv.conversation_id)
             plan.unused_by_split[original] += 1
-        elif any(t.role == "agent" for t in conv.turns):
-            units[_domain(conv)][split_key(conv)].append(conv)
-    for domain, by_key in sorted(units.items()):
-        keys = sorted(by_key, key=lambda k: (_order(rs.seed, k), k))
+        else:
+            units[split_key(conv)].append(conv)
+    by_domain: dict[str, list[str]] = defaultdict(list)
+    for key, members in units.items():
+        if any(t.role == "agent" for c in members for t in c.turns):
+            by_domain[min(_domain(c) for c in members)].append(key)
+    for domain, domain_keys in sorted(by_domain.items()):
+        keys = sorted(domain_keys, key=lambda k: (_order(rs.seed, k), k))
         n_eval, n_dev = _round_half_up(rs.eval * len(keys)), _round_half_up(rs.dev * len(keys))
         for n, key in enumerate(keys):
             if n < n_eval:
@@ -77,9 +86,9 @@ def plan_resplit(convs: Sequence[Conversation], cfg: DataConfig) -> ResplitPlan:
                 new = DEV
             else:
                 continue
-            for conv in by_key[key]:
+            for conv in units[key]:
                 plan.assign[conv.conversation_id] = new
-                plan.moved[(domain, new)] += 1
+                plan.moved[(domain, new)] += 1  # the unit's domain, not the member's
     return plan
 
 
