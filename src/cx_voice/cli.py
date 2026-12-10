@@ -129,6 +129,21 @@ def data_build(
     no_stage_cache: Annotated[
         bool, typer.Option(help="Recompute every stage instead of reusing <build dir>/.stages")
     ] = False,
+    cite_limit: Annotated[
+        int | None,
+        typer.Option(help="Grounded pilot: cite a seeded sample of N grounded train/dev rows"),
+    ] = None,
+    cite_all: Annotated[
+        bool, typer.Option(help="Grounded: cite every grounded train/dev row (owner approval)")
+    ] = False,
+    no_cite: Annotated[
+        bool,
+        typer.Option(help="Grounded pilot: keep targets without [n] markers (needs --no-publish)"),
+    ] = False,
+    label_splits: Annotated[
+        str,
+        typer.Option(help="Grounded: splits to label, comma-separated of train,dev,eval"),
+    ] = "train",
 ) -> None:
     """Load, clean, redact, de-macro, score, format, split, publish (Hub tag vN)."""
     from cx_voice.data import cli_ops
@@ -151,6 +166,10 @@ def data_build(
         judge_concurrency,
         redact_workers,
         no_stage_cache,
+        cite_limit,
+        cite_all,
+        no_cite,
+        tuple(s.strip() for s in label_splits.split(",") if s.strip()),
     )
     code, payload = cli_ops.run_build(settings, opts, _err)
     _emit(payload, code)
