@@ -1,0 +1,229 @@
+"""Option C re-split of the grounded corpus: plan, retrieve stage, labels, frozen eval [G.9]."""
+
+from __future__ import annotations
+
+import json
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+import pytest
+from test_label import CHUNKS, SCORE, FakeJudge
+from test_label import conv as label_conv
+from test_variants import GOOD, abcd_pool, build, free_nc, make_cfg, md_conv
+
+from cx_voice.common.config import ConfigModel, DataConfig, ResplitConfig
+from cx_voice.common.schemas import Conversation, Turn
+from cx_voice.data import label as lb
+from cx_voice.data.format import FrozenEvalError, split_key, split_of
+from cx_voice.data.grounded import RetrieveReport, retrieve_all
+from cx_voice.data.resplit import DEV, EVAL, TRAIN, plan_resplit
+from cx_voice.data.score import custom_id_for
+from cx_voice.data.variants import write_variants
+
+DOMAINS = ("dmv", "ssa", "studentaid", "va")
+
+
+def corpus(n: int = 400) -> list[Conversation]:
+    """``n`` one-question conversations over four domains, paired into same-domain dialogues."""
+    out = []
+    for k in range(n):
+        c = label_conv(f"c{k}", domain=DOMAINS[k % 4])
+        meta = dict(c.meta or {})
+        meta["dialogue_key"] = f"d{k // 8}-{k % 4}"  # k and k + 4: same domain
+        out.append(c.model_copy(update={"meta": meta}))
+    return out
+
+
+def cfg(dev: float = 0.05, eval_: float = 0.05, seed: int = 42) -> DataConfig:
+    base = make_cfg(dev=0.2, eval_=0.2)  # the corpus's own split: 20% dev, 20% eval
+    raw = base.model_dump(mode="json", by_alias=True)
+    raw["grounded"]["resplit"] = {"from": "train", "dev": dev, "eval": eval_, "seed": seed}
+    return DataConfig.model_validate(raw)
+
+
+def test_config_accepts_from_and_validates() -> None:
+    c = cfg()
+    assert c.grounded is not None and c.grounded.resplit == ResplitConfig(
+        **{"from": "train", "dev": 0.05, "eval": 0.05, "seed": 42}
+    )
+    assert issubclass(ResplitConfig, ConfigModel)
+    for bad in ({"from": "dev"}, {"dev": 0.0}, {"dev": 0.3, "eval": 0.3}, {"x": 1}):
+        with pytest.raises(ValueError):
+            ResplitConfig.model_validate(bad)
+    assert make_cfg().grounded is not None and make_cfg().grounded.resplit is None
+
+
+def test_no_resplit_is_an_empty_plan() -> None:
+    plan = plan_resplit(corpus(40), make_cfg(dev=0.2, eval_=0.2))
+    assert not plan.assign and not plan.unused
+
+
+def test_plan_is_deterministic_and_order_independent() -> None:
+    cs, c = corpus(), cfg()
+    a = plan_resplit(cs, c)
+    assert a.assign == plan_resplit(cs, c).assign
+    assert a.assign == plan_resplit(list(reversed(cs)), c).assign
+    assert a.assign != plan_resplit(cs, cfg(seed=7)).assign
+
+
+def test_moves_whole_conversations_from_train_only() -> None:
+    cs, c = corpus(), cfg()
+    plan = plan_resplit(cs, c)
+    by_id = {x.conversation_id: x for x in cs}
+    assert plan.assign and set(plan.assign.values()) == {DEV, EVAL}
+    for cid in plan.assign:
+        assert split_of(by_id[cid], c.split) == TRAIN  # only train conversations move
+    groups: dict[str, set[str]] = {}
+    for x in cs:  # a dialogue is moved together or not at all
+        if split_of(x, c.split) == TRAIN:
+            groups.setdefault(str((x.meta or {})["dialogue_key"]), set()).add(
+                str(plan.assign.get(x.conversation_id))
+            )
+    assert all(len(v) == 1 for v in groups.values())
+
+
+def test_no_overlap_between_train_and_dev_eval() -> None:
+    cs, c = corpus(), cfg()
+    plan = plan_resplit(cs, c)
+    final: dict[str, set[str]] = {TRAIN: set(), DEV: set(), EVAL: set()}
+    for x in cs:
+        if x.conversation_id not in plan.unused:
+            final[plan.split_of(x, c)].add(x.conversation_id)
+    assert not (final[TRAIN] & final[DEV]) and not (final[TRAIN] & final[EVAL])
+    assert not (final[DEV] & final[EVAL])
+    assert not any(plan.unused & s for s in final.values())  # old dev / eval are out
+    assert plan.unused == {x.conversation_id for x in cs if split_of(x, c.split) != TRAIN}
+    assert sum(len(s) for s in final.values()) + len(plan.unused) == len(cs)
+
+
+def test_per_domain_proportions() -> None:
+    cs, c = corpus(), cfg(dev=0.1, eval_=0.1)
+    plan = plan_resplit(cs, c)
+    n_train = Counter(str((x.meta or {})["domain"]) for x in cs if split_of(x, c.split) == TRAIN)
+    for d in DOMAINS:
+        for split in (DEV, EVAL):
+            got = plan.moved[(d, split)]
+            assert abs(got - 0.1 * n_train[d]) <= 2  # whole dialogues of 2 may overshoot by one
+
+
+def test_retrieve_stage_drops_unused_and_counts() -> None:
+    cs, c = corpus(120), cfg()
+
+    class R:
+        backend, index_version, index_name, access_mode = "multidoc2dial", "x", None, None
+        filled_fields: list[str] = []
+        drops: Counter[str] = Counter()
+        chunk_ids = None
+
+        def search(self, query: str, *, top_k: int, filters: Any = None) -> list[Any]:
+            return []
+
+    out, _, rep = retrieve_all(cs, c, R(), clock=lambda: "2026-12-10T10:00:00+00:00")  # type: ignore[arg-type]
+    plan = plan_resplit(cs, c)
+    assert {x.conversation_id for x in out} == {x.conversation_id for x in cs} - plan.unused
+    for x in out:
+        assert (x.meta or {})["assigned_split"] == plan.split_of(x, c)
+    assert isinstance(rep, RetrieveReport) and rep.resplit_unused == plan.unused_by_split
+    d = rep.as_dict()["resplit"]
+    assert d["unused_by_original_split"] and d["moved"]
+
+
+def test_moved_conversation_keeps_its_label_request() -> None:
+    """The label prompt and custom_id do not depend on the split, so the store is hit."""
+    cs, c = corpus(60), cfg(dev=0.2, eval_=0.2)
+    plan = plan_resplit(cs, c)
+    moved_id = next(iter(plan.assign))
+    before = next(x for x in cs if x.conversation_id == moved_id)
+    after = before.model_copy(
+        update={"meta": {**(before.meta or {}), "assigned_split": plan.assign[moved_id]}}
+    )
+    texts = {}
+    for name, conv_, splits in (("train", before, ("train",)), ("moved", after, lb.LABEL_SPLITS)):
+        judge = FakeJudge()
+        lb.label_conversations(
+            [conv_], CHUNKS, SCORE, judge, seed=42, label_all=True, splits=splits
+        )
+        texts[name] = [(i.custom_id, i.user_text) for i in judge.seen]
+    assert texts["train"] and texts["train"] == texts["moved"]
+    assert texts["moved"][0][0] == custom_id_for(moved_id, 1)
+    # --label-splits train alone would skip the moved conversation: it must name dev / eval
+    judge = FakeJudge()
+    _, rep = lb.label_conversations(
+        [after], CHUNKS, SCORE, judge, seed=42, label_all=True, splits=("train",)
+    )
+    assert rep.sent == 0 and not judge.seen
+
+
+def test_answer_in_context_and_conversion_apply_per_split() -> None:
+    """Moved conversations are ordinary dev / eval conversations for the variants stage."""
+    c = make_cfg(eval_=0.999)
+    abcd = [x for x in abcd_pool(8, 20) if split_of(x, c.split) == EVAL]
+    md = [md_conv(f"g{k}", GOOD, split=EVAL) for k in range(12)] + free_nc(3, split=EVAL)
+    res = build(md, abcd, c)
+    assert res.eval_items and not res.sft_train
+    assert {i.expected_behavior for i in res.eval_items} >= {"answer", "abstain"}
+
+
+def test_eval_file_is_frozen(tmp_path: Path) -> None:
+    c = make_cfg(eval_=0.999)
+    abcd = [x for x in abcd_pool(8, 20) if split_of(x, c.split) == EVAL]
+    md = [md_conv(f"g{k}", GOOD, split=EVAL) for k in range(12)] + free_nc(3, split=EVAL)
+    res = build(md, abcd, c)
+    write_variants(res, tmp_path, 1, pilot=False)
+    path = tmp_path / "grounded" / "eval" / "eval-grounded-v1.jsonl"
+    first = path.read_bytes()
+    write_variants(build(md, abcd, c), tmp_path, 1, pilot=False)  # identical rebuild
+    assert path.read_bytes() == first
+    changed = build([*md, md_conv("extra", GOOD, split=EVAL)], abcd, c)
+    with pytest.raises(FrozenEvalError):
+        write_variants(changed, tmp_path, 1, pilot=False)
+    assert path.read_bytes() == first
+    json.loads(first.splitlines()[0])
+
+
+def test_label_guard_requires_dev_and_eval_with_a_resplit() -> None:
+    from cx_voice.data import cli_ops
+
+    opts, p = cli_ops.BuildOptions, Path("x.yaml")
+    c = cfg()
+    for splits in (("train",), ("train", "dev"), ("train", "eval")):
+        msg = cli_ops.label_guard(c, opts(p, label_all=True, label_splits=splits)) or ""
+        assert "--label-splits train,dev,eval" in msg and "resplit" in msg
+    assert cli_ops.label_guard(c, opts(p, label_all=True, label_splits=lb.LABEL_SPLITS)) is None
+    assert cli_ops.label_guard(c, opts(p, label_limit=5, label_splits=("eval", "dev"))) is None
+    # no resplit: train only stays valid; --no-label is not a labelling run
+    assert cli_ops.label_guard(make_cfg(), opts(p, label_all=True)) is None
+    assert cli_ops.label_guard(c, opts(p, no_label=True)) is None
+
+
+def test_exit_code_of_the_guard_is_refused() -> None:
+    from cx_voice.data import cli_ops
+
+    assert cli_ops.EXIT_REFUSED == 3
+
+
+def _conv_in(cid: str, domain: str, key: str, *, agent: bool = True) -> Conversation:
+    c = label_conv(cid, domain=domain)
+    if not agent:
+        c = c.model_copy(update={"turns": [Turn(role="customer", text="hi")]})
+    return c.model_copy(update={"meta": {**(c.meta or {}), "dialogue_key": key}})
+
+
+def test_a_dialogue_key_moves_whole_across_domains_and_without_agent_turns() -> None:
+    c = cfg(dev=0.2, eval_=0.2)
+    train_keys = [f"k{k}" for k in range(200) if True]
+    cs: list[Conversation] = []
+    for n, key in enumerate(train_keys):
+        cs.append(_conv_in(f"{key}a", DOMAINS[n % 4], key))
+        cs.append(_conv_in(f"{key}b", DOMAINS[(n + 1) % 4], key))  # another domain, same key
+        cs.append(_conv_in(f"{key}c", DOMAINS[n % 4], key, agent=False))  # no agent turn
+    plan = plan_resplit(cs, c)
+    seen: dict[str, set[str]] = {}
+    for x in cs:
+        if x.conversation_id in plan.unused:
+            continue
+        seen.setdefault(split_key(x), set()).add(plan.split_of(x, c))
+    assert plan.assign and all(len(v) == 1 for v in seen.values())
+    moved_convs = len(plan.assign)
+    assert sum(plan.moved.values()) == moved_convs  # each unit counted once, in one domain

@@ -732,15 +732,21 @@ class _Fillers:
             for d, cid, doc, txt in self.by_split.get(split, [])
             if d != domain and cid not in avoid and doc not in avoid_docs and txt not in avoid_texts
         ]
-        out: list[str] = []
-        seen: set[str] = set()
-        for cid, txt in rng.sample(pool, min(len(pool), n * 4)):  # surplus covers same texts
-            if txt not in seen:
-                seen.add(txt)
-                out.append(cid)
-                if len(out) == n:
-                    break
-        return out
+        if n <= 0:
+            return []
+        m = n * 4
+        while True:  # widen the draw until n distinct texts or the pool is exhausted
+            out: list[str] = []
+            seen: set[str] = set()
+            for cid, txt in rng.sample(pool, min(len(pool), m)):
+                if txt not in seen:
+                    seen.add(txt)
+                    out.append(cid)
+                    if len(out) == n:
+                        return out
+            if m >= len(pool):
+                return out
+            m *= 4
 
 
 def norm_text(text: str) -> str:
@@ -1370,14 +1376,17 @@ def _retrieve_abcd(
     found = retriever.search(query, top_k=top_k)
     dropped = dict(Counter(retriever.drops) - before)
     shown: list[RagChunk] = []
+    dups = 0
     for x in found:
         if any(x.id == y.id for y in shown):
             continue
         if any(norm_text(x.content) == norm_text(y.content) for y in shown):
-            if filters is not None:
-                filters["dup_text.chunks"] += 1
+            dups += 1
             continue
         shown.append(x)
+    if dups and filters is not None:
+        filters["dup_text.chunks"] += dups
+        filters["dup_text.turns"] += 1
     if not shown or _docs_chars(shown) > MAX_DOCS_CHARS:
         return False
     c.chunks = shown

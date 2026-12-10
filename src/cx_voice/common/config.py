@@ -315,6 +315,27 @@ def _default_variants() -> dict[Variant, float]:
     return {"grounded": 0.6, "not_covered": 0.2, "small_talk": 0.2}
 
 
+class ResplitConfig(ConfigModel):
+    """Re-split of the docs corpus (ADR-018 amendment 4, option C): move whole conversations out
+    of train into dev and eval; the corpus's own dev / eval conversations are then unused."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    from_: Literal["train"] = Field(default="train", alias="from")
+    """The split the conversations are taken from (only ``train``)."""
+    dev: float = Field(default=0.05, gt=0.0, lt=0.5)
+    """Share of ``from`` conversations (per domain) that becomes validation."""
+    eval: float = Field(default=0.05, gt=0.0, lt=0.5)
+    """Share of ``from`` conversations (per domain) that becomes the test split."""
+    seed: int = 42
+
+    @model_validator(mode="after")
+    def _train_left(self) -> ResplitConfig:
+        if self.dev + self.eval >= 0.5:
+            raise ValueError("resplit.dev + resplit.eval must be < 0.5 (train keeps the majority)")
+        return self
+
+
 class GroundedConfig(ConfigModel):
     """The grounded voice build (spec 3.4, ADR-018). Absent: no grounded rows are built."""
 
@@ -329,6 +350,8 @@ class GroundedConfig(ConfigModel):
     precedes and that is not small talk (spec 3.4)."""
     filler_source: str = Field(min_length=1)
     """A ``voice`` source whose real agent turns give ``small_talk`` and ``not_covered`` targets."""
+    resplit: ResplitConfig | None = None
+    """``None``: ``data.split`` decides every conversation's split (the default)."""
 
     @field_validator("variants")
     @classmethod

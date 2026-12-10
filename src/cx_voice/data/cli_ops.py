@@ -36,6 +36,7 @@ from cx_voice.data.label import LABEL_SPLITS, label_run_name, make_label_judge
 from cx_voice.data.loaders import LoaderError
 from cx_voice.data.publish import PublishRefused, approve, publish
 from cx_voice.data.redact import Analyzer
+from cx_voice.data.resplit import DEV, EVAL
 from cx_voice.data.retrieve import RetrieverError
 from cx_voice.data.score import build_spec, make_judge, rubric_sha
 from cx_voice.ops.launcher import git_state
@@ -243,6 +244,12 @@ def label_guard(cfg: DataConfig, opts: BuildOptions) -> str | None:
         return (
             "a grounded build labels every train turn with the judge: pass --label-limit N (pilot, "
             "needs --no-publish), --label-all (full run, owner approval) or --no-label"
+        )
+    if cfg.grounded.resplit is not None and not {DEV, EVAL} <= set(opts.label_splits):
+        return (
+            "data.grounded.resplit moves train conversations to dev / eval: pass "
+            "--label-splits train,dev,eval (their labels are read from the label store); "
+            f"got {','.join(opts.label_splits)}"
         )
     return None
 

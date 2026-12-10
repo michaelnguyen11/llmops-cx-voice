@@ -204,6 +204,16 @@ the label stage's prompts and cache keys do not change, so no label is re-reques
 (14,107 / 4,699 / 3,113), rows showing duplicate text 1,294 + 497 -> 0, one-support grounded rows
 12,028 -> 12,759, two or more 2,079 -> 1,348.
 
+## Option C re-split (G.9)
+
+`data.grounded.resplit` (set in `configs/data/grounded-pilot.yaml`) moves 5% + 5% of the train
+conversations (whole, per domain, seed 42) to dev and eval; the corpus's own dev / eval conversations
+are not used. Build with `--label-splits train,dev,eval`: moved conversations keep their label
+`custom_id`, so the verdicts come from the label store and nothing new is sent. Check
+`retrieve` report `resplit` (moved per domain and split, unused per original split). The
+eval file is frozen like `eval-grounded-v1`; a different plan needs a new eval version. Dev / eval
+documents also appear in train (ADR-018 amendment 4, accepted).
+
 ## Time estimates (before any GPU run)
 
 No 4B throughput has been measured on the GB10 yet; the R.8 smoke (0.8B, 10 steps) is too short to

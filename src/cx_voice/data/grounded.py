@@ -34,6 +34,7 @@ from cx_voice.common.config import DataConfig
 from cx_voice.common.schemas import Conversation, RagChunk, RetrievalRecord
 from cx_voice.data import format as format_mod
 from cx_voice.data import label as label_mod
+from cx_voice.data import resplit as resplit_mod
 from cx_voice.data import retrieve as retrieve_mod
 from cx_voice.data import stage_cache as sc
 from cx_voice.data import variants as variants_mod
@@ -41,6 +42,7 @@ from cx_voice.data.format import split_of
 from cx_voice.data.label import LabelReport
 from cx_voice.data.loaders import load_source
 from cx_voice.data.loaders import multidoc2dial as md2d
+from cx_voice.data.resplit import ResplitPlan, plan_resplit
 from cx_voice.data.retrieve import (
     OSCAR_KNOWLEDGE_DOMAINS,
     Retriever,
@@ -78,6 +80,10 @@ class RetrieveReport:
     top_k: int = 0
     n_chunks: int = 0
     chunks_sha256: str = ""
+    resplit_moved: Counter[tuple[str, str]] = field(default_factory=Counter)
+    """Conversations moved out of train by ``grounded.resplit``, by ``(domain, new split)``."""
+    resplit_unused: Counter[str] = field(default_factory=Counter)
+    """Conversations of the corpus's own dev / eval, unused with a re-split, by original split."""
 
     @staticmethod
     def _sum(c: Counter[tuple[str, str]], domain: str | None, split: str | None) -> int:
@@ -117,6 +123,12 @@ class RetrieveReport:
             "empty_results": self.empty_results,
             "drops": dict(sorted(self.drops.items())),
             "chunks": self.n_chunks,
+            "resplit": {
+                "moved": {f"{d}|{s}": n for (d, s), n in sorted(self.resplit_moved.items())},
+                "unused_by_original_split": dict(sorted(self.resplit_unused.items())),
+            }
+            if self.resplit_moved or self.resplit_unused
+            else None,
         }
 
     def turns_for(self, domain: str | None = None, split: str | None = None) -> int:
@@ -212,12 +224,13 @@ def retrieve_conversation(
     report: RetrieveReport,
     *,
     clock: Callable[[], str] = _now,
+    plan: ResplitPlan | None = None,
 ) -> Conversation:
     """``conv`` with ``meta.assigned_split`` and ``meta.retrieval`` (chunks go into ``chunks``)."""
     assert cfg.grounded is not None
     k = cfg.grounded.retriever.top_k
     meta = dict(conv.meta or {})
-    split = split_of(conv, cfg.split)
+    split = plan.split_of(conv, cfg) if plan is not None else split_of(conv, cfg.split)
     domain = str(meta.get("domain") or conv.intent or "unknown")
     grounding = meta.get("grounding") or {}
     retrieval: dict[str, Any] = {}
@@ -269,7 +282,13 @@ def retrieve_all(
 ) -> tuple[list[Conversation], dict[str, RagChunk], RetrieveReport]:
     report = RetrieveReport(top_k=cfg.grounded.retriever.top_k if cfg.grounded else 0)
     chunks: dict[str, RagChunk] = {}
-    out = [retrieve_conversation(c, cfg, retriever, chunks, report, clock=clock) for c in convs]
+    plan = plan_resplit(convs, cfg)
+    report.resplit_moved, report.resplit_unused = plan.moved, plan.unused_by_split
+    out = [
+        retrieve_conversation(c, cfg, retriever, chunks, report, clock=clock, plan=plan)
+        for c in convs
+        if c.conversation_id not in plan.unused
+    ]
     report.drops = Counter(retriever.drops)
     report.n_chunks = len(chunks)
     return out, chunks, report
@@ -291,16 +310,21 @@ def load_chunks(path: Path) -> dict[str, RagChunk]:
 
 def _stage_config(cfg: DataConfig, index_version: str | None) -> dict[str, Any]:
     assert cfg.grounded is not None
-    return {
+    out: dict[str, Any] = {
         "retriever": cfg.grounded.retriever.model_dump(mode="json"),
         "split": cfg.split.model_dump(mode="json"),
         "index_version": index_version,
         "knowledge_domains": OSCAR_KNOWLEDGE_DOMAINS,
     }
+    if cfg.grounded.resplit is not None:  # absent: the key is unchanged, earlier caches stay valid
+        out["resplit"] = cfg.grounded.resplit.model_dump(mode="json")
+    return out
 
 
 def _code() -> dict[str, Any]:
-    return sc.code_version([retrieve_mod, md2d, format_mod, schemas_mod, sc, sys.modules[__name__]])
+    return sc.code_version(
+        [retrieve_mod, resplit_mod, md2d, format_mod, schemas_mod, sc, sys.modules[__name__]]
+    )
 
 
 def load_grounded(cfg: DataConfig, limit: int | None) -> list[Conversation]:

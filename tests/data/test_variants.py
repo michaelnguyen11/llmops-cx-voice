@@ -1139,3 +1139,77 @@ def test_abcd_native_retrieval_drops_same_text() -> None:
     assert vm._retrieve_abcd(c, retr, 5, CLOCK(), filters)
     assert [x.id for x in c.chunks] == ["g1#1", "g3#1"]
     assert filters["dup_text.chunks"] == 1
+
+
+# --- follow-ups of the dup_text review [G.9] --------------------------------------------------
+
+
+def test_fillers_pick_keeps_drawing_until_n_distinct_texts() -> None:
+    import random
+
+    chunks = {f"x{k}#1": chunk(f"x{k}#1", "va", SAME) for k in range(60)}
+    for k in range(3):  # three distinct texts hidden among 60 copies of one
+        chunks[f"y{k}#1"] = chunk(f"y{k}#1", "va", f"other {k} " + "z" * 90)
+    conv = md_conv("f", None, domain="va", retrieved=list(chunks))
+    f = vm._Fillers.build([conv], chunks)
+    for seed in range(5):
+        got = f.pick("train", "ssa", 3, random.Random(seed), set())
+        assert len(got) == 3 and len({vm.norm_text(chunks[c].content) for c in got}) == 3
+    a = f.pick("train", "ssa", 3, random.Random(1), set())
+    assert a == f.pick("train", "ssa", 3, random.Random(1), set())  # deterministic
+
+
+def test_abcd_retrieval_counts_dup_text_turns() -> None:
+    c = vm.Candidate(
+        variant="not_covered",
+        origin="abcd",
+        split="train",
+        domain="abcd",
+        row_id="abcd:y#1",
+        source="abcd",
+        license="MIT",
+        prompt=[],
+        target="hold",
+        conv=abcd_conv("y", "I have a problem, can you help?", "One moment."),
+        turn=1,
+    )
+    retr = FakeRetriever([chunk("g1#1", "dmv", SAME), chunk("g2#1", "dmv", SAME), chunk("g3#1")])
+    filters: Counter[str] = Counter()
+    assert vm._retrieve_abcd(c, retr, 5, CLOCK(), filters)
+    assert filters["dup_text.chunks"] == 1 and filters["dup_text.turns"] == 1
+
+
+def test_not_covered_filler_never_repeats_a_supports_text() -> None:
+    """Every cross-domain filler has the supports text, or a good one: only the good ones show."""
+    rep = VariantReport()
+    labels = {"s1": "supports", "p1": "partial"}  # no irrelevant chunk: fillers are used
+    conv = md_conv("a", labels)
+    filler = md_conv("filler", None, domain="va", retrieved=[f"va{k}#1" for k in range(8)])
+    chunks = chunks_for([conv, filler])
+    chunks["s1"] = chunk("s1", "ssa", SAME)
+    for k in range(4):  # half of the fillers copy the supports text (case and spacing differ)
+        chunks[f"va{k}#1"] = chunk(f"va{k}#1", "va", SAME.upper().replace(" ", "  "))
+    cands = vm._md2d_candidates(
+        conv, make_cfg(), chunks, vm._Fillers.build([conv, filler], chunks), rep, None
+    )
+    nc = next(c for c in cands if c.variant == "not_covered")
+    assert nc.filler and nc.chunks
+    assert all(vm.norm_text(x.content) != vm.norm_text(SAME) for x in nc.chunks)
+
+
+def test_dup_tie_break_prefers_gold_over_retrieval_rank() -> None:
+    labels = {"d1#1": "irrelevant", "d2#1": "irrelevant", "s1": "supports", "i2": "irrelevant"}
+    conv = md_conv("a", labels, retrieved=["s1", "d2#1", "d1#1", "i2"])
+    (conv.meta or {})["grounding"]["1"]["gold_sections"] = ["d1#1"]  # d2#1 is better ranked
+    chunks = chunks_for([conv])
+    chunks["d1#1"], chunks["d2#1"] = chunk("d1#1", "ssa", SAME), chunk("d2#1", "ssa", SAME)
+    meta = conv.meta or {}
+    rec = vm._record(conv, 1)
+    assert rec is not None
+    kept = vm.dedup_labels(
+        meta["grounding_labels"]["1"], chunks, rec, vm._gold_ids(conv, 1), VariantReport()
+    )
+    assert "d1#1" in kept and "d2#1" not in kept
+    # without gold the better-ranked copy wins
+    kept = vm.dedup_labels(meta["grounding_labels"]["1"], chunks, rec, [], VariantReport())
+    assert "d2#1" in kept and "d1#1" not in kept

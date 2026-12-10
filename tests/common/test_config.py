@@ -376,6 +376,13 @@ def test_grounded_pilot_config_loads() -> None:
     assert g.retriever.top_k == 3 and g.retriever.url is None
     assert g.variants == {"grounded": 0.6, "not_covered": 0.2, "small_talk": 0.2}
     assert (g.distractors.min, g.distractors.max, g.min_grounded_share) == (1, 2, 0.2)
+    assert g.resplit is not None
+    assert (g.resplit.from_, g.resplit.dev, g.resplit.eval, g.resplit.seed) == (
+        "train",
+        0.05,
+        0.05,
+        42,
+    )
     # everything else is phase-minus-1 unchanged
     rest = {k: v for k, v in data.sources.items() if k != "multidoc2dial"}
     assert rest == plain.sources
