@@ -19,4 +19,4 @@ One file per decision: `NNN-short-title.md` (context, decision, consequences). A
 | 016 | [Claude Code CLI as a judge backend for the data scorer](016-claude-cli-judge.md) | Proposed |
 | 017 | [Scoring budget, with voice sources sampled by whole conversation](017-scoring-budget-sample.md) | Accepted |
 | 018 | [RAG-grounded voice training (provisional prompt layout)](018-rag-grounded-voice.md) | Accepted |
-| 019 | [Batched judging for the claude_cli scorer](019-batched-judging.md) | Proposed |
+| 019 | [Batched judging for the claude_cli scorer](019-batched-judging.md) | Accepted |
