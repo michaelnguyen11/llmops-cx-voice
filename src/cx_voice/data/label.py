@@ -50,6 +50,7 @@ from cx_voice.common.judge import (
     JudgeItem,
     JudgeSpec,
     JudgeStore,
+    Mode,
     Scorer,
     Usage,
     Verdict,
@@ -323,6 +324,11 @@ class LabelReport:
     calls: int = 0
     thinking_tokens: int = 0
     wall_seconds: float = 0.0
+    cache_only: bool = False
+    """``--label-cache-only``: every verdict came from the store; ``calls``, ``thinking_tokens`` and
+    ``usage`` are zero (the stored verdicts' historical cost is not this run's)."""
+    store_hits: int = 0
+    """Verdicts read from the store (cache-only runs)."""
     stats: CallStats = field(default_factory=CallStats)
     """Real ``claude`` calls of this run (latency, retries, per-call tokens); see ``calls``."""
 
@@ -341,6 +347,8 @@ class LabelReport:
             "label.tokens.cache_creation": self.usage.cache_creation_tokens,
             "label.tokens.output": self.usage.output_tokens,
             "label.wall_seconds": self.wall_seconds,
+            "label.cache_only": float(self.cache_only),
+            "label.store_hits": self.store_hits,
         }
         calls = replace(self.stats, calls=self.calls)
         out.update(stats_metrics("label", calls, self.sent))
@@ -369,6 +377,8 @@ class LabelReport:
             "gold_labels": dict(sorted(self.gold_labels.items())),
             "retrieved_only_labels": dict(sorted(self.retrieved_only_labels.items())),
             "thinking_tokens": self.thinking_tokens,
+            "cache_only": self.cache_only,
+            "store_hits": self.store_hits,
             "has_factual_claims": self.has_claims,
             "all_claims_supported": self.all_supported,
             "wall_seconds": round(self.wall_seconds, 1),
@@ -421,6 +431,56 @@ def make_label_judge(
     return Judge(client or make_client(), spec, store=store)
 
 
+class LabelCacheMiss(JudgeError):
+    """``--label-cache-only``: a label is not in the store (nothing was sent to a judge)."""
+
+
+class CacheOnlyJudge:
+    """Reads verdicts from the label store and never calls a judge (``--label-cache-only``).
+
+    Starts no process and makes no request (no ``claude``, not even ``claude auth status``). A
+    turn whose verdict is absent, or stored for a different prompt (``content_sha``), is a miss:
+    :meth:`run` raises :class:`LabelCacheMiss` with the miss count and the first ``custom_id``,
+    before any result is used. Hits are counted in ``hits``.
+    """
+
+    cache_only = True
+
+    def __init__(self, cfg: ScoreConfig, run_dir: Path) -> None:
+        self.backend = cfg.judge.backend
+        self.store = JudgeStore(run_dir, build_label_spec(cfg))
+        self.hits = 0
+        self.misses = 0
+
+    def run(self, items: Sequence[JudgeItem], *, mode: Mode = "batch") -> dict[str, Verdict]:
+        out: dict[str, Verdict] = {}
+        missing: list[str] = []
+        for item in items:
+            got = self.store.get(item)
+            if got is None:
+                missing.append(item.custom_id)
+            else:
+                out[item.custom_id] = got
+        self.hits, self.misses = len(out), len(missing)
+        if missing:
+            raise LabelCacheMiss(
+                f"--label-cache-only: {len(missing)} of {len(items)} labels are not in the "
+                f"label store (first custom_id {missing[0]}); nothing was sent to a judge"
+            )
+        return out
+
+
+def make_cache_only_judge(cfg: ScoreConfig, run_dir: Path) -> CacheOnlyJudge:
+    """The store reader; fails fast on a missing or empty store, without creating one."""
+    verdicts, meta = run_dir / "verdicts.jsonl", run_dir / "meta.json"
+    if not (meta.is_file() and verdicts.is_file() and verdicts.stat().st_size > 0):
+        raise LabelCacheMiss(
+            f"--label-cache-only: the label store {run_dir} is missing or empty (it is not "
+            "created); check CXV_RUNS_DIR and CXV_JUDGE_MODEL, which name the store"
+        )
+    return CacheOnlyJudge(cfg, run_dir)
+
+
 # --- stage -----------------------------------------------------------------------------------
 
 
@@ -432,6 +492,8 @@ class _Item:
 
 
 def _plan_text(backend: str, n_calls: int, judge: Scorer) -> str:
+    if getattr(judge, "cache_only", False):
+        return f"label: {n_calls} turns, read from the label store only (--label-cache-only)"
     if backend == CLI_BACKEND:
         conc = int(getattr(judge, "concurrency", DEFAULT_CONCURRENCY))
         return "label: " + estimate_cli_run(n_calls, conc).describe()
@@ -501,6 +563,9 @@ def label_conversations(
             real.usage, real.calls, real.thinking_tokens, real,
         )  # fmt: skip
     rep.usage = sync + batch + cli
+    if getattr(judge, "cache_only", False):  # nothing was called: the stored cost is not this run's
+        rep.cache_only, rep.store_hits = True, len(verdicts)
+        rep.calls, rep.thinking_tokens, rep.usage = 0, 0, Usage()
     rep.cli_version = str(getattr(judge, "cli_version", lambda: "")())
     labels: dict[int, dict[str, Any]] = {}
     for it in items:

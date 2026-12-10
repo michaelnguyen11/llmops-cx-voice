@@ -33,7 +33,12 @@ from cx_voice.data.attempts import LEDGER_FILE, AttemptLedger, group_id
 from cx_voice.data.build import BuildResult, build_dataset
 from cx_voice.data.build_tracking import BuildRecorder
 from cx_voice.data.format import FrozenEvalError, data_config_hash
-from cx_voice.data.label import LABEL_SPLITS, label_run_name, make_label_judge
+from cx_voice.data.label import (
+    LABEL_SPLITS,
+    label_run_name,
+    make_cache_only_judge,
+    make_label_judge,
+)
 from cx_voice.data.loaders import LoaderError
 from cx_voice.data.publish import PublishRefused, approve, publish
 from cx_voice.data.redact import Analyzer
@@ -78,6 +83,8 @@ class BuildOptions:
     """Recompute every stage instead of reusing ``<build_dir>/.stages``."""
     label_splits: tuple[str, ...] = ("train",)
     """Grounded: splits the label stage labels (``--label-splits``; dev / eval: owner decision)."""
+    label_cache_only: bool = False
+    """Grounded: read labels from the store and fail on the first miss; no judge is started."""
 
 
 Result = tuple[int, dict[str, Any]]
@@ -248,9 +255,9 @@ def label_guard(cfg: DataConfig, opts: BuildOptions) -> str | None:
     wants = opts.label_limit is not None or opts.label_all or opts.no_label
     if cfg.grounded is None:
         return (
-            "--label-limit, --label-all, --no-label and --label-splits need a config with a "
-            "grounded block"
-            if wants or opts.label_splits != ("train",)
+            "--label-limit, --label-all, --no-label, --label-cache-only and --label-splits need "
+            "a config with a grounded block"
+            if wants or opts.label_cache_only or opts.label_splits != ("train",)
             else None
         )
     if opts.no_label:
@@ -281,11 +288,20 @@ def make_labeller(
     concurrency: int | None,
     log: Callable[[str], None],
     judge: Scorer | None = None,
+    *,
+    cache_only: bool = False,
 ) -> Scorer | None:
-    """Judge for the label stage (``None``: not labelling). Same backend and model as scoring."""
+    """Judge for the label stage (``None``: not labelling). Same backend and model as scoring.
+
+    ``cache_only``: a store reader that raises on a miss (``label.CacheOnlyJudge``).
+    """
     if cfg.grounded is None:
         return None
     run_dir = settings.cxv_runs_dir / "label" / label_run_name(cfg.score)
+    if cache_only and judge is not None:
+        raise ValueError("cache_only and an injected judge are exclusive")
+    if cache_only:  # no claude, no API client: the store only
+        return make_cache_only_judge(cfg.score, run_dir)
     if judge is None:
         if cfg.score.judge.backend == CLI_BACKEND:
             judge = make_label_judge(
@@ -348,6 +364,13 @@ def _check_options(opts: BuildOptions) -> str | None:
         return "--label-limit builds a pilot sample: use it with --no-publish"
     if opts.label_limit is not None and opts.label_limit < 1:
         return "--label-limit must be >= 1"
+    if opts.label_cache_only and not opts.no_score:
+        return (
+            "--label-cache-only needs --no-score: without it the score stage starts claude "
+            "(auth check and scoring calls); cached scores cannot cover the sample"
+        )
+    if opts.label_cache_only and opts.label_limit is None and not opts.label_all:
+        return "--label-cache-only needs --label-limit N or --label-all (it reads, never sends)"
     if sum([opts.label_limit is not None, opts.label_all, opts.no_label]) > 1:
         return "use only one of --label-limit, --label-all, --no-label"
     bad = [s for s in opts.label_splits if s not in LABEL_SPLITS]
@@ -390,6 +413,7 @@ def run_params(cfg: DataConfig, opts: BuildOptions, workers: int | None) -> dict
         "build.label_all": opts.label_all,
         "build.no_label": opts.no_label,
         "build.label_splits": ",".join(opts.label_splits),
+        "build.label_cache_only": opts.label_cache_only,
         "build.no_score": opts.no_score,
         "build.no_publish": opts.no_publish,
         "build.judge_backend": None if opts.no_score else cfg.score.judge.backend,
@@ -486,7 +510,14 @@ def _execute(
         labeller = (
             None
             if opts.no_label
-            else make_labeller(cfg, settings, opts.judge_concurrency, log, label_judge)
+            else make_labeller(
+                cfg,
+                settings,
+                opts.judge_concurrency,
+                log,
+                label_judge,
+                cache_only=opts.label_cache_only,
+            )
         )
         rec.attach_label_judge(settings, cfg, labeller, label_limit=opts.label_limit)
         result = build_dataset(

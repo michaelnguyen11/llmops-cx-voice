@@ -634,6 +634,7 @@ def build_dataset(
                 eval_version=eval_version,
                 pilot=pilot,
                 note=note,
+                scored=scorer is not None,
             )
 
     note("write")

@@ -214,6 +214,65 @@ are not used. Build with `--label-splits train,dev,eval`: moved conversations ke
 eval file is frozen like `eval-grounded-v1`; a different plan needs a new eval version. Dev / eval
 documents also appear in train (ADR-018 amendment 4, accepted).
 
+## Full CPU build with no judge call (G.9)
+
+`cxv data build --config configs/data/grounded-pilot.yaml --no-score --no-publish --label-all
+--label-splits train,dev,eval --label-cache-only` runs load, clean, redact, de-macro, sample, format,
+retrieve, label (store only), variants and write, and logs one MLflow run. What can call `claude`:
+
+- **score** (v1 scoring, `claude_cli`): skipped with `--no-score`. The score stores hold about a
+  thousand verdicts, far from the 75k turns the budget sends, so they cannot be reused. Without
+  scores the ABCD filler conversations are not filtered by `min_score`, and the plain files are
+  unscored (not published: `--no-publish`).
+- **label**: `--label-cache-only` builds a `CacheOnlyJudge` over `$CXV_RUNS_DIR/label/judge-<digest>`;
+  it starts no process (not even `claude auth status`) and raises `LabelCacheMiss` on any turn
+  without a stored verdict. A dry run is the same call without the rest of the build.
+- Redact has no cache hit after the redact library list changed (the cache key covers library
+  versions): expect about 45 minutes for 797k conversations on 8 workers. It needs
+  `uv sync --extra dev --extra data` (Presidio, spaCy model).
+- `--label-cache-only` needs `--no-score` (exit 3 otherwise: the score stage would run
+  `claude auth status` and `claude -p`) and a non-empty label store (checked before the pipeline).
+- **Provisional freeze.** A `--no-score` build's `grounded/eval/eval-grounded-v1.jsonl` is an
+  unscored, local, provisional freeze, not the eval of record: its ABCD items (abstain and
+  small_talk, 283 of 1,186 in the first build; sha256 `3e307cc7...`) are not filtered by
+  `min_score`. The grounded train and dev files' ABCD `small_talk` / `not_covered` rows are
+  affected the same way. `grounded/manifest.json` records `scored: false`. A later scored build
+  writes a different directory (the config hash and `-scored` are in its name) and nothing
+  refuses it, so the eval of record must be chosen by hand until grounded publishing exists.
+- Open item (grounded publish): the Hub freeze check does not cover grounded files, and the build
+  directory does not tell a scored from an unscored eval; the local freeze ignores
+  `retrieval.called_at` only. Making `scored` part of the freeze needs a contract change
+  (follow-up, not done here).
+
+### Result of the G.9 full CPU build (2026-12-10, provisional, unscored)
+
+Built from a clean worktree at `154a9de` with the command above; MLflow run
+`bc570d85355f42f8909412b8670e4b0e` (first run, from a dirty tree: `1263ef51ec324d02b29054224e33f0d2`).
+Clean, redact and de-macro came from the stage cache (no 45 minute redact). Label stage: pool 26,476
+(train 23,854, dev 1,317, eval 1,305), **0 misses**, `store_hits` 26,476, 26,467 labelled, 9
+`inconsistent`; the label store file (`judge-e16652f726ba8e14/verdicts.jsonl`) is unchanged (mtime
+2026-12-10 13:02 +0700, 12,552,164 bytes). `grounded/manifest.json` has `scored: false`.
+
+| split | grounded | not_covered | small_talk |
+|---|---|---|---|
+| train | 12,751 | 4,247 | 3,113 |
+| dev | 706 | 235 | 235 |
+| eval (items) | 712 answer | 237 abstain | 237 |
+
+Files (`$CXV_CACHE_DIR/data/4bf059a15474-e1-unscored-lstrain+dev+eval/grounded/`):
+
+| file | rows | sha256 |
+|---|---|---|
+| `eval/eval-grounded-v1.jsonl` (frozen, provisional) | 1,186 | `3e307cc7a2dcef83bcf37f372a1e66ee185cebf6172fb7044aa3cb0e09d74351` |
+| `sft/train.jsonl` | 20,111 | `48b6c8f889217a670b4765714ff1919a6b20a608cf9337cdbab910954492c9cf` |
+| `sft/dev.jsonl` | 1,176 | `8029c81ff4543d7b91ae48dcab2202810f3b3fd7e15dfbea813d1685256fd3fe` |
+| `opsd/voice.jsonl` | 20,110 | `25e7d4374e7a1d0c0b6de3180c3d293a26a5c306f02632b34f31bb35ac34c9a5` |
+
+The eval sha256 did not change between the two builds: the second build re-ran retrieval (new
+`called_at`) and the freeze check kept the frozen bytes. The train, dev and OPSD hashes differ from
+the first build only because their rows carry the new retrieval time (`called_at` 13:xx UTC instead of
+12:xx UTC); counts are identical.
+
 ## Time estimates (before any GPU run)
 
 No 4B throughput has been measured on the GB10 yet; the R.8 smoke (0.8B, 10 steps) is too short to
