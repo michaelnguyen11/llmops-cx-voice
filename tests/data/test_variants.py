@@ -196,10 +196,12 @@ def chunks_for(
     for conv in convs:
         meta = conv.meta or {}
         dom = str(meta.get("domain"))
-        for cid in (meta.get("grounding_labels") or {}).get("1", {}).get("chunks", {}):
-            out.setdefault(cid, chunk(cid, dom))
-        for cid in meta["retrieval"]["1"]["chunk_ids"]:
-            out.setdefault(cid, chunk(cid, dom))
+        for lab in (meta.get("grounding_labels") or {}).values():
+            for cid in lab.get("chunks", {}):
+                out.setdefault(cid, chunk(cid, dom))
+        for ret in meta["retrieval"].values():
+            for cid in ret["chunk_ids"]:
+                out.setdefault(cid, chunk(cid, dom))
     return out
 
 
@@ -1075,3 +1077,64 @@ def test_conversion_is_seeded_and_deterministic() -> None:
         )
 
     assert picks(1) == picks(1) and picks(1) != picks(2)
+
+
+# --- G.4 follow-ups: filler-only preference, answer already in the conversation ---------------
+
+NO_IRR = {"s1": "supports", "p1": "partial"}  # no in-domain irrelevant chunk: fillers are used
+
+
+def _with_history(conv: Conversation, earlier_agent: str) -> Conversation:
+    """Prefix ``conv`` with one exchange whose agent turn is ``earlier_agent`` (turn keys +2)."""
+    meta = dict(conv.meta or {})
+    for key in ("grounding", "retrieval", "grounding_labels"):
+        meta[key] = {str(int(k) + 2): v for k, v in meta[key].items()}
+    pre = [Turn(role="customer", text="Hello there"), Turn(role="agent", text=earlier_agent)]
+    return conv.model_copy(update={"turns": [*pre, *conv.turns], "meta": meta})
+
+
+def test_conversion_prefers_turns_with_a_same_domain_chunk() -> None:
+    md = [md_conv(f"s{k}", GOOD, domain="ssa") for k in range(20)]
+    md += [md_conv(f"f{k}", NO_IRR, domain="ssa") for k in range(20)]
+    md += [md_conv(f"d{k}", GOOD, domain="dmv") for k in range(20)]
+    res = build(md, abcd_pool(n_hold=8, n_small=40))
+    rep = res.report
+    conv = sum(rep.converted.values())
+    assert 0 < conv < 40
+    ids = {r.id for r in res.sft_train if r.variant == "not_covered" and r.source != "abcd"}
+    assert len(ids) == conv
+    assert not any(i.startswith("multidoc2dial:f") for i in ids)  # enough non-filler turns
+    fo = rep.as_dict()["converted"]["filler_only"]
+    assert fo["converted_filler_rows"] == 0 and fo["converted_share"] == 0.0
+    assert fo["grounded_rows"] == sum(1 for r in res.sft_train if r.variant == "grounded")
+
+
+def test_filler_only_turns_convert_when_nothing_else_is_left() -> None:
+    md = [md_conv(f"f{k}", NO_IRR, domain="ssa") for k in range(20)]
+    res = build(md, abcd_pool(n_hold=8, n_small=40))
+    fo = res.report.as_dict()["converted"]["filler_only"]
+    assert fo["converted_rows"] > 0 and fo["converted_share"] == 1.0
+
+
+def test_answer_in_context_turns_are_not_converted() -> None:
+    said = "You can apply online within ten days"
+    md = [_with_history(md_conv(f"h{k}", GOOD, domain="ssa"), said) for k in range(20)]
+    md += [md_conv(f"s{k}", GOOD, domain="ssa") for k in range(20)]
+    res = build(md, abcd_pool(n_hold=8, n_small=40))
+    ids = {r.id for r in res.sft_train if r.variant == "not_covered" and r.source != "abcd"}
+    assert ids and not any(i.startswith("multidoc2dial:h") for i in ids)
+    m = res.report.as_dict()
+    assert m["converted"]["answer_in_context_excluded"] == {"train": 20}
+    assert m["converted"]["convertible_by_split"]["train"] == 20
+    # they stay grounded rows
+    gr = {r.id for r in res.sft_train if r.variant == "grounded"}
+    assert all(f"multidoc2dial:h{k}#3" in gr for k in range(20))
+
+
+def test_history_recall_uses_content_words_of_agent_turns_only() -> None:
+    conv = _with_history(md_conv("x", GOOD), "Apply online within ten days")
+    reply = "You can apply online within ten days."
+    assert vm.history_recall(conv, 3, reply) == 1.0
+    assert vm.history_recall(conv, 1, reply) == 0.0  # the turn itself is not history
+    assert vm.history_recall(md_conv("y", GOOD), 1, reply) == 0.0  # no earlier agent turn
+    assert vm.history_recall(conv, 3, "the of to") == 0.0  # no content words
