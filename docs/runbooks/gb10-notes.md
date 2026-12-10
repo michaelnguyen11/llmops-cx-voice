@@ -140,3 +140,76 @@ serving set `enable_thinking` to false.
 `nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits` prints `0, [N/A], [N/A]`: utilisation works, GPU memory fields are `[N/A]` because the GPU shares host memory. The queue therefore logs `gpu.util_pct` only. Memory is the HOST-wide `host.mem_*` family from `/proc/meminfo`: it covers GPU allocations (unified memory) but also any other work running on the machine at the same time, so compare `host.mem_peak_delta_gb` (peak minus the level at job start) and note concurrent jobs. A per-container figure (cgroup `memory.peak`) is not logged: GPU allocations on the GB10 may not be charged to the container cgroup (see above).
 
 `nvidia-smi` can hang in the driver (D state). The probe runs in its own daemon thread with a 2 s timeout and no wait on the killed child, so the watchdog never waits for it. It stops asking only on `[N/A]` or a missing binary, not on a timeout.
+
+## Grounded OPSD memory plan (G.6, 2026-12-09; derived, not yet measured)
+
+For `configs/swift/opsd-qwen35-4b-grounded.yaml` (colocate vLLM, `sleep_level: 1`, batch 4 × GA 4,
+`max_length` 4096, `max_completion_length` 128, `vllm_max_model_len` 4096, no image/video slots).
+Arithmetic only; replace with the queue's `host.mem_peak_delta_gb` after the first run.
+
+vLLM source: line numbers below were checked against the upstream vLLM 0.29.0 sdist (architect
+review) and read again in the installed source of the `cx-voice-swift` image
+(`/usr/local/lib/python3.12/dist-packages/vllm`, NGC `0.29.0+5013de39.nv26.9`); the lines match.
+The runtime behaviour on this box is still to be confirmed by the first run.
+
+Model facts (`config.json` at `851bf6e`): 32 layers, of which 8 full attention (every 4th; 4 KV
+heads × head_dim 256) and 24 Gated DeltaNet (32 value heads × 128 × 128 state, no KV cache);
+hidden 2560, MLP 9216, vocab 248,320, `mamba_ssm_dtype: float32`; weights 9.32 GB (8.7 GiB) bf16.
+
+**How vLLM sizes its memory on the GB10.** vLLM reserves `gpu_memory_utilization × total`
+(`vllm/v1/worker/utils.py:516-533`) and gives the KV cache what is left after the profile:
+`requested − non_kv_cache_memory − cudagraph estimate` (`vllm/v1/worker/gpu_worker.py:606-610`).
+The GB10 is an integrated GPU (`vllm/platforms/cuda.py:684`), so vLLM's `MemorySnapshot` takes
+free memory from psutil `available`, not `cudaMemGetInfo` (`vllm/utils/mem_utils.py:148-155`):
+**page cache counts as free**. It is free only once the kernel reclaims it, and that can lag the
+allocation. That is the R.8 failure (`CUBLAS_STATUS_INTERNAL_ERROR` in `determine_available_memory`
+with 94 GB of page cache): the start-up check passed, the allocation did not. So drop the page cache
+before the job (`docs/runbooks/grounded-training.md`, "How to run"), and keep the reservation small.
+The start-up profile also runs the vision encoder unless every multimodal limit is 0: with
+`vllm_limit_mm_per_prompt: '{"image": 0, "video": 0}'` the vision tower is not built
+(`vllm/model_executor/models/interfaces.py:374`), which lowers both weights and profile peak.
+
+| Item | Size | How |
+|---|---|---|
+| Trainer weights (bf16) | 8.7 GiB | `model.safetensors.index.json` total_size |
+| LoRA r64 all-linear (LM only, ~0.13B params): fp32 weights + grads + Adam m, v | ~1.9 GiB | 0.13B × 16 B |
+| Activations, gradient checkpointing, worst case 4 × 4096 | ~5.4 GiB | 32 layer inputs × 4 × 4096 × 2560 × 2 B = 2.7 GiB, plus one layer recomputed (MLP 4 × 4096 × 9216 tensors, LoRA dropout copies, DeltaNet chunk states) ~2.7 GiB. Realistic batches (padded ~600 tokens) ~1 GiB |
+| Logits + KL, student and teacher | ~2.5 GiB | GKD pads left (`swift/arguments/rlhf_args.py:466-468`) and keeps logits for the completion only (`gkd_trainer.py:123-135`): 4 × 129 × 248,320, bf16 plus fp32 log-softmax per side. `logits_to_keep` is on only because transformers ≥ 5 is installed (5.16.1): for multimodal models with transformers < 5 ms-swift turns it off (`swift/trainers/mixin.py:230-231`), and logits would cover the whole sequence (4 × 4096 × 248,320 × 2 B = 7.6 GiB per side before fp32 copies) |
+| Teacher forward (no grad, teacher view) | ~1 GiB | transient, one layer at a time |
+| CUDA context, allocator slack | ~3 GiB | assumed |
+| **Trainer peak** | **~22.5 GiB** | |
+| vLLM awake (`vllm_gpu_memory_utilization: 0.25`) | 30.4 GiB | 0.25 × ~121.6 GiB (host MemTotal; vLLM's `total_memory` on the GB10 to measure) |
+| of which KV and DeltaNet state | ~17.7 GiB | 30.4 − weights 8.7 − profile/CUDA graphs ~4 (less without the vision tower) |
+| KV need of one rollout | ~2 GiB | 16 sequences (`max_num_seqs` = batch × `steps_per_generation`, `swift/rlhf_trainers/rollout_mixin.py:466-468`) × ≤ ~2.1k tokens × 32 KiB/token (8 layers × 2 × 4 × 256 × 2 B) ≈ 1 GiB, plus DeltaNet state ~52 MB per sequence ≈ 0.8 GiB |
+| vLLM asleep (level 1) | ~9.7 GiB | level 1 offloads the weights to CPU and frees the KV cache (`vllm/entrypoints/llm.py:805-822` in the image). **On unified memory the "CPU" copy is the same pool**, so the 8.7 GiB of weights stay counted |
+
+**Two effects not measured yet:**
+
+1. **Mamba "align" mode.** ms-swift turns prefix caching on for colocate rollouts
+   (`vllm_enable_prefix_caching: True`, `swift/rlhf_trainers/args_mixin.py:173`), and for hybrid
+   models vLLM then sets `mamba_cache_mode = "align"` (`vllm/model_executor/models/config.py:624`,
+   `:635`; `vllm/config/cache.py:188-196`): a DeltaNet state is kept per cached block, not one per
+   sequence. The architect review estimates 2–3 GiB per sequence. My block arithmetic gives less
+   (~52 MB per block, blocks of ≥ ~512 tokens, so ~0.2 GiB per 2k-token sequence). Either way it
+   comes out of the fixed KV budget (`requested − non_kv`), so a larger need means fewer concurrent
+   sequences and slower rollouts, not more memory. If rollouts queue, `vllm_enable_prefix_caching:
+   false` (prompts barely share prefixes with `num_generations` 1) is the first thing to try.
+2. **Pinned-host sleep backup.** Level-1 sleep copies the weights into pinned host buffers. If those
+   8.7 GiB stay allocated after wake-up (allocator caching), they add to the rollout phase.
+
+Phase peaks: **rollout ~44 GiB** (trainer weights, LoRA, context 13.6 + vLLM 30.4), **up to ~53 GiB**
+with the pinned backup; **training ~32 GiB** (trainer 22.5 + sleeping vLLM 9.7). At 0.5 the rollout
+phase would be ~74–83 GiB. With ~100 GiB `MemAvailable` before the job, 0.25 leaves ≥ 47 GiB, above
+the 18 GB watchdog floor and under the 100 GB job cap. Below ~0.2 the KV left after weights and
+profiling gets close to the need. `vllm_max_model_len: 4096` keeps vLLM from sizing for a
+262,144-token request.
+
+Grounded SFT for comparison (no vLLM, `max_length` 3072): worst case 4 × 3072 is ~48 GiB, because
+SFT keeps logits from the first target token of the batch (right padding,
+`swift/trainers/seq2seq_trainer.py:110-112`, `swift/trainers/mixin.py:1338-1343`): 4 × 3072 ×
+248,320 in bf16 plus fp32 loss and its gradient is ~30 GiB. Realistic batches (padded ~500–1,500
+tokens) are ~15–25 GiB.
+
+Open: measure vLLM's `total_memory` on the GB10, the real rollout and training peaks, the align-mode
+state size, whether the pinned backup persists, and whether `sleep_level: 2` (weights discarded,
+re-synced from the trainer each step) is worth ~8.7 GiB here.

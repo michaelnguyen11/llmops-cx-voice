@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -33,7 +34,12 @@ def _is_placeholder(path: Path) -> bool:
 
 
 def test_expected_files_exist() -> None:
-    assert {p.name for p in RUNNABLE} == {"sft-qwen35-4b.yaml", "opsd-qwen35-4b.yaml"}
+    assert {p.name for p in RUNNABLE} == {
+        "sft-qwen35-4b.yaml",
+        "opsd-qwen35-4b.yaml",
+        "sft-qwen35-4b-grounded.yaml",
+        "opsd-qwen35-4b-grounded.yaml",
+    }
     assert {p.name for p in PLACEHOLDERS} == {"sft-qwen4-35b.yaml", "opsd-qwen4-35b.yaml"}
 
 
@@ -97,3 +103,78 @@ def test_gb10_plugin_convention(path: Path) -> None:
     for entry in plugins:
         assert entry.startswith("plugins/"), entry
         assert (CONFIG_DIR.parents[1] / entry).is_file(), entry
+
+
+RUNNABLE_SFT = [p for p in RUNNABLE if p.name.startswith("sft-")]
+RUNNABLE_OPSD = [p for p in RUNNABLE if p.name.startswith("opsd-")]
+
+
+@pytest.mark.parametrize("path", RUNNABLE_SFT, ids=lambda p: p.name)
+def test_sft_loss_on_last_round(path: Path) -> None:
+    """Loss on the last assistant turn only (spec 2.2)."""
+    assert _load(path)["loss_scale"] == "last_round"
+
+
+@pytest.mark.parametrize("path", RUNNABLE_OPSD, ids=lambda p: p.name)
+def test_opsd_dynamic_self_teacher(path: Path) -> None:
+    """OPSD (ADR-012): GKD, fully on-policy reverse KL, student weights as the teacher."""
+    cfg = _load(path)
+    assert cfg["rlhf_type"] == "gkd"
+    assert cfg["lmbda"] == 1.0
+    assert cfg["beta"] == 1.0
+    assert cfg["sft_alpha"] == 0
+    assert "teacher_model" not in cfg  # dynamic self-teacher reading teacher_prompt
+    assert "teacher_model_server" not in cfg
+    assert cfg["remove_unused_columns"] is False  # keeps teacher_id and the grounded columns
+    assert cfg["use_vllm"] is True
+    assert cfg["vllm_mode"] == "colocate"
+
+
+# Task G.6: the grounded configs are copies of the plain ones; only these keys may differ.
+GROUNDED_CHANGES = {
+    "sft-qwen35-4b": {"max_length"},
+    "opsd-qwen35-4b": {
+        "max_completion_length",
+        "vllm_gpu_memory_utilization",
+        "vllm_max_model_len",
+        "vllm_limit_mm_per_prompt",
+    },
+}
+
+
+@pytest.mark.parametrize("stem", sorted(GROUNDED_CHANGES))
+def test_grounded_config_differs_only_where_measured(stem: str) -> None:
+    plain = _load(CONFIG_DIR / f"{stem}.yaml")
+    grounded = _load(CONFIG_DIR / f"{stem}-grounded.yaml")
+    changed = {
+        k for k in plain.keys() | grounded.keys() if plain.get(k, None) != grounded.get(k, None)
+    }
+    assert changed == GROUNDED_CHANGES[stem]
+
+
+# Measured 2026-12-09 (docs/runbooks/grounded-training.md): Qwen3.5-4B tokenizer, chat template,
+# thinking off, whole MultiDoc2Dial train pool. Re-measure when the data or the RAG layout changes.
+MEASURED_TEACHER_VIEW_MAX = 1630
+"""Longest OPSD teacher view (persona + docs + customer message), in tokens."""
+MEASURED_GROUNDED_SFT_ROW_MAX = 1541
+"""Longest grounded SFT row (prompt + target with citation markers), in tokens."""
+
+
+def test_grounded_opsd_teacher_view_fits() -> None:
+    """The binding OPSD length is the TEACHER view: ms-swift encodes it with truncation 'raise'
+    and no resample (swift/rlhf_trainers/gkd_helpers.py:46), so an overflow stops the run."""
+    cfg = _load(CONFIG_DIR / "opsd-qwen35-4b-grounded.yaml")
+    assert MEASURED_TEACHER_VIEW_MAX + cfg["max_completion_length"] <= cfg["max_length"]
+    # vLLM never yields a student sequence the trainer cannot encode
+    assert cfg["vllm_max_model_len"] == cfg["max_length"]
+
+
+def test_grounded_opsd_vllm_memory() -> None:
+    cfg = _load(CONFIG_DIR / "opsd-qwen35-4b-grounded.yaml")
+    assert 0 < cfg["vllm_gpu_memory_utilization"] <= 0.25  # GB10 memory plan (gb10-notes.md)
+    assert json.loads(cfg["vllm_limit_mm_per_prompt"]) == {"image": 0, "video": 0}
+
+
+def test_grounded_sft_rows_fit() -> None:
+    sft = _load(CONFIG_DIR / "sft-qwen35-4b-grounded.yaml")
+    assert sft["max_length"] >= MEASURED_GROUNDED_SFT_ROW_MAX
