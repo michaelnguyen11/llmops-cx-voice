@@ -449,6 +449,10 @@ def test_bad_link_count_sums_problem_codes() -> None:
         ("answer", "{{link:1}}", "answer"),  # link only: not empty
         ("answer", "Here you go {{link:1}}", "answer"),
         ("answer", "Hi there! {{link:1}}", "answer"),  # greeting + link is not small talk
+        ("answer", "Hello {{link:1}}", "answer"),
+        ("answer", "Thanks, bye {{link:1}}", "answer"),
+        ("answer", "Bye Maya {{link:1}}", "answer"),
+        ("small_talk", "Thanks, bye {{link:1}}", "answer"),
         ("answer", "Let me check on that for you. {{link:1}}", "hedged_answer"),
         ("abstain", "Let me check on that for you. {{link:1}}", "hedged_answer"),
         ("abstain", "One moment {{link:1}}", "hedged_answer"),

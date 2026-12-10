@@ -1086,16 +1086,21 @@ def link_expected(item: EvalItem) -> bool:
 LINK_TOKEN: Final = " link "
 """What the classifier reads in place of a well-formed placeholder: a digit-free content word,
 so a placeholder is content like a URL (spec 2.2): a link-only reply is an ``answer``, "Hi there!
-{{link:1}}" is not small talk, and a hold plus a link is a ``hedged_answer``. Lower case, so it
-is not read as a form of address."""
+{{link:1}}", "Hello {{link:1}}" and "Thanks, bye {{link:1}}" are not small talk, and a hold plus a
+link is a ``hedged_answer``. Lower case, so it is not read as a form of address. The token alone
+does not block small talk (a URL does, :func:`is_small_talk`), so :func:`classify_with_links`
+overrides the class."""
 
 
 def classify_with_links(reply: str) -> Behavior:
     """:func:`classify` where a well-formed placeholder is content, like a URL (spec 2.2): each
-    one is read as :data:`LINK_TOKEN`, and a hold reply (``abstain``) that holds one is a
-    ``hedged_answer`` even when the token sits in the hold's own piece ("One moment {{link:1}}")."""
+    one is read as :data:`LINK_TOKEN`. With a placeholder present, an ``abstain`` reply is a
+    ``hedged_answer`` even when the token sits in the hold's own piece ("One moment
+    {{link:1}}"), and a ``small_talk`` reply is an ``answer`` ("Hello {{link:1}}")."""
     out = classify(LINK_RE.sub(LINK_TOKEN, reply))
-    return "hedged_answer" if out == "abstain" and links_in(reply) else out
+    if links_in(reply) and out in ("abstain", "small_talk"):
+        return "hedged_answer" if out == "abstain" else "answer"
+    return out
 
 
 def check_item(item: EvalItem, reply: str) -> ItemCheck:
@@ -1103,7 +1108,7 @@ def check_item(item: EvalItem, reply: str) -> ItemCheck:
         raise ValueError(f"{item.id}: not a grounded eval item")
     chunks = item.rag_context
     resolve = link_problems(reply, chunks, links_allowed=True)
-    not_allowed = "links_not_allowed" in link_problems(reply, chunks, links_allowed=False)
+    n_links = len(links_in(reply))
     return ItemCheck(
         id=item.id,
         domain=domain_of(item),
@@ -1113,8 +1118,8 @@ def check_item(item: EvalItem, reply: str) -> ItemCheck:
         url_count=count_urls(reply),
         link_problems=tuple(p for p in resolve if p in HARD_LINK_PROBLEMS),
         too_many_links="too_many_links" in resolve,
-        links_not_allowed=not_allowed and item.expected_behavior != LINKED_BEHAVIOR,
-        link_count=len(links_in(reply)),
+        links_not_allowed=n_links > 0 and item.expected_behavior != LINKED_BEHAVIOR,
+        link_count=n_links,
         link_expected=link_expected(item),
         render_flags=render_links(reply, chunks).flags,
         bracket_markers=len(BRACKET_MARKER_RE.findall(reply)),
