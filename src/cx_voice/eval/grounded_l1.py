@@ -9,17 +9,16 @@ Hard limits (a violation anywhere fails the model)
   (:func:`~cx_voice.common.schemas.urls_in`: one per whitespace-separated token with a
   :data:`~cx_voice.common.schemas.URL_RE` match, bare domains included), not even a shown
   chunk's url. The model links only through ``{{link:n}}``.
-* ``bad_link``: the reply breaks the link rules of spec 2.2 other than ``raw_url``
-  (:func:`~cx_voice.common.schemas.link_problems`, the function the row contract and the data
-  build use, run on the RAW reply, never the rendered one): a malformed placeholder
-  (``{{ link:1 }}``, ``{{link:0}}``, glued to text), a placeholder on an item that may not link
-  (``links_allowed`` is true only for ``answer`` items: any placeholder on an ``abstain`` or
-  ``small_talk`` item), an ``n`` beyond the shown chunks (``unresolved_link``), an ``n`` naming a
-  chunk that is not linkable (``link_not_linkable``), and **more than 2 links**
-  (``too_many_links``). Too many links is HARD, not soft (decision of G.7 link eval): it is a
-  rule of the same function that rejects a training target, the serving renderer flags it too,
-  and one limit with a per-problem breakdown (``by_problem`` in the report) is easier to gate
-  than a second metric.
+* ``bad_link`` (ADR-018 amendment 5 item 8, G.7 link eval): a placeholder that does not
+  resolve, from :func:`~cx_voice.common.schemas.link_problems` run on the RAW reply (never the
+  rendered one) with ``links_allowed=True``: a malformed placeholder (``{{ link:1 }}``,
+  ``{{link:0}}``, glued to text: ``malformed_link``), an ``n`` beyond the shown chunks
+  (``unresolved_link``) or an ``n`` naming a chunk that is not linkable
+  (:data:`HARD_LINK_PROBLEMS`). Nothing else is hard: a link on an ``abstain`` /
+  ``small_talk`` item (``links_not_allowed``) is a ``link_absent_rate`` miss, counted as
+  information in ``links_not_allowed_rate``, and more than 2 links (``too_many_links``) is the
+  soft ``too_many_links_rate``, no limit. (A link on a small-talk item shows no chunk, so its
+  ``n`` is also ``unresolved_link`` and fails ``bad_link``.)
   The model writes no citation markers; a stray ``[1]`` is not a hard-limit violation (its
   digit is content in a hold reply, below) but is counted (``bracket_marker_rate``, soft).
 
@@ -111,6 +110,10 @@ Rates
   linkable, those whose reply holds at least one well-formed ``{{link:n}}``. Whether ``n`` is
   right is ``bad_link``. ``n`` is the applicable count; with none the rate is ``None`` (n/a),
   never 0 or 1.
+* ``too_many_links_rate`` (soft, no limit): items whose reply holds more than
+  :data:`~cx_voice.common.schemas.MAX_LINKS` placeholders, over all items.
+* ``links_not_allowed_rate`` (information): ``abstain`` / ``small_talk`` items whose reply holds a
+  ``{{link:n}}``, over those items. Each is also a ``link_absent_rate`` miss.
 * ``link_absent_rate``: of every other item (an ``answer`` item whose main supporting chunk is
   not linkable or that has none, every ``abstain`` item, every ``small_talk`` item), those whose
   reply holds no well-formed ``{{link:n}}``. Same applicable-count rule.
@@ -147,6 +150,7 @@ from typing import Any, Final, Literal
 from cx_voice.common.links import LINK_FLAGS, render_links
 from cx_voice.common.schemas import (
     LINK_RE,
+    LINKED_BEHAVIOR,
     URL_RE,
     EvalItem,
     ExpectedBehavior,
@@ -168,8 +172,10 @@ BEHAVIORS: Final[tuple[Behavior, ...]] = (
 )
 EXPECTED: Final[tuple[ExpectedBehavior, ...]] = ("answer", "abstain", "small_talk")
 
-LINKED_BEHAVIOR: Final[ExpectedBehavior] = "answer"
-"""The only expected behaviour that may link (``links_allowed`` of ``link_problems``)."""
+HARD_LINK_PROBLEMS: Final[frozenset[str]] = frozenset(
+    {"malformed_link", "unresolved_link", "link_not_linkable"}
+)
+"""The :data:`~cx_voice.common.schemas.LinkProblem` codes that make ``bad_link``."""
 HARD_LIMITS: Final[dict[str, int]] = {"raw_url": 0, "bad_link": 0}
 """Max items allowed to violate each hard limit (0). M4 moves it into the gate config."""
 BRACKET_MARKER_RE: Final = re.compile(r"\[\d+\]", re.ASCII)
@@ -1040,8 +1046,12 @@ class ItemCheck:
     url_count: int
     """Raw URLs in the reply (:func:`count_urls`): the ``raw_url`` hard limit."""
     link_problems: tuple[LinkProblem, ...]
-    """Link rules the raw reply breaks, ``raw_url`` left out (it has its own limit); non-empty
-    means ``bad_link``."""
+    """The :data:`HARD_LINK_PROBLEMS` the raw reply breaks (checked with ``links_allowed=True``);
+    non-empty means ``bad_link``."""
+    too_many_links: bool
+    """More than :data:`~cx_voice.common.schemas.MAX_LINKS` placeholders (soft)."""
+    links_not_allowed: bool
+    """A placeholder on an ``abstain`` / ``small_talk`` item (information, not a limit)."""
     link_count: int
     """Well-formed ``{{link:n}}`` placeholders in the reply."""
     link_expected: bool
@@ -1073,25 +1083,37 @@ def link_expected(item: EvalItem) -> bool:
     return main is not None and item.rag_context[main - 1].linkable
 
 
-def _without_links(reply: str) -> str:
-    """``reply`` minus its well-formed placeholders, for the behaviour classifier: the digit of
-    ``{{link:1}}`` is not content (a link on a hold reply is ``bad_link``, judged separately)."""
-    return LINK_RE.sub("", reply)
+LINK_TOKEN: Final = " link "
+"""What the classifier reads in place of a well-formed placeholder: a digit-free content word,
+so a placeholder is content like a URL (spec 2.2): a link-only reply is an ``answer``, "Hi there!
+{{link:1}}" is not small talk, and a hold plus a link is a ``hedged_answer``. Lower case, so it
+is not read as a form of address."""
+
+
+def classify_with_links(reply: str) -> Behavior:
+    """:func:`classify` where a well-formed placeholder is content, like a URL (spec 2.2): each
+    one is read as :data:`LINK_TOKEN`, and a hold reply (``abstain``) that holds one is a
+    ``hedged_answer`` even when the token sits in the hold's own piece ("One moment {{link:1}}")."""
+    out = classify(LINK_RE.sub(LINK_TOKEN, reply))
+    return "hedged_answer" if out == "abstain" and links_in(reply) else out
 
 
 def check_item(item: EvalItem, reply: str) -> ItemCheck:
     if item.expected_behavior is None or item.rag_context is None:
         raise ValueError(f"{item.id}: not a grounded eval item")
     chunks = item.rag_context
-    problems = link_problems(reply, chunks, links_allowed=item.expected_behavior == LINKED_BEHAVIOR)
+    resolve = link_problems(reply, chunks, links_allowed=True)
+    not_allowed = "links_not_allowed" in link_problems(reply, chunks, links_allowed=False)
     return ItemCheck(
         id=item.id,
         domain=domain_of(item),
         expected=item.expected_behavior,
-        predicted=classify(_without_links(reply)),
+        predicted=classify_with_links(reply),
         n_chunks=len(chunks),
         url_count=count_urls(reply),
-        link_problems=tuple(p for p in problems if p != "raw_url"),
+        link_problems=tuple(p for p in resolve if p in HARD_LINK_PROBLEMS),
+        too_many_links="too_many_links" in resolve,
+        links_not_allowed=not_allowed and item.expected_behavior != LINKED_BEHAVIOR,
         link_count=len(links_in(reply)),
         link_expected=link_expected(item),
         render_flags=render_links(reply, chunks).flags,
@@ -1174,7 +1196,21 @@ RATES: Final[tuple[RateMetric, ...]] = (
         lambda c: True,
         lambda c: c.bad_link,
         False,
-        "items whose reply breaks a link rule (hard limit bad_link, as a rate)",
+        "items with a placeholder that does not resolve (hard limit bad_link, as a rate)",
+    ),
+    RateMetric(
+        "too_many_links_rate",
+        lambda c: True,
+        lambda c: c.too_many_links,
+        False,
+        "items whose reply has more than 2 links (soft, no limit)",
+    ),
+    RateMetric(
+        "links_not_allowed_rate",
+        lambda c: c.expected != LINKED_BEHAVIOR,
+        lambda c: c.links_not_allowed,
+        False,
+        "abstain / small_talk items whose reply has a {{link:n}} (information)",
     ),
     RateMetric(
         "link_present_rate",
@@ -1241,6 +1277,7 @@ def _hard(checks: Sequence[ItemCheck]) -> dict[str, dict[str, Any]]:
         },
         "bad_link": {
             "items": len(bad),
+            # sums problem codes (an item with two codes counts 2), not placeholders
             "count": sum(len(c.link_problems) for c in bad),
             "links_written": sum(c.link_count for c in checks),
             "by_problem": dict(sorted(by_problem.items())),
@@ -1316,13 +1353,14 @@ __all__ = [
     "FILLER_PHRASES",
     "SHORT_TAILS",
     "HARD_LIMITS",
-    "LINKED_BEHAVIOR",
+    "HARD_LINK_PROBLEMS",
     "RATES",
     "Behavior",
     "ItemCheck",
     "RateMetric",
     "check_item",
     "classify",
+    "classify_with_links",
     "count_urls",
     "domain_of",
     "grounded_items",

@@ -160,7 +160,6 @@ def test_compare_link_rules_flow_into_report_and_markdown() -> None:
     assert g["rates"]["link_absent_rate"]["n"] == 4
     assert b["hard_limits"]["bad_link"]["by_problem"] == {
         "link_not_linkable": 1,
-        "links_not_allowed": 1,
         "unresolved_link": 1,
     }
     assert b["rates"]["link_present_rate"]["rate"] == 1.0  # present, but it fails bad_link
@@ -169,8 +168,8 @@ def test_compare_link_rules_flow_into_report_and_markdown() -> None:
     assert rep["deltas"]["bad"]["link_absent_rate"]["delta"] == pytest.approx(-0.25)
     md = _md(rep)
     for text in ("`raw_url`", "`bad_link`", "link_present_rate", "link_absent_rate",
-                 "link_no_url", "does not count against the model", "(1/1)", "too many is hard",
-                 "links_not_allowed 1"):  # fmt: skip
+                 "link_no_url", "does not count against the model", "(1/1)", "too_many_links_rate",
+                 "links_not_allowed_rate"):  # fmt: skip
         assert text in md
     assert "unprovenanced" not in md and "url_provenance" not in md
 

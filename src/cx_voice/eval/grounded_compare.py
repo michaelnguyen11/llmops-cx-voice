@@ -68,6 +68,8 @@ L1_DELTAS: Final = (
     "bad_link_rate",
     "link_present_rate",
     "link_absent_rate",
+    "too_many_links_rate",
+    "links_not_allowed_rate",
     "bracket_marker_rate",
 )
 L2_DELTAS: Final = ("faithful", "human_likeness", "correctness")
@@ -338,7 +340,12 @@ _MAIN_RATES: Final = (
     "bad_link_rate",
     "bracket_marker_rate",
 )
-_LINK_RATES: Final = ("link_present_rate", "link_absent_rate")
+_LINK_RATES: Final = (
+    "link_present_rate",
+    "link_absent_rate",
+    "too_many_links_rate",
+    "links_not_allowed_rate",
+)
 _PCT_METRICS: Final = frozenset((*L1_DELTAS, "faithful"))
 
 
@@ -379,10 +386,10 @@ def render_markdown(report: Mapping[str, Any], meta: Mapping[str, Any]) -> str:
         + ", ".join(f"`{k}` {v}" for k, v in report["hard_limits"].items())
         + ". `raw_url`: a reply writes no raw URL (one per whitespace-separated token, bare "
         "domains included, a shown chunk's url too); the model links only through `{{link:n}}`. "
-        "`bad_link`: a reply breaks a link rule on the raw reply (`link_problems`): a malformed "
-        "placeholder, any placeholder on an abstain / small-talk item, an `n` beyond the shown "
-        "chunks, an `n` naming a chunk that is not linkable, or more than 2 links (too many is "
-        "hard). Replies carry no citation markers.",
+        "`bad_link`: a placeholder that does not resolve, on the raw reply (`link_problems`): "
+        "malformed, an `n` beyond the shown chunks, or an `n` naming a chunk that is not "
+        "linkable. A link on an abstain / small-talk item and more than 2 links are not hard "
+        "limits (see the rates below). Replies carry no citation markers.",
         "",
     ]  # fmt: skip
     rows = []
@@ -418,7 +425,9 @@ def render_markdown(report: Mapping[str, Any], meta: Mapping[str, Any]) -> str:
         "reply has a `{{link:n}}`. `link_absent_rate`: every other item (main chunk not "
         "linkable, abstain / not covered, small talk) whose reply has none. The count in "
         "brackets is hits / applicable items; with no applicable item the rate is n/a. "
-        "Resolution of each `n` is the `bad_link` limit above.",
+        "Resolution of each `n` is the `bad_link` limit above. `too_many_links_rate` (more "
+        "than 2 links, all items) is soft; `links_not_allowed_rate` (a link on an abstain / "
+        "small-talk item) is information.",
         "",
     ]
     out += _table(

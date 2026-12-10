@@ -402,16 +402,13 @@ def _linkable_item(behavior: str = "answer") -> EvalItem:
         ("answer", "Renew {{link:n}}", ("malformed_link",)),
         ("answer", "Renew {{link:1}}/extra", ("malformed_link",)),  # glued to text
         ("answer", "Renew {link:1}", ("malformed_link",)),
-        ("answer", "Renew {{link:1}} {{link:2}} {{link:1}}", ("too_many_links",)),
-        (
-            "answer",
-            "{{link:3}} {{link:4}} {{link:1}}",
-            ("unresolved_link", "link_not_linkable", "too_many_links"),
-        ),
-        ("abstain", "Let me check that {{link:1}}", ("links_not_allowed",)),  # link on abstain
+        ("answer", "Renew {{link:1}} {{link:2}} {{link:1}}", ()),  # too many: soft, not here
+        ("answer", "{{link:3}} {{link:4}} {{link:1}}", ("unresolved_link", "link_not_linkable")),
+        ("abstain", "Let me check that {{link:1}}", ()),  # chunk 1 resolves: not hard
+        ("abstain", "Let me check that {{link:3}}", ("link_not_linkable",)),
         ("abstain", "Let me check that for you.", ()),
-        # a small-talk item shows no chunks, so n=1 is also unresolved
-        ("small_talk", "Thanks, bye {{link:1}}", ("links_not_allowed", "unresolved_link")),
+        # a small-talk item shows no chunks, so any n is unresolved
+        ("small_talk", "Thanks, bye {{link:1}}", ("unresolved_link",)),
         ("small_talk", "Thanks, bye!", ()),
     ],
 )
@@ -422,24 +419,48 @@ def test_bad_link(behavior: str, reply: str, problems: tuple[str, ...]) -> None:
     assert c.bad_link == bool(problems)
 
 
-def test_too_many_links_is_a_hard_violation() -> None:
+def test_too_many_links_is_soft() -> None:
     it = _linkable_item()
     rep = l1_report(run_l1([it], {it.id: "A {{link:1}} B {{link:2}} C {{link:1}}"}))
-    assert rep["hard_limits"]["bad_link"]["items"] == 1
-    assert rep["hard_limits"]["bad_link"]["by_problem"] == {"too_many_links": 1}
-    assert rep["passed"] is False
+    assert rep["hard_limits"]["bad_link"]["items"] == 0 and rep["passed"]
+    assert _krate(rep["rates"]["too_many_links_rate"]) == {"k": 1, "n": 1, "rate": 1.0}
+    assert "too_many_links" not in HARD_LIMITS
+    ok = l1_report(run_l1([it], {it.id: "A {{link:1}} B {{link:2}}"}))
+    assert ok["rates"]["too_many_links_rate"]["k"] == 0
 
 
-def test_links_allowed_follows_the_behaviour_not_the_chunks() -> None:
-    """A linkable chunk on an abstain item still may not be linked."""
+def test_link_on_abstain_is_not_hard_but_an_absent_miss() -> None:
+    """A link on a linkable chunk of an abstain item resolves, so ``bad_link`` stays clean."""
     it = item("x", "abstain", public=[1, 2])
-    assert check_item(it, "One moment {{link:1}}").bad_link
+    c = check_item(it, "One moment {{link:1}}")
+    assert not c.bad_link and c.links_not_allowed
 
 
-def test_link_placeholder_digit_is_not_classifier_content() -> None:
-    it = item("x", "abstain", public=[1])
-    c = check_item(it, "Let me check {{link:1}}")
-    assert c.predicted == "abstain" and c.bad_link
+def test_bad_link_count_sums_problem_codes() -> None:
+    it = _linkable_item()
+    rep = l1_report(run_l1([it], {it.id: "{{link:3}} {{link:4}}"}))
+    b = rep["hard_limits"]["bad_link"]
+    assert b["items"] == 1 and b["count"] == 2  # two codes, one item
+
+
+@pytest.mark.parametrize(
+    ("behavior", "reply", "predicted"),
+    [
+        ("answer", "{{link:1}}", "answer"),  # link only: not empty
+        ("answer", "Here you go {{link:1}}", "answer"),
+        ("answer", "Hi there! {{link:1}}", "answer"),  # greeting + link is not small talk
+        ("answer", "Let me check on that for you. {{link:1}}", "hedged_answer"),
+        ("abstain", "Let me check on that for you. {{link:1}}", "hedged_answer"),
+        ("abstain", "One moment {{link:1}}", "hedged_answer"),
+        ("abstain", "Let me check on that for you.", "abstain"),
+        ("small_talk", "Hi there!", "small_talk"),
+    ],
+)
+def test_placeholder_is_content_for_the_classifier(
+    behavior: str, reply: str, predicted: str
+) -> None:
+    it = item("x", behavior, n_chunks=2, public=[1, 2])
+    assert check_item(it, reply).predicted == predicted
 
 
 # --- link present / absent rates ---------------------------------------------------------------
@@ -489,12 +510,13 @@ def test_link_present_and_absent_rates() -> None:
     assert rep["passed"]  # the links are well formed and resolve
 
 
-def test_link_on_an_abstain_item_counts_against_absent_and_bad_link() -> None:
+def test_link_on_an_abstain_item_is_an_absent_miss_not_a_hard_failure() -> None:
     it = item("a", "abstain", n_chunks=2, public=[1])
     rep = l1_report(run_l1([it], {it.id: "Let me check that {{link:1}}"}))
     assert _krate(rep["rates"]["link_absent_rate"]) == {"k": 0, "n": 1, "rate": 0.0}
-    assert rep["hard_limits"]["bad_link"]["by_problem"] == {"links_not_allowed": 1}
-    assert not rep["passed"]
+    assert _krate(rep["rates"]["links_not_allowed_rate"]) == {"k": 1, "n": 1, "rate": 1.0}
+    assert rep["hard_limits"]["bad_link"]["by_problem"] == {}
+    assert rep["passed"]
 
 
 def test_zero_applicable_items_is_not_applicable() -> None:
