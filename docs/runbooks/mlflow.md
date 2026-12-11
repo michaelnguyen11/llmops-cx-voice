@@ -198,6 +198,10 @@ params.`queue.cmd_kind` = 'swift sft' and metrics.`queue.run_s` > 3600
 
 Tracking is part of `cxv data build` (task 1.7, FR-D9). Browse the `cx-voice` experiment (UI: `http://localhost:5000` through the SSH tunnel). MLflow 3.18 has two views of the same experiment: **Model training** (runs, metrics, artifacts) and **GenAI** (Traces, Prompts, Evaluations).
 
+### Who ran it: session, task and PR tags
+
+Every run `cxv` creates (data build, publish, label and score experiments, eval, train cycles, queue jobs) copies three optional environment variables into tags: `CXV_SESSION` to `cxv.session`, `CXV_TASK` to `cxv.task` (a task ID such as `1.5`) and `CXV_PR` to `cxv.pr`. Set them in the shell that runs the command, not in `.env` (they differ per work stream): `CXV_SESSION=data-followups CXV_TASK=1.5 CXV_PR=60 uv run cxv data build ...`. `cxv queue submit` stores them with the job, so the job's run and the commands inside it carry the submitter's tags (never the queue worker's own). Judge traces carry them too. A `swift` job submitted by hand without a pre-created run (`cxv train run` pre-creates one) gets its run from the HF callback inside the container, without these tags. Runs always go to `MLFLOW_EXPERIMENT_NAME` (default `cx-voice`): `Default` is refused with a tracking error, any other name logs a warning. Filter: `tags.cxv.session = 'data-followups'`.
+
 ### What a data build writes
 
 Every build gets a run from its first second, published or not (`--no-publish`, `--limit` and `--score-limit` pilots included). Name `data-build-<UTC stamp>`; after a successful publish the same run is renamed `data-build-vN` (there is one run per build, never two). It ends FINISHED, FAILED, or KILLED (Ctrl-C, or a Claude usage-limit pause: tag `cxv.status=paused_usage_limit`; re-run the same command to resume).
@@ -257,6 +261,7 @@ tags.cxv.status = 'paused_usage_limit'
 tags.cxv.stop_reason = 'usage_limit'
 tags.cxv.attempt_group = '<group>'
 tags.cxv.config_hash = '<hash>'
+tags.cxv.session = '<session>' and tags.cxv.task = '1.5'
 params.judge.rubric_sha = '<sha>'
 metrics.judge.latency_p95_s > 30
 attributes.status = 'FAILED'

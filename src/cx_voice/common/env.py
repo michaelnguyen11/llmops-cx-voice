@@ -38,6 +38,27 @@ _FLOATS = {
 _PATHS = {"CXV_CACHE_DIR": "cxv_cache_dir", "CXV_RUNS_DIR": "cxv_runs_dir"}
 
 
+CONTEXT_ENV: Mapping[str, str] = {
+    "CXV_SESSION": "cxv.session",
+    "CXV_TASK": "cxv.task",
+    "CXV_PR": "cxv.pr",
+}
+"""Optional, non-secret env vars copied as tags onto every MLflow run CX Voice creates (who ran
+it, for which task and PR). Read from the process environment, not from ``.env``."""
+_MAX_TAG = 250
+
+
+def context_tags(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """``cxv.session`` / ``cxv.task`` / ``cxv.pr`` from ``CXV_SESSION`` / ``CXV_TASK`` /
+    ``CXV_PR`` (default ``os.environ``); unset or blank variables give no tag."""
+    env = os.environ if environ is None else environ
+    return {
+        tag: value.strip()[:_MAX_TAG]
+        for name, tag in CONTEXT_ENV.items()
+        if (value := env.get(name, "")).strip()
+    }
+
+
 class SettingsError(RuntimeError):
     """Missing or invalid settings. Never contains a value."""
 

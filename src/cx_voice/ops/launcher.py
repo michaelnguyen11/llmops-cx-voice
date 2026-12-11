@@ -38,7 +38,8 @@ CONTAINER_HF = "/hf-cache"
 HOST_CONTAINER_CACHE_SUBDIR = "container"  # <CXV_CACHE_DIR>/container, not the queue spool
 
 # Non-secret per-job variables captured from the submitter's environment (stored in the job).
-JOB_PASSTHROUGH = ("CXV_PARENT_RUN_ID", "MLFLOW_RUN_ID")
+JOB_PASSTHROUGH = ("CXV_PARENT_RUN_ID", "MLFLOW_RUN_ID", "CXV_SESSION", "CXV_TASK", "CXV_PR")
+"""Captured at submit (run ids, run context tags) and set in the job's environment."""
 # Needed by any host process (python, docker clients); no credentials among them.
 HOST_BASE_ENV = (
     "PATH",
