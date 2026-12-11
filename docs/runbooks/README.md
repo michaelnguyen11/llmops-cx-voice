@@ -13,4 +13,6 @@
 | [grounded-retrieve.md](grounded-retrieve.md) | Retrieve stage of the grounded build: MultiDoc2Dial loader, BM25 and `oscar_rag` retrievers, caching, recall@k (task G.2) |
 | [eval-grounded.md](eval-grounded.md) | `cxv eval grounded`: plain vs grounded comparison report, hard limits, exit codes (task G.7) |
 | [grounded-training.md](grounded-training.md) | Grounded SFT and OPSD configs: how to run, token lengths, memory, time estimates, train/serve gap (task G.6) |
+| [drift-check.md](drift-check.md) | Tool and policy drift check: L1 tool-call validity on SFT vs every OPSD checkpoint (task 3.7) |
 | [data-build.md](data-build.md) | `cxv data build` and `cxv data approve`: stages, publishing, the eval-vE rule, unscored builds (task 1.7) |
+| [opsd-metrics-report.md](opsd-metrics-report.md) | Fill `reports/train/opsd-metrics.md` from an OPSD run: completion, probe KL, persona and drift (task 3.8) |

@@ -294,6 +294,14 @@ def train_run(
         typer.Option(help="Tag cxv.task (default: env CXV_TASK, else 2.3 for sft, 3.1 for rlhf)"),
     ] = None,
     pr: Annotated[str | None, typer.Option(help="Tag cxv.pr (default: env CXV_PR)")] = None,
+    val_subset: Annotated[
+        int | None,
+        typer.Option(
+            min=1,
+            help="Evaluate during training on N seeded rows of the SFT val/test file "
+            "(monitoring only, never for checkpoint selection) instead of the whole file",
+        ),
+    ] = None,
 ) -> None:
     """Inject run keys, open the MLflow parent run, queue `swift sft|rlhf`, push the adapter.
 
@@ -304,7 +312,7 @@ def train_run(
 
     opts = train.RunOptions(
         swift_yaml, data, adapter, dry_run, max_steps, push, wait,
-        allow_unapproved_dataset, session, task, pr,
+        allow_unapproved_dataset, session, task, pr, val_subset,
     )  # fmt: skip
     code, payload = train.run_train(_train_deps(_settings()), opts, _err)
     _emit(payload, code)

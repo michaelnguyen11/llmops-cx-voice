@@ -155,6 +155,36 @@ def test_moved_conversation_keeps_its_label_request() -> None:
     assert rep.sent == 0 and not judge.seen
 
 
+def test_label_split_metrics_of_a_resplit_corpus() -> None:
+    """Per-split counts sum to the totals, and a moved turn counts under its new split."""
+    cs, c = corpus(120), cfg(test=0.2, eval_=0.2)
+    plan = plan_resplit(cs, c)
+    assert plan.assign
+    moved = [
+        x.model_copy(
+            update={"meta": {**(x.meta or {}), "assigned_split": plan.assign[x.conversation_id]}}
+        )
+        if x.conversation_id in plan.assign
+        else x
+        for x in cs
+    ]
+    _, rep = lb.label_conversations(
+        moved, CHUNKS, SCORE, FakeJudge(), seed=42, limit=40, splits=lb.LABEL_SPLITS
+    )
+    m = rep.as_metrics()
+
+    def total(name: str) -> float:
+        return sum(m[f"label.split.{s}.{name}"] for s in lb.LABEL_SPLITS)
+
+    assert (total("pool"), total("sent"), total("labelled")) == (rep.pool, rep.sent, rep.labelled)
+    assert rep.sent == 40 and rep.labelled == 40
+    # one eligible turn per conversation: a moved conversation counts under plan.assign[id]
+    expected = Counter(plan.assign.get(x.conversation_id, TRAIN) for x in cs)
+    for s in lb.LABEL_SPLITS:
+        assert m[f"label.split.{s}.pool"] == float(expected[s])
+    assert m[f"label.split.{TEST}.pool"] > 0 and m[f"label.split.{EVAL}.pool"] > 0
+
+
 def test_answer_in_context_and_conversion_apply_per_split() -> None:
     """Moved conversations are ordinary test / eval conversations for the variants stage."""
     c = make_cfg(eval_=0.999)

@@ -178,3 +178,20 @@ def test_grounded_opsd_vllm_memory() -> None:
 def test_grounded_sft_rows_fit() -> None:
     sft = _load(CONFIG_DIR / "sft-qwen35-4b-grounded.yaml")
     assert sft["max_length"] >= MEASURED_GROUNDED_SFT_ROW_MAX
+
+
+@pytest.mark.parametrize("path", [p for p in RUNNABLE if p.name.startswith("opsd-")], ids=str)
+def test_opsd_files_log_step_metrics(path: Path) -> None:
+    """Roadmap step 1: the OPSD metrics callback, its plugin and its input are on."""
+    cfg = _load(path)
+    assert "plugins/cxv_opsd_metrics.py" in cfg["external_plugins"]
+    assert cfg["callbacks"] == ["cxv_opsd_metrics"]
+    assert cfg["log_completions"] is True
+    assert 50 % cfg["logging_steps"] == 0
+
+
+@pytest.mark.parametrize("path", [p for p in FILES if p.name.startswith("sft-")], ids=str)
+def test_sft_files_have_no_opsd_metrics(path: Path) -> None:
+    cfg = _load(path)
+    assert "callbacks" not in cfg
+    assert "plugins/cxv_opsd_metrics.py" not in cfg["external_plugins"]

@@ -95,8 +95,9 @@ def stop_reason(status: str) -> str:
 
 
 def label_report_of(manifest: Mapping[str, Any]) -> dict[str, Any] | None:
-    """The label report of a grounded build's manifest, ``{"skipped": True}`` when the grounded
-    build ran no label stage, ``None`` for a plain build."""
+    """The label report of a grounded build's manifest (counts and judge settings, no row
+    content), ``{"skipped": True}`` when the grounded build ran no label stage, ``None`` for a
+    plain build."""
     grounded = (manifest.get("build") or {}).get("grounded")
     if grounded is None:
         return None

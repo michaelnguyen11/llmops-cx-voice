@@ -24,9 +24,11 @@ ms-swift facts at the pinned commit ``93e0f54`` this module relies on:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
+import random
 import re
 import secrets
 import shutil
@@ -131,6 +133,8 @@ class RunOptions:
     session: str | None = None
     task: str | None = None
     pr: str | None = None
+    val_subset: int | None = None
+    """Mid-training evals on N seeded rows of the SFT val/test file (monitoring only)."""
 
 
 @dataclass
@@ -228,6 +232,8 @@ class Prepared:
     original_yaml: str
     prov: Provenance
     start_adapter: dict[str, Any] | None
+    val_subset: dict[str, Any] | None = None  # the record kept in train_run.json
+    val_subset_doc: dict[str, Any] | None = None  # the record plus the row ids (artifact)
     tags: dict[str, str] = field(default_factory=dict)
 
 
@@ -257,6 +263,50 @@ def has_rows(path: Path) -> bool:
         return False
     with path.open("rb") as fh:
         return any(line.strip() for line in fh)
+
+
+def _row_id(line: str, index: int) -> str:
+    """The row's ``id`` field, else ``#<0-based line index>``."""
+    try:
+        row = json.loads(line)
+    except ValueError:
+        row = None
+    rid = row.get("id") if isinstance(row, dict) else None
+    return str(rid) if isinstance(rid, str | int) and not isinstance(rid, bool) else f"#{index}"
+
+
+def make_val_subset(
+    src: Path, rel: str, n: int, seed: int
+) -> tuple[Path, dict[str, Any], dict[str, Any]]:
+    """Pick ``n`` rows of the SFT val/test file with ``random.Random(seed)``, kept in file order.
+
+    Deterministic: the same file, seed and ``n`` give the same rows. ms-swift has no eval-only
+    mode and evaluates all of ``val_dataset`` at every eval step
+    (``swift/arguments/base_args/base_args.py:438-444``, ``data_args.py:129-135``), so the subset
+    is written as its own file. ``n >= rows``: the whole file is used. Returns
+    ``(path to inject, record, record with ids)``.
+    """
+    lines = [(i, ln) for i, ln in enumerate(src.read_text().splitlines()) if ln.strip()]
+    total = len(lines)
+    whole = n >= total
+    chosen = (
+        lines if whole else [lines[i] for i in sorted(random.Random(seed).sample(range(total), n))]
+    )
+    path = src
+    if not whole:
+        path = src.with_name(f"{src.stem}-subset-{n}.jsonl")
+        path.write_text("".join(f"{ln}\n" for _, ln in chosen))
+    record: dict[str, Any] = {
+        "n": n,
+        "seed": seed,
+        "source_file": rel,
+        "rows_total": total,
+        "rows_selected": len(chosen),
+        "whole_file": whole,
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+    }
+    ids = [_row_id(ln, i) for i, ln in chosen]
+    return path, record, {**record, "ids": ids}
 
 
 def load_swift(deps: RunDeps, path: Path) -> dict[str, Any]:
@@ -495,14 +545,31 @@ def _prepare_in(
     ):
         val_rel, legacy = plan.legacy_val, True
     val_file: str | None = None
+    subset: tuple[dict[str, Any], dict[str, Any]] | None = None
     if val_rel:
         if has_rows(data_dir / val_rel):
-            val = [str(data_dir / val_rel)]
+            val_path = data_dir / val_rel
             val_file = val_rel
             if legacy:
                 val_note = f"dataset predates task 1.6 (dev->test rename): using legacy {val_rel}"
+            if opts.val_subset is not None:
+                val_path, rec, doc = make_val_subset(
+                    val_path, val_rel, opts.val_subset, int(cfg["seed"])
+                )
+                subset = (rec, doc)
+                if rec["whole_file"]:
+                    whole = (
+                        f"--val-subset {opts.val_subset} >= {rec['rows_total']} rows: "
+                        f"the whole {val_rel} is used"
+                    )
+                    val_note = f"{val_note}; {whole}" if val_note else whole
+            val = [str(val_path)]
         else:
-            val_note = f"{val_rel} is missing or empty: no val_dataset"
+            which = " (legacy pre-1.6 file)" if legacy else ""
+            val_note = f"{val_rel}{which} is missing or empty: no val_dataset"
+    if opts.val_subset is not None and subset is None:
+        ignored = "--val-subset ignored: this run has no val file"
+        val_note = f"{val_note}; {ignored}" if val_note else ignored
     adapter_local: str | None = None
     adapter_sha: str | None = None
     if adapter:
@@ -554,8 +621,12 @@ def _prepare_in(
         original_yaml=opts.swift_yaml.read_text(),
         prov=prov,
         start_adapter=adapter.as_json(deps.model_repo) if adapter else None,
+        val_subset=subset[0] if subset else None,
+        val_subset_doc=subset[1] if subset else None,
     )
     prep.tags = run_tags(opts, prep)
+    if prep.val_subset_doc:
+        (run_dir / "val_subset_ids.json").write_text(json.dumps(prep.val_subset_doc, indent=2))
     (run_dir / "lineage.json").write_text(json.dumps(lineage_json(prep), indent=2))
     return prep
 
@@ -571,6 +642,12 @@ def lineage_json(prep: Prepared) -> dict[str, Any]:
         out["experiment_only_reason"] = ",".join(prep.prov.reasons)
     if prep.start_adapter:
         out["start_adapter"] = prep.start_adapter
+    out["val_file"] = prep.val_file
+    out["val_legacy_split"] = prep.val_legacy
+    if prep.val_subset:
+        out["val_subset"] = {
+            k: prep.val_subset[k] for k in ("n", "seed", "source_file", "rows_total", "sha256")
+        }
     return out
 
 
@@ -629,6 +706,8 @@ def run_train(deps: RunDeps, opts: RunOptions, log: Log) -> Result:
 def _run(deps: RunDeps, opts: RunOptions, log: Log) -> Result:
     if opts.max_steps is not None and opts.max_steps < 1:
         raise Refused("--max-steps must be at least 1")
+    if opts.val_subset is not None and opts.val_subset < 1:
+        raise Refused("--val-subset must be at least 1")
     cfg = load_swift(deps, opts.swift_yaml)
     deps.tracker.check_server()
     variant = variant_of(opts.swift_yaml)
@@ -663,6 +742,7 @@ def _base_payload(prep: Prepared) -> dict[str, Any]:
         "dataset_approved": prep.prov.dataset_approved,
         "experiment_only": prep.prov.experiment_only,
         "start_adapter": prep.start_adapter,
+        "val_subset": prep.val_subset,
         "val_file": prep.val_file,
         "val_legacy_split": prep.val_legacy,
     }
@@ -708,12 +788,16 @@ def _create_runs(deps: RunDeps, opts: RunOptions, prep: Prepared) -> tuple[str, 
         ptags["cxv.start_adapter_repo"] = str(sa["repo"])
     if opts.max_steps is not None:
         ptags["cxv.max_steps"] = str(opts.max_steps)
+    if prep.val_subset:
+        ptags["cxv.val_subset"] = str(prep.val_subset["n"])
     parent = t.create_child_run(f"train-{prep.kind}-{prep.run_id}", tags=ptags)
     child: str | None = None
     try:
         t.log_config(parent, prep.resolved, prep.config_hash)
         t.log_lineage(parent, prep.lineage)
         t.log_text(parent, prep.original_yaml, "swift_config.yaml")
+        if prep.val_subset_doc:
+            t.log_dict(parent, prep.val_subset_doc, "val_subset_ids.json")
         t.log_dataset_input(
             parent,
             name=f"cx-voice-data:{st.version}",
@@ -774,6 +858,7 @@ def _initial_state(
         "start_adapter": prep.start_adapter,
         "partial_logged": False,
         "max_steps": opts.max_steps,
+        "val_subset": prep.val_subset,
         "val_file": prep.val_file,
         "val_legacy_split": prep.val_legacy,
         "push": opts.push,
