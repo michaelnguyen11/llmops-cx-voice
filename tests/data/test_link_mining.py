@@ -77,7 +77,9 @@ def test_no_kept_template_holds_a_url_digit_or_non_generic_word() -> None:
 
 
 def test_min_count_and_source_counts_are_recorded() -> None:
-    texts = ["More info here: https://x.example.com/1"] * 3 + ["Look here: https://x.example.com/2"]
+    texts = ["More info here: https://x.example.com/1"] * 3 + [
+        "Details here: https://x.example.com/2"
+    ]
     doc = lm.mine({"abcd": texts, "twitter": texts[:2]}, min_count=3)
     assert templates(doc) == ["More info here: {{link:n}}"]
     assert doc["phrases"][0]["count"] == 5  # type: ignore[index]
@@ -143,3 +145,34 @@ def test_committed_resource_asserts_nothing_about_the_page_and_records_its_sourc
     src = doc["source_data"]
     assert src["abcd"]["pinned"] is True and src["abcd"]["commit"]
     assert {src[k]["hf_id"] for k in ("twitter", "ubuntu")} and not src["twitter"]["pinned"]
+
+
+def test_owner_excluded_tone_phrases_are_filtered_with_their_own_reason() -> None:
+    """Owner decision 2026-12-11: exactly these three are dropped; nothing broader."""
+    assert {
+        "Look here: {{link:n}}",
+        "Check out: {{link:n}}",
+        "Check this out: {{link:n}}",
+    } == lm.OWNER_EXCLUDED
+    for text in (
+        "Look here: https://x.example.com/1",
+        "check out: https://x.example.com/1",
+        "Sure, check this out: https://x.example.com/1",
+    ):
+        doc = mined([text])
+        assert doc["phrases"] == [] and doc["filtered"] == {"owner_excluded_tone": 1}  # type: ignore[comparison-overlap]
+    for text in (
+        "For more info, check out: https://x.example.com/1",  # not named by the owner
+        "Check it out: https://x.example.com/1",
+    ):
+        assert len(mined([text])["phrases"]) == 1  # type: ignore[arg-type]
+
+
+def test_committed_resource_has_no_owner_excluded_phrase() -> None:
+    doc = json.loads(lm.RESOURCE.read_text(encoding="utf-8"))
+    phrases = set(lm.load_phrases())
+    assert not phrases & lm.OWNER_EXCLUDED
+    assert "For more info, check out: {{link:n}}" in phrases
+    assert len(phrases) == lm.MAX_PHRASES == 9
+    assert doc["filtered"]["owner_excluded_tone"] > 0
+    assert not {r["template"] for r in doc["runners_up"]} & (phrases | lm.OWNER_EXCLUDED)

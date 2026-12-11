@@ -17,7 +17,8 @@ Pipeline per agent turn that holds a raw URL (:func:`~cx_voice.common.schemas.ur
    allow-list of function words and generic link words: no brand, product, name, handle, number
    or e-mail can pass), it has 2 to :data:`MAX_WORDS` words, it is not a bare URL, and it is a
    whole line (it ends with a colon before the link or holds a :data:`LINK_NOUNS` word:
-   "Check {{link:n}}" is a fragment).
+   "Check {{link:n}}" is a fragment), and it is not one of the :data:`OWNER_EXCLUDED` tone
+   decisions.
 
 Phrases seen at least ``min_count`` times become the curated list; selection per row is
 deterministic (:func:`cx_voice.data.link_targets.pick_template`). The result is
@@ -54,7 +55,20 @@ MAX_WORDS: Final = 9
 MAX_TAIL_WORDS: Final = 4
 MIN_COUNT: Final = 5
 """A phrase must be seen this often to be kept (a one-off is a person's habit, not a pattern)."""
-MAX_PHRASES: Final = 12
+MAX_PHRASES: Final = 9
+RUNNERS_UP: Final = 12
+"""The next-ranked phrases after the kept ones are written to the resource (``runners_up``, never
+used) so a review can see what a cap or an exclusion would bring in."""
+OWNER_EXCLUDED: Final[frozenset[str]] = frozenset(
+    {
+        "Look here: {{link:n}}",
+        "Check out: {{link:n}}",
+        "Check this out: {{link:n}}",
+    }
+)
+"""Owner decision, 2026-12-11 (tone): "Drop "Look here", "Check out" and "Check this out"". Exactly
+these three templates, nothing broader: "For more info, check out:" is a different, more complete
+phrase the owner did not name and stays. Filter reason ``owner_excluded_tone``."""
 RESOURCE: Final = Path(__file__).resolve().parents[3] / "resources" / "link_phrases.json"
 
 GENERIC_WORDS: Final[frozenset[str]] = frozenset(
@@ -289,6 +303,8 @@ def reject_reason(template: str) -> str | None:
     colon = template.split(PLACEHOLDER)[0].rstrip().endswith(":")
     if n < 2 or not (colon or any(w.lower() in LINK_NOUNS for w in words)):
         return "fragment"
+    if template in OWNER_EXCLUDED:
+        return "owner_excluded_tone"
     return None
 
 
@@ -338,6 +354,7 @@ def mine(
         ((t, n) for t, n in counts.items() if n >= min_count), key=lambda x: (-x[1], x[0])
     )
     kept = ranked[:MAX_PHRASES]
+    runners_up = ranked[MAX_PHRASES : MAX_PHRASES + RUNNERS_UP]
     return {
         "version": 2,
         "placeholder": PLACEHOLDER,
@@ -349,12 +366,14 @@ def mine(
             "max_phrases": MAX_PHRASES,
             "allow_list_sha256": _sha("\n".join(sorted(GENERIC_WORDS))),
             "deny_words": sorted(DENY_WORDS),
+            "owner_excluded": sorted(OWNER_EXCLUDED),
             "link_nouns": sorted(LINK_NOUNS),
         },
         "sources": stats,
         "filtered": dict(sorted(filtered.items())),
         "distinct_generic_candidates": len(counts),
         "dropped_below_min_count": seen_once,
+        "runners_up": [{"template": t, "count": n} for t, n in runners_up],
         "phrases": [
             {
                 "template": t,
