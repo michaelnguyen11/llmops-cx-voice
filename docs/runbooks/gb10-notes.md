@@ -62,15 +62,19 @@ Get or re-check a digest without pulling: `docker buildx imagetools inspect nvcr
   - Triton prints "Triton 3.9.0 or newer is recommended for Blackwell" (the image ships 3.8.0); the
     fla kernels compile and match anyway. The first training step is about 20 s slower while
     Triton JIT-compiles. [verified]
-  - Parity (`scripts/gb10/kernel_parity.py`, MLflow run `7569a1342e744937a89abb9907acc244`;
-    the script prints `PARITY` lines and logs nothing, so they were logged to MLflow by hand):
+  - Parity (`scripts/gb10/kernel_parity.py`). The script prints `PARITY` lines and logs
+    nothing; they were logged to MLflow by hand, with the script as an artifact.
     - Op level, fwd+bwd, package against the unwrapped torch bodies in modeling_qwen3_5.py (g in
-      fp32, as the model computes it): GDN output 0.56%, GDN grads ≤0.84%, conv output 0.30%,
-      conv grads ≤0.42%; the transformers wrappers return exactly the package outputs. All four
-      wrapped ops (chunk and recurrent gated delta rule, conv fn and update) resolve to fla /
-      causal_conv1d. `install-ms-swift.sh` runs this with `--require` (NaN or >3% fails). The
-      first logged run (MLflow `7569a1342e744937a89abb9907acc244`) used an earlier version of
-      the script: conv against a hand-written fp32 reference, forward only (0.17%). [verified]
+      fp32, as the model computes it), re-measured with the current script at PR #85 head
+      `836f07f` by `install-ms-swift.sh` (MLflow `c6f2e65440c44cca8562861ba13c952e`): GDN output
+      0.56%, GDN grads ≤0.84%, conv output 0.30%, conv grads ≤0.42%; the transformers wrappers
+      return exactly the package outputs; all four wrapped ops (chunk and recurrent gated delta
+      rule, conv fn and update) resolve to fla / causal_conv1d. `--require` fails on NaN or >3%.
+      The decode ops are only checked for resolution, not parity: add a parity check before any
+      eval decodes through transformers (serving and OPSD rollouts use vLLM). [verified]
+    - The first run (MLflow `7569a1342e744937a89abb9907acc244`) used an earlier script: g in bf16,
+      conv forward only against a hand-written fp32 reference (0.17%). The model-level numbers
+      below come from that run. [verified]
     - Model level, Qwen3.5-4B, 32 dev rows (5,485 tokens), against an fp32 torch-path reference:
       torch-bf16 mean |Δlogprob| 0.0215, p99 0.133, top-1 98.65%; fla-bf16 0.0218, p99 0.133,
       top-1 98.65%. This is the same error level as the current path. [verified]
