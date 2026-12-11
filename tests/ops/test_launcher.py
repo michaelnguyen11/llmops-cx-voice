@@ -173,6 +173,7 @@ def test_env_files_are_masked_in_the_container(
     repo = tmp_path / "repo"
     (repo / "secrets").mkdir(parents=True)
     (repo / "secrets" / "my.env").write_text("x")
+    (repo / ".env").write_text("x")
     base = {
         **BASE,
         "CXV_DOCKER_CMD": str(docker_bin),
@@ -184,6 +185,21 @@ def test_env_files_are_masked_in_the_container(
     mounts = values(argv, "-v")
     assert "/dev/null:/workspace/.env:ro" in mounts
     assert "/dev/null:/workspace/secrets/my.env:ro" in mounts
+
+
+def test_absent_env_file_is_not_masked(
+    settings: Settings, docker_bin: Path, tmp_path: Path
+) -> None:
+    """Masking a missing path makes docker create it on the host as root (worktree .env)."""
+    from cx_voice.ops.launcher import launch_spec as spec_for
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    base = {**BASE, "CXV_DOCKER_CMD": str(docker_bin), "CXV_ENV_FILE": str(repo / "none.env")}
+    argv = spec_for(
+        settings=settings, base=base, image="swift", command=["x"], job_id="j", repo=repo
+    ).argv
+    assert not [m for m in values(argv, "-v") if m.startswith("/dev/null:")]
 
 
 def test_sg_prefix_names_the_docker_binary(

@@ -215,7 +215,12 @@ def prepare_mount_dirs(settings: Settings, base: Mapping[str, str]) -> tuple[Pat
 
 
 def hidden_env_files(repo: Path, base: Mapping[str, str]) -> list[Path]:
-    """Repo ``.env`` and a ``CXV_ENV_FILE`` target inside the repo: masked in the container."""
+    """Repo ``.env`` and a ``CXV_ENV_FILE`` target inside the repo: masked in the container.
+
+    Only files that exist: docker creates a missing bind-mount target on the host, as root, so
+    masking an absent ``.env`` (e.g. in a git worktree) left an empty root-owned, mode-644
+    ``.env`` there, which ``cxv``'s chmod-600 check then refused. Nothing absent needs hiding.
+    """
     root = repo.resolve()
     found = [root / ".env"]
     explicit = base.get("CXV_ENV_FILE")
@@ -223,7 +228,7 @@ def hidden_env_files(repo: Path, base: Mapping[str, str]) -> list[Path]:
         target = Path(explicit).expanduser().resolve()
         if target.is_relative_to(root) and target not in found:
             found.append(target)
-    return found
+    return [p for p in found if p.exists() or p.is_symlink()]
 
 
 def _mounts(repo: Path, cache: Path, hf: Path, runs: Path, hidden: list[Path]) -> list[str]:
