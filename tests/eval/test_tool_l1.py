@@ -122,3 +122,71 @@ def test_wrong_argument_and_missing_call() -> None:
 def test_prose_reply_fails_everything() -> None:
     check = check_tool_item(_item([{"name": "get_weather", "arguments": {"city": "Paris"}}]), "Hi!")
     assert not any((check.parsed, check.schema_valid, check.name_match, check.exact_match))
+
+
+# --- review of #86 ----------------------------------------------------------------------------
+
+THINK_OFF = "<think>\n\n</think>\n\n"  # ms-swift's decoded response prefix with thinking off
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '[{"name": "get_weather", "arguments": {"city": "Paris"}}]',
+        '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Paris"}}\n</tool_call>',
+        _xml("get_weather", city="Paris"),
+    ],
+)
+def test_thinking_off_prefix_is_dropped(body: str) -> None:
+    assert parse_calls(THINK_OFF + body, TOOLS) == [Call("get_weather", {"city": "Paris"})]
+
+
+ZIP_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "lookup",
+            "parameters": {
+                "type": "object",
+                "properties": {"zip": {"type": "string"}, "n": {"type": ["integer", "null"]}},
+            },
+        },
+    }
+]
+
+
+def _zip_item(args: dict[str, object]) -> dict[str, object]:
+    return {
+        "id": "xlam:2",
+        "tools": ZIP_TOOLS,
+        "expected_tool_call": {"calls": [{"name": "lookup", "arguments": args}]},
+    }
+
+
+@pytest.mark.parametrize(
+    ("expected", "reply_args", "match"),
+    [
+        ({"zip": "02134"}, {"zip": 2134}, False),  # a string id keeps its leading zero
+        ({"zip": "1e3"}, {"zip": 1000}, False),
+        ({"n": "3"}, {"n": 3}, True),  # numeric parameter: "3" == 3
+        ({"n": 3}, {"n": 3.0}, True),
+        ({"zip": 7890}, {"zip": "7890"}, True),  # gold number on a string param, as XML reads it
+    ],
+)
+def test_numeric_strings_fold_only_for_numeric_parameters(
+    expected: dict[str, object], reply_args: dict[str, object], match: bool
+) -> None:
+    reply = json.dumps({"name": "lookup", "arguments": reply_args})
+    assert check_tool_item(_zip_item(expected), reply).exact_match is match
+
+
+def test_union_types_coerce_without_error() -> None:
+    (call,) = parse_calls(_xml("lookup", n="null", zip="007"), ZIP_TOOLS)
+    assert call.arguments == {"n": None, "zip": "007"}
+    (call,) = parse_calls(_xml("lookup", n="4"), ZIP_TOOLS)
+    assert call.arguments == {"n": 4}
+
+
+def test_gold_number_on_string_param_matches_its_xml_rendering() -> None:
+    item = _zip_item({"zip": 7890})
+    assert check_tool_item(item, _xml("lookup", zip="7890")).exact_match
