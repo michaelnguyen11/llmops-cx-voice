@@ -36,15 +36,16 @@ def test_plain_name_is_unchanged_for_phase_minus_1() -> None:
     cfg = load_data_config(ROOT / "configs/data/phase-minus-1.yaml", env=ENV)
     h = data_config_hash(cfg)
     assert h == PHASE_MINUS_1_HASH
-    assert cli_ops.local_dir(S, _opts(), h).name == "853cdbf3d6ad-e1-unscored"
-    assert cli_ops.local_dir(S, _opts(limit=5), h).name == "853cdbf3d6ad-e1-unscored-limit5"
+    assert cli_ops.local_dir(S, _opts(), h, cfg).name == "853cdbf3d6ad-e1-unscored"
+    assert cli_ops.local_dir(S, _opts(limit=5), h, cfg).name == "853cdbf3d6ad-e1-unscored-limit5"
 
 
 def test_grounded_name_gets_a_short_safe_template_token() -> None:
     tok = rag_prompt.template_token()
     assert re.fullmatch(r"[0-9a-f]{8}", tok)
     opts = _opts(label_limit=5, label_splits=("train", "test", "eval"))
-    name = cli_ops.local_dir(S, opts, "4bf059a15474", grounded=True).name
+    cfg = load_data_config(ROOT / "configs/data/grounded-pilot.yaml", env=ENV)
+    name = cli_ops.local_dir(S, opts, "4bf059a15474", cfg).name
     assert name == f"4bf059a15474-e1-unscored-label5-lstrain+dev+eval-t{tok}"
 
 
@@ -56,7 +57,7 @@ def test_a_new_template_gets_a_new_dir_but_no_hash_moves(monkeypatch: pytest.Mon
             data_config_hash(cfg),
             cli_ops.score_run_name(cfg),
             cli_ops.label_run_name(cfg.score),
-            cli_ops.local_dir(S, _opts(), "h", grounded=True).name,
+            cli_ops.local_dir(S, _opts(), "h", cfg).name,
         )
 
     before = snapshot()
@@ -71,3 +72,19 @@ def test_golden_hashes_do_not_read_the_template(monkeypatch: pytest.MonkeyPatch)
     cfg = load_data_config(ROOT / "configs/data/phase-minus-1.yaml", env=ENV)
     assert data_config_hash(cfg) == PHASE_MINUS_1_HASH
     assert _golden("GOLDEN_HASH") == "8d355ece5593"  # run_config_hash golden, test_config.py
+
+
+def test_out_dir_skips_the_token() -> None:
+    cfg = load_data_config(ROOT / "configs/data/grounded-pilot.yaml", env=ENV)
+    opts = _opts(out_dir=Path("/o/mine"))
+    assert cli_ops.local_dir(S, opts, "h", cfg) == Path("/o/mine")
+
+
+def test_build_passes_the_cfg_to_local_dir() -> None:
+    """Call-site check: the build path hands ``cfg`` itself to ``local_dir`` (nothing to forget)."""
+    import inspect
+
+    src = inspect.getsource(cli_ops._execute)
+    assert re.search(r"local_dir\(\s*settings,\s*opts,\s*cfg_hash,\s*cfg,?\s*\)", src)
+    sig = inspect.signature(cli_ops.local_dir)
+    assert sig.parameters["cfg"].default is inspect.Parameter.empty

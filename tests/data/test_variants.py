@@ -905,10 +905,10 @@ def test_label_splits_are_checked() -> None:
     from cx_voice.common.env import Settings
 
     s = Settings.model_construct(cxv_cache_dir=Path("/c"))
-    name = lambda **kw: cli_ops.local_dir(s, opts(p, **kw), "h").name  # noqa: E731
-    assert name(label_limit=3).endswith("-label3")
+    name = lambda **kw: cli_ops.local_dir(s, opts(p, **kw), "h", g).name  # noqa: E731
+    assert "-label3-t" in name(label_limit=3)  # grounded cfg: template token last (G.5)
     # legacy name in the dir (shim, task 1.6; tests/data/test_split_rename.py)
-    assert name(label_splits=("train", "test")).endswith("-lstrain+dev")
+    assert "-lstrain+dev-t" in name(label_splits=("train", "test"))
 
 
 def test_opsd_rows_over_the_length_guard_are_dropped(monkeypatch: pytest.MonkeyPatch) -> None:

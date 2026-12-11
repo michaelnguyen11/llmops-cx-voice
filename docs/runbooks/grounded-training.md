@@ -342,14 +342,28 @@ A grounded build uses prompt template v2, so its eval is a new version: `--eval-
 
 A grounded build directory ends in `-t<8 hex>`, the first 8 hex of the prompt template sha256
 (`cx_voice.common.rag_prompt.template_token()`; the manifest `template.sha256` has the full value),
-for example `4bf059a15474-e2-unscored-lstrain+dev+eval-tb0c41c49`. Reason: the template is not in
-`data_config_hash`, so two templates under one config used to share a directory and overwrite each
-other's `grounded/` files. The sha, not the id (`...-v2`), is used because it moves when any format
-string changes even if nobody bumps the id. Plain builds keep their name. Grounded directories made
-before this change (no `-t` part) are not matched by a new build: it creates a new directory, and
-nothing on disk is renamed or deleted. Stage caches (`.stages`) hold clean/redact/demacro/sample
-output, which does not depend on the template, so they were never at risk. The score, judge and
-label stores and all config hashes are unchanged, so verdicts are reused.
+for example `f254ebf6d62c-e2-unscored-lstrain+dev+eval-tb0c41c49`. Reason: the template is not in
+`data_config_hash`, so two templates under one config shared a directory, and a build with the
+new template either refused (an eval file already existed there) or mixed its files with the other
+template's. The sha, not the id (`...-v2`), is used because it moves when any format string
+changes even if nobody bumps the id. Plain builds keep their name. The score, judge and label
+stores and all config hashes are unchanged, so verdicts are reused.
+
+- **Old dirs.** Grounded directories made before this change (no `-t` part) are not matched by a
+  new build: it creates a new directory, and nothing on disk is renamed or deleted.
+- **Empty `.stages`.** A template change starts in a new directory with an empty `.stages`, so
+  clean, redact, demacro and retrieve run again (about 2 GB and tens of minutes of redaction),
+  although none of them depends on the template. With a future `oscar_rag` backend, re-retrieval
+  can return different chunks, which gives label-store misses and `LabelCacheMiss` under
+  `--label-cache-only`. Possible follow-up (not in this change): share `.stages` across template
+  directories.
+- **Attempt group.** The attempt group (`cxv.attempt_group`) does not read the template: it is
+  shared across template directories of one config.
+- **`--out-dir`.** An explicit `--out-dir` skips the token, so two templates built into the same
+  `--out-dir` still collide.
+- **Eval version.** The eval-freeze guard looks only inside the build directory, so the same
+  `--eval-version` with a new template in a new directory is no longer refused. Use a new `E`
+  whenever the template changes until the freeze index (G.11) enforces it.
 
 ### Result of the G.5 CPU build (2026-12-11, provisional, unscored, template v2)
 

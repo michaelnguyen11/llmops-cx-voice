@@ -387,10 +387,10 @@ def redact_workers(settings: Settings, opts: BuildOptions, log: Callable[[str], 
     return min(want, fits)
 
 
-def local_dir(
-    settings: Settings, opts: BuildOptions, cfg_hash: str, *, grounded: bool = False
-) -> Path:
-    """Default build directory; ``grounded`` adds ``-t<template sha8>`` (task G.5).
+def local_dir(settings: Settings, opts: BuildOptions, cfg_hash: str, cfg: DataConfig) -> Path:
+    """Default build directory; a grounded ``cfg`` adds ``-t<template sha8>`` (task G.5).
+
+    ``--out-dir`` is returned as given, without the token.
 
     The prompt template is not in ``data_config_hash`` (that would move every hash), so two
     grounded builds of one config with different templates would share a directory.
@@ -404,7 +404,7 @@ def local_dir(
     # legacy names (test -> dev) keep the directory of builds made before the rename (task 1.6)
     legacy = "+".join(legacy_split(s) for s in opts.label_splits)
     sample += f"-ls{legacy}" if opts.label_splits != ("train",) else ""
-    sample += f"-t{template_token()}" if grounded else ""
+    sample += f"-t{template_token()}" if cfg.grounded is not None else ""
     return settings.cxv_cache_dir / "data" / f"{cfg_hash}-e{opts.eval_version}-{kind}{sample}"
 
 
@@ -609,7 +609,7 @@ def _execute(
         rec.attach_label_judge(settings, cfg, labeller, label_limit=opts.label_limit)
         result = build_dataset(
             cfg,
-            local_dir(settings, opts, cfg_hash, grounded=cfg.grounded is not None),
+            local_dir(settings, opts, cfg_hash, cfg),
             eval_version=opts.eval_version,
             limit=opts.limit,
             scorer=None if opts.no_score else scorer,

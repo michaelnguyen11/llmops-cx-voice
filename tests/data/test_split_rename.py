@@ -129,15 +129,16 @@ def test_hash_without_grounded_block() -> None:
 
 def test_local_dir_suffix_keeps_the_legacy_names() -> None:
     s = Settings.model_construct(cxv_cache_dir=Path("/c"))
+    cfg = load_data_config(ROOT / "configs/data/phase-minus-1.yaml", env=ENV)
     opts = cli_ops.BuildOptions(
         Path("x.yaml"), no_score=True, no_publish=True, label_limit=5,
         label_splits=("train", "test", "eval"),
     )  # fmt: skip
-    assert cli_ops.local_dir(s, opts, "4bf059a15474") == Path(
+    assert cli_ops.local_dir(s, opts, "4bf059a15474", cfg) == Path(
         "/c/data/4bf059a15474-e1-unscored-label5-lstrain+dev+eval"
     )
     plain = cli_ops.BuildOptions(Path("x.yaml"), no_score=True)
-    assert cli_ops.local_dir(s, plain, "h").name == "h-e1-unscored"
+    assert cli_ops.local_dir(s, plain, "h", cfg).name == "h-e1-unscored"
 
 
 # --- shim point 3: the attempt-group flags ---
