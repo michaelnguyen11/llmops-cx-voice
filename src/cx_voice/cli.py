@@ -140,6 +140,14 @@ def data_build(
             "needs --no-score (the score stage would call claude)"
         ),
     ] = False,
+    stored_only: Annotated[
+        bool,
+        typer.Option(
+            "--stored-only",
+            help="Score from verdicts already in the judge store only (no claude, no API call); "
+            "unscored turns stay unscored and the build is PARTIAL (publishable without eval)",
+        ),
+    ] = False,
 ) -> None:
     """Load, clean, redact, de-macro, score, format, split, publish (Hub tag vN)."""
     from cx_voice.data import cli_ops
@@ -164,6 +172,7 @@ def data_build(
         no_stage_cache,
         tuple(s.strip() for s in label_splits.split(",") if s.strip()),
         label_cache_only,
+        stored_only,
     )
     code, payload = cli_ops.run_build(settings, opts, _err)
     _emit(payload, code)

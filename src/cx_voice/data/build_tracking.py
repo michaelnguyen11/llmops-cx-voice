@@ -440,6 +440,8 @@ class BuildRecorder:
         if result.review_sample.get("turn"):
             t.log_table(run_id, result.review_sample, "review_sample.json")
         t.set_tags(run_id, {"cxv.scored": _text(result.scored)})
+        if result.stored_only:
+            t.set_tags(run_id, {"cxv.stored_only": "true", "cxv.partial": _text(result.partial)})
 
     # -- publish -----------------------------------------------------------------------------
 

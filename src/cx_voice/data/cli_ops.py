@@ -44,7 +44,13 @@ from cx_voice.data.publish import PublishRefused, approve, publish
 from cx_voice.data.redact import Analyzer
 from cx_voice.data.resplit import DEV, EVAL
 from cx_voice.data.retrieve import RetrieverError
-from cx_voice.data.score import build_spec, make_judge, rubric_sha
+from cx_voice.data.score import (
+    StoredOnlyJudge,
+    build_spec,
+    make_judge,
+    make_stored_only_judge,
+    rubric_sha,
+)
 from cx_voice.ops.launcher import git_state
 
 EXIT_ERROR, EXIT_REFUSED = 1, 3
@@ -85,6 +91,9 @@ class BuildOptions:
     """Grounded: splits the label stage labels (``--label-splits``; dev / eval: owner decision)."""
     label_cache_only: bool = False
     """Grounded: read labels from the store and fail on the first miss; no judge is started."""
+    stored_only: bool = False
+    """Score from the verdicts already in the judge store only: no ``claude``, no API call. A turn
+    without a stored verdict stays unscored and the build is partial (see ``publish``)."""
 
 
 Result = tuple[int, dict[str, Any]]
@@ -206,7 +215,7 @@ def attempt_ledger(
     Group = build config hash + judge-store name + the pilot flags (a pilot never joins the
     group of the full run); the file sits next to the verdict store.
     """
-    if opts.no_score:
+    if opts.no_score or opts.stored_only:  # no judge call, so no usage-limit pause to resume
         return None
     store = score_run_name(cfg)
     flags = (
@@ -248,6 +257,14 @@ def make_scorer(
         )
     client = make_client(settings.anthropic_api_key.get_secret_value())
     return make_judge(cfg.score, run_dir, client=client)
+
+
+def make_stored_scorer(cfg: DataConfig, settings: Settings) -> StoredOnlyJudge:
+    """Read-only store reader for ``--stored-only``: no ``claude``, no API client, no migration.
+
+    The store must already exist under the current name (no legacy copy is made here).
+    """
+    return make_stored_only_judge(cfg.score, settings.cxv_runs_dir / "score" / score_run_name(cfg))
 
 
 def label_guard(cfg: DataConfig, opts: BuildOptions) -> str | None:
@@ -343,7 +360,7 @@ def redact_workers(settings: Settings, opts: BuildOptions, log: Callable[[str], 
 def local_dir(settings: Settings, opts: BuildOptions, cfg_hash: str) -> Path:
     if opts.out_dir is not None:
         return opts.out_dir
-    kind = "unscored" if opts.no_score else "scored"
+    kind = "unscored" if opts.no_score else "stored" if opts.stored_only else "scored"
     sample = f"-limit{opts.limit}" if opts.limit is not None else ""
     sample += f"-score{opts.score_limit}" if opts.score_limit is not None else ""
     sample += f"-label{opts.label_limit}" if opts.label_limit is not None else ""
@@ -358,6 +375,10 @@ def _check_options(opts: BuildOptions) -> str | None:
         return "--score-limit builds a pilot sample: use it with --no-publish"
     if opts.score_limit is not None and opts.no_score:
         return "--score-limit needs scoring (drop --no-score)"
+    if opts.stored_only and opts.no_score:
+        return "--stored-only needs scoring (drop --no-score)"
+    if opts.stored_only and opts.score_limit is not None:
+        return "--stored-only and --score-limit are exclusive (stored-only has no pilot sample)"
     if opts.score_limit is not None and opts.score_limit < 1:
         return "--score-limit must be >= 1"
     if opts.label_limit is not None and not opts.no_publish:
@@ -390,6 +411,8 @@ def _summary(result: BuildResult) -> dict[str, Any]:
         "scored": result.scored,
         "score_backend": result.score_backend,
         "score_limit": result.score_limit,
+        "stored_only": result.stored_only,
+        "partial": result.partial,
         "out_dir": str(result.out_dir),
         "stages": [s.as_dict() for s in result.stages],
         "drops": result.drops,
@@ -415,6 +438,7 @@ def run_params(cfg: DataConfig, opts: BuildOptions, workers: int | None) -> dict
         "build.label_splits": ",".join(opts.label_splits),
         "build.label_cache_only": opts.label_cache_only,
         "build.no_score": opts.no_score,
+        "build.stored_only": opts.stored_only,
         "build.no_publish": opts.no_publish,
         "build.judge_backend": None if opts.no_score else cfg.score.judge.backend,
         "build.judge_concurrency": opts.judge_concurrency,
@@ -492,6 +516,11 @@ def _execute(
             _preflight(hub, tracker, cfg, opts)
         if opts.no_score:
             log(NO_SCORE_WARNING)
+        elif opts.stored_only:  # never make_scorer / check_ready: nothing here can call a judge
+            if scorer is not None and not isinstance(scorer, StoredOnlyJudge):
+                raise ValueError("--stored-only: only a StoredOnlyJudge may be injected")
+            scorer = scorer or make_stored_scorer(cfg, settings)
+            log("judge: --stored-only, reading the judge store (no claude, no API call)")
         else:
             scorer = scorer or make_scorer(cfg, settings, opts.judge_concurrency, log)
             if isinstance(scorer, ClaudeCliJudge):  # fail before the long pipeline
@@ -527,6 +556,7 @@ def _execute(
             limit=opts.limit,
             scorer=None if opts.no_score else scorer,
             score_limit=opts.score_limit,
+            stored_only=opts.stored_only,
             label_judge=labeller,
             label_limit=opts.label_limit,
             label_all=opts.label_all,
@@ -570,6 +600,7 @@ def _execute(
         revision=pub.revision,
         run_id=pub.run_id,
         eval_state=pub.eval_state,
+        partial=pub.partial,
     )
     return 0, payload
 

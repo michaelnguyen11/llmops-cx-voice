@@ -76,6 +76,7 @@ just before redaction (not on a cache hit) and logs the available GB. Workers ru
 | `--freeze-unscored-eval` | Let an unscored build create a new `eval-vE` tag. Without it, an unscored publish is refused (exit 3, before the pipeline runs) unless `eval-vE` already exists |
 | `--judge-backend {claude_cli,anthropic}` | Override `score.judge.backend` (default `claude_cli`). `anthropic` needs `ANTHROPIC_API_KEY` |
 | `--score-limit N` | Pilot: score only the first N eligible turns. Needs `--no-publish`; a pilot is never published (`publish` also refuses it) |
+| `--stored-only` | Score from the verdicts already in the judge store only (see "Partial dataset from stored verdicts"). Starts no `claude` and makes no API call; needs no `claude` binary. Refused (exit 3) with `--no-score` or `--score-limit` |
 | `--judge-concurrency N` | Parallel `claude -p` calls (default `CXV_JUDGE_CONCURRENCY` or 4) |
 | `--out-dir` | Local directory (default `$CXV_CACHE_DIR/data/<config hash>-e<E>-<scored\|unscored>[-limit<N>][-score<N>][-label<N>][-ls<splits>]`; a sample never shares a directory with a full build) |
 | `--label-limit N` / `--label-all` / `--no-label`, `--label-splits`, `--label-cache-only` | Grounded config only: label stage (G.3). See `docs/runbooks/grounded-retrieve.md` |
@@ -199,12 +200,47 @@ tag `eval-vE` (when new) and then `vN`. The commit is pinned to the `main` sha r
 - If the push succeeds but a later step fails, the run is marked FAILED; check the Hub repo for a
   dangling commit or tag before retrying with `--version`.
 
+## Partial dataset from stored verdicts (`--stored-only`)
+
+Use this when a full scoring run is paused and you want a first Hub version from what is already judged
+(the full run later becomes the next `vN`, the one that is approved).
+
+```bash
+# the store is $CXV_RUNS_DIR/score/judge-<spec digest>; CXV_JUDGE_MODEL must name the same judge
+CXV_CLAUDE_BIN=/nonexistent uv run cxv data build --config configs/data/phase-minus-1.yaml --stored-only
+```
+
+- **No judge call, by construction.** `--stored-only` builds a `StoredOnlyJudge` that holds only a
+  read-only `JudgeStore`: no `claude` path, no Anthropic client, no `check_ready`, no subprocess. The
+  scorer drops every turn with no stored verdict before the judge runs. The store is never created,
+  written or truncated (a torn last line is skipped, not cut). A missing or empty store is exit 1.
+- A turn without a stored verdict stays unscored (`score.unscored.stored_only`) and, as for any unscored
+  turn, is not a training target. Counts: manifest `build.stored_only`, `build.partial`,
+  `build.turns_scored` / `build.turns_total`, metrics `score.stored_only`, `score.partial`, `score.scored`,
+  `score.eligible_turns`. It is not a pilot: it can be published.
+- The build is **partial** while any eligible turn is unscored. A partial publish pushes only train/dev
+  SFT and the OPSD files, plus `manifest.json` (eval entries removed) and `README.md`. **No eval file
+  (plain or grounded) is pushed, and `eval-vE` is neither checked nor created**, so no test set is
+  frozen; no `--freeze-unscored-eval` is needed. The tag is the next free `vN`.
+- The card starts with `PARTIAL: X of Y turns scored (stored-only build); test set not included or
+  frozen; not for approval; the complete scored set will be a later version`. MLflow run tags:
+  `cxv.partial=true`, `cxv.turns_scored`, `cxv.turns_total`, `eval_state=skipped`.
+- `cxv data approve` refuses a partial version (exit 3, no override flag, also with `--allow-unscored`).
+  It reads the MLflow tag `cxv.partial` and the Hub manifest `build.partial`; either is enough.
+- If the stored verdicts cover every eligible turn, the build is not partial and publishes normally
+  (with its `eval-vE`).
+- Grounded configs: pass `--no-label` (or the label flags as usual); grounded files are not pushed by
+  `publish`, and grounded eval files are excluded from a partial publish in any case.
+- Finish with the normal full build (no flag, the judge resumes from the store): it becomes the next `vN`
+  and its `eval-vE` is created then.
+
 ## Approve
 
 `cxv data approve vN` creates Hub tag `vN-approved` and sets MLflow tag `approved=true` on the
 build run (lookup only: it never creates an MLflow experiment). It refuses (exit 3) when `vN` or its build run is missing, and refuses an unscored
 build unless `--allow-unscored` (then it also sets `approved_unscored=true`). Both the MLflow tag
-and the manifest on the Hub must say `scored`; anything unreadable counts as unscored.
+and the manifest on the Hub must say `scored`; anything unreadable counts as unscored. A **partial**
+version (`--stored-only`) is always refused (exit 3), with no override.
 
 ## Redaction scope
 

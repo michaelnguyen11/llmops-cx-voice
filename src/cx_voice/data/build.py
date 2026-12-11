@@ -56,7 +56,12 @@ from cx_voice.data.loaders.base import drop_counts, reset_drops
 from cx_voice.data.progress import Progress
 from cx_voice.data.redact import Analyzer, AnalyzerFactory, RedactReport, redact_all
 from cx_voice.data.sample import PassReport, SampleReport, sample_for_scoring, score_pass_rates
-from cx_voice.data.score import ScoreReport, review_sample, score_conversations
+from cx_voice.data.score import (
+    ScoreReport,
+    StoredOnlyJudge,
+    review_sample,
+    score_conversations,
+)
 from cx_voice.data.stage_cache import StageCache
 
 log = logging.getLogger(__name__)
@@ -129,6 +134,14 @@ class BuildResult:
     """Retrieve stage output (``data.grounded`` set), ADR-018."""
     review_sample: dict[str, list[Any]] = field(default_factory=dict)
     """Up to 50 redacted, scored turns as table columns (empty for an unscored build)."""
+    stored_only: bool = False
+    """``--stored-only``: scores came from the judge store only (no judge call)."""
+    partial: bool = False
+    """Stored-only build with eligible turns left unscored: publishable only as a PARTIAL version
+    (no eval file, no ``eval-vE`` tag) and never approvable."""
+    turns_scored: int = 0
+    turns_total: int = 0
+    """Valid verdicts / eligible agent turns of the score stage."""
 
     @property
     def eval_sha256(self) -> str:
@@ -414,6 +427,7 @@ def build_dataset(
     limit: int | None = None,
     scorer: Scorer | None = None,
     score_limit: int | None = None,
+    stored_only: bool = False,
     label_judge: Scorer | None = None,
     label_limit: int | None = None,
     label_all: bool = False,
@@ -432,6 +446,10 @@ def build_dataset(
 ) -> BuildResult:
     """Run the stages in order and write ``out_dir``. ``scorer=None`` means no scores.
 
+    ``stored_only`` (``--stored-only``) needs a :class:`~cx_voice.data.score.StoredOnlyJudge`: only
+    verdicts already in the store are used and the rest stay unscored (``unscored.stored_only``).
+    It is not a pilot, but the result is ``partial`` while any eligible turn is unscored.
+
     ``redact_workers > 1`` redacts in that many processes (identical output; the default Presidio
     analyzer only); a callable is evaluated just before redaction runs (not on a cache hit).
     ``redact`` and ``demacro`` save their output under ``out_dir/.stages`` and reuse it when the
@@ -442,6 +460,10 @@ def build_dataset(
     ``on_metrics`` gets rows in/out and seconds of each stage (plus the stage report's counters)
     as the stage ends; ``on_progress`` gets redaction progress. Both are for MLflow (task 1.7).
     """
+    if stored_only and not isinstance(scorer, StoredOnlyJudge):
+        raise ValueError("stored_only needs a StoredOnlyJudge scorer (it can never call a judge)")
+    if stored_only and score_limit is not None:
+        raise ValueError("stored_only and score_limit are exclusive")
     note = on_stage or (lambda _s: None)
     lap = _Lap()
 
@@ -640,6 +662,7 @@ def build_dataset(
     note("write")
     manifest = write_dataset(ds, out_dir)
     scored = scorer is not None
+    is_partial = stored_only and score_rep.eligible_turns > score_rep.scored
     revisions = source_revisions(loaded)
     drops = _drop_reasons(loader_drops, clean_rep, demacro_rep, fmt_rep)
     metrics: dict[str, float] = {}
@@ -658,6 +681,8 @@ def build_dataset(
             metrics.update(grounded.label.as_metrics())
         if grounded_manifest is not None:
             metrics.update(variants_mod.manifest_metrics(grounded_manifest))
+    if stored_only:
+        metrics["score.partial"] = float(is_partial)
     for st in stages:
         metrics[f"stage.{st.stage}.out"] = float(st.n_out)
     manifest["build"] = {
@@ -666,6 +691,10 @@ def build_dataset(
         "score_backend": score_rep.backend if scored else None,
         "score_cli_version": (score_rep.cli_version or None) if scored else None,
         "score_limit": score_limit,
+        "stored_only": stored_only,
+        "partial": is_partial,
+        "turns_scored": score_rep.scored if stored_only else None,
+        "turns_total": score_rep.eligible_turns if stored_only else None,
         "min_score": cfg.score.min_score if scored else None,
         "limit": limit,
         "stages": [s.as_dict() for s in stages],
@@ -719,4 +748,8 @@ def build_dataset(
         redact_workers=used_workers,
         grounded=grounded,
         review_sample=review_sample(scored_convs, roles, seed=cfg.split.seed) if scored else {},
+        stored_only=stored_only,
+        partial=is_partial,
+        turns_scored=score_rep.scored,
+        turns_total=score_rep.eligible_turns,
     )
