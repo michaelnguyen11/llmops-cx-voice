@@ -74,6 +74,8 @@ PROGRESS_SECONDS = 10.0
 FLUSH_SECONDS = 15.0
 SYSTEM_METRICS = True
 """Default for ``BuildRecorder(system_metrics=...)``; tests switch it off (sqlite locking)."""
+LABEL_REPORT = "label_report.json"
+"""Artifact: the label stage report (``manifest.build.grounded.label``), counts only."""
 Warn = Callable[[str], None]
 
 
@@ -90,6 +92,23 @@ def stop_reason(status: str) -> str:
         "paused_usage_limit": att.STOP_LIMIT,
         "interrupted": att.STOP_INTERRUPTED,
     }.get(status, att.STOP_ERROR)
+
+
+def label_report_of(manifest: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The label report of a grounded build's manifest, ``{"skipped": True}`` when the grounded
+    build ran no label stage, ``None`` for a plain build."""
+    grounded = (manifest.get("build") or {}).get("grounded")
+    if grounded is None:
+        return None
+    label = grounded.get("label")
+    return dict(label) if label is not None else {"skipped": True}
+
+
+def skipped_label_metrics(manifest: Mapping[str, Any]) -> dict[str, float]:
+    """``label.skipped=1`` with zero calls for a grounded build that ran no label stage."""
+    if label_report_of(manifest) != {"skipped": True}:
+        return {}
+    return {"label.skipped": 1.0, "label.calls": 0.0, "label.cache_only": 0.0}
 
 
 def _text(value: object) -> str:
@@ -452,6 +471,7 @@ class BuildRecorder:
         (``result`` holds only the last attempt's calls), in the result too, so publish logs the
         same values.
         """
+        result.metrics.update(skipped_label_metrics(result.manifest))
         result.metrics.update(self._cumulative_overrides(result.metrics))
         scoring = self.scoring_group
         if scoring is not None and scoring != self.group:
@@ -499,6 +519,9 @@ class BuildRecorder:
             },
             "stage_summary.json",
         )
+        label = label_report_of(result.manifest)
+        if label is not None:
+            t.log_dict(run_id, label, LABEL_REPORT)
         score = result.reports.get("score")
         if score is not None:
             t.log_dict(run_id, _distribution(score), "score_distribution.json")
