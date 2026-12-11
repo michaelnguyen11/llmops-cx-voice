@@ -77,11 +77,13 @@ def freeze_guard(cfg: DataConfig, opts: BuildOptions) -> str | None:
         return None
     if opts.freeze_unscored_eval and pilot:
         return "--freeze-unscored-eval is refused with --limit, --score-limit, --label-limit"
-    if opts.no_score and not opts.no_publish:
+    if opts.no_score and not opts.no_publish and EVAL in opts.label_splits:
+        # only a build that labels eval would produce (or skip) a grounded eval
         if not opts.freeze_unscored_eval:
             return (
-                "an unscored grounded build writes no grounded eval (unscored_not_frozen) and its "
-                "version could not be approved: build with scores, or pass --freeze-unscored-eval "
+                "an unscored grounded build that labels eval writes no grounded eval "
+                "(unscored_not_frozen) and its version could not be approved: build with scores, "
+                "or pass --freeze-unscored-eval "
                 "--allow-provisional to publish a provisional eval, or use --no-publish"
             )
         if not opts.allow_provisional:

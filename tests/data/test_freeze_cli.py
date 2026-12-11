@@ -50,8 +50,16 @@ def opts(**kw: Any) -> cli_ops.BuildOptions:
         ({"allow_provisional": True}, False, "grounded block"),
         ({"freeze_unscored_eval": True, "limit": 5, "no_publish": True}, True, "--freeze-unscored"),
         ({"freeze_unscored_eval": True, "label_limit": 5, "no_publish": True}, True, "--label"),
-        ({"no_score": True}, True, "--freeze-unscored-eval"),  # unscored, publishes, no flag
-        ({"no_score": True, "freeze_unscored_eval": True}, True, "--allow-provisional"),
+        (
+            {"no_score": True, "label_splits": ALL},
+            True,
+            "--freeze-unscored-eval",
+        ),  # unscored, publishes, no flag
+        (
+            {"no_score": True, "freeze_unscored_eval": True, "label_splits": ALL},
+            True,
+            "--allow-provisional",
+        ),
     ],
 )
 def test_guard_refuses(kw: dict[str, Any], grounded: bool, word: str) -> None:
@@ -69,6 +77,7 @@ def test_guard_refuses(kw: dict[str, Any], grounded: bool, word: str) -> None:
         ({"no_score": True, "freeze_unscored_eval": True, "allow_provisional": True}, True),
         ({"freeze_unscored_eval": True, "no_publish": True}, True),  # no effect on a scored build
         ({"stored_only": True}, True),
+        ({"no_score": True}, True),  # retrieve-only / train labels: no grounded eval to guard
         ({"no_score": True}, False),  # plain config: unchanged (the plain preflight decides)
         ({"freeze_unscored_eval": True, "no_publish": True, "no_score": True}, False),
     ],

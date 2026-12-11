@@ -219,3 +219,28 @@ def test_a_freezing_build_without_an_mlflow_run_id_is_refused(tmp_path: Path) ->
     with pytest.raises(fz.FreezeRefused, match="needs an MLflow run"):
         write(make_result(), tmp_path / "a", c)
     assert not (tmp_path / "runs").exists() or index_keys(tmp_path) == []
+
+
+@pytest.mark.parametrize("case", ["new", "adopted"])
+def test_same_content_other_bytes_in_the_build_dir_end_with_one_sha(
+    case: str, tmp_path: Path
+) -> None:
+    """Only ``called_at`` differs: entry sha == file sha == manifest sha == eval_freeze sha."""
+    import hashlib
+
+    res = make_result()
+    out = tmp_path / "b"
+    first = write(res, tmp_path / "a", ctx(tmp_path, freeze_unscored=True))
+    if case == "new":
+        (tmp_path / "runs" / "freeze").rename(tmp_path / "gone")  # no entry yet
+    old = (tmp_path / "a" / EVAL_FILE).read_bytes()
+    (out / EVAL_FILE).parent.mkdir(parents=True)
+    (out / EVAL_FILE).write_bytes(old.replace(b"2026-12-09T10:00:00", b"2031-01-01T00:00:00"))
+    assert (out / EVAL_FILE).read_bytes() != old
+    man = write(res, out, ctx(tmp_path, freeze_unscored=True))
+    sha = hashlib.sha256((out / EVAL_FILE).read_bytes()).hexdigest()
+    (key,) = index_keys(tmp_path)
+    assert key.current.sha256 == sha == man["files"][str(EVAL_FILE)]["sha256"]
+    assert man["eval_freeze"]["sha256"] == sha
+    assert fz.FreezeIndex(tmp_path / "runs").read_blob(sha) == (out / EVAL_FILE).read_bytes()
+    assert first["eval_freeze"]["state"] == "new"

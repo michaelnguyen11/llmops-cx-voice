@@ -1844,9 +1844,9 @@ def _freeze_eval(
                     prov.git_dirty,
                 ),
             )  # fmt: skip
-            out = plan.data
+            out = plan.data  # the index decides the bytes (entry, blob, file and manifest agree)
             if plan.state != "replaced" and check_frozen and frozen.exists():
-                out = _check_build_dir(frozen, plan.data)  # before any index write
+                _check_build_dir(frozen, plan.data)  # refuses different content, before any write
             path = tx.commit(plan)
             frozen.parent.mkdir(parents=True, exist_ok=True)
             frozen.write_bytes(out)
