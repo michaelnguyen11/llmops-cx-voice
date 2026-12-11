@@ -210,20 +210,29 @@ def migrate_score_store(
 def attempt_ledger(
     settings: Settings, cfg: DataConfig, cfg_hash: str, opts: BuildOptions
 ) -> AttemptLedger | None:
-    """Ledger of the usage-limit resume group of this build (``None``: unscored, no judge).
+    """Ledger of the usage-limit resume group of this build (``None``: no judge call).
 
     Group = build config hash + judge-store name + the pilot flags (a pilot never joins the
-    group of the full run); the file sits next to the verdict store.
+    group of the full run); the file sits next to the verdict store. A scored build keys it on
+    the score store (it covers the label stage too). An unscored grounded build that still calls
+    the label judge (``--no-score --label-all`` / ``--label-limit N``) keys it on the label
+    store, so a label run that spans usage-limit windows has its own group and cumulative
+    ``judge.label.*`` counters.
     """
-    if opts.no_score or opts.stored_only:  # no judge call, so no usage-limit pause to resume
+    if opts.stored_only:  # no judge call, so no usage-limit pause to resume
         return None
-    store = score_run_name(cfg)
+    if opts.no_score:
+        if cfg.grounded is None or opts.no_label or opts.label_cache_only:
+            return None
+        kind, store = "label", label_run_name(cfg.score)
+    else:
+        kind, store = "score", score_run_name(cfg)
     flags = (
         opts.limit, opts.score_limit, opts.label_limit, opts.label_all, opts.no_label,
         opts.label_splits, opts.eval_version,
     )  # fmt: skip
     return AttemptLedger(
-        settings.cxv_runs_dir / "score" / store / LEDGER_FILE, group_id(cfg_hash, store, flags)
+        settings.cxv_runs_dir / kind / store / LEDGER_FILE, group_id(cfg_hash, store, flags)
     )
 
 
@@ -591,7 +600,7 @@ def _execute(
             version=opts.version,
             freeze_unscored_eval=opts.freeze_unscored_eval,
             run_id=rec.run_id,
-            attempt_group=rec.group,
+            attempt_group=rec.scoring_group,
         )
     except JudgeLimitReached as exc:
         return EXIT_ERROR, {"status": "paused_usage_limit", "reset": exc.reset, "error": str(exc)}

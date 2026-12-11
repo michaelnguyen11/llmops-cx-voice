@@ -13,18 +13,29 @@ attempt, so the final run reports cumulative figures (the sum over attempts) wit
 MLflow back. Only counters, ids and reset text are stored; no prompt, no row text.
 
 An attempt killed hard (SIGKILL, power loss) leaves an entry without a stop reason: its verdicts
-are in the store, its call counters are lost. Host code only.
+are in the store, its call counters are lost; the next start reports its run (``lost_run_id``)
+so the recorder can end it KILLED. Every open attempt holds an exclusive ``flock`` on its own
+``attempts.json.<group>.<n>.live`` file for the life of its process; an attempt counts as lost
+only when that lock can be taken, so a concurrent live build is never declared lost. The ledger
+does not depend on MLflow: an attempt with the
+server down is opened and ended like any other, with ``run_id`` null.
+
+Several builds can share one store (a pilot next to the full run): every read-modify-write holds
+an exclusive ``flock`` on ``attempts.json.lock`` and writes through a per-process tmp file.
+Host code only.
 """
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from cx_voice.common.judge_cli import CallStats
 from cx_voice.common.judge_stats import input_tokens, stats_metrics
@@ -36,6 +47,10 @@ STOP_REASON_TAG = "cxv.stop_reason"
 RESET_TAG = "cxv.limit_reset"
 STOP_STAGE_TAG = "cxv.stop_stage"
 PREV_RUN_TAG = "cxv.prev_attempt_run"
+SCORED_IN_TAG = "cxv.scored_in_group"
+"""Set when the judge work of this build was done in the previous (completed) cycle."""
+STOP_LOST = "lost"
+"""``cxv.stop_reason`` of a run whose attempt never ended (SIGKILL), set by the next attempt."""
 STOP_COMPLETED, STOP_LIMIT, STOP_ERROR, STOP_INTERRUPTED = (
     "completed",
     "usage_limit",
@@ -56,6 +71,13 @@ class AttemptStart:
     group: str
     n: int
     prev_run_id: str | None
+    """The last attempt of this cycle that had an MLflow run (``cxv.prev_attempt_run``)."""
+    lost_run_id: str | None = None
+    """Run of the previous attempt when it never ended (SIGKILL): still RUNNING in MLflow."""
+    scored_in: str | None = None
+    """The latest earlier cycle of this group that made real judge calls (``None``: none did).
+
+    A rebuild that calls no judge names this cycle as the one that did the scoring."""
 
 
 @dataclass
@@ -69,13 +91,26 @@ class AttemptEnd:
 
 
 class AttemptLedger:
-    """``attempts.json``: attempts of every group on one judge store. Atomic writes."""
+    """``attempts.json``: attempts of every group on one judge store. Locked, atomic writes."""
 
     def __init__(self, path: Path, base_group: str) -> None:
         self.path = path
         self.base = base_group
+        self._live: IO[str] | None = None
+        self._live_path: Path | None = None
 
     # -- file ---------------------------------------------------------------------------------
+
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        """Exclusive ``flock`` on the sidecar ``attempts.json.lock`` (released on process exit)."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.with_name(self.path.name + ".lock").open("a") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
 
     def _load(self) -> dict[str, Any]:
         if not self.path.is_file():
@@ -90,9 +125,15 @@ class AttemptLedger:
 
     def _save(self, data: Mapping[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
-        os.replace(tmp, self.path)
+        tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")
+        try:
+            with tmp.open("w", encoding="utf-8") as fh:
+                fh.write(json.dumps(data, sort_keys=True))
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self.path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def _entry(self, data: dict[str, Any]) -> dict[str, Any]:
         entry: dict[str, Any] = data["groups"].setdefault(self.base, {"cycle": 1, "attempts": []})
@@ -102,38 +143,96 @@ class AttemptLedger:
     def _name(base: str, cycle: int) -> str:
         return base if cycle == 1 else f"{base}-c{cycle}"
 
+    def _live_file(self, group: str, n: int) -> Path:
+        return self.path.with_name(f"{self.path.name}.{group}.{n}.live")
+
+    def _is_dead(self, group: str, n: int) -> bool:
+        """True when no process holds attempt ``n``'s live lock (it was killed or it ended)."""
+        path = self._live_file(group, n)
+        if self._live_path == path:
+            return False  # our own attempt
+        if not path.exists():
+            return True
+        with path.open("a") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            fcntl.flock(fh, fcntl.LOCK_UN)
+        path.unlink(missing_ok=True)
+        return True
+
+    def _hold_live(self, group: str, n: int) -> None:
+        """Take attempt ``n``'s live lock; kept until :meth:`end` or process exit."""
+        self._release_live()
+        path = self._live_file(group, n)
+        fh = path.open("a")
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        self._live, self._live_path = fh, path
+
+    def _release_live(self) -> None:
+        if self._live is not None:
+            fh, path = self._live, self._live_path
+            self._live = self._live_path = None
+            try:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+            finally:
+                fh.close()
+                if path is not None:
+                    path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _made_calls(row: Mapping[str, Any]) -> bool:
+        """Whether an ended attempt called the judge (a killed one may have: assume it did)."""
+        stats = row.get("stats")
+        if stats is None:
+            return row.get("stop_reason") in (None, STOP_LOST)
+        return any(int(v.get("calls", 0)) > 0 for v in stats.values())
+
     # -- attempts -----------------------------------------------------------------------------
 
     def start(self) -> AttemptStart:
         """Open the next attempt (a new cycle when the last one completed)."""
-        data = self._load()
-        entry = self._entry(data)
-        attempts: list[dict[str, Any]] = entry["attempts"]
-        if attempts and attempts[-1].get("stop_reason") == STOP_COMPLETED:
-            entry["cycle"] += 1
-            attempts.clear()
-        prev = attempts[-1].get("run_id") if attempts else None
-        n = len(attempts) + 1
-        attempts.append({"n": n, "run_id": None, "stop_reason": None})
-        self._save(data)
-        return AttemptStart(self._name(self.base, entry["cycle"]), n, prev)
+        with self._locked():
+            data = self._load()
+            entry = self._entry(data)
+            attempts: list[dict[str, Any]] = entry["attempts"]
+            if attempts and attempts[-1].get("stop_reason") == STOP_COMPLETED:
+                if any(self._made_calls(r) for r in attempts):
+                    entry["scored_in"] = self._name(self.base, entry["cycle"])
+                entry["cycle"] += 1
+                attempts.clear()
+            group = self._name(self.base, entry["cycle"])
+            prev = next((r["run_id"] for r in reversed(attempts) if r.get("run_id")), None)
+            last = attempts[-1] if attempts else None
+            lost = None
+            if last and last.get("stop_reason") is None and self._is_dead(group, last["n"]):
+                lost = last.get("run_id")
+            n = len(attempts) + 1
+            attempts.append({"n": n, "run_id": None, "stop_reason": None})
+            self._save(data)
+            self._hold_live(group, n)
+            return AttemptStart(group, n, prev, lost, entry.get("scored_in"))
 
     def bind(self, n: int, run_id: str) -> None:
-        data = self._load()
-        self._attempt(self._entry(data), n)["run_id"] = run_id
-        self._save(data)
+        with self._locked():
+            data = self._load()
+            self._attempt(self._entry(data), n)["run_id"] = run_id
+            self._save(data)
 
     def end(self, n: int, end: AttemptEnd) -> None:
-        data = self._load()
-        row = self._attempt(self._entry(data), n)
-        row.update(
-            stop_reason=end.stop_reason,
-            reset=end.reset,
-            stage=end.stage,
-            stats={k: v.to_json() for k, v in end.stats.items()},
-            items={k: list(v) for k, v in end.items.items()},
-        )
-        self._save(data)
+        with self._locked():
+            data = self._load()
+            row = self._attempt(self._entry(data), n)
+            row.update(
+                stop_reason=end.stop_reason,
+                reset=end.reset,
+                stage=end.stage,
+                stats={k: v.to_json() for k, v in end.stats.items()},
+                items={k: list(v) for k, v in end.items.items()},
+            )
+            self._save(data)
+        self._release_live()
 
     @staticmethod
     def _attempt(entry: Mapping[str, Any], n: int) -> dict[str, Any]:
@@ -144,8 +243,9 @@ class AttemptLedger:
         raise ValueError(f"attempt {n} is not in the ledger")
 
     def previous(self, before: int) -> list[dict[str, Any]]:
-        """Ended attempts of the current cycle with ``n < before``."""
-        entry = self._entry(self._load())
+        """Attempts of the current cycle with ``n < before`` (a killed one has no stats)."""
+        with self._locked():
+            entry = self._entry(self._load())
         return [r for r in entry["attempts"] if r["n"] < before]
 
     def prior_stats(self, stage: str, before: int) -> CallStats:
@@ -156,6 +256,10 @@ class AttemptLedger:
             if raw is not None:
                 total += CallStats.from_json(raw)
         return total
+
+    def cycle_made_calls(self, before: int) -> bool:
+        """Whether an earlier attempt of the current cycle called the judge."""
+        return any(self._made_calls(r) for r in self.previous(before))
 
     def prior_pauses(self, before: int) -> int:
         return sum(r.get("stop_reason") == STOP_LIMIT for r in self.previous(before))

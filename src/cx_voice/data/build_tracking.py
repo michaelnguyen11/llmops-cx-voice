@@ -16,7 +16,9 @@ Failure policy:
 
 * publishing: MLflow must work. ``begin`` raises, as the preflight does (exit 3 / 1).
 * ``--no-publish``: if MLflow is unreachable at start, warn once and build without tracking;
-  if it fails later, warn once and stop logging. A build is never lost to tracking.
+  if it fails later, warn once and stop logging. A build is never lost to tracking. The attempt
+  ledger does not need MLflow: an attempt without a run is opened and ended like any other, so
+  its calls count in the next attempt's totals.
 
 Credentials live in ``os.environ`` for the whole build (``Tracker.credentials_in_env``) because
 MLflow's system-metrics thread and async trace export read them at request time; the ``claude``
@@ -109,6 +111,9 @@ class BuildRecorder:
         self.ledger: AttemptLedger | None = None
         self.attempt: int = 1
         self.group: str | None = None
+        self._attempt_open = False
+        self._lost_run: str | None = None
+        self._scored_in: str | None = None
         self._judges: dict[str, Any] = {}
         self._items: dict[str, Sequence[JudgeItem]] = {}
         self._stage: str | None = None
@@ -148,6 +153,8 @@ class BuildRecorder:
             self._open(settings, tracker, cfg, cfg_hash, params, git, publish)
         except TrackingError as exc:
             if publish:
+                self._end_attempt(att.STOP_ERROR)  # a tracking failure, not an interruption
+                self._attempt_open = False
                 self._teardown()
                 raise
             self._teardown()
@@ -156,6 +163,7 @@ class BuildRecorder:
                 f"WARNING: MLflow tracking unavailable ({type(exc).__name__}); building without "
                 "a tracking run"
             )
+            self._start_attempt()  # the ledger keeps counting without MLflow
 
     def _open(
         self,
@@ -186,12 +194,13 @@ class BuildRecorder:
         tags.update(self._start_attempt())
         self.run_id = tracker.create_child_run(run_name(attempt=self.attempt), tags=tags)
         self._bind_attempt()
+        self._close_lost_run(tracker)
         tracker.log_config(self.run_id, cfg.model_dump(mode="json"), cfg_hash)
         tracker.log_params(self.run_id, {k: _text(v) for k, v in params.items()})
 
     def _start_attempt(self) -> dict[str, str]:
-        """Open the next attempt in the ledger; its tags (group, number, previous run)."""
-        if self.ledger is None:
+        """Open the next attempt in the ledger (once); its tags (group, number, previous run)."""
+        if self.ledger is None or self._attempt_open:
             return {}
         try:
             start = self.ledger.start()
@@ -199,11 +208,47 @@ class BuildRecorder:
             self._warn(f"WARNING: attempt ledger unusable ({type(exc).__name__}); no attempt group")
             self.ledger = None
             return {}
+        self._attempt_open = True
         self.group, self.attempt = start.group, start.n
+        self._lost_run, self._scored_in = start.lost_run_id, start.scored_in
         tags = {att.GROUP_TAG: start.group, att.ATTEMPT_TAG: str(start.n)}
         if start.prev_run_id:
             tags[att.PREV_RUN_TAG] = start.prev_run_id
         return tags
+
+    def _close_lost_run(self, tracker: Tracker) -> None:
+        """End the run of an attempt that never ended (SIGKILL): KILLED, ``cxv.stop_reason=lost``.
+
+        Only a run still RUNNING is touched; soft (a failure warns once and is ignored).
+        """
+        lost, self._lost_run = self._lost_run, None
+        if lost is None:
+            return
+        try:
+            if tracker.kill_run_if_running(lost):
+                tracker.set_tags(lost, {att.STOP_REASON_TAG: att.STOP_LOST})
+        except TrackingError as exc:
+            self._warn(f"WARNING: could not end the lost attempt run ({type(exc).__name__})")
+
+    @property
+    def scoring_group(self) -> str | None:
+        """The attempt group that did the judge work this build's verdicts came from.
+
+        A build right after a completed cycle opens a new cycle (``<group>-c2``). While nothing
+        in the current cycle has called the judge (every verdict came from the store: a
+        publishing run after a ``--no-publish`` full run, its retries, a second rebuild), the
+        scoring happened in the latest earlier cycle that made calls, which the ledger keeps
+        (``AttemptStart.scored_in``); that is the group the dataset card names. A cycle that only
+        labels (score all stored, label calls) counts as making calls: it names itself.
+        """
+        if self.ledger is None or self._scored_in is None:
+            return self.group
+        own = sum((self._own_stats(stage) or CallStats()).calls for stage in att.STAGES)
+        try:
+            earlier = self.ledger.cycle_made_calls(self.attempt)
+        except (OSError, ValueError):
+            return self.group
+        return self.group if own or earlier else self._scored_in
 
     def _bind_attempt(self) -> None:
         if self.ledger is not None and self.run_id is not None:
@@ -264,8 +309,14 @@ class BuildRecorder:
     def attach_judge(
         self, settings: Settings, cfg: DataConfig, scorer: Scorer | None, *, score_limit: int | None
     ) -> None:
-        """Count every judge call and trace a sample (``CXV_TRACE_SAMPLE``) into this run."""
-        if scorer is None or self.tracker is None or self.run_id is None:
+        """Count every judge call and trace a sample (``CXV_TRACE_SAMPLE``) into this run.
+
+        Without a run the judge is still registered: its real calls go to the attempt ledger.
+        """
+        if scorer is None:
+            return
+        self._judges["score"] = scorer
+        if self.tracker is None or self.run_id is None:
             return
         sample = trace_sample(settings, score_limit)
         sink = None
@@ -285,7 +336,6 @@ class BuildRecorder:
         if hasattr(scorer, "observer"):
             setattr(scorer, "observer", obs)  # noqa: B010  (Scorer protocol has no observer)
             self.observer = obs
-            self._judges["score"] = scorer
             self._soft(
                 "tracing params",
                 lambda t, r: t.log_params(r, {"trace.sample": f"{sample:g}"}),
@@ -295,7 +345,10 @@ class BuildRecorder:
         self, settings: Settings, cfg: DataConfig, judge: Scorer | None, *, label_limit: int | None
     ) -> None:
         """Like :meth:`attach_judge` for the label stage (``judge.label.*`` metrics and traces)."""
-        if judge is None or self.tracker is None or self.run_id is None:
+        if judge is None:
+            return
+        self._judges["label"] = judge
+        if self.tracker is None or self.run_id is None:
             return
         sample = trace_sample(settings, label_limit)
         sink = None
@@ -317,7 +370,6 @@ class BuildRecorder:
         if hasattr(judge, "observer"):
             setattr(judge, "observer", obs)  # noqa: B010
             self.label_observer = obs
-            self._judges["label"] = judge
             self._soft(
                 "tracing params",
                 lambda t, r: t.log_params(r, {"trace.label_sample": f"{sample:g}"}),
@@ -401,11 +453,21 @@ class BuildRecorder:
         same values.
         """
         result.metrics.update(self._cumulative_overrides(result.metrics))
+        scoring = self.scoring_group
+        if scoring is not None and scoring != self.group:
+            self._soft("tags", lambda t, r: t.set_tags(r, {att.SCORED_IN_TAG: scoring}))
         step = stage_step("final")  # after every stage step: the latest value wins in the UI
         self._soft("final metrics", lambda t, r: t.log_metrics(r, result.metrics, step=step))
         self._soft("artifacts", lambda t, r: self._log_artifacts(t, r, result))
 
     def _cumulative_overrides(self, metrics: Mapping[str, float]) -> dict[str, float]:
+        """Real-call metrics summed over the attempts of the group.
+
+        When the group made no real call at all (a rebuild in a new cycle, every verdict from
+        the store), the stage report's estimate from the stored verdicts moves to
+        ``<stage>.calls_from_store`` and ``<stage>.calls`` / ``<stage>.cli.calls`` are 0, like
+        ``judge.calls``: one run never reports two different call counts.
+        """
         if self.ledger is None:
             return {}
         sent = {
@@ -415,9 +477,12 @@ class BuildRecorder:
         out: dict[str, float] = {}
         for stage in att.STAGES:
             own = self._own_stats(stage)
-            total = self._prior(stage) + (own or CallStats())
-            if own is not None and total.calls:
-                out.update(att.stage_total_metrics(stage, total, sent[stage]))
+            if own is None:
+                continue
+            total = self._prior(stage) + own
+            if not total.calls:
+                out[f"{stage}.calls_from_store"] = float(metrics.get(f"{stage}.cli.calls", 0.0))
+            out.update(att.stage_total_metrics(stage, total, sent[stage]))
         return out
 
     def _log_artifacts(self, t: Tracker, run_id: str, result: BuildResult) -> None:
@@ -539,14 +604,15 @@ class BuildRecorder:
     def _partial_metrics(self) -> dict[str, float]:
         """Cumulative ``score.*`` / ``label.*`` call metrics of the stage the limit stopped."""
         stage = self._stage
-        if stage is None or stage not in self._judges:
+        if stage is None or self._own_stats(stage) is None:  # no real-call counter (stub, API)
             return {}
         items = len(self._items.get(stage, ()))
         total = self._prior(stage) + (self._own_stats(stage) or CallStats())
         return att.stage_total_metrics(stage, total, items)
 
     def _end_attempt(self, reason: str) -> None:
-        if self.ledger is None or self.run_id is None:
+        """Close this attempt in the ledger, with or without an MLflow run."""
+        if self.ledger is None or not self._attempt_open:
             return
         stats = {stage: own for stage in att.STAGES if (own := self._own_stats(stage)) is not None}
         items = {
