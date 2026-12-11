@@ -856,3 +856,42 @@ def test_legacy_shim_grounded_tags_and_note(deps: RunDeps, hub: FakeHub, tracker
         t = tags_of(tracker, rid)
         assert t["cxv.val_file"] == "grounded/sft/dev.jsonl"
         assert t["cxv.val_legacy_split"] == "true"
+
+
+# --- persona record (task 3.6) ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("persona", "want"),
+    [
+        ({"version": "p1", "sha256": "ab" * 32}, ("p1", "ab" * 32)),
+        (None, ("unrecorded", "unrecorded")),  # v1: built before the manifest field
+        ({"version": 1, "sha256": "x"}, ("unrecorded", "unrecorded")),  # malformed
+    ],
+)
+def test_opsd_runs_record_the_persona(
+    deps: RunDeps,
+    hub: FakeHub,
+    tracker: Tracker,
+    persona: dict[str, Any] | None,
+    want: tuple[str, str],
+) -> None:
+    manifest: dict[str, Any] = {"files": {}}
+    if persona is not None:
+        manifest["persona"] = persona
+    hub.dataset_files["manifest.json"] = json.dumps(manifest)
+    _, out = run(deps, OPSD)
+    for rid in (out["parent_run_id"], out["child_run_id"]):
+        t = tags_of(tracker, rid)
+        assert (t["cxv.persona_version"], t["cxv.persona_sha256"]) == want
+    lineage = json.loads((deps.settings.cxv_runs_dir / out["run_id"] / "lineage.json").read_text())
+    good = persona if want[0] != "unrecorded" else None
+    assert lineage["persona"] == good
+
+
+def test_sft_runs_carry_no_persona(deps: RunDeps, hub: FakeHub, tracker: Tracker) -> None:
+    hub.dataset_files["manifest.json"] = json.dumps({"persona": {"version": "p1", "sha256": "x"}})
+    _, out = run(deps)
+    assert "cxv.persona_version" not in tags_of(tracker, out["parent_run_id"])
+    lineage = json.loads((deps.settings.cxv_runs_dir / out["run_id"] / "lineage.json").read_text())
+    assert "persona" not in lineage

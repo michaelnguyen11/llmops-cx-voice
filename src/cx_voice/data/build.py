@@ -29,6 +29,7 @@ from typing import Any, Literal
 from cx_voice.common import schemas as schemas_mod
 from cx_voice.common.config import DataConfig, SourceRole
 from cx_voice.common.judge import JudgeItem, Scorer
+from cx_voice.common.prompts import PERSONA_PATH, persona_record
 from cx_voice.common.schemas import Conversation
 from cx_voice.data import clean as clean_mod
 from cx_voice.data import demacro as demacro_mod
@@ -67,7 +68,6 @@ from cx_voice.data.stage_cache import StageCache
 
 log = logging.getLogger(__name__)
 
-PERSONA_PATH = Path(__file__).resolve().parents[3] / "resources" / "persona.md"
 STAGES = ("load", "clean", "redact", "demacro", "score", "format")
 """Stages of every build. ``sample`` (between demacro and score) runs only with a budget."""
 STEP_ORDER = ("load", "clean", "redact", "demacro", "sample", "score", "format")
@@ -480,6 +480,7 @@ def build_dataset(
         raise ValueError("stored_only needs a StoredOnlyJudge scorer (it can never call a judge)")
     if stored_only and score_limit is not None:
         raise ValueError("stored_only and score_limit are exclusive")
+    persona_rec = persona_record(persona_path)  # task 3.6: fail before any stage runs
     note = on_stage or (lambda _s: None)
     lap = _Lap()
 
@@ -640,6 +641,7 @@ def build_dataset(
         report=fmt_rep,
         strict_mix=not pilot,
     )
+    ds.persona = persona_rec  # task 3.6: the persona in the teacher_prompt rows
     if ds.mix.get("empty_sources"):
         emit("WARNING: " + mix_error_message(ds.mix["empty_sources"], ds.mix["available"]))
     by_source = _format_by_source(ds)
@@ -675,6 +677,7 @@ def build_dataset(
                 grounded,
                 filler,
                 persona=load_persona(persona_path),
+                persona_meta=ds.persona,
                 eval_version=eval_version,
                 pilot=pilot,
                 note=note,

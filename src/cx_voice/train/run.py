@@ -57,6 +57,7 @@ DATASET_VERSION_TAG = "cxv.dataset_version"  # not `dataset_version`: `cxv data 
 POLL_S = 10.0
 DEFAULT_TASK = {"sft": "2.3", "rlhf": "3.1"}
 Kind = Literal["sft", "rlhf"]
+UNRECORDED = "unrecorded"  # a dataset manifest from before task 3.6 has no `persona`
 Result = tuple[int, dict[str, Any]]
 Log = Callable[[str], None]
 _VERSION = re.compile(r"^v\d+$")
@@ -189,6 +190,7 @@ class DatasetStatus:
     approved: bool  # the true approval state (Hub tags + MLflow tag), whatever the flag says
     partial: bool | None  # None: the manifest does not say
     config_hash: str | None = None  # data config hash recorded in the dataset manifest
+    persona: dict[str, str] | None = None  # manifest `persona` (task 3.6): version, sha256
 
 
 @dataclass(frozen=True)
@@ -360,7 +362,18 @@ def check_dataset(deps: RunDeps, repo: str, version: str, allow_unapproved: bool
         problem is None,
         partial,
         chash if isinstance(chash, str) else None,
+        _persona(manifest.get("persona")),
     )
+
+
+def _persona(raw: Any) -> dict[str, str] | None:
+    """The manifest's ``persona`` record when well formed (string ``version`` and ``sha256``)."""
+    if not isinstance(raw, dict):
+        return None
+    version, sha = raw.get("version"), raw.get("sha256")
+    if not isinstance(version, str) or not isinstance(sha, str):
+        return None
+    return {"version": version, "sha256": sha}
 
 
 def _approval_problem(
@@ -648,6 +661,8 @@ def lineage_json(prep: Prepared) -> dict[str, Any]:
         out["val_subset"] = {
             k: prep.val_subset[k] for k in ("n", "seed", "source_file", "rows_total", "sha256")
         }
+    if prep.kind == "rlhf":
+        out["persona"] = prep.status.persona  # None: the dataset manifest does not record it
     return out
 
 
@@ -683,6 +698,10 @@ def run_tags(opts: RunOptions, prep: Prepared) -> dict[str, str]:
     if prep.val_file:
         tags["cxv.val_file"] = prep.val_file
         tags["cxv.val_legacy_split"] = "true" if prep.val_legacy else "false"
+    if prep.kind == "rlhf":  # task 3.6: the teacher persona every OPSD run trained with
+        persona = prep.status.persona
+        tags["cxv.persona_version"] = persona["version"] if persona else UNRECORDED
+        tags["cxv.persona_sha256"] = persona["sha256"] if persona else UNRECORDED
     return tags
 
 

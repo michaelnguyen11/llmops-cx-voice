@@ -1899,8 +1899,12 @@ def write_variants(
     check_frozen: bool = True,
     freeze: fz.FreezeContext | None = None,
     partial: bool = False,
+    persona: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Write the grounded files and ``grounded/manifest.json``; returns the manifest.
+
+    ``persona``: version and sha256 of the teacher persona in the grounded ``teacher_prompt``
+    rows (task 3.6), recorded as ``persona`` when given.
 
     ``scored``: whether the ABCD filler conversations went through v1 scoring (``min_score``);
     recorded as ``scored`` in the manifest (``None``: not known). An unscored build's ABCD
@@ -1987,6 +1991,7 @@ def write_variants(
         "provisional": (record["provisional"] if record else None) if wrote_eval else None,
         "eval_freeze": record,
         "files": entries,
+        **({"persona": dict(persona)} if persona is not None else {}),
         **res.report.as_dict(),
     }
     (out_dir / GROUNDED_MANIFEST).write_text(

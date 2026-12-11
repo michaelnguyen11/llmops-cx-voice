@@ -23,7 +23,7 @@ import hashlib
 import os
 import sys
 from collections import Counter
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -424,6 +424,7 @@ def run_variants(
     persona: str,
     eval_version: int,
     pilot: bool,
+    persona_meta: Mapping[str, str] | None = None,
     retriever: Retriever | None = None,
     note: Callable[[str], None] | None = None,
     scored: bool | None = None,
@@ -484,6 +485,7 @@ def run_variants(
         check_frozen=check_frozen,
         freeze=freeze,
         partial=partial,
+        persona=persona_meta,
     )
 
 

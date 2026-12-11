@@ -16,6 +16,7 @@ from pathlib import Path
 
 RESOURCES_DIR = Path(__file__).resolve().parents[3] / "resources"
 STUDENT_SYSTEM_PATH = RESOURCES_DIR / "student_system.md"
+PERSONA_PATH = RESOURCES_DIR / "persona.md"
 
 
 class PromptMismatchError(ValueError):
@@ -64,6 +65,33 @@ def student_system(path: Path = STUDENT_SYSTEM_PATH) -> str:
 def student_system_sha256(path: Path = STUDENT_SYSTEM_PATH) -> str:
     """Content hash of :func:`student_system`; recorded as ``student_system_sha256``."""
     return prompt_sha256(student_system(path))
+
+
+_PERSONA_VERSION = re.compile(
+    r"\A\ufeff?\s*<!--(?:(?!-->).)*?\bpersona_version:\s*([A-Za-z0-9][A-Za-z0-9._-]*)", re.DOTALL
+)
+"""``persona_version: <id>`` inside the persona file's leading HTML comment.
+
+The comment is not prompt text (:func:`load_prompt` drops it), so a version id changes neither
+the teacher prompts nor :func:`persona_record`'s ``sha256``.
+"""
+
+
+def persona_version(path: Path = PERSONA_PATH) -> str:
+    """The version id of a persona file (roadmap step 1, task 3.6). Missing: ``ValueError``."""
+    found = _PERSONA_VERSION.match(path.read_text(encoding="utf-8"))
+    if not found:
+        raise ValueError(f"{path}: no 'persona_version: <id>' in the leading HTML comment")
+    return found.group(1).rstrip(".-")  # "p1." or "p1-->": the id is "p1"
+
+
+def persona_record(path: Path = PERSONA_PATH) -> dict[str, str]:
+    """``{"version", "sha256"}`` of the teacher persona the OPSD teacher prompts are built with.
+
+    ``sha256`` is :func:`prompt_sha256` of :func:`load_prompt` (the text in ``teacher_prompt``),
+    not of the file bytes. Recorded in the dataset manifest (``persona``) and on OPSD runs.
+    """
+    return {"version": persona_version(path), "sha256": prompt_sha256(load_prompt(path))}
 
 
 def check_student_system(expected_sha256: str, text: str | None = None) -> None:
