@@ -3,7 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-09
 - **Serves:** tasks G.1–G.11; FR-D1, FR-D6, FR-D9 (rows and lineage), FR-E1 (L1 link and raw-URL checks), FR-T3 (approval)
-- **Amended:** 2026-12-09 (1), 2026-12-10 (2), 2026-12-10 (3: links, no citations; supersedes decisions 2 and the `[n]` parts of 1 and 4), 2026-12-10 (4: re-split), 2026-12-10 (5: `{{link:n}}` placeholders; supersedes amendment 3's verbatim-URL rule), 2026-12-11 (6: grounded publish and eval freeze rules)
+- **Amended:** 2026-12-09 (1), 2026-12-10 (2), 2026-12-10 (3: links, no citations; supersedes decisions 2 and the `[n]` parts of 1 and 4), 2026-12-10 (4: re-split), 2026-12-10 (5: `{{link:n}}` placeholders; supersedes amendment 3's verbatim-URL rule), 2026-12-11 (6: grounded publish and eval freeze rules; supersedes the grounded tag in amendment 4's naming note)
 
 ## Context
 
@@ -240,7 +240,7 @@ Owner decisions on the follow-up points (owner, 2026-12-11, "Accept all recommen
 7. **Eval report marking.** With `--allow-provisional`, the `cxv eval grounded` report JSON always has the `eval_freeze` status and a non-final Markdown report opens with the PROVISIONAL banner.
 8. **No Hub tag for a provisional eval.** The provisional file travels in the `vN` commit, but `eval-grounded-vE` is only ever created for a final freeze. A tag on a provisional file would be frozen by the Hub check, so a later scored replacement would have to move it, which the plain `eval-vE` contract forbids.
 9. **Dataset card** as drafted below ("Dataset card").
-10. **`eval-grounded-v1`** (template `provisional-last-user-v1`, unscored, 1,186 items, sha256 `3e307cc7a2dcef83bcf37f372a1e66ee185cebf6172fb7044aa3cb0e09d74351`, build `4bf059a15474-e1-unscored-lstrain+dev+eval`, MLflow run `bc570d85...`) is registered as provisional with `cxv data freeze register`, so `E = 1` stays bound to template v1 and is never reused; it is never published.
+10. **`eval-grounded-v1`** (template `provisional-last-user-v1`, unscored, 1,186 items, sha256 `3e307cc7a2dcef83bcf37f372a1e66ee185cebf6172fb7044aa3cb0e09d74351`, build `4bf059a15474-e1-unscored-lstrain+dev+eval`, MLflow run `bc570d85...`, clean tree; first produced by the dirty-tree run `1263ef51...`) is registered as provisional with `cxv data freeze register`, so `E = 1` stays bound to template v1 and is never reused; it is never published.
 11. **Unregistered eval files** are refused by `cxv eval grounded` without `--allow-provisional` (fail closed). The G.7 smoke runs (synthetic eval file sha256 `64c7ecd9...`, `docs/runbooks/eval-grounded.md`) are updated to pass the flag in the G.11 code PR.
 12. **A byte-identical scored build does not upgrade a provisional entry by itself**: it adopts the bytes, stays provisional and warns; `--replace-provisional-eval` makes the final entry (with the same sha256). This keeps "never automatically" literal.
 
@@ -250,6 +250,16 @@ Choices made in this contract (not owner-level; listed so review can challenge t
 - **Blob copies** in the index, so adopting frozen bytes does not depend on an old build directory surviving.
 - **A freeze needs an MLflow run** (the build refuses at start without one): an entry without a run would break the lineage the index exists for.
 - **Pilots never touch the index**; their eval files are `unregistered`.
+- **Module and format.** `cx_voice.data.eval_freeze` stays light (pydantic and the standard library only), so eval code can import it; `format: cx-voice/eval-freeze/v1` is the on-disk contract, and a format change bumps it and updates the spec. The code PR edits `grounded.py` / `format.py`, which costs a retrieve-only stage-cache miss (no redaction re-run).
+
+Review fixes (2026-12-11, review of #78; spec §2.4 has the full text):
+
+- **Status lookup is per key.** Eval, publish check 2 and the card history first narrow to the key whose `E` matches the file name `eval-grounded-v<E>.jsonl` (another name is `unregistered`), then, within that key, the current entry wins over a superseded one with the same sha256. Identical bytes under another `E` never count.
+- **Approve trigger.** A Hub manifest with a `build.grounded` section is a grounded version; it is refused unless it lists a grounded eval whose `eval_freeze.provisional` is exactly `false` (fail closed). A grounded version with no grounded eval (empty, train-only labels, `unscored_not_frozen`, `partial_not_frozen`) cannot be approved: the orchestrator's reading, pending the owner's confirmation.
+- **Order and failures.** The freeze decision is taken under the index lock; blob, then index entry, then the build-directory file. A plain `FrozenEvalError` after the grounded write leaves a final grounded entry that was never published and uses up `E` locally (accepted). A failed MLflow artifact log does not fail the index write (warning, runbook step); a failed `published` write after the Hub push warns and is recovered with `cxv data freeze mark-published <vN>`.
+- **"Would freeze"** is defined from facts known at start (grounded block, not a pilot, `eval` in `--label-splits`, scored or `--freeze-unscored-eval`); such a build needs an MLflow run even with `--no-publish`. An unscored `--freeze-unscored-eval` build that publishes without `--allow-provisional` is refused at preflight.
+- **PARTIAL** grounded builds record `scored: false` and `eval_freeze.state: skipped` (`partial_not_frozen`).
+- **Migration entries** take `git_sha` / `git_dirty` from the run's `cxv.git_*` tags and `frozen_at` from the run's end time; `register` checks that the run's `manifest.json` artifact lists the same eval sha256. `eval-grounded-v1` cites run `bc570d85...` (clean tree, git `154a9de`); its bytes were first produced by the dirty-tree run `1263ef51...`.
 
 Alternatives considered:
 
@@ -279,5 +289,5 @@ Dataset card (owner decision 9, 2026-12-11). Under "Files", a second table "Grou
 
 - Final: "`grounded/eval/eval-grounded-vE.jsonl` is frozen and tagged `eval-grounded-vE` (scored, sha256 `<16>`, MLflow run `<id>`)."
 - Provisional (published with `--allow-provisional`): a banner at the top of the card, like PARTIAL: "**PROVISIONAL GROUNDED EVAL: `eval-grounded-vE` was frozen from an unscored build (N of M items come from unscored ABCD conversations). It is not the eval of record, is not tagged on the Hub, and this version cannot be approved.**", and the same text in the section.
-- History: a table "Freeze history for (template, `E`)" listing every entry of the key, oldest first: sha256 prefix, scored / provisional, frozen at, MLflow run, superseded by. It is read from the index at publish time, so a version published after a replacement shows the provisional entry it replaced.
+- History: a table "Freeze history for (template, `E`)" listing every entry of that one key (never other keys, even with identical bytes), oldest first: sha256 prefix, scored / provisional, frozen at, MLflow run, superseded by; the current entry is marked, so after a same-content replacement the provisional and the final row with the same sha256 are told apart. It is read from the index at publish time, so a version published after a replacement shows the provisional entry it replaced.
 - The `Status:` line adds `grounded eval: final | PROVISIONAL`.
