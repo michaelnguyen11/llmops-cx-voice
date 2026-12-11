@@ -351,7 +351,8 @@ def _default_variants() -> dict[Variant, float]:
 
 class ResplitConfig(ConfigModel):
     """Re-split of the docs corpus (ADR-018 amendment 4, option C): move whole conversations out
-    of train into test and eval; the corpus's own validation / test conversations are then unused.
+    of train into test and eval; the conversations ``data.split`` puts in test / eval are then
+    unused (unlabelled).
     ``test`` is the held-out set used during development (named ``dev`` before 1.6); ``eval`` is
     the frozen final set (``grounded/eval/eval-grounded-v1.jsonl``, Hub tag ``eval-v1``)."""
 

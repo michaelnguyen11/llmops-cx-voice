@@ -57,7 +57,7 @@ JSONL rows pushed to the dataset repo. Training files use **ms-swift's dataset f
 | Upstream names, not ours | ABCD `test` | ABCD's own split (`meta.split`); not our `test` |
 | | MultiDoc2Dial `validation` | MultiDoc2Dial's own split (`meta.split`); not our `test` |
 | | Ubuntu split | part of the Ubuntu conversation ids |
-| Legacy | `dev` | still written in `data_config_hash` (keys `split.dev`, `grounded.resplit.dev`), the `-ls<splits>` build directory suffix (`-lstrain+dev+eval`), the attempt-group flags and the `--label-limit` sample seed, so builds, stage caches and pilots made before the rename stay valid. Old config keys `dev` and `--label-splits dev` are refused. |
+| Legacy | `dev` | still written in `data_config_hash` (keys `split.dev`, `grounded.resplit.dev`), the `-ls<splits>` build directory suffix (`-lstrain+dev+eval`), the attempt-group flags and the `--label-limit` sample seed, so builds, stage caches and pilots made before the rename stay valid. Old config keys `dev` and `--label-splits dev` are refused. So the manifest `config_hash` and the run tag `cxv.config_hash` are computed over the legacy key names, while the logged `resolved.yaml` shows `split.test`: recompute with `format.legacy_dump`. `schemas.py` docstrings (`SFTRow`: `sft/{train,dev}.jsonl`) keep the old name until the next schemas contract change, because its source is in every stage-cache key. |
 
 `meta.assigned_split` holds ours; `meta.split` is the upstream one.
 
