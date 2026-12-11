@@ -245,8 +245,14 @@ retrieve, label (store only), variants and write, and logs one MLflow run. What 
   refuses it, so the eval of record must be chosen by hand until grounded publishing exists.
 - Open item (grounded publish): the Hub freeze check does not cover grounded files, and the build
   directory does not tell a scored from an unscored eval; the local freeze ignores
-  `retrieval.called_at` only. Making `scored` part of the freeze needs a contract change
-  (follow-up, not done here).
+  `retrieval.called_at` only. **Contract written in G.11** (spec §2.4 "Grounded eval freeze",
+  ADR-018 amendment 6; code to follow): a freeze index under `$CXV_RUNS_DIR/freeze/` keyed on
+  (template id, `E`) that survives build-directory changes, `--freeze-unscored-eval` (provisional
+  freeze), `--replace-provisional-eval` (a scored build replaces a provisional freeze),
+  `--allow-provisional` (publish and eval), approval refused for a provisional eval, and
+  `cxv data freeze register` to record `eval-grounded-v2` and `eval-grounded-v1` as provisional
+  (v1 is never published; owner decisions 2026-12-11). Until that code lands,
+  the rules above still apply.
 
 ### Result of the G.9 full CPU build (2026-12-10, provisional, unscored)
 

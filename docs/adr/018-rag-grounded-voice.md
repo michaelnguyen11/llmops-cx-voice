@@ -2,8 +2,8 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-09
-- **Serves:** tasks G.1–G.10; FR-D1, FR-D6, FR-D9 (rows and lineage), FR-E1 (L1 link and raw-URL checks)
-- **Amended:** 2026-12-09 (1), 2026-12-10 (2), 2026-12-10 (3: links, no citations; supersedes decisions 2 and the `[n]` parts of 1 and 4), 2026-12-10 (4: re-split), 2026-12-10 (5: `{{link:n}}` placeholders; supersedes amendment 3's verbatim-URL rule)
+- **Serves:** tasks G.1–G.11; FR-D1, FR-D6, FR-D9 (rows and lineage), FR-E1 (L1 link and raw-URL checks), FR-T3 (approval)
+- **Amended:** 2026-12-09 (1), 2026-12-10 (2), 2026-12-10 (3: links, no citations; supersedes decisions 2 and the `[n]` parts of 1 and 4), 2026-12-10 (4: re-split), 2026-12-10 (5: `{{link:n}}` placeholders; supersedes amendment 3's verbatim-URL rule), 2026-12-11 (6: grounded publish and eval freeze rules)
 
 ## Context
 
@@ -218,3 +218,66 @@ Rules 1, 3 and 4 and the drops of decision 6 are built (`cx_voice.data.link_targ
 **Phrase tone (owner decision, 2026-12-11).** On the closing-line phrases the owner decided: "Drop "Look here", "Check out" and "Check this out"". `link_mining.OWNER_EXCLUDED` holds exactly those three templates (`Look here:`, `Check out:`, `Check this out:`), with its own filter reason `owner_excluded_tone` (300 candidates). "For more info, check out:" is a different, more complete phrase the owner did not name, so it stays (flagged to the owner). **No backfill:** the next-ranked mined phrases were "See here:" (curt, the same tone as "Look here"), "Check it out:" and "Check out {{link:n}} for more information" (the same casual "check" imperative the owner dropped); further down, "Check out this article:" repeats it and asserts the page is an article. Professional ones exist ("Please visit {{link:n}} for more info", "More details here:", "Find out more here:") but ranks 13 and below, and picking them out of rank order would be a new editorial choice, so the cap is `MAX_PHRASES = 9`. The runners-up are written to the resource (`runners_up`, unused) for a later decision.
 
 **Phrase set final (owner decision, 2026-12-11).** The owner decided: "Keep the 9 as is". "For more info, check out:" stays and no runner-up is added, so `MAX_PHRASES = 9` and the phrase list in `resources/link_phrases.json` are final; the frozen `eval-grounded-v2` (sha256 `c9c8bd51…`, MLflow run `b556c2a0…`) stands without a rebuild.
+
+## Amendment 6 (2026-12-11): grounded publish and eval freeze rules (owner decisions, G.11)
+
+Context. The grounded files are built (G.4, G.5, G.9) but never published: `cxv data build` uploads only the plain `manifest["files"]` plus `manifest.json` and `README.md` (`publish._push`), so no `grounded/` file reaches the Hub and no `eval-grounded-vE` tag exists. The grounded eval file is frozen only inside its build directory (`write_variants`, compared with `freeze_digest`, `retrieval.called_at` ignored). Two gaps follow (runbook `grounded-training.md`, "Open item (grounded publish)"):
+
+- **The freeze is lost when the build directory moves.** The directory name holds `data_config_hash`. Pinning the HF sources (#67, `SourceConfig.revision`) moved the grounded hash of the real environment from `4bf059a15474` to `f254ebf6d62c`, so the next build writes a new directory, finds no frozen file and would write a new `eval-grounded-v2` unchallenged. A later scored build (`-scored` in the name) is in a new directory too.
+- **Nothing tells a scored eval from an unscored one.** `eval-grounded-v2` (1,186 items, sha256 `c9c8bd51...`, build `4bf059a15474-e2-unscored-lstrain+dev+eval`, MLflow run `b556c2a0...`) was built with `--no-score`: its 283 ABCD items (abstain and small_talk) are not filtered by `min_score`. It is the eval-of-record candidate but must not be final until those items are scored.
+
+Decision (owner, 2026-12-11; spec §2.4 Grounded eval freeze, §1):
+
+1. **Unscored builds freeze only on request.** An unscored grounded build writes or freezes `eval-grounded-vE` only with `--freeze-unscored-eval`, and the freeze records `scored: false`, `provisional: true`. Without the flag the file is not written (`unscored_not_frozen`), and a build that would publish is refused at preflight.
+2. **One freeze index per (prompt template id, `E`), outside the build directory**, at `$CXV_RUNS_DIR/freeze/`: one JSON key file per key with every entry ever made (sha256, `freeze_digest`, scored, provisional, build directory, config hash, MLflow run, git sha, time, `supersedes` / `superseded_by`, the versions it was published in), plus a byte copy of every frozen file (`blobs/<sha256>.jsonl`). Writes are locked and atomic (temp file, fsync, `os.replace`) and logged as an MLflow artifact. A scored build replaces a provisional freeze only with `--replace-provisional-eval`, never automatically, and records the superseded sha256 and run; a final (scored) freeze is never replaced. A build whose eval has the same content as the current entry writes the frozen bytes from the blob, so the sha256 stays the same across build directories. One `E` belongs to one template id, because the Hub tag does not name the template.
+3. **Publish and eval refuse a provisional eval without `--allow-provisional`.** `cxv data approve` refuses a version whose grounded eval is provisional, with no override, as it does a PARTIAL version.
+4. **Publish uploads the grounded files** (`grounded/sft/train.jsonl`, `grounded/sft/test.jsonl`, `grounded/opsd/voice.jsonl`, `grounded/eval/eval-grounded-vE.jsonl`, `grounded/manifest.json`) at their build paths, and `check_eval_frozen` is generalised over (tag, path, sha256) to check and create `eval-grounded-vE` as it does `eval-vE` (orchestrator, 2026-12-11).
+5. **Migration.** `cxv data freeze register` registers `eval-grounded-v2` as provisional (template `provisional-last-user-v2`, run `b556c2a0...`). No alias for the pre-1.6 path `grounded/sft/dev.jsonl`: a build that lists it is rebuilt before publishing.
+
+Owner decisions on the follow-up points (owner, 2026-12-11, "Accept all recommended"):
+
+6. **Index location** `$CXV_RUNS_DIR/freeze/`, not `$CXV_CACHE_DIR`: the runs directory already holds the state that cannot be recomputed (label and judge verdict stores, the attempts ledger), while the cache directory holds build directories that are deleted and rebuilt. No new setting.
+7. **Eval report marking.** With `--allow-provisional`, the `cxv eval grounded` report JSON always has the `eval_freeze` status and a non-final Markdown report opens with the PROVISIONAL banner.
+8. **No Hub tag for a provisional eval.** The provisional file travels in the `vN` commit, but `eval-grounded-vE` is only ever created for a final freeze. A tag on a provisional file would be frozen by the Hub check, so a later scored replacement would have to move it, which the plain `eval-vE` contract forbids.
+9. **Dataset card** as drafted below ("Dataset card").
+10. **`eval-grounded-v1`** (template `provisional-last-user-v1`, unscored, 1,186 items, sha256 `3e307cc7a2dcef83bcf37f372a1e66ee185cebf6172fb7044aa3cb0e09d74351`, build `4bf059a15474-e1-unscored-lstrain+dev+eval`, MLflow run `bc570d85...`) is registered as provisional with `cxv data freeze register`, so `E = 1` stays bound to template v1 and is never reused; it is never published.
+11. **Unregistered eval files** are refused by `cxv eval grounded` without `--allow-provisional` (fail closed). The G.7 smoke runs (synthetic eval file sha256 `64c7ecd9...`, `docs/runbooks/eval-grounded.md`) are updated to pass the flag in the G.11 code PR.
+12. **A byte-identical scored build does not upgrade a provisional entry by itself**: it adopts the bytes, stays provisional and warns; `--replace-provisional-eval` makes the final entry (with the same sha256). This keeps "never automatically" literal.
+
+Choices made in this contract (not owner-level; listed so review can challenge them):
+
+- **Index model in `cx_voice.data.eval_freeze`, not `cx_voice.common.schemas`.** Only data code writes it and only data and eval code read it. `schemas.py` source is part of every stage-cache key (task 1.6), so editing it would invalidate every stage cache (about 45 minutes of redaction). `common/config.py` does not change either: the flags are CLI options, not `DataConfig` keys, so `data_config_hash` and the golden hashes do not move.
+- **Blob copies** in the index, so adopting frozen bytes does not depend on an old build directory surviving.
+- **A freeze needs an MLflow run** (the build refuses at start without one): an entry without a run would break the lineage the index exists for.
+- **Pilots never touch the index**; their eval files are `unregistered`.
+
+Alternatives considered:
+
+- **Keep the freeze in the build directory and pin the directory name.** Rejected: the name must change with the config (it keys the stage caches), and a scored build is a different directory by design.
+- **Freeze only on the Hub (the tag is the index).** Rejected: provisional evals are local (`--no-publish`) and must not be tagged; a local `cxv eval grounded` needs the status without Hub access.
+- **Make `scored` part of the eval file name or `E`** (`eval-grounded-v2-unscored`). Rejected: the scored replacement would be a different `E`, so every report on the provisional file would compare against a set that is not the one replacing it, and the history would be in names, not records.
+- **Replace a provisional freeze automatically when a scored build arrives.** Rejected by the owner: a replacement changes eval membership and needs a person.
+- **Index under `$CXV_CACHE_DIR/freeze/` or a new `CXV_FREEZE_DIR` setting** (decision 6). Rejected: the cache is deleted and rebuilt; a new setting adds nothing the runs directory does not give.
+- **Provisional eval on the Hub under a distinct tag `eval-grounded-vE-provisional`, or not uploaded at all** (decision 8). Rejected: the extra tag is a second name for a set that is not of record, and leaving the file out makes a `vN` that is not self-contained. Tagging `eval-grounded-vE` and moving the tag on replacement was never an option: it breaks the frozen-tag rule.
+- **`eval_freeze` in the eval report JSON only, no banner** (decision 7). Rejected: a reader of the Markdown report would not see that the set is not of record.
+- **Leave `eval-grounded-v1` unregistered** (decision 10). Rejected: `E = 1` could then be frozen again under template v2.
+- **Allow unregistered eval files with a banner** (decision 11). Rejected: fail closed; ad hoc files must say so with the flag.
+- **One global JSONL log instead of a file per key.** Rejected: append-only logs need a reader to fold them; a small file per key is atomic to replace and easy to inspect.
+- **Index entries in MLflow only.** Rejected as the source of truth: MLflow has no lock or compare-and-set for a read-change-write between two builds, and every eval lookup would need the server. MLflow gets a copy of every write.
+
+Consequences:
+
+- **Data (A, G.11 code follow-up).** New module `cx_voice.data.eval_freeze` (`FreezeKeyFile`, `FreezeEntry`, lookup, locked atomic write, blob store); `write_variants` takes the freeze decision from the table in spec §2.4; `publish` uploads the grounded files, calls the generalised `check_eval_frozen` twice, refuses pre-1.6 paths and provisional evals; `approve` refuses provisional; `hub.check_tag` accepts `eval-grounded-vE`; CLI: `--replace-provisional-eval`, `--allow-provisional`, `cxv data freeze list|register` (`cli.py` is a shared path, R). Tests: every row of the build table, the cross-template `E` guard, the crash-safety of the write (temp file left behind), publish allow-list and tag order, approve refusal, migration refusals.
+- **Training (B).** `cxv train run` needs an approved `vN`, and a version with a provisional grounded eval cannot be approved. Until the 283 ABCD items are scored, grounded training runs only as experiment-only (`--allow-unapproved-dataset`, never aliased) or by hand from the local files. The grounded configs do not change. A 2.1 follow-up may tag such runs `cxv.dataset_eval_provisional=true`; `set_alias` already refuses them as unapproved.
+- **Eval (C).** `cxv eval grounded` gains `--allow-provisional` and the `eval_freeze` record and banner in its report; the G.7 smoke runs (unregistered inputs) pass the flag, updated in the G.11 code PR (decision 11). M4 wires the final-only rule into `cxv gate` (no override).
+- **Publish / serve (D), UAT (E).** No change.
+- **Pinning and later config changes** now move only the build directory: the eval of record is found by (template id, `E`) in the index. If the rebuilt `eval-grounded-v2` content differs (a pinned source changed an ABCD filler, for example), the build refuses with `FrozenEvalError` and the owner chooses between a new `E` and keeping the old file.
+- **`E` is shared** by `eval-vE` and `eval-grounded-vE` (`--eval-version`); the plain eval keeps its own rules and is not in the index.
+- **Durability.** The index lives on the GB10's disk. Its MLflow artifacts are the backup; losing both loses the provisional history (the Hub keeps every final freeze through its tag).
+
+Dataset card (owner decision 9, 2026-12-11). Under "Files", a second table "Grounded files (ADR-018)" with path, rows, variant counts and sha256 prefix, read from `grounded/manifest.json`, plus the template id and sha256 (marked PROVISIONAL layout) and the MultiDoc2Dial card-only licence note. Then a section "Grounded eval set":
+
+- Final: "`grounded/eval/eval-grounded-vE.jsonl` is frozen and tagged `eval-grounded-vE` (scored, sha256 `<16>`, MLflow run `<id>`)."
+- Provisional (published with `--allow-provisional`): a banner at the top of the card, like PARTIAL: "**PROVISIONAL GROUNDED EVAL: `eval-grounded-vE` was frozen from an unscored build (N of M items come from unscored ABCD conversations). It is not the eval of record, is not tagged on the Hub, and this version cannot be approved.**", and the same text in the section.
+- History: a table "Freeze history for (template, `E`)" listing every entry of the key, oldest first: sha256 prefix, scored / provisional, frozen at, MLflow run, superseded by. It is read from the index at publish time, so a version published after a replacement shows the provisional entry it replaced.
+- The `Status:` line adds `grounded eval: final | PROVISIONAL`.
