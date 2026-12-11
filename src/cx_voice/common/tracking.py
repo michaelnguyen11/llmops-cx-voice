@@ -56,6 +56,13 @@ CALLER_ALIASES: Mapping[str, frozenset[str]] = {
     "serve": frozenset({"uat", "champion"}),
 }
 ALIASES = frozenset().union(*CALLER_ALIASES.values())
+EXPERIMENT_BLOCKERS: Mapping[str, str] = {
+    "cxv.experiment_only": "true",
+    "cxv.dataset_approved": "false",
+    "cxv.dataset_partial": "true",
+}
+"""Run tags set by ``cxv train run --allow-unapproved-dataset``; an alias is never set on a
+version whose source run (or its parent) carries one of them."""
 _HUB_TAG = re.compile(r"^v\d+$")
 _MAX_PARAM = 5000
 _BATCH = 100
@@ -64,6 +71,10 @@ _METRIC_BATCH = 1000  # MLflow log_batch limit per request
 
 class TrackingError(RuntimeError):
     """Any tracking failure. Never contains credentials."""
+
+
+class PromotionRefused(TrackingError):
+    """An alias would point at a model trained as an experiment-only, unapproved or partial run."""
 
 
 class TrackingServerError(TrackingError):
@@ -661,8 +672,25 @@ class Tracker:
     def set_alias(self, base: str, alias: str, version: str, *, caller: str) -> None:
         """Only ``gate`` (``candidate``) and ``serve`` (``uat``, ``champion``) may call this."""
         check_alias_caller(alias, caller)
+        self._check_promotable(base, version, alias)
         with self._guard("set_alias"):
             self.client.set_registered_model_alias(model_name(base), alias, str(version))
+
+    def _check_promotable(self, base: str, version: str, alias: str) -> None:
+        """Refuse if the version's source run or its parent run is experiment-only."""
+        name = model_name(base)
+        with self._guard("promotion check"):
+            run_id = self.client.get_model_version(name, str(version)).run_id
+            tags = dict(self.client.get_run(run_id).data.tags) if run_id else {}
+            parent = tags.get(PARENT_TAG)
+            parent_tags = dict(self.client.get_run(parent).data.tags) if parent else {}
+        for where, found in (("run", tags), ("parent run", parent_tags)):
+            bad = [f"{k}={v}" for k, v in EXPERIMENT_BLOCKERS.items() if found.get(k) == v]
+            if bad:
+                raise PromotionRefused(
+                    f"alias '{alias}' refused for {name} version {version}: its {where} is "
+                    f"{', '.join(bad)} (experiment-only data must not be promoted)"
+                )
 
     def alias_exists(self, base: str, alias: str) -> bool:
         """False if the alias (or the model) is absent; ``TrackingServerError`` if unreachable."""

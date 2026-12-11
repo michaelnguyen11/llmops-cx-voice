@@ -29,19 +29,17 @@ and OPSD as GKD with `lmbda: 1`, `beta: 1`, `sft_alpha: 0` and the dynamic self-
 GPU work goes through the queue, one job at a time, with the watchdog on. Runs over 2 hours need
 the owner's approval first (CLAUDE.md); see the estimates below.
 
-**With `cxv train run` (task 2.1, not implemented yet).** Planned shape:
+**With `cxv train run` (task 2.1; see [train-run.md](train-run.md)).**
 
 ```bash
 uv run cxv train run configs/swift/sft-qwen35-4b-grounded.yaml  --data vN
 uv run cxv train run configs/swift/opsd-qwen35-4b-grounded.yaml --data vN --adapter <grounded SFT adapter ref>
 ```
 
-Spec §3.3 lists the plain files (`sft/train.jsonl`, `opsd/voice.jsonl`, ...). Task 2.1 must
-inject the `grounded/...` files for these two configs, and must leave `val_dataset` out when
-`grounded/sft/dev.jsonl` is empty (today G.3 labels train turns only, so the dev file is empty
-until dev turns are labelled).
+For these two configs (file stem ending `-grounded`) it injects the `grounded/...` files and leaves
+`val_dataset` out while `grounded/sft/dev.jsonl` is empty (G.3 labels train turns only).
 
-**Until then**, by hand through the queue (as in `ms-swift-spike.md`). `swift <cmd> <file.yaml>`
+**By hand (fallback)**, by hand through the queue (as in `ms-swift-spike.md`). `swift <cmd> <file.yaml>`
 expands the YAML into flags placed before the ones that follow, so later flags win
 (`swift/cli/main.py:38-71`). Note the flag names: `cxv train run --adapter <Hub ref>` (spec §1)
 but `swift rlhf --adapters <local dir>` (ms-swift).

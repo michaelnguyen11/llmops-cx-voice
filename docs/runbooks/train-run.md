@@ -1,0 +1,67 @@
+# Runbook: `cxv train run` (task 2.1)
+
+Wraps `ms-swift` training with lineage: it downloads the approved dataset tag, injects the run keys
+(spec 3.3), writes `resolved.yaml`, opens an MLflow parent run, queues `swift sft|rlhf`, and pushes
+the adapter. Never run it with a GPU job you did not mean to start: it queues one.
+
+## Before you start
+
+- A queue worker must be running (the `cxv-queue` user service, or `uv run cxv queue worker`),
+  or the job stays queued.
+- `vN` and `vN-approved` exist on the dataset repo and MLflow has `approved=true` on the build run
+  (`cxv data approve vN`).
+- Model repo `${HF_ORG}/cx-voice-qwen35-4b` created private on 2026-12-11 with owner approval;
+  adapters under `runs/<run_id>`, linked from MLflow by tag `cxv.adapter_ref`; experiment adapters
+  never get candidate/uat/champion. `cxv` never creates it: a missing repo refuses with exit 3.
+
+## Run
+
+```bash
+uv run cxv train run configs/swift/sft-qwen35-4b.yaml --data v1 --session my-session
+uv run cxv train run configs/swift/opsd-qwen35-4b.yaml --data v1 --adapter runs/<sft run_id>@<sha>
+```
+
+- `--dry-run`: downloads the files, writes `$CXV_RUNS_DIR/<run_id>/resolved.yaml` and
+  `lineage.json`; no MLflow run, no job. Check the injected keys and `val_note` in the JSON.
+- Smoke: `--max-steps 20 --no-push` (injects `max_steps`; the parent gets tag `cxv.max_steps`).
+- `--no-wait`: prints `run_id`, `job_id`, `parent_run_id`, `child_run_id` and exits 0.
+- The default waits (polling the queue every 10 s, progress on stderr). Ctrl-C leaves the job
+  running and prints how to resume.
+- Grounded configs (stem ends `-grounded`) use `grounded/...` files. A missing or empty dev file
+  means no `val_dataset` (`val_note` in the JSON); an empty train file is refused.
+- Tags on parent and child: `cxv.session` (flag or `CXV_SESSION`), `cxv.task` (default `2.3` for sft,
+  `3.1` for rlhf; override with `--task`), `cxv.pr`, `cxv.dataset_approved`, `cxv.dataset_partial`.
+  Both runs live in the configured experiment (`cx-voice`), never Default.
+
+## Resume or close: `finish`
+
+```bash
+uv run cxv train finish <run_id>
+```
+
+Idempotent. Job still queued or running: exit 1 "not_finished". Failed or cancelled: parent FAILED or
+KILLED, exit 1. Done: logs `train.global_step`, `train.final_loss`, `train.final_eval_loss`,
+`train.gpu_mem_peak_gib`, `train.wall_time_s`, `train.queue_wait_s` and the `host.mem_*` values on the
+parent, stores `train_result.json` and `log_history.json`, pushes the last checkpoint (without
+optimizer, scheduler, RNG or `global_step*` state) plus `lineage.json` and `resolved.yaml` to
+`runs/<run_id>`, tags the parent `cxv.adapter_ref=runs/<run_id>@<sha>`, ends the parent FINISHED.
+Loss curves are in the child run (the ms-swift MLflow callback logs into `MLFLOW_RUN_ID`).
+State lives in `$CXV_RUNS_DIR/<run_id>/train_run.json`.
+
+## Experiment-only runs on an unapproved or partial dataset
+
+`--allow-unapproved-dataset` skips the approval checks (the `vN` tag is still required) and tags both
+runs `cxv.experiment_only=true`, `cxv.dataset_approved=false` (plus `cxv.dataset_partial` when the
+dataset `manifest.json` has a boolean `partial`). The pushed `lineage.json` records
+`experiment_only`. `Tracker.set_alias` refuses `candidate`, `uat` and `champion` for a model version
+whose source run or parent run has any of these tags, so such an adapter can never be promoted
+(register it with `CXV_PARENT_RUN_ID` set to the training parent run).
+
+## Failure modes
+
+| Symptom | Cause |
+|---|---|
+| exit 3 "no tag vN-approved" | run `cxv data approve vN`, or use the experiment-only flag |
+| exit 3 "model repo ... does not exist" | needs owner approval to create; use `--no-push` |
+| exit 3 "tracking server not usable" | MLflow down or login rejected; check `.env` |
+| job stays `queued` | no queue worker running |

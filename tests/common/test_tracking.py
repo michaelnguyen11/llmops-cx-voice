@@ -168,3 +168,41 @@ def test_alias_exists_raises_typed_when_unreachable(monkeypatch: pytest.MonkeyPa
     )
     with pytest.raises(TrackingServerError):
         Tracker(s).alias_exists("m", "uat")
+
+
+@pytest.mark.parametrize(
+    "tag", ["cxv.experiment_only=true", "cxv.dataset_approved=false", "cxv.dataset_partial=true"]
+)
+def test_set_alias_refuses_experiment_parent(
+    tracker: Tracker, lineage: LineageRecord, monkeypatch: pytest.MonkeyPatch, tag: str
+) -> None:
+    """The register run is a child of the training parent (CXV_PARENT_RUN_ID): refused."""
+    from cx_voice.common.tracking import PromotionRefused
+
+    key, value = tag.split("=")
+    parent = tracker.start_cycle("train-parent")
+    tracker.set_tags(parent, {key: value})
+    monkeypatch.setenv("CXV_PARENT_RUN_ID", parent)
+    v = tracker.register_version("exp", "o/r", "shaX", lineage, "c")
+    with pytest.raises(PromotionRefused):
+        tracker.set_alias("exp", "candidate", v, caller="gate")
+    assert tracker.get_alias("exp", "candidate") is None
+
+
+def test_set_alias_refuses_experiment_source_run_and_allows_clean(
+    tracker: Tracker, lineage: LineageRecord, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cx_voice.common.tracking import PromotionRefused
+
+    v = tracker.register_version("exp2", "o/r", "shaY", lineage, "c")
+    run_id = tracker.client.get_model_version("cx-voice-exp2", v).run_id
+    tracker.set_tags(run_id, {"cxv.experiment_only": "true"})
+    with pytest.raises(PromotionRefused):
+        tracker.set_alias("exp2", "uat", v, caller="serve")
+    # a clean parent (approved, not partial) is promotable
+    parent = tracker.start_cycle("ok-parent")
+    tracker.set_tags(parent, {"cxv.dataset_approved": "true", "cxv.dataset_partial": "false"})
+    monkeypatch.setenv("CXV_PARENT_RUN_ID", parent)
+    v2 = tracker.register_version("exp2", "o/r", "shaZ", lineage, "c")
+    tracker.set_alias("exp2", "uat", v2, caller="serve")
+    assert tracker.get_alias("exp2", "uat") == v2

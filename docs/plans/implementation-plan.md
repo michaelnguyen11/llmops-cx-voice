@@ -95,7 +95,7 @@ Owner decision (2026-12-08): remove everything from the previous setup and rebui
 ### M2 SFT (ms-swift)
 | # | Task | Est. | Status |
 |---|---|---|---|
-| 2.1 | `cxv train run`: approved check, key injection, resolved YAML, MLflow parent run, queue submit, adapter push | 1.5 | Not started |
+| 2.1 | `cxv train run`: approved check, key injection, resolved YAML, MLflow parent run, queue submit, adapter push | 1.5 | In review |
 | 2.2 | Verify `report_to: mlflow` child runs land in the `cx-voice` experiment; log sample replies | 0.5 | Not started |
 | 2.3 | First SFT on `v1`: memory profile, epochs, `loss_scale` check | 1 | Not started |
 
@@ -114,6 +114,9 @@ Owner decision (2026-12-08): remove everything from the previous setup and rebui
 | 4.2 | L2 pairwise judge (Claude), both orders, traces, bootstrap intervals | 2.5 | Not started |
 | 4.3 | Calibration: ~100 labelled pairs, kappa, position bias | 1.5 | Not started |
 | 4.4 | `cxv gate run`; stock Qwen3.5-4B baseline report | 1.5 | Not started |
+
+> Task 4.4 note: `cxv gate run` must refuse a candidate whose training run (or its parent) has `cxv.experiment_only=true`, `cxv.dataset_approved=false` or `cxv.dataset_partial=true` (tags from `cxv train run --allow-unapproved-dataset`). `Tracker.set_alias` already refuses these for all aliases; its test pins the rule until the gate lands.
+
 
 ### M5 Export and serving
 | # | Task | Est. | Status |

@@ -15,7 +15,6 @@ runner = CliRunner()
 # Queue commands (tests/ops/test_cli_queue.py) and data build/approve (tests/data/test_publish.py)
 # are implemented; the rest are stubs.
 SPEC_COMMANDS = [
-    ["train", "run", "configs/swift/sft-qwen35-4b.yaml", "--data", "v1"],
     ["eval", "l1", "--candidate", "c"],
     ["eval", "l2", "--candidate", "c", "--baseline", "b"],
     ["eval", "calibrate", "--labels", "l.jsonl"],
@@ -23,7 +22,6 @@ SPEC_COMMANDS = [
     ["publish"],
     ["serve", "set-stage", "uat", "v1"],
     ["feedback", "export", "--since", "2026-12-01"],
-    ["train", "run", "x.yaml", "--data", "v1", "--adapter", "r", "--dry-run"],
 ]
 
 
@@ -36,6 +34,11 @@ def test_version() -> None:
 def test_data_commands_exist() -> None:
     for name in ("build", "approve"):
         assert runner.invoke(app, ["data", name, "--help"]).exit_code == 0
+
+
+def test_train_commands_exist() -> None:
+    for name in ("run", "finish"):
+        assert runner.invoke(app, ["train", name, "--help"]).exit_code == 0
 
 
 def test_queue_commands_exist() -> None:
