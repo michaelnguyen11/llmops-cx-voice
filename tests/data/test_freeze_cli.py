@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import typer
 from build_helpers import PERSONA, patch_loaders
 from build_helpers import make_cfg as plain_cfg
 from test_freeze_variants import make_result
@@ -295,16 +296,21 @@ def test_a_partial_build_records_scored_false_and_never_freezes(
 # --- CLI wiring ------------------------------------------------------------------------------
 
 
+def _options(*path: str) -> set[str]:
+    """Option names of a command, read from the click command (not from rendered help text,
+    which rich truncates by terminal width)."""
+    cmd: Any = typer.main.get_command(cli.app)
+    for name in path:
+        cmd = cmd.commands[name]
+    return {opt for param in cmd.params for opt in param.opts}
+
+
 def test_cli_lists_the_flags_and_the_freeze_group() -> None:
-    runner = CliRunner()
-    wide = {"COLUMNS": "250"}
-    out = runner.invoke(cli.app, ["data", "build", "--help"], env=wide).output
-    for flag in ("--replace-provisional-eval", "--allow-provisional", "--card-note"):
-        assert flag in out
-    help_eval = runner.invoke(cli.app, ["eval", "grounded", "--help"], env=wide).output
-    assert "--allow-provisional" in help_eval
-    group = runner.invoke(cli.app, ["data", "freeze", "--help"], env=wide).output
-    assert all(c in group for c in ("list", "register", "mark-published"))
+    build = _options("data", "build")
+    assert {"--replace-provisional-eval", "--allow-provisional", "--card-note"} <= build
+    assert "--allow-provisional" in _options("eval", "grounded")
+    group: Any = typer.main.get_command(cli.app).commands["data"].commands["freeze"]  # type: ignore[attr-defined]
+    assert {"list", "register", "mark-published"} <= set(group.commands)
 
 
 def test_cli_freeze_list_reads_the_runs_dir(
