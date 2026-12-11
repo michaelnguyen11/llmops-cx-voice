@@ -13,6 +13,7 @@ def test_check_tag() -> None:
     assert check_tag("v3") == "v3"
     assert check_tag("eval-v1") == "eval-v1"
     assert check_tag("v1-approved") == "v1-approved"
+    assert check_tag("eval-grounded-v2") == "eval-grounded-v2"
     for bad in ("3", "latest", "v1-approved-x", "eval-v1-approved", "v"):
         with pytest.raises(ValueError):
             check_tag(bad)

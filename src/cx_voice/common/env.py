@@ -210,6 +210,19 @@ def load_settings(
     return Settings.model_validate(kw)
 
 
+def resolve_runs_dir(
+    env_file: Path | None = None, environ: Mapping[str, str] | None = None
+) -> Path:
+    """``CXV_RUNS_DIR`` (process env over the repo ``.env``) or the default, without the other
+    required settings: for read-only commands that need no Hub or MLflow (``cxv eval grounded``
+    without a judge, ``cxv data freeze list``)."""
+    environ = os.environ if environ is None else environ
+    merged = _read_file(env_file, environ)
+    merged.update({k: v for k, v in environ.items() if v != ""})
+    value = merged.get("CXV_RUNS_DIR")
+    return Path(value).expanduser() if value else Path("~/.local/share/cx-voice/runs").expanduser()
+
+
 def get_secret(
     name: str, env_file: Path | None = None, environ: Mapping[str, str] | None = None
 ) -> SecretStr | None:
