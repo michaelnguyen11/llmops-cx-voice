@@ -856,6 +856,8 @@ def test_legacy_shim_grounded_tags_and_note(deps: RunDeps, hub: FakeHub, tracker
         t = tags_of(tracker, rid)
         assert t["cxv.val_file"] == "grounded/sft/dev.jsonl"
         assert t["cxv.val_legacy_split"] == "true"
+
+
 # --- persona record (task 3.6) ----------------------------------------------------------------
 
 

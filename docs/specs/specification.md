@@ -150,7 +150,7 @@ Loss is on the last assistant turn only: `loss_scale: last_round` in the SFT con
 | Field | Type | Notes |
 |---|---|---|
 | `messages`* | list | Chat messages ending with a customer (`user`) turn |
-| `teacher_prompt` | string | Required on voice rows, absent on base rows. Replaces the content of the last user message **for the teacher only** (ms-swift `swift/rl_core/data.py:88-104`). Built by `cx_voice.train.privileged.build_teacher_prompt(prompt, resources/persona.md [+ exemplars])`; must contain the customer turn. A standard ms-swift column (`swift/dataset/preprocessor/core.py:35`), so it survives column removal |
+| `teacher_prompt` | string | Required on voice rows, absent on base rows. Replaces the content of the last user message **for the teacher only** (ms-swift `swift/rl_core/data.py:88-104`). Built by `cx_voice.train.privileged.build_teacher_prompt(prompt, resources/persona.md [+ exemplars])`; must contain the customer turn. A standard ms-swift column (`swift/dataset/preprocessor/core.py:35`), so it survives column removal. The persona version and sha256 are recorded as manifest `persona` (task 3.6, §3.4 format) |
 | `teacher_id`* | enum | `voice` (file `voice.jsonl`) or `base` (tools, policy; file `base.jsonl`). Not a standard ms-swift column: it reaches the trainer only with `remove_unused_columns: false` (§3.4) |
 | `tools` | list | Tool schemas, `base` rows only (xLAM), in ms-swift's `tools` format |
 | `id`*, `source`*, `license`* | string | |

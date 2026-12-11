@@ -395,6 +395,24 @@ def test_manifest_counts_urls_and_supports(tmp_path: Path) -> None:
     assert metrics["variants.links.drop.url_not_in_context"] == 0.0
 
 
+@pytest.mark.parametrize("persona", [None, {"version": "p1", "sha256": "ab" * 32}])
+def test_grounded_manifest_records_the_persona(
+    tmp_path: Path, persona: dict[str, str] | None
+) -> None:
+    """Task 3.6: ``persona_meta`` reaches ``grounded/manifest.json``; absent when not given."""
+    md = [*(md_conv(f"g{k}", GOOD) for k in range(6)), *free_nc(2)]
+    kw = {"persona": PERSONA, "eval_version": 1, "retriever": FakeRetriever(GOV)}
+    m = run_variants(
+        make_cfg(), tmp_path, _grounded_result(md), abcd_pool(), pilot=True,
+        persona_meta=persona, **kw,
+    )  # fmt: skip
+    written = json.loads((tmp_path / vm.GROUNDED_MANIFEST).read_text())
+    if persona is None:
+        assert "persona" not in m and "persona" not in written
+    else:
+        assert m["persona"] == written["persona"] == persona
+
+
 def test_grounded_without_supports_is_dropped() -> None:
     cands = candidates(md_conv("a", {"p1": "partial", "i1": "irrelevant"}))
     assert not any(c.variant == "grounded" for c in cands)

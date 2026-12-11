@@ -82,7 +82,7 @@ def persona_version(path: Path = PERSONA_PATH) -> str:
     found = _PERSONA_VERSION.match(path.read_text(encoding="utf-8"))
     if not found:
         raise ValueError(f"{path}: no 'persona_version: <id>' in the leading HTML comment")
-    return found.group(1).rstrip(".")
+    return found.group(1).rstrip(".-")  # "p1." or "p1-->": the id is "p1"
 
 
 def persona_record(path: Path = PERSONA_PATH) -> dict[str, str]:

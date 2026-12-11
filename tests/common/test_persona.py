@@ -34,7 +34,36 @@ def test_alternatives_have_distinct_versions_and_no_layout() -> None:
     for name in recs:
         text = load_prompt(PERSONAS / name)
         assert not re.search(r"^\s*([-*]|\d+[.)])\s", text, re.MULTILINE), name
-        assert "OPSWAT" in text and "human" in text, name
+
+
+# p1's eight facts, one key phrase each (or more): every variant keeps all of them.
+FACT_PHRASES = (
+    "experienced, friendly OPSWAT support agent chatting with a customer",
+    "texting at work",
+    "short, plain, specific",
+    "one idea per message",
+    "ask before explaining",
+    "lists or headings",
+    "unless the customer asks for steps",
+    "praise",
+    'close with "let me know if..."',
+    "Never claim to be human",
+)
+# Content p1 does not have (round 1 review of #84): a variant must not add it.
+NOT_IN_P1 = ("bold", "unclear", "similar offer", "warm", "easygoing", "colleague")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [PERSONA_PATH, PERSONAS / "p2-soft.md", PERSONAS / "p3-strict.md"],
+    ids=lambda p: p.stem,
+)
+def test_every_persona_states_the_same_facts(path: Path) -> None:
+    text = load_prompt(path).lower()
+    for phrase in FACT_PHRASES:
+        assert phrase.lower() in text, (path.name, phrase)
+    for phrase in NOT_IN_P1:
+        assert phrase not in text, (path.name, phrase)
 
 
 @pytest.mark.parametrize(
@@ -42,6 +71,8 @@ def test_alternatives_have_distinct_versions_and_no_layout() -> None:
     [
         ("<!-- persona_version: p9. note -->\nText", "p9"),
         ("﻿<!--\n persona_version: a.b-c_1 -->\nText", "a.b-c_1"),
+        ("<!-- persona_version: p1-->\nText", "p1"),
+        ("<!--persona_version:p2-soft-->\nText", "p2-soft"),
     ],
 )
 def test_version_parsing(tmp_path: Path, head: str, want: str) -> None:
