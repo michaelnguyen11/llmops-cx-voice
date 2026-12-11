@@ -279,8 +279,9 @@ def test_promotion_check_reraises_server_errors(
     v = tracker.register_version("se", "o/r", "shaS", lineage, "c", train_tags=APPROVED)
 
     def down(*_a: object, **_k: object) -> None:
-        raise TrackingServerError("unreachable")
+        raise ConnectionError("connection refused")  # what a real outage raises
 
+    monkeypatch.setattr(tracker.client, "search_experiments", down)
     monkeypatch.setattr(tracker.client, "get_model_version", down)
     with pytest.raises(TrackingServerError):
         tracker.set_alias("se", "uat", v, caller="serve")

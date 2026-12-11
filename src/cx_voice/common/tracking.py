@@ -751,6 +751,10 @@ class Tracker:
     def set_alias(self, base: str, alias: str, version: str, *, caller: str) -> None:
         """Only ``gate`` (``candidate``) and ``serve`` (``uat``, ``champion``) may call this."""
         check_alias_caller(alias, caller)
+        # A plain client call turns a connection error into TrackingError (``_guard_errors``),
+        # which the promotion check reads as a refusal; probe first so an outage is reported
+        # as ``TrackingServerError`` (exit 3), not as a refused promotion.
+        self.check_server()
         self._check_promotable(base, version, alias)
         with self._guard("set_alias"):
             self.client.set_registered_model_alias(model_name(base), alias, str(version))

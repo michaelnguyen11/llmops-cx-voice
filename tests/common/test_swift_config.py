@@ -114,14 +114,28 @@ def test_host_code_never_imports_swift() -> None:
             assert not any(n == "swift" or n.startswith("swift.") for n in names), path
 
 
-@pytest.mark.parametrize("key", ["model", "teacher_model", "ref_model", "reward_model"])
+MODEL_KEYS = ["model", "teacher_model", "ref_model", "reward_model", "prm_model", "orm_model"]
+
+
+@pytest.mark.parametrize("key", MODEL_KEYS)
 @pytest.mark.parametrize("value", ["acme/cx-voice-qwen35-4b", ["Qwen/x", "acme/cx-voice-other"]])
 def test_own_model_repo_refused(key: str, value: Any) -> None:
     errors = check_swift_config({**OK, key: value})
     assert any(f"key '{key}' names a CX Voice model repo" in e for e in errors)
 
 
-@pytest.mark.parametrize("key", ["teacher_adapters", "ref_adapters", "ref_adapter"])
+@pytest.mark.parametrize("key", MODEL_KEYS)
+@pytest.mark.parametrize(
+    "value", ["/runs/sft-x/output/checkpoint-10", "./ckpt", "~/m", ["Qwen/x", "../m"]]
+)
+def test_local_path_model_refused(key: str, value: Any) -> None:
+    errors = check_swift_config({**OK, key: value})
+    assert any(f"key '{key}' is a local path" in e for e in errors)
+
+
+@pytest.mark.parametrize(
+    "key", ["teacher_adapters", "ref_adapters", "reward_adapters", "ref_adapter"]
+)
 def test_trained_adapter_keys_refused(key: str) -> None:
     errors = check_swift_config({**OK, key: ["/some/adapter"]})
     assert any(f"key '{key}' is refused" in e for e in errors)
