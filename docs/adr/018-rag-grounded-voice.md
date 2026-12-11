@@ -194,7 +194,7 @@ Risks and open items:
 - **The marker is nearly constant in pilot training.** Almost every shown chunk (supports, distractors, fillers) is a MultiDoc2Dial page, so the pilot rarely sees an unmarked document and may not learn to respect a missing `link="yes"`. On OSCAR data, a link to a url-less chunk is removed and flagged `link_not_linkable`. Watch the linkable / not-linkable counts and that flag in UAT; Phase 0 data (OSCAR, mixed urls) fixes it.
 - **Numbered documents.** `<document id="n">` reintroduces numbers that amendment 3 removed to avoid priming `[n]` markers; the soft `bracket_marker_rate` watches it.
 - **Raw-URL false positives** strip text at serving: `ASP.NET` and `Amazon.de` count as URLs. Rare on the grounded corpora; revisit with OSCAR / DevHub replies.
-- **Inline removal** (`raw_url`, `link_not_linkable` mid-sentence) can leave awkward text; it is always flagged (G.10 tidies a dangling `at`/`on`/`via`/`from` at the end of a clause and a comma between two links). Content is never removed by the lead-in tidy (decision 9).
+- **Inline removal** (`raw_url`, `link_not_linkable` mid-sentence) can leave awkward text; it is always flagged (G.10 tidies a dangling `at` or `via` at the end of a clause and a comma between two links). Content is never removed by the lead-in tidy (decision 9).
 
 Alternatives considered:
 

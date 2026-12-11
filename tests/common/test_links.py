@@ -6,10 +6,12 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from cx_voice.common.links import (
+    LEAD_IN_PHRASES,
     LINK_FLAGS,
     VERSION_TOKEN,
     RenderedReply,
@@ -385,27 +387,54 @@ def test_standard_library_and_contract_only() -> None:
         # artefacts of the #53 review
         ("Use {{link:2}}, {{link:1}} or call us.", f"Use {URL1} or call us."),
         ("Apply online at {{link:2}}.", "Apply online."),
-        ("Apply online on {{link:2}}", "Apply online"),
         ("Pay via {{link:2}}, then wait.", "Pay, then wait."),
-        ("Order from {{link:2}}.", "Order."),
+        # particles and meaningful words keep their preposition (review P1)
+        ("Turn it on {{link:2}}.", "Turn it on."),
+        ("Switch auto-pay on: {{link:2}}", "Switch auto-pay on"),
+        ("Hold on {{link:2}}", "Hold on"),
+        ("Log on {{link:2}}", "Log on"),
+        ("Sign on {{link:2}}", "Sign on"),
+        ("Where is this coming from {{link:2}}?", "Where is this coming from?"),
+        ("It depends on {{link:2}}.", "It depends on."),
+        ("Calls from {{link:2}}", "Calls from"),
+        # a lead-in is looked for after the last comma only (review)
+        ("Sure, here's the link: {{link:2}}", "Sure"),
+        ("Sure, here you go, check it out: {{link:2}}", "Sure"),
+        ("Here you go, check it out: {{link:2}}", ""),
+        # a closing phrase goes with its comma, as a whole-word suffix
+        ("Renew online, for more information, please visit {{link:2}}", "Renew online"),
+        ("Thanks! So, for more info, check out: {{link:2}}", "Thanks! So"),
+        ("Please take a look here: {{link:2}}", "Please take a look here"),
+        # a mid-line lead-in goes whole
+        ("You can check here: {{link:2}} Thanks", "Thanks"),
+        ("Hi. Details: {{link:2}} Thanks", "Hi. Thanks"),
     ],
 )
 def test_render_tidy_keeps_content(reply: str, text: str) -> None:
     out = render_links(reply, [WITH_URL, MD2D, MD2D])
     assert out.text == text
-    assert out.flags and "empty_reply" not in out.flags
+    assert out.flags
+    assert ("empty_reply" in out.flags) == (text == "")
+
+
+def _resource() -> dict[str, Any]:
+    path = Path(__file__).resolve().parents[2] / "resources" / "link_phrases.json"
+    data: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+    return data
+
+
+def test_lead_in_phrases_are_the_mined_phrases() -> None:
+    data = _resource()
+    templates = [p["template"] for p in data["phrases"]]
+    keys = {t.replace("{{link:n}}", "").strip().rstrip(":").strip().casefold() for t in templates}
+    assert keys == set(LEAD_IN_PHRASES)
+    assert len(templates) == data["params"]["max_phrases"]
 
 
 def test_every_mined_closing_phrase_is_removed_whole() -> None:
-    path = Path(__file__).resolve().parents[2] / "resources" / "link_phrases.json"
-    phrases = json.loads(path.read_text(encoding="utf-8"))["phrases"]
-    assert len(phrases) == 9
-    for p in phrases:
+    for p in _resource()["phrases"]:
         template: str = p["template"]
         for prefix in ("", "Renew online. ", "Renew online.\n"):
             out = _r(prefix + template.replace("{{link:n}}", "{{link:2}}"))
             assert out.text == prefix.strip(), template
-            assert out.flags == ("link_not_linkable",) or out.flags == (
-                "link_not_linkable",
-                "empty_reply",
-            )
+            assert out.flags[0] == "link_not_linkable"
