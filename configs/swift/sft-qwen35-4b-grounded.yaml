@@ -28,7 +28,7 @@ learning_rate: 1.0e-4                       # swift/arguments/sft_args.py:167
 per_device_train_batch_size: 8              # swift/trainers/arguments.py:130
 gradient_accumulation_steps: 2              # swift/trainers/arguments.py:132
 per_device_eval_batch_size: 8               # swift/trainers/arguments.py:131
-group_by_length: true                       # HF TrainingArguments; swift/trainers/mixin.py:1496
+group_by_length: true                       # ms-swift field: swift/trainers/arguments.py:161
 gradient_checkpointing: true                # swift/trainers/arguments.py:135
 save_steps: 500                             # HF TrainingArguments field, inherited: swift/trainers/arguments.py:335
 eval_steps: 500                             # HF TrainingArguments field

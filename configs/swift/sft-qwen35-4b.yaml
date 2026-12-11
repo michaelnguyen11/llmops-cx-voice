@@ -24,10 +24,14 @@ gradient_accumulation_steps: 2              # swift/trainers/arguments.py:132
 per_device_eval_batch_size: 8               # swift/trainers/arguments.py:131
 # 2.3: batches pad to their longest row (sdpa; packing needs flash_attn, spec 3.2), so group
 # rows of similar length (train only; eval turns it off: swift/trainers/mixin.py:1496-1498, :1546).
-group_by_length: true                       # HF TrainingArguments; swift/trainers/mixin.py:1496
+# It turns lazy_tokenize off when unset (swift/arguments/base_args/base_args.py:166-175): both sets
+# are tokenized up front (more host memory at start) and over-length rows are dropped before
+# training, so a --val-subset can end up with fewer rows. Never set lazy_tokenize: true with it.
+group_by_length: true                       # ms-swift field: swift/trainers/arguments.py:161
 gradient_checkpointing: true                # swift/trainers/arguments.py:135
 save_steps: 500                             # HF TrainingArguments field, inherited: swift/trainers/arguments.py:335
-# eval_strategy follows save_strategy (swift/trainers/arguments.py:419-427); one val eval per save.
+# eval_strategy follows save_strategy and eval_steps defaults to save_steps
+# (swift/arguments/sft_args.py:419-428); one val eval per save.
 eval_steps: 500                             # HF TrainingArguments field
 seed: 42                                    # swift/arguments/base_args/base_args.py:139
 report_to: [mlflow]                         # swift/trainers/arguments.py:150

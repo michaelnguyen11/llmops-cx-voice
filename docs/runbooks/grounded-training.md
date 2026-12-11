@@ -180,8 +180,10 @@ Arithmetic in `gb10-notes.md` ("Grounded OPSD memory plan"). Summary: `vllm_gpu_
 0.25` reserves 30.4 GiB for vLLM, several times what one rollout needs. Expected job peak is
 ~44 GiB in the rollout phase (up to ~53 GiB if the pinned-host weight backup of vLLM's sleep mode
 stays allocated, unmeasured) and ~32 GiB in the training phase, against ~74–83 GiB at 0.5.
-`per_device_train_batch_size: 4` and `gradient_accumulation_steps: 4` are unchanged (effective
-batch 16). Grounded SFT at worst-case length (4 × 3072) is ~48 GiB, realistic ~25 GiB.
+OPSD keeps `per_device_train_batch_size: 4` and `gradient_accumulation_steps: 4` (effective
+batch 16). Grounded SFT follows plain SFT at 8 × 2 (task 2.3), also 16 rows per step: worst case
+(8 × 3072 tokens) is roughly twice the old 4 × 3072 estimate of ~48 GiB, so measure the first
+grounded SFT run; plain SFT on v1 peaked at 42.2 GiB with group_by_length (longest batch first).
 
 ## Expected rows
 
@@ -348,7 +350,7 @@ use. So these are derived, not measured:
   ends of the ranges (35% MFU) may be optimistic on a 273 GB/s memory system with ~2k-token
   micro-batches.
 - Padding: batches of 4 padded to their longest row, simulated from the measured lengths.
-- SFT eval: every 200 optimizer steps on the test split (`eval_steps` = `save_steps`,
+- SFT eval: every 500 optimizer steps on the test split (task 2.3) (`eval_steps` = `save_steps`,
   `swift/arguments/sft_args.py:419-428`): plain test ≈ 2.1k rows. Grounded SFT has no eval while
   `grounded/sft/test.jsonl` is empty, so none is counted.
 - OPSD per optimizer step: one rollout of 16 prompts (`steps_per_generation` defaults to

@@ -395,10 +395,13 @@ loss_scale: last_round
 max_length: 4096
 num_train_epochs: 2
 learning_rate: 1.0e-4
-per_device_train_batch_size: 4
-gradient_accumulation_steps: 4
+per_device_train_batch_size: 8              # 2.3: 8x2 (16 rows per step); probes in the YAML comments
+gradient_accumulation_steps: 2
+per_device_eval_batch_size: 8
+group_by_length: true                       # ms-swift field; turns lazy_tokenize off (tokenized up front)
 gradient_checkpointing: true
-save_steps: 200
+save_steps: 500
+eval_steps: 500                             # one val eval per save
 seed: 42
 report_to: [mlflow]
 external_plugins: [plugins/gb10_conv3d_no_cudnn.py]   # GB10: Conv3d without cuDNN (gb10-notes.md)
