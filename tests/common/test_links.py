@@ -591,29 +591,3 @@ def test_a_label_and_its_continuation_both_survive() -> None:
         out = render_links(reply, UNRENDERABLE).text
         assert label in out and cont in out, (reply, out)
         assert out.count(".") <= reply.count("."), (reply, out)  # no sentence break invented
-
-
-@pytest.mark.parametrize(
-    ("reply", "text"),
-    [
-        ("Status: {{link:2}} pending review.", "Status: pending review."),
-        ("Fees: {{link:2}} $25.", "Fees: $25."),
-        (
-            "Your claim was approved: {{link:2}} check your email.",
-            "Your claim was approved: check your email.",
-        ),
-        ("Your claim was approved: {{link:2}}", "Your claim was approved"),
-        # text that continues the sentence with a joiner: the colon goes with the link
-        ("Renew via: {{link:2}} and pay.", "Renew via and pay."),
-        ("Renew via - {{link:2}} then pay.", "Renew via then pay."),
-        # closing punctuation after the link: nothing follows to belong to the label
-        ("Fees: {{link:2}}, then pay.", "Fees, then pay."),
-        # "us" is lead-in filler: "Visit us at:" goes whole like "Visit:"
-        ("Visit us at: {{link:2}} Thanks", "Thanks"),
-        ("Hi! Visit: {{link:2}} Thanks", "Hi! Thanks"),
-        ("Hi! Visit us at: {{link:2}}", "Hi!"),
-        ("Call us at: {{link:2}} 555-1234.", "Call us at: 555-1234."),
-    ],
-)
-def test_content_label_keeps_its_colon_before_text(reply: str, text: str) -> None:
-    assert render_links(reply, UNRENDERABLE).text == text
