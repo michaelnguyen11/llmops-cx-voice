@@ -16,7 +16,7 @@ from cx_voice.data.loaders.base import build, hf_rows, lineage_meta, require_hf_
 
 
 def fetch_rows(cfg: SourceConfig) -> Iterator[dict[str, Any]]:
-    return hf_rows(require_hf_id("bitext", cfg))
+    return hf_rows(require_hf_id("bitext", cfg), revision=cfg.revision)
 
 
 def to_conversation(row: dict[str, Any], index: int, cfg: SourceConfig) -> Conversation | None:

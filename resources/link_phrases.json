@@ -207,13 +207,13 @@
     "twitter": {
       "hf_id": "TNE-AI/customer-support-on-twitter-conversation",
       "revision": "878553003db208b7cb8797b26a43a461896db940",
-      "pinned": false,
+      "pinned": true,
       "license": "CC-BY-NC-SA-4.0"
     },
     "ubuntu": {
       "hf_id": "rojagtap/ubuntu_dialogs_corpus",
       "revision": "aa91178b6788fcddc58c378df3cdb07270197e68",
-      "pinned": false,
+      "pinned": true,
       "license": "unknown"
     }
   },

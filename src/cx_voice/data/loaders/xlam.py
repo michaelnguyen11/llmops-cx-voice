@@ -16,7 +16,7 @@ from cx_voice.data.loaders.base import build, drop, hf_rows, lineage_meta, requi
 
 
 def fetch_rows(cfg: SourceConfig) -> Iterator[dict[str, Any]]:
-    return hf_rows(require_hf_id("xlam", cfg))
+    return hf_rows(require_hf_id("xlam", cfg), revision=cfg.revision)
 
 
 def _json_field(value: Any) -> Any:

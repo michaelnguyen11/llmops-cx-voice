@@ -42,7 +42,7 @@ _POSITIVE = {"1", "1.0", "True"}
 
 
 def fetch_rows(cfg: SourceConfig, revision: str | None = None) -> Iterator[dict[str, Any]]:
-    return hf_rows(require_hf_id("ubuntu", cfg), SPLIT, revision)
+    return hf_rows(require_hf_id("ubuntu", cfg), SPLIT, revision or cfg.revision)
 
 
 def _flat(raw_turn: str) -> str:
@@ -112,7 +112,7 @@ def to_conversation(row: dict[str, Any], index: int, cfg: SourceConfig) -> Conve
 
 
 def load(cfg: SourceConfig) -> Iterator[Conversation]:
-    revision = hf_revision(require_hf_id("ubuntu", cfg))  # pinned for both passes
+    revision = cfg.revision or hf_revision(require_hf_id("ubuntu", cfg))  # fixed for both passes
     keep = longest_rows(cfg, revision)
     emitted = 0
     for index, row in enumerate(fetch_rows(cfg, revision)):
