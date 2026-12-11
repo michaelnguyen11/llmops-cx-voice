@@ -147,7 +147,7 @@ def test_injected_keys(
     assert "dataset" in out["injected"]
 
 
-def test_empty_dev_leaves_out_val_and_reports(deps: RunDeps, hub: FakeHub) -> None:
+def test_empty_test_leaves_out_val_and_reports(deps: RunDeps, hub: FakeHub) -> None:
     hub.dataset_files["sft/test.jsonl"] = ""
     _, out = run(deps, dry_run=True)
     assert "val_dataset" not in yaml.safe_load(Path(out["resolved"]).read_text())
@@ -624,3 +624,61 @@ def test_adapter_path_traversal_refused(deps: RunDeps, ref: str) -> None:
     code, out = run(deps, OPSD, adapter=ref, dry_run=True)
     assert code == 3 and "relative" in out["error"]
     assert not list(deps.settings.cxv_runs_dir.glob("*"))
+
+
+# --- legacy dev->test shim (#76) ---------------------------------------------------------------
+
+ROW = '{"messages": []}\n'
+
+
+def val_of(out: dict[str, Any]) -> list[str] | None:
+    val: list[str] | None = yaml.safe_load(Path(out["resolved"]).read_text()).get("val_dataset")
+    return val
+
+
+def test_legacy_dev_used_when_no_test_file(deps: RunDeps, hub: FakeHub, tracker: Tracker) -> None:
+    del hub.dataset_files["sft/test.jsonl"]
+    hub.dataset_files["sft/dev.jsonl"] = ROW
+    code, out = run(deps)
+    assert code == 0
+    (val,) = val_of(out) or [""]
+    assert val.endswith("inputs/data/sft/dev.jsonl")
+    assert "predates task 1.6" in out["val_note"] and "sft/dev.jsonl" in out["val_note"]
+    assert out["val_file"] == "sft/dev.jsonl" and out["val_legacy_split"] is True
+    for rid in (out["parent_run_id"], out["child_run_id"]):
+        t = tags_of(tracker, rid)
+        assert t["cxv.val_file"] == "sft/dev.jsonl" and t["cxv.val_legacy_split"] == "true"
+    st = state_of(deps, out["run_id"])
+    assert st["val_file"] == "sft/dev.jsonl" and st["val_legacy_split"] is True
+
+
+def test_test_file_preferred_and_tagged(deps: RunDeps, hub: FakeHub, tracker: Tracker) -> None:
+    hub.dataset_files["sft/dev.jsonl"] = ROW  # both exist: dev is never used
+    _, out = run(deps)
+    (val,) = val_of(out) or [""]
+    assert val.endswith("sft/test.jsonl") and "val_note" not in out
+    for rid in (out["parent_run_id"], out["child_run_id"]):
+        t = tags_of(tracker, rid)
+        assert t["cxv.val_file"] == "sft/test.jsonl" and t["cxv.val_legacy_split"] == "false"
+
+
+def test_empty_test_with_dev_present_means_no_val(deps: RunDeps, hub: FakeHub) -> None:
+    hub.dataset_files["sft/test.jsonl"] = ""
+    hub.dataset_files["sft/dev.jsonl"] = ROW
+    _, out = run(deps, dry_run=True)
+    assert val_of(out) is None and "sft/test.jsonl" in out["val_note"]
+    assert out["val_legacy_split"] is False and out["val_file"] is None
+
+
+def test_legacy_shim_grounded(deps: RunDeps, hub: FakeHub) -> None:
+    del hub.dataset_files["grounded/sft/test.jsonl"]
+    hub.dataset_files["grounded/sft/dev.jsonl"] = ROW
+    _, out = run(deps, SFT_G, dry_run=True)
+    (val,) = val_of(out) or [""]
+    assert val.endswith("grounded/sft/dev.jsonl") and out["val_legacy_split"] is True
+
+
+def test_legacy_shim_does_not_touch_rlhf(deps: RunDeps, hub: FakeHub) -> None:
+    hub.dataset_files["sft/dev.jsonl"] = ROW
+    _, out = run(deps, OPSD, dry_run=True)
+    assert val_of(out) is None and out["val_file"] is None and "val_note" not in out
