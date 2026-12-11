@@ -123,6 +123,9 @@ root-owned, mode-644 `.env` there (docker creates a missing bind-mount target), 
 command in that worktree then refused it as "accessible by others". Delete that file
 (`rm .env`, the worktree directory is yours) and use `CXV_ENV_FILE`.
 
+The launcher now masks only env files that exist when the job starts. A `.env` created in the repo
+while a job runs is visible inside its container, so don't copy secrets into a worktree.
+
 ## Stale job files
 
 Job folders from before the re-scaffold (the previous setup) may still be in

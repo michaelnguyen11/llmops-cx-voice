@@ -202,6 +202,25 @@ def test_absent_env_file_is_not_masked(
     assert not [m for m in values(argv, "-v") if m.startswith("/dev/null:")]
 
 
+def test_env_symlinks_live_masked_dangling_not(
+    settings: Settings, docker_bin: Path, tmp_path: Path
+) -> None:
+    from cx_voice.ops.launcher import hidden_env_files
+
+    repo = tmp_path / "repo"
+    (repo / "secrets").mkdir(parents=True)
+    (repo / "secrets" / "x.env").write_text("x")
+    (repo / ".env").symlink_to("secrets/x.env")
+    (repo / "gone.env").symlink_to("nowhere.env")
+    assert hidden_env_files(repo, {}) == [repo.resolve() / ".env"]
+    assert hidden_env_files(repo, {"CXV_ENV_FILE": str(repo / "gone.env")}) == [
+        repo.resolve() / ".env"
+    ]
+    (repo / ".env").unlink()
+    in_repo = {"CXV_ENV_FILE": str(repo / "secrets" / "x.env")}
+    assert hidden_env_files(repo, in_repo) == [repo.resolve() / "secrets" / "x.env"]
+
+
 def test_sg_prefix_names_the_docker_binary(
     settings: Settings, docker_bin: Path, tmp_path: Path
 ) -> None:
