@@ -236,28 +236,43 @@ retrieve, label (store only), variants and write, and logs one MLflow run. What 
   `uv sync --extra dev --extra data` (Presidio, spaCy model).
 - `--label-cache-only` needs `--no-score` or `--stored-only` (exit 3 otherwise: the score stage would run
   `claude auth status` and `claude -p`) and a non-empty label store (checked before the pipeline).
-- **Provisional freeze.** A `--no-score` build's `grounded/eval/eval-grounded-v1.jsonl` is an
-  unscored, local, provisional freeze, not the eval of record: its ABCD items (abstain and
-  small_talk, 283 of 1,186 in the first build; sha256 `3e307cc7...`) are not filtered by
-  `min_score`. The grounded train and test files' ABCD `small_talk` / `not_covered` rows are
-  affected the same way. `grounded/manifest.json` records `scored: false`. A later scored build
-  writes a different directory (the config hash and `-scored` are in its name) and nothing
-  refuses it, so the eval of record must be chosen by hand until grounded publishing exists.
-- Open item (grounded publish): the Hub freeze check does not cover grounded files, and the build
-  directory does not tell a scored from an unscored eval; the local freeze ignores
-  `retrieval.called_at` only. **Contract written in G.11** (spec §2.4 "Grounded eval freeze",
-  ADR-018 amendment 6; code to follow): a freeze index under `$CXV_RUNS_DIR/freeze/` keyed on
-  (template id, `E`) that survives build-directory changes, `--freeze-unscored-eval` (provisional
-  freeze), `--replace-provisional-eval` (a scored build replaces a provisional freeze),
-  `--allow-provisional` (publish and eval), approval refused for a provisional eval, and
-  `cxv data freeze register` to record `eval-grounded-v2` and `eval-grounded-v1` as provisional
-  (v1 is never published; owner decisions 2026-12-11). Until that code lands,
-  the rules above still apply.
-- **Freeze index recovery** (once the G.11 code lands; index at `$CXV_RUNS_DIR/freeze/`, spec §2.4).
+- **Provisional freeze (G.11, spec §2.4 Grounded eval freeze, ADR-018 amendment 6).** The eval of
+  record for a key (template id, `E`) lives in the freeze index at `$CXV_RUNS_DIR/freeze/`
+  (`cxv data freeze list` shows it), not in a build directory, so a changed config hash or a new
+  directory name cannot lose it.
+  - An unscored build writes `grounded/eval/eval-grounded-vE.jsonl` only with
+    `--freeze-unscored-eval`; the freeze is **provisional** (`scored: false`). Without the flag the
+    file is not written (`unscored_not_frozen`) and a build that would publish is refused.
+  - A scored build replaces a provisional freeze only with `--replace-provisional-eval` (new final
+    entry, old one kept as `superseded_by`); a byte-identical scored build stays provisional and
+    warns; a final freeze is never replaced. A refusal says "bump the eval version": use a new
+    `--eval-version`. One `E` belongs to one template id.
+  - A build that would freeze needs an MLflow run (even with `--no-publish`): it refuses when
+    MLflow is down. Every index write is logged as the artifact `eval_freeze/eval-grounded-vE.json`
+    of the build run.
+  - Publish uploads the `grounded/` files; a provisional eval needs `--allow-provisional` and then
+    creates **no** eval tag (neither `eval-grounded-vE` nor `eval-vE`); the card carries a
+    PROVISIONAL banner. `--card-note "text"` (repeatable) adds a line under the card banner, for
+    example for a PARTIAL push: `--card-note "The full scored release will be v3."`; it is also in
+    `manifest.json` (`build.card_notes`) and the MLflow param `card_notes`, and has no other effect.
+  - `cxv data approve` refuses any grounded version without a final grounded eval, with no
+    override. `cxv eval grounded` refuses a provisional, superseded or unregistered eval file
+    without `--allow-provisional` (the report is then marked PROVISIONAL).
+  - Migration (once, after the G.11 code is merged; owner approves the step):
+    `uv run cxv data freeze register --eval <build dir>/grounded/eval/eval-grounded-v2.jsonl
+    --mlflow-run b556c2a05dd643e187cbcfc9a1d28964`, and the same for `eval-grounded-v1.jsonl` with
+    run `bc570d85355f42f8909412b8670e4b0e`. It reads the git tags and end time of the run, checks
+    the run's `manifest.json` artifact lists the sha256 and never touches the Hub.
+  - A PARTIAL grounded build writes `scored: false` and no grounded eval (`partial_not_frozen`).
+  - A publish with a manifest that lists a pre-1.6 path (`sft/dev.jsonl`, `grounded/sft/dev.jsonl`)
+    is refused for plain and grounded builds alike: rebuild.
+- **Freeze index recovery** (index at `$CXV_RUNS_DIR/freeze/`, spec §2.4).
   - *Artifact log failed* (warning `eval_freeze artifact not logged`): log the key file again on
     the run named in the warning, e.g. `uv run mlflow artifacts log-artifact --local-file
     $CXV_RUNS_DIR/freeze/grounded-eval/<template_id>/eval-grounded-v<E>.json --run-id <run id>
-    --artifact-path eval_freeze` (MLflow credentials from the repo `.env`).
+    --artifact-path eval_freeze` (MLflow credentials from the repo `.env`). Publish reuses the
+    build's run, so the build run and the publish run are the same run and the artifact is
+    overwritten in that one run.
   - *`published` write failed after a Hub push* (warning naming `vN`): run
     `uv run cxv data freeze mark-published vN`; it reads the Hub manifest and tags of `vN` and is
     idempotent.

@@ -291,6 +291,15 @@ Consequences:
 - **Publish (A).** `publish` skips both `create_tag` calls when the grounded eval is provisional and records `eval_state` `untagged_provisional`; `check_eval_frozen` still runs for both tags.
 - **Durability.** The index lives on the GB10's disk. Its MLflow artifacts are the backup; losing both loses the provisional history (the Hub keeps every final freeze through its tag).
 
+Code PR notes (G.11, not owner decisions; interpretations the review may challenge):
+
+- Publish checks the sha256 of the uploaded **grounded** files against `grounded/manifest.json`; plain files keep their existing checks (a plain build stays unchanged apart from the pre-1.6 path refusal).
+- `eval_state` stays `untagged_provisional` for a provisional publish; the plain check result is recorded separately as `plain_eval_state` (`new` / `identical`), and the command JSON adds `grounded_eval_state`.
+- `--allow-provisional` on a config without a `grounded` block is refused with exit 3, like `--replace-provisional-eval`.
+- `mark-published` finds the entry by (template id, `E`) and sha256 from the Hub manifest's `eval_freeze`, superseded entries included; it is idempotent on (repo, version).
+- `--card-note` (repeatable) puts a line under the card banner and in `manifest.json` `build.card_notes`; no other effect.
+- A pilot's grounded manifest records `provisional: true` (it is never final); a build written without a freeze context (direct `write_variants` calls in tests) keeps the old build-directory check and `eval_freeze: null`.
+
 Dataset card (owner decision 9, 2026-12-11). Under "Files", a second table "Grounded files (ADR-018)" with path, rows, variant counts and sha256 prefix, read from `grounded/manifest.json`, plus the template id and sha256 (marked PROVISIONAL layout) and the MultiDoc2Dial card-only licence note. Then a section "Grounded eval set":
 
 - Final: "`grounded/eval/eval-grounded-vE.jsonl` is frozen and tagged `eval-grounded-vE` (scored, sha256 `<16>`, MLflow run `<id>`)."
