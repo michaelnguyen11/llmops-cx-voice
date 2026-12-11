@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -144,7 +145,7 @@ def test_committed_resource_asserts_nothing_about_the_page_and_records_its_sourc
     assert set(doc["params"]["deny_words"]) == set(lm.DENY_WORDS)
     src = doc["source_data"]
     assert src["abcd"]["pinned"] is True and src["abcd"]["commit"]
-    assert {src[k]["hf_id"] for k in ("twitter", "ubuntu")} and not src["twitter"]["pinned"]
+    assert {src[k]["hf_id"] for k in ("twitter", "ubuntu")} and src["twitter"]["pinned"] is True
 
 
 def test_owner_excluded_tone_phrases_are_filtered_with_their_own_reason() -> None:
@@ -176,3 +177,19 @@ def test_committed_resource_has_no_owner_excluded_phrase() -> None:
     assert len(phrases) == lm.MAX_PHRASES == 9
     assert doc["filtered"]["owner_excluded_tone"] > 0
     assert not {r["template"] for r in doc["runners_up"]} & (phrases | lm.OWNER_EXCLUDED)
+
+
+def test_source_data_pins_follow_the_config(tmp_path: Path) -> None:
+    rev = "a" * 40
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text(
+        "data:\n  output_repo: org/x\n  sources:\n"
+        "    abcd: {role: voice, url: 'https://github.com/asappresearch/abcd'}\n"
+        f"    twitter: {{role: voice, hf_id: a/tw, revision: {rev}}}\n"
+        "    ubuntu: {role: voice, hf_id: a/ub}\n"
+        "  score: {judge: {backend: claude_cli, model: m}}\n",
+        encoding="utf-8",
+    )
+    out = lm.source_data(cfg)
+    assert out["twitter"]["pinned"] is True and out["twitter"]["revision"] == rev
+    assert out["ubuntu"]["pinned"] is False

@@ -319,3 +319,45 @@ def test_hf_rows_wraps_http_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(datasets, "load_dataset", boom)
     with pytest.raises(LoaderError, match="connection reset"):
         next(base.hf_rows("org/name"))
+
+
+# --- configured revision reaches hf_rows and load_dataset (task G.5) -------------------------
+
+_PIN = "878553003db208b7cb8797b26a43a461896db940"
+
+
+@pytest.mark.parametrize("module", [twitter, bitext, xlam, ubuntu])
+def test_configured_revision_reaches_hf_rows(monkeypatch: pytest.MonkeyPatch, module: Any) -> None:
+    seen: list[str | None] = []
+
+    def fake_hf_rows(
+        hf_id: str, split: str = "train", revision: str | None = None
+    ) -> Iterator[dict[str, Any]]:
+        seen.append(revision)
+        return iter([])
+
+    monkeypatch.setattr(module, "hf_rows", fake_hf_rows)
+    monkeypatch.setattr(ubuntu, "hf_revision", lambda _id: "head-not-the-pin")
+    list(module.load(SourceConfig(role="voice", hf_id="org/name", revision=_PIN)))
+    assert seen and set(seen) == {_PIN}  # ubuntu: both passes
+
+
+def test_pinned_revision_reaches_load_dataset_without_network(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    datasets = pytest.importorskip("datasets")
+    calls: list[dict[str, Any]] = []
+
+    def fake_load(hf_id: str, **kw: Any) -> Iterator[dict[str, Any]]:
+        calls.append({"hf_id": hf_id, **kw})
+        return iter([{"conversation_id": "1"}])
+
+    def no_network(_id: str) -> str:
+        raise AssertionError("a pinned read must not ask the Hub for the head")
+
+    monkeypatch.setattr(datasets, "load_dataset", fake_load)
+    monkeypatch.setattr(base, "hf_revision", no_network)
+    src = SourceConfig(role="voice", hf_id="org/name", revision=_PIN)
+    rows = list(twitter.fetch_rows(src))
+    assert calls == [{"hf_id": "org/name", "split": "train", "streaming": True, "revision": _PIN}]
+    assert rows[0]["_hf_revision"] == _PIN  # lineage records the pin

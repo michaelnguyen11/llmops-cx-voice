@@ -20,7 +20,7 @@ _ROLES: dict[str, TurnRole] = {"Customer": "customer", "Support": "agent"}
 
 
 def fetch_rows(cfg: SourceConfig) -> Iterator[dict[str, Any]]:
-    return hf_rows(require_hf_id("twitter", cfg))
+    return hf_rows(require_hf_id("twitter", cfg), revision=cfg.revision)
 
 
 def parse_turns(text: str) -> list[Turn]:

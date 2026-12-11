@@ -386,7 +386,14 @@ def test_grounded_pilot_config_loads() -> None:
     )
     # everything else is phase-minus-1 unchanged
     rest = {k: v for k, v in data.sources.items() if k != "multidoc2dial"}
-    assert rest == plain.sources
+    # ... except the two pinned Hugging Face revisions (G.5); the plain config pins nothing
+    assert {k: v.revision for k, v in rest.items() if v.revision} == {
+        "twitter": "878553003db208b7cb8797b26a43a461896db940",
+        "ubuntu": "aa91178b6788fcddc58c378df3cdb07270197e68",
+    }
+    assert all(v.revision is None for v in plain.sources.values())
+    unpinned = {k: v.model_copy(update={"revision": None}) for k, v in rest.items()}
+    assert unpinned == plain.sources
     # the plain scorer batches 5 per call (ADR-019); the pilot's label judge stays at 1
     assert (plain.score.judge.batch_size, data.score.judge.batch_size) == (5, 1)
     exclude = {"sources": True, "grounded": True, "score": {"judge": {"batch_size"}}}
