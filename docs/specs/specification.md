@@ -367,13 +367,18 @@ logging_steps: 5                # ms-swift default, pinned: divides the 50-step 
 # values in trainer.custom_metrics, which ms-swift's SwiftMixin.log merges into each log (swift/trainers/mixin.py:1120),
 # so HF's MLflowCallback logs them with the step in the ms-swift child run of `cxv train run`:
 #   cxv/completion_{n,len_mean,len_p50,len_p90,truncated_share,markdown_share,slop_share,slop_per_100}: over the
-#     on-policy completions of each log interval, lengths in tokens; markdown and slop use cx_voice.eval.reply_checks
-#     (the L1 definitions of section 5).
-#   cxv/probe_kl (per completion token), cxv/probe_kl_seq (per completion), cxv/probe_len_mean: every 50 steps
-#     (CXV_KL_EVERY) on a fixed probe set of 200 prompts (cx_voice.eval.probe: student view of the OPSD voice rows, the
-#     200 lowest content hashes; tag cxv.probe_sha256). The policy samples one completion per prompt (temperature 1,
-#     fixed seed); KL(policy || start weights) is the exact full-vocabulary KL of the next-token distributions. With
-#     --adapter <voice> the start weights are the voice SFT LoRA. cxv/probe_kl_step0 (expected ~0) checks the set-up.
+#     on-policy completions of each log interval; lengths in tokens, from re-tokenizing the decoded text (approximate
+#     by a token or two, so truncated_share is too); markdown and slop use cx_voice.eval.reply_checks (the L1
+#     definitions of section 5).
+#   cxv/probe_kl (per completion token), cxv/probe_kl_seq (per completion), cxv/probe_len_mean: every 50 steps on a
+#     fixed probe of 200 prompts (cx_voice.eval.probe: student view of the OPSD voice rows, the 200 lowest content
+#     hashes; tag cxv.probe_sha256; comparable only between runs with the same digest). The policy samples one
+#     completion per prompt (temperature 1, fixed seed); KL(policy || start weights) is the exact full-vocabulary KL of
+#     the next-token distributions. With --adapter <voice> the start weights are the voice SFT LoRA (a resumed run
+#     turns the probe off). cxv/probe_kl_step0 (expected ~0, MLflow step 0) checks the set-up.
+#   Settings: configs/train/opsd-metrics.yaml (kl_every, probe_n, seed, ...; tag cxv.opsd_metrics_config_sha256);
+#     environment variables do not reach the swift container. kl_every: 0 turns the probe off; removing the
+#     callbacks line turns all of it off.
 
 # configs/swift/{sft,opsd}-qwen35-4b-grounded.yaml (task G.6, ADR-018): copies of the two files above for the grounded
 # files of vN (grounded/sft/{train,test}.jsonl, grounded/opsd/voice.jsonl). Only these differ, from token measurements and
