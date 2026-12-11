@@ -653,6 +653,10 @@ def test_bare_digits_in_action_are_ids_even_if_detector_says_phone() -> None:
         ("Membership", True),
         ("Username,", True),
         ("Full Name", True),
+        ("Email Adress", True),
+        ("Bronze, Silver", True),
+        ("AcmeBrands", True),
+        ("Nate Silver", False),
         ("Anna", False),
         ("Anna Lee", False),
         ("Order Anna", False),
@@ -690,6 +694,16 @@ def test_field_label_tagged_as_person_is_kept_everywhere() -> None:
     first = t[0].removeprefix("Hi, I am ").split()[0]
     assert t[3].startswith(f"Thanks {first},")
     assert not rep.entities[("abcd", R.LOCATION)]
+
+
+def test_membership_tier_tagged_as_location_is_kept() -> None:
+    found = {"Bronze": R.LOCATION, "AcmeBrands": R.PERSON}
+    c = conv(
+        ("agent", "Thanks for contacting AcmeBrands. What is your membership level?"),
+        ("customer", "Bronze. I have been a bronze member for years."),
+    )
+    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer(found), seed=1)
+    assert [t.text for t in out.turns] == [t.text for t in c.turns]
 
 
 def test_name_next_to_a_label_word_is_still_redacted() -> None:

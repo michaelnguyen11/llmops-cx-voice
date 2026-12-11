@@ -675,6 +675,7 @@ FIELD_LABEL_WORDS = frozenset(
         "e-mail",
         "mail",
         "address",
+        "adress",
         "zip",
         "zipcode",
         "postal",
@@ -692,11 +693,20 @@ FIELD_LABEL_WORDS = frozenset(
         "last",
         "level",
         "status",
+        # membership tiers ("I'm a Bronze member") and the ABCD store name
+        "guest",
+        "bronze",
+        "silver",
+        "gold",
+        "platinum",
+        "acme",
+        "acmebrands",
     }
 )
-"""Words of CX form-field labels ("Order ID", "Email Address", "Zip Code", "Membership level").
-spaCy tags a capitalized label as PERSON or LOCATION; the literal pass would then replace that
-word everywhere in the conversation (case-insensitive), so "order" became a fake name."""
+"""Words of CX form-field labels ("Order ID", "Email Address", "Zip Code", "Membership level"),
+membership tiers and the ABCD store name. spaCy tags them as PERSON or LOCATION; the literal pass
+would then replace the word everywhere in the conversation (case-insensitive), so "order" became a
+fake name. A span is dropped only when every token is in this set ("Nate Silver" is kept)."""
 
 _LABEL_ENTITIES = frozenset({PERSON, LOCATION})
 _TOKEN_EDGE = ".,;:!?()[]\"'"
