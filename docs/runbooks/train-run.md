@@ -24,6 +24,13 @@ uv run cxv train run configs/swift/opsd-qwen35-4b.yaml --data v1 --adapter runs/
 - `--dry-run`: leaves a run directory with the downloaded inputs (safe to delete); downloads the files, writes `$CXV_RUNS_DIR/<run_id>/resolved.yaml` and
   `lineage.json`; no MLflow run, no job. Check the injected keys and `val_note` in the JSON.
 - Smoke: `--max-steps 20 --no-push` (injects `max_steps`; the parent gets tag `cxv.max_steps`).
+- `--val-subset N`: mid-training evals use N seeded dev rows (the same rows every eval; ms-swift
+  has no eval-only mode and evaluates the whole `val_dataset` at each eval step). The pilot uses
+  `--val-subset 256`. Rows are picked with the config `seed`, so the same dataset sha, seed and N
+  give the same rows; N at or above the dev size uses the whole file (noted in `val_note`). The
+  chosen ids are in `val_subset_ids.json` (run dir and parent artifact), the choice in
+  `train_run.json` `val_subset` and tag `cxv.val_subset`. The full dev set is evaluated at the end by
+  a separate generation job (task 2.2), not by this option.
 - `--no-wait`: prints `run_id`, `job_id`, `parent_run_id`, `child_run_id` and exits 0.
 - The default waits (polling the queue every 10 s, progress on stderr). Ctrl-C leaves the job
   running and prints how to resume.

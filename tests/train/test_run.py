@@ -624,3 +624,100 @@ def test_adapter_path_traversal_refused(deps: RunDeps, ref: str) -> None:
     code, out = run(deps, OPSD, adapter=ref, dry_run=True)
     assert code == 3 and "relative" in out["error"]
     assert not list(deps.settings.cxv_runs_dir.glob("*"))
+
+
+# --- --val-subset -----------------------------------------------------------------------------
+
+
+def dev_rows(n: int, with_ids: bool = True) -> str:
+    rows = [({"id": f"r{i}"} if with_ids else {}) | {"messages": []} for i in range(n)]
+    return "".join(json.dumps(r) + "\n" for r in rows)
+
+
+def seeded(tmp_path: Path, seed: int) -> Path:
+    cfg = yaml.safe_load(SFT.read_text())
+    cfg["seed"] = seed
+    path = tmp_path / f"sft-seed{seed}.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    return path
+
+
+def subset_ids(deps: RunDeps, out: dict[str, Any]) -> list[str]:
+    doc = json.loads(
+        (deps.settings.cxv_runs_dir / out["run_id"] / "val_subset_ids.json").read_text()
+    )
+    ids: list[str] = doc["ids"]
+    return ids
+
+
+def test_val_subset_injected_deterministic_and_recorded(
+    deps: RunDeps, hub: FakeHub, tracker: Tracker, tmp_path: Path
+) -> None:
+    hub.dataset_files["sft/dev.jsonl"] = dev_rows(50)
+    code, a = run(deps, val_subset=8)
+    _, b = run(deps, val_subset=8)
+    assert code == 0 and a["val_subset"]["rows_selected"] == 8
+    ids = subset_ids(deps, a)
+    assert ids == subset_ids(deps, b) and len(set(ids)) == 8
+    assert ids == sorted(ids, key=lambda i: int(i[1:]))  # file order
+    run_dir = deps.settings.cxv_runs_dir / a["run_id"]
+    path = run_dir / "inputs/data/sft/dev-subset-8.jsonl"
+    resolved = yaml.safe_load((run_dir / "resolved.yaml").read_text())
+    assert resolved["val_dataset"] == [str(path)]
+    rows = [json.loads(ln) for ln in path.read_text().splitlines()]
+    assert [r["id"] for r in rows] == ids
+    rec = a["val_subset"]
+    seed = load_yaml(SFT)["seed"]
+    assert (rec["n"], rec["seed"], rec["source_file"], rec["rows_total"]) == (
+        8, seed, "sft/dev.jsonl", 50
+    )  # fmt: skip
+    import hashlib
+
+    assert rec["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert state_of(deps, a["run_id"])["val_subset"] == rec
+    assert tags_of(tracker, a["parent_run_id"])["cxv.val_subset"] == "8"
+    arts = {x.path for x in tracker.client.list_artifacts(a["parent_run_id"])}
+    assert "val_subset_ids.json" in arts
+
+
+def test_val_subset_different_seed_different_rows(
+    deps: RunDeps, hub: FakeHub, tmp_path: Path
+) -> None:
+    hub.dataset_files["sft/dev.jsonl"] = dev_rows(200)
+    _, a = run(deps, seeded(tmp_path, 1), val_subset=10, dry_run=True)
+    _, b = run(deps, seeded(tmp_path, 2), val_subset=10, dry_run=True)
+    assert subset_ids(deps, a) != subset_ids(deps, b)
+
+
+def test_val_subset_changes_config_hash(deps: RunDeps, hub: FakeHub) -> None:
+    hub.dataset_files["sft/dev.jsonl"] = dev_rows(30)
+    _, full = run(deps, dry_run=True)
+    _, sub = run(deps, dry_run=True, val_subset=5)
+    resolved = yaml.safe_load(Path(sub["resolved"]).read_text())
+    assert resolved["val_dataset"][0].endswith("dev-subset-5.jsonl")
+    assert full["config_hash"] != sub["config_hash"]
+
+
+def test_val_subset_at_least_rows_uses_whole_file(deps: RunDeps, hub: FakeHub) -> None:
+    hub.dataset_files["sft/dev.jsonl"] = dev_rows(5)
+    _, out = run(deps, dry_run=True, val_subset=5)
+    resolved = yaml.safe_load(Path(out["resolved"]).read_text())
+    assert resolved["val_dataset"][0].endswith("sft/dev.jsonl")
+    assert out["val_subset"]["whole_file"] is True and "whole dev file" in out["val_note"]
+    assert len(subset_ids(deps, out)) == 5
+
+
+def test_val_subset_row_without_id_uses_line_index(deps: RunDeps, hub: FakeHub) -> None:
+    hub.dataset_files["sft/dev.jsonl"] = dev_rows(6, with_ids=False)
+    _, out = run(deps, dry_run=True, val_subset=6)
+    assert subset_ids(deps, out) == [f"#{i}" for i in range(6)]
+
+
+def test_val_subset_without_dev_file_is_ignored_with_note(deps: RunDeps) -> None:
+    code, out = run(deps, OPSD, dry_run=True, val_subset=4)  # OPSD has no dev file
+    assert code == 0 and out["val_subset"] is None and "ignored" in out["val_note"]
+    assert "val_dataset" not in yaml.safe_load(Path(out["resolved"]).read_text())
+
+
+def test_val_subset_must_be_positive(deps: RunDeps) -> None:
+    assert run(deps, val_subset=0)[0] == 3
