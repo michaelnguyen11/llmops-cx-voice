@@ -292,13 +292,19 @@ def check_dataset(deps: RunDeps, repo: str, version: str, allow_unapproved: bool
     if problem and not allow_unapproved:
         raise Refused(problem)
     manifest = _manifest(deps, repo, sha)
-    partial, chash = manifest.get("partial"), manifest.get("config_hash")
+    chash = manifest.get("config_hash")
+    build = manifest.get("build")
+    # `cxv data build --stored-only` writes the flag as `build.partial` (PARTIAL v1); a top-level
+    # `partial` is also read. True anywhere wins (fail towards "partial").
+    flags = [manifest.get("partial"), build.get("partial") if isinstance(build, dict) else None]
+    bools = [f for f in flags if isinstance(f, bool)]
+    partial = (True in bools) if bools else None
     return DatasetStatus(
         repo,
         version,
         sha,
         problem is None,
-        partial if isinstance(partial, bool) else None,
+        partial,
         chash if isinstance(chash, str) else None,
     )
 

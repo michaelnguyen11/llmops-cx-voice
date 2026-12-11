@@ -267,6 +267,27 @@ def test_allow_unapproved_tags_runs_and_records(
     assert state_of(deps, out["run_id"])["experiment_only"] is True
 
 
+@pytest.mark.parametrize(
+    ("manifest", "want"),
+    [
+        ({"build": {"partial": True}}, "true"),  # PARTIAL v1 layout (cxv data build)
+        ({"build": {"partial": False}}, "false"),
+        ({"partial": False, "build": {"partial": True}}, "true"),
+        ({"partial": True, "build": {"partial": False}}, "true"),
+        ({"build": {"partial": None}}, None),
+        ({"build": "x"}, None),
+    ],
+)
+def test_partial_flag_read_from_manifest_build(
+    deps: RunDeps, hub: FakeHub, tracker: Tracker, manifest: dict[str, Any], want: str | None
+) -> None:
+    del hub.tags["v1-approved"]
+    hub.dataset_files["manifest.json"] = json.dumps(manifest)
+    code, out = run(deps, allow_unapproved=True)
+    assert code == 0
+    assert tags_of(tracker, out["parent_run_id"]).get("cxv.dataset_partial") == want
+
+
 def test_unapproved_partial_unknown_has_no_partial_tag(
     deps: RunDeps, hub: FakeHub, tracker: Tracker
 ) -> None:
