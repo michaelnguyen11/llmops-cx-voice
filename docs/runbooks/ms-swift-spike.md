@@ -16,7 +16,7 @@ Pass: capability (12, 1), the `qwen4_moe` template imports, and vLLM generates w
 
 ## 1. Data (CPU)
 
-`cxv data build --config configs/data/phase-minus-1.yaml` writes `sft/{train,dev}.jsonl`, `opsd/voice.jsonl` and `opsd/base.jsonl` in ms-swift format (spec §2). Voice rows carry `teacher_prompt`, built by `build_teacher_prompt(prompt, resources/persona.md)`, and `teacher_id: voice`. Base rows (xLAM tools, policy) have no `teacher_prompt` and set `teacher_id: base`. The paths below use a local copy under `data/work/phase-minus-1/` (gitignored).
+`cxv data build --config configs/data/phase-minus-1.yaml` writes `sft/{train,test}.jsonl`, `opsd/voice.jsonl` and `opsd/base.jsonl` in ms-swift format (spec §2). Voice rows carry `teacher_prompt`, built by `build_teacher_prompt(prompt, resources/persona.md)`, and `teacher_id: voice`. Base rows (xLAM tools, policy) have no `teacher_prompt` and set `teacher_id: base`. The paths below use a local copy under `data/work/phase-minus-1/` (gitignored).
 
 ## 2. SFT voice LoRA (Qwen3.5-4B, ~200 ABCD conversations)
 
@@ -24,7 +24,7 @@ Pass: capability (12, 1), the `qwen4_moe` template imports, and vLLM generates w
 swift sft \
   --model Qwen/Qwen3.5-4B --use_hf true --enable_thinking false \
   --tuner_type lora --lora_rank 64 --lora_alpha 128 --target_modules all-linear \
-  --dataset data/work/phase-minus-1/sft/train.jsonl --val_dataset data/work/phase-minus-1/sft/dev.jsonl \
+  --dataset data/work/phase-minus-1/sft/train.jsonl --val_dataset data/work/phase-minus-1/sft/test.jsonl \
   --torch_dtype bfloat16 --attn_impl sdpa --loss_scale last_round \
   --max_length 4096 --num_train_epochs 2 --learning_rate 1e-4 \
   --per_device_train_batch_size 4 --gradient_accumulation_steps 4 \

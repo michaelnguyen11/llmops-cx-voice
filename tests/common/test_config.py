@@ -34,7 +34,10 @@ ENV = {"HF_ORG": "acme", "CXV_JUDGE_MODEL": "claude-judge"}
 
 # Pinned: SHA-256 of the fixture swift dict + data + gates. A change means every lineage
 # hash changes; update only with a contract PR that says so.
-GOLDEN_HASH = "e9456f83dcd1"  # ADR-017 added score.max_turns and sources.*.sample
+# ADR-017 added score.max_turns and sources.*.sample. 1.6 (dev -> test rename) moved it from
+# e9456f83dcd1: the dumped data config now has ``split.test`` and the fixture val_dataset is
+# sft/test.jsonl. data_config_hash (build dirs, stage caches) keeps its legacy-name shim.
+GOLDEN_HASH = "8d355ece5593"
 RAW_GOLDEN_HASH = "5589b775d85f"
 
 
@@ -120,7 +123,7 @@ def _data(**patch: Any) -> dict[str, Any]:
         {"mix": {"opd_prompts": {"voice": 0.7, "base": 0.2}}},
         {"mix": {"opd_prompts": {"voice": 1.2, "base": -0.2}}},
         {"mix": {"opd_prompts": {"voice": 0.5, "judge": 0.5}}},
-        {"split": {"dev": 0.5, "eval": 0.5}},
+        {"split": {"test": 0.5, "eval": 0.5}},
         {"clean": {"strip": ["emojis"]}},
         {"redact": {"engine": "regex"}},
         {"output_repo": "no-org"},
@@ -378,7 +381,7 @@ def test_grounded_pilot_config_loads() -> None:
     assert g.variants == {"grounded": 0.6, "not_covered": 0.2, "small_talk": 0.2}
     assert (g.distractors.min, g.distractors.max, g.min_grounded_share) == (1, 2, 0.2)
     assert g.resplit is not None
-    assert (g.resplit.from_, g.resplit.dev, g.resplit.eval, g.resplit.seed) == (
+    assert (g.resplit.from_, g.resplit.test, g.resplit.eval, g.resplit.seed) == (
         "train",
         0.05,
         0.05,
@@ -594,7 +597,9 @@ def test_plain_v1_config_hashes_and_store_keys_are_unchanged() -> None:
 
     cfg = load_data_config(ROOT / "configs/data/phase-minus-1.yaml", env=_GOLDEN_ENV)
     assert data_config_hash(cfg) == "971e9bc17fa8"
-    assert config_hash(cfg) == "178277d0926f"
+    # config_hash (training-run lineage, spec 3.3) dumps field names: 1.6 moved it from
+    # 178277d0926f when split.dev became split.test; data_config_hash above has the legacy shim
+    assert config_hash(cfg) == "a758d4026c78"
     # the sample key also hashes the score.py source (task 1.7 added StoredOnlyJudge there); the
     # sample stage is never cached (the key is only recorded), so a new value reuses nothing
     assert _sample_key("a" * 64, cfg) == (

@@ -28,7 +28,7 @@ from cx_voice.common.schemas import EvalItem, SFTRow
 from cx_voice.data.variants import (
     ANSWER_IN_CONTEXT_MIN,
     GROUNDED_MANIFEST,
-    GROUNDED_SFT_DEV,
+    GROUNDED_SFT_TEST,
     GROUNDED_SFT_TRAIN,
     grounded_eval_path,
 )
@@ -124,7 +124,7 @@ def render_report(
     m = json.loads((build_dir / GROUNDED_MANIFEST).read_text("utf-8"))
     ev = int(m["eval_version"])
     train = _read_rows(build_dir / GROUNDED_SFT_TRAIN, SFTRow)
-    dev = _read_rows(build_dir / GROUNDED_SFT_DEV, SFTRow)
+    test = _read_rows(build_dir / GROUNDED_SFT_TEST, SFTRow)
     items = _read_rows(build_dir / grounded_eval_path(ev), EvalItem)
     t = m["template"]
     c = m["constants"]
@@ -166,7 +166,7 @@ def render_report(
     )
     out += ["", "## Rows by split and variant", ""]
     rows = m["rows"]
-    body = [[s, *(rows.get(s, {}).get(v, 0) for v in VARIANTS)] for s in ("train", "dev", "eval")]
+    body = [[s, *(rows.get(s, {}).get(v, 0) for v in VARIANTS)] for s in ("train", "test", "eval")]
     total = [sum(r[i] for r in body) for i in range(1, 4)]
     body.append(["**all**", *total])
     out += _table(["split", *VARIANTS], body)
@@ -199,13 +199,13 @@ def render_report(
     out += ["", "## Examples", ""]
     out += [
         f"Up to {examples} seeded picks per variant (seed {EXAMPLE_SEED}) from the train SFT "
-        "rows (dev and eval rows when train has none). Shown as trained: the last user message "
+        "rows (test and eval rows when train has none). Shown as trained: the last user message "
         "(documents block + customer text) and the target; the system message is the shared "
         "student prompt (spec 2.6) and earlier turns are left out here.",
         "",
     ]
     for v in VARIANTS:
-        picks = _examples(train, v, examples) or _examples([*dev, *items], v, examples)
+        picks = _examples(train, v, examples) or _examples([*test, *items], v, examples)
         out += [f"### {v} ({len(picks)})", ""]
         if not picks:
             out += ["No rows.", ""]
@@ -517,7 +517,7 @@ def _share_section(m: Mapping[str, Any]) -> list[str]:
         "## min_grounded_share",
         "",
         f"Measured on supply (ADR-018 amendment 1, spec 3.4) over the labelled splits among "
-        f"train and dev ({splits}; label splits {s.get('label_splits')}), re-checked after "
+        f"train and test ({splits}; label splits {s.get('label_splits')}), re-checked after "
         f"option (a): grounded candidates {s.get('grounded_supply_before_conversion')} minus "
         f"converted = {s['grounded_supply']} / eligible MultiDoc2Dial agent turns "
         f"{s['eligible_turns']} = "
@@ -531,7 +531,7 @@ def _share_section(m: Mapping[str, Any]) -> list[str]:
         "",
         "Reading of spec 3.4 (owner decision): 'a customer message precedes' means the message "
         "directly before the agent turn (only those turns can become rows); eval items are not "
-        "training rows; dev counts only once it is labelled (`--label-splits`).",
+        "training rows; test counts only once it is labelled (`--label-splits`).",
     ]
 
 
@@ -565,9 +565,9 @@ def _open_items(m: Mapping[str, Any]) -> list[str]:
     return [
         "## Open items",
         "",
-        f"- **doc_id overlap train vs dev/eval** (gold articles of MultiDoc2Dial dialogues per "
-        f"split): articles by split {o['docs_by_split']}; dev articles also in train "
-        f"{o['dev_docs_also_in_train']} ({_share(o['dev_docs_share_in_train'])}), eval articles "
+        f"- **doc_id overlap train vs test/eval** (gold articles of MultiDoc2Dial dialogues per "
+        f"split): articles by split {o['docs_by_split']}; test articles also in train "
+        f"{o['test_docs_also_in_train']} ({_share(o['test_docs_share_in_train'])}), eval articles "
         f"also in train {o['eval_docs_also_in_train']} "
         f"({_share(o['eval_docs_share_in_train'])}). Splits are by conversation, not by article, "
         "so eval measures new conversations over SEEN documents, not unseen documents.",
@@ -575,8 +575,8 @@ def _open_items(m: Mapping[str, Any]) -> list[str]:
         "no tags, `docId`, domain or dates, so the doc_id dedupe, the access-safety tag rules "
         "and per-domain reporting cannot run on production chunks (Phase 0 decision, owner + "
         "rag team).",
-        "- **Labels for dev and eval** (waiting on the owner): `--label-splits` (default "
-        "`train`) is the code path; this sample labels train only, so MultiDoc2Dial dev/eval "
+        "- **Labels for test and eval** (waiting on the owner): `--label-splits` (default "
+        "`train`) is the code path; this sample labels train only, so MultiDoc2Dial test/eval "
         "turns are skipped (`no_label`) and a full build without eval labels skips (never "
         "freezes) an empty grounded eval file.",
         "- **not_covered chunks** (owner decision): an abstain row shows only chunks labelled "

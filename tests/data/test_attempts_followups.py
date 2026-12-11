@@ -218,7 +218,7 @@ def test_no_score_label_run_resumes_in_its_own_group(
     path = grounded_config(tmp_path)
     cfg = load_data_config(path, env=cli_ops.config_env(settings, no_score=True))
     run_dir = settings.cxv_runs_dir / "label" / lb.label_run_name(cfg.score)
-    opts = options(path, tmp_path)  # label_limit 50 over train, dev and eval
+    opts = options(path, tmp_path)  # label_limit 50 over train, test and eval
 
     first = LimitedLabeller(run_dir, cfg, limit=1)
     code, out = cli_ops.run_build(

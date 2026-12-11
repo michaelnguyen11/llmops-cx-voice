@@ -24,13 +24,27 @@ uv run cxv train run configs/swift/opsd-qwen35-4b.yaml --data v1 --adapter runs/
 - `--dry-run`: leaves a run directory with the downloaded inputs (safe to delete); downloads the files, writes `$CXV_RUNS_DIR/<run_id>/resolved.yaml` and
   `lineage.json`; no MLflow run, no job. Check the injected keys and `val_note` in the JSON.
 - Smoke: `--max-steps 20 --no-push` (injects `max_steps`; the parent gets tag `cxv.max_steps`).
+- `--val-subset N` (N >= 1; Typer rejects 0 or a negative N as a usage error): mid-training evals
+  use N seeded rows of the SFT val/test file, after the legacy shim below picks the file (the same
+  rows every eval; ms-swift has no eval-only mode and evaluates the whole `val_dataset` at each eval
+  step). The subset is written as `inputs/data/<val stem>-subset-<N>.jsonl`, e.g.
+  `sft/test-subset-8.jsonl`. The pilot uses `--val-subset 256`. Rows are picked with the config
+  `seed`, so the same dataset sha, seed and N give the same rows; N at or above the file size uses
+  the whole file, and a run without a val file ignores the option, both noted in `val_note`. The
+  chosen ids are in `val_subset_ids.json` (run dir and parent artifact), the choice in
+  `train_run.json` `val_subset`, the pushed `lineage.json` and tag `cxv.val_subset`.
+  **The subset is for monitoring only.** Nothing may select a checkpoint, stop early or tune
+  hyperparameters on it. The full test file is evaluated at the end by a separate generation job
+  (task 2.2), and that evaluation is what counts.
 - `--no-wait`: prints `run_id`, `job_id`, `parent_run_id`, `child_run_id` and exits 0.
 - The default waits (polling the queue every 10 s, progress on stderr). Ctrl-C leaves the job
   running and prints how to resume.
-- Grounded configs (stem ends `-grounded`) use `grounded/...` files. A missing or empty dev file
+- Datasets published before task 1.6 (PARTIAL v1) have `sft/dev.jsonl` and no `sft/test.jsonl`: SFT then uses `dev.jsonl` as the val set (`val_note` says so; tags `cxv.val_file`, `cxv.val_legacy_split=true`; with `--val-subset` the subset is taken from `dev.jsonl`). A `test.jsonl` that exists, even empty, is never replaced by `dev.jsonl`.
+- Grounded configs (stem ends `-grounded`) use `grounded/...` files. A missing or empty test file
   means no `val_dataset` (`val_note` in the JSON); an empty train file is refused.
 - Tags on parent and child: `cxv.session` (flag or `CXV_SESSION`), `cxv.task` (default `2.3` for sft,
-  `3.1` for rlhf; override with `--task`), `cxv.pr`, `cxv.dataset_approved`, `cxv.dataset_partial`.
+  `3.1` for rlhf; override with `--task`), `cxv.pr`, `cxv.dataset_approved`, `cxv.dataset_partial`, and when a val file is used
+  `cxv.val_file` and `cxv.val_legacy_split`.
   Both runs live in the configured experiment (`cx-voice`), never Default.
 
 ## Resume or close: `finish`

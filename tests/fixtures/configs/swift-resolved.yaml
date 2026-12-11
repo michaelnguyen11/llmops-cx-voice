@@ -17,7 +17,7 @@ learning_rate: 1.0e-4
 seed: 42
 report_to: [mlflow]
 dataset: [/runs/r1/inputs/sft/train.jsonl]
-val_dataset: [/runs/r1/inputs/sft/dev.jsonl]
+val_dataset: [/runs/r1/inputs/sft/test.jsonl]
 output_dir: /runs/r1
 run_name: r1-sft
 logging_dir: /runs/r1/logs

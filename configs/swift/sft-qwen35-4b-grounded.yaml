@@ -1,6 +1,6 @@
 # swift sft, grounded voice run (task G.6, ADR-018). A copy of sft-qwen35-4b.yaml; lines marked
 # "G.6:" are the only changes. Data: the grounded files of the dataset vN (grounded/sft/train.jsonl,
-# grounded/sft/dev.jsonl), rendered with the PROVISIONAL RAG layout provisional-last-user-v0
+# grounded/sft/test.jsonl), rendered with the PROVISIONAL RAG layout provisional-last-user-v0
 # (cx_voice.common.rag_prompt, spec 2.7). Token measurements and estimates:
 # docs/runbooks/grounded-training.md. Trailing comments cite ms-swift at commit 93e0f54.
 model: Qwen/Qwen3.5-4B                      # swift/arguments/base_args/model_args.py:68

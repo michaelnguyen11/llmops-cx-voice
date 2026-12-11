@@ -12,7 +12,7 @@ The mirror has columns ``Context``, ``Utterance`` and ``Label`` and no speaker o
 - the original id is ``<split>-<row index>``.
 
 Rows are sliding windows over the same dialogue (the same first turn, different cut points), and
-a window split across train and dev would leak. So the loader collapses the windows: per
+a window split across train and test would leak. So the loader collapses the windows: per
 dialogue it keeps the longest row. The dialogue is keyed by a hash of its first context turn
 (``meta.dialogue_key``). This takes two passes over the stream (the first keeps only keys and
 lengths), about two minutes for the full train split. The key is also in ``meta`` so a split by

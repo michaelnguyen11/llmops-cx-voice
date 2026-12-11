@@ -227,7 +227,7 @@ sequenceDiagram
 
 | Thing | Name |
 |---|---|
-| Dataset repo / version | `<hf-org>/cx-voice-data` / tag `vN` (eval set `eval-vE`) |
+| Dataset repo / version | `<hf-org>/cx-voice-data` / tag `vN` (eval sets `eval-vE`, `eval-grounded-vE`; spec §2.4) |
 | Model repo / version | `<hf-org>/cx-voice-<base>` (for example `cx-voice-qwen35-4b`) / tag `vK` |
 | MLflow experiment / registered model | `cx-voice` / `cx-voice-<base>` |
 | Aliases | `candidate`, `uat`, `champion` |
