@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
+from pathlib import Path
+from typing import Any
 
 import pytest
 
 from cx_voice.common.links import (
+    LEAD_IN_PHRASES,
     LINK_FLAGS,
     VERSION_TOKEN,
     RenderedReply,
@@ -87,7 +91,7 @@ def test_nothing_to_render_is_unchanged(reply: str) -> None:
         # ends its sentence but the clause is content: keep the clause, drop the link
         ("You can renew your licence online at the state office {{link:2}}.",
          "You can renew your licence online at the state office."),
-        ("Apply online at {{link:2}}.", "Apply online at."),  # "at" is not a lead-in word
+        ("Apply online at {{link:2}}.", "Apply online."),  # G.10: the dangling "at" goes too
         # review B2: a long clause is content even when it ends with a lead-in word
         ("You can apply for benefits on the SSA website {{link:2}}",
          "You can apply for benefits on the SSA website"),
@@ -363,3 +367,81 @@ def test_standard_library_and_contract_only() -> None:
         "assert not bad, bad\n"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+# --- G.10 render tidy: colon / dash clauses keep content --------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("reply", "text"),
+    [
+        ("Rates vary by state - {{link:2}}", "Rates vary by state"),
+        ("The fee is $25 - {{link:2}}", "The fee is $25"),
+        ("Your claim was approved: {{link:3}}", "Your claim was approved"),
+        ("Rates vary by state \u2013 {{link:2}}.", "Rates vary by state."),
+        # short lead-ins still go whole
+        ("Hi! Here's the link: {{link:2}}", "Hi!"),
+        ("Hi! More info here: {{link:2}}", "Hi!"),
+        ("Hi! Details: {{link:2}}", "Hi!"),
+        ("Hi!\nhere - {{link:2}}", "Hi!"),
+        # artefacts of the #53 review
+        ("Use {{link:2}}, {{link:1}} or call us.", f"Use {URL1} or call us."),
+        ("Apply online at {{link:2}}.", "Apply online."),
+        ("Pay via {{link:2}}, then wait.", "Pay, then wait."),
+        # particles and meaningful words keep their preposition (review P1)
+        ("Turn it on {{link:2}}.", "Turn it on."),
+        ("Switch auto-pay on: {{link:2}}", "Switch auto-pay on"),
+        ("Hold on {{link:2}}", "Hold on"),
+        ("Log on {{link:2}}", "Log on"),
+        ("Sign on {{link:2}}", "Sign on"),
+        ("Where is this coming from {{link:2}}?", "Where is this coming from?"),
+        ("It depends on {{link:2}}.", "It depends on."),
+        ("Calls from {{link:2}}", "Calls from"),
+        # a lead-in is looked for after the last comma only (review)
+        ("Sure, here's the link: {{link:2}}", "Sure"),
+        ("Sure, here you go, check it out: {{link:2}}", "Sure"),
+        ("Sure, here you go, here's the link: {{link:2}}", "Sure"),
+        # review C1: the text before the comma is content, whatever its last word
+        ("Fill it out, see {{link:2}}", "Fill it out"),
+        ("Print the page, see {{link:2}}", "Print the page"),
+        ("Read more, see {{link:2}}", "Read more"),
+        ("Before you go, check {{link:2}}", "Before you go"),
+        # a closing phrase goes with its comma, as a whole-word suffix
+        ("Renew online, for more information, please visit {{link:2}}", "Renew online"),
+        ("Thanks! So, for more info, check out: {{link:2}}", "Thanks! So"),
+        ("Please take a look here: {{link:2}}", "Please take a look here"),
+        # a mid-line lead-in goes whole
+        ("You can check here: {{link:2}} Thanks", "Thanks"),
+        ("Hi. Details: {{link:2}} Thanks", "Hi. Thanks"),
+        ("Sure, here's the link: {{link:2}} You need your ID.", "Sure. You need your ID."),
+        ("See here - {{link:2}} - for rates.", "for rates."),
+    ],
+)
+def test_render_tidy_keeps_content(reply: str, text: str) -> None:
+    out = render_links(reply, [WITH_URL, MD2D, MD2D])
+    assert out.text == text
+    assert out.flags
+    assert ("empty_reply" in out.flags) == (text == "")
+
+
+def _resource() -> dict[str, Any]:
+    path = Path(__file__).resolve().parents[2] / "resources" / "link_phrases.json"
+    data: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+    return data
+
+
+def test_lead_in_phrases_are_the_mined_phrases() -> None:
+    data = _resource()
+    templates = [p["template"] for p in data["phrases"]]
+    keys = {t.replace("{{link:n}}", "").strip().rstrip(":").strip().casefold() for t in templates}
+    assert keys == set(LEAD_IN_PHRASES)
+    assert len(templates) == data["params"]["max_phrases"]
+
+
+def test_every_mined_closing_phrase_is_removed_whole() -> None:
+    for p in _resource()["phrases"]:
+        template: str = p["template"]
+        for prefix in ("", "Renew online. ", "Renew online.\n"):
+            out = _r(prefix + template.replace("{{link:n}}", "{{link:2}}"))
+            assert out.text == prefix.strip(), template
+            assert out.flags[0] == "link_not_linkable"

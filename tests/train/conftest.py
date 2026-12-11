@@ -12,11 +12,13 @@ from cx_voice.data.cli_ops import DEFAULT_CONFIG
 from cx_voice.ops.queue import JobQueue
 from cx_voice.train.run import RunDeps
 
+CONTEXT_VARS = ("CXV_SESSION", "CXV_TASK", "CXV_PR")
+
 
 @pytest.fixture(autouse=True)
 def _isolate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
-    for var in ("CXV_ENV_FILE", "CXV_PARENT_RUN_ID", "MLFLOW_RUN_ID", "CXV_SESSION"):
+    for var in ("CXV_ENV_FILE", "CXV_PARENT_RUN_ID", "MLFLOW_RUN_ID", *CONTEXT_VARS):
         monkeypatch.delenv(var, raising=False)
 
 

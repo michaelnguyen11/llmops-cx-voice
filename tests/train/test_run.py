@@ -201,7 +201,13 @@ def test_submit_job_runs_and_tags(deps: RunDeps, tracker: Tracker) -> None:
     run_dir = deps.settings.cxv_runs_dir / out["run_id"]
     assert job.command == ["swift", "sft", str(run_dir / "resolved.yaml")]
     assert job.image == "swift"
-    assert job.env == {"MLFLOW_RUN_ID": child, "CXV_PARENT_RUN_ID": parent}
+    assert job.env == {
+        "MLFLOW_RUN_ID": child,
+        "CXV_PARENT_RUN_ID": parent,
+        "CXV_SESSION": "s1",
+        "CXV_TASK": "2.3",
+        "CXV_PR": "12",
+    }
     exp = tracker.experiment_id()
     for rid in (parent, child):  # configured experiment, never Default
         assert tracker.client.get_run(rid).info.experiment_id == exp != "0"
@@ -562,3 +568,29 @@ def test_failed_job_logs_partial_history_and_timing(deps: RunDeps, tracker: Trac
     assert tracker.client.get_run(parent).data.metrics["train.wall_time_s"] == 60
     assert "log_history.json" in {a.path for a in tracker.client.list_artifacts(parent)}
     assert run_status(tracker, parent) == "FAILED"
+
+
+def test_context_env_default_and_explicit_override(
+    deps: RunDeps, tracker: Tracker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CXV_SESSION", "env-session")
+    monkeypatch.setenv("CXV_TASK", "9.9")
+    monkeypatch.setenv("CXV_PR", "1")
+    _, out = run(deps)  # defaults come from the environment
+    job = deps.queue.status(out["job_id"])
+    for rid in (out["parent_run_id"], out["child_run_id"]):
+        t = tags_of(tracker, rid)
+        assert (t["cxv.session"], t["cxv.task"], t["cxv.pr"]) == ("env-session", "9.9", "1")
+    assert (job.env["CXV_SESSION"], job.env["CXV_TASK"], job.env["CXV_PR"]) == (
+        "env-session",
+        "9.9",
+        "1",
+    )
+    _, out = run(deps, session="mine", task="2.1", pr="66")  # explicit values win
+    job = deps.queue.status(out["job_id"])
+    for rid in (out["parent_run_id"], out["child_run_id"]):
+        t = tags_of(tracker, rid)
+        assert (t["cxv.session"], t["cxv.task"], t["cxv.pr"]) == ("mine", "2.1", "66")
+    assert (job.env["CXV_SESSION"], job.env["CXV_TASK"], job.env["CXV_PR"]) == ("mine", "2.1", "66")
+    assert job.env["MLFLOW_RUN_ID"] == out["child_run_id"]
+    assert job.env["CXV_PARENT_RUN_ID"] == out["parent_run_id"]

@@ -41,7 +41,7 @@ from typing import Any, Literal, Protocol
 import yaml
 
 from cx_voice.common.config import load_data_config, load_gates, load_yaml, run_config_hash
-from cx_voice.common.env import Settings
+from cx_voice.common.env import CONTEXT_ENV, Settings, context_tags
 from cx_voice.common.hub import RepoType
 from cx_voice.common.lineage import LineageRecord
 from cx_voice.common.swift_config import check_swift_config
@@ -546,17 +546,30 @@ def lineage_json(prep: Prepared) -> dict[str, Any]:
     return out
 
 
+def run_context(opts: RunOptions, kind: Kind) -> dict[str, str]:
+    """``cxv.session`` / ``cxv.task`` / ``cxv.pr``: ``context_tags()`` (env ``CXV_SESSION`` /
+    ``CXV_TASK`` / ``CXV_PR``, which the Tracker also puts on every run) overridden by the
+    explicit options; the task falls back to the default of the run kind."""
+    ctx = context_tags()
+    for tag, value in (("cxv.session", opts.session), ("cxv.task", opts.task), ("cxv.pr", opts.pr)):
+        if value:
+            ctx[tag] = value
+    ctx.setdefault("cxv.task", DEFAULT_TASK[kind])
+    return ctx
+
+
+def job_context_env(tags: Mapping[str, str]) -> dict[str, str]:
+    """The context as ``CXV_SESSION`` / ``CXV_TASK`` / ``CXV_PR`` for the queue job's env."""
+    return {name: tags[tag] for name, tag in CONTEXT_ENV.items() if tag in tags}
+
+
 def run_tags(opts: RunOptions, prep: Prepared) -> dict[str, str]:
     """Tags shared by the parent and the child run (owner rule: session, task, PR, data status)."""
     prov = prep.prov
     tags = {
-        "cxv.task": opts.task or DEFAULT_TASK[prep.kind],
+        **run_context(opts, prep.kind),
         "cxv.dataset_approved": "true" if prov.dataset_approved else "false",
     }
-    if opts.session:
-        tags["cxv.session"] = opts.session
-    if opts.pr:
-        tags["cxv.pr"] = opts.pr
     if prov.experiment_only:
         tags["cxv.experiment_only"] = "true"
         tags["cxv.experiment_only_reason"] = ",".join(prov.reasons)
@@ -689,7 +702,11 @@ def _start(deps: RunDeps, opts: RunOptions, prep: Prepared) -> dict[str, str]:
         job = deps.queue.submit(
             ["swift", prep.kind, str(prep.run_dir / "resolved.yaml")],
             "swift",
-            {"MLFLOW_RUN_ID": child, "CXV_PARENT_RUN_ID": parent},
+            {
+                "MLFLOW_RUN_ID": child,
+                "CXV_PARENT_RUN_ID": parent,
+                **job_context_env(prep.tags),
+            },
         )
         job_id = job.job_id
         _save_state(prep.run_dir, _initial_state(deps, opts, prep, parent, child, job_id))

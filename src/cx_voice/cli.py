@@ -216,12 +216,13 @@ def train_run(
         ),
     ] = False,
     session: Annotated[
-        str | None, typer.Option(envvar="CXV_SESSION", help="Tag cxv.session")
+        str | None, typer.Option(help="Tag cxv.session (default: env CXV_SESSION)")
     ] = None,
     task: Annotated[
-        str | None, typer.Option(help="Tag cxv.task (default: 2.3 for sft, 3.1 for rlhf)")
+        str | None,
+        typer.Option(help="Tag cxv.task (default: env CXV_TASK, else 2.3 for sft, 3.1 for rlhf)"),
     ] = None,
-    pr: Annotated[str | None, typer.Option(help="Tag cxv.pr")] = None,
+    pr: Annotated[str | None, typer.Option(help="Tag cxv.pr (default: env CXV_PR)")] = None,
 ) -> None:
     """Inject run keys, open the MLflow parent run, queue `swift sft|rlhf`, push the adapter.
 

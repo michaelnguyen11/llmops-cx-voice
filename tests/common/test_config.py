@@ -15,6 +15,7 @@ from cx_voice.common.config import (
     GateThresholds,
     JudgeConfig,
     ServeConfig,
+    SourceConfig,
     config_hash,
     expand_env,
     load_data_config,
@@ -551,3 +552,44 @@ def test_access_lists_can_only_get_stricter() -> None:
     assert cfg.grounded.retriever.allow_tags == ["Sensitivity:Public"]
     empty_allow = {"backend": "multidoc2dial", "allow_tags": []}
     assert DataConfig.model_validate(_grounded_data(retriever=empty_allow)).grounded is not None
+
+
+# --- SourceConfig.revision (task G.5) ---------------------------------------------------------
+
+_REV = "878553003db208b7cb8797b26a43a461896db940"
+_GOLDEN_ENV = {"HF_ORG": "org", "CXV_JUDGE_MODEL": "m"}
+
+
+def test_source_revision_needs_hf_id_and_a_40_hex_commit() -> None:
+    ok = SourceConfig.model_validate({"role": "voice", "hf_id": "a/b", "revision": _REV})
+    assert ok.revision == _REV and ok.model_dump(mode="json")["revision"] == _REV
+    with pytest.raises(ValidationError, match="needs 'hf_id'"):
+        SourceConfig.model_validate({"role": "voice", "url": "https://x.org/a", "revision": _REV})
+    for bad in ("main", _REV[:39], _REV.upper(), _REV + "0"):
+        with pytest.raises(ValidationError):
+            SourceConfig.model_validate({"role": "voice", "hf_id": "a/b", "revision": bad})
+
+
+def test_absent_revision_keeps_the_source_dump() -> None:
+    src = SourceConfig.model_validate({"role": "voice", "hf_id": "a/b"})
+    assert src.revision is None and "revision" not in src.model_dump(mode="json")
+
+
+def test_plain_v1_config_hashes_and_store_keys_are_unchanged() -> None:
+    """Constants computed on main before the field existed (env HF_ORG=org, judge model m).
+
+    The paused v1 scoring run depends on all of them: the build-dir hash, the sample-stage key,
+    the judge store and the legacy store name.
+    """
+    from cx_voice.data.build import _sample_key
+    from cx_voice.data.cli_ops import legacy_score_run_name, score_run_name
+    from cx_voice.data.format import data_config_hash
+
+    cfg = load_data_config(ROOT / "configs/data/phase-minus-1.yaml", env=_GOLDEN_ENV)
+    assert data_config_hash(cfg) == "971e9bc17fa8"
+    assert config_hash(cfg) == "178277d0926f"
+    assert _sample_key("a" * 64, cfg) == (
+        "cafbcf1d25a6b3ba755f12cac3a53e51461b33b13bb40efc9e8889a46117c5e7"
+    )
+    assert score_run_name(cfg) == "judge-d4828ac42a866e8a"
+    assert legacy_score_run_name(cfg) == "aff1052e54b2"
