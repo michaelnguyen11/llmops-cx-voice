@@ -6,7 +6,6 @@ Real MLflow on a temporary sqlite file (the ``tracker`` fixture), no network, no
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +26,6 @@ from cx_voice.data.format import data_config_hash
 from cx_voice.data.label import LABEL_SPLITS, TRAIN_SPLIT, LabelReport
 
 GIT = ("b" * 40, False)
-SRC = Path(__file__).parents[2] / "src/cx_voice/data"
 
 
 @pytest.fixture(autouse=True)
@@ -112,7 +110,7 @@ def test_split_metric_names_come_from_the_constants() -> None:
     }
 
 
-def test_no_hard_coded_split_name_in_a_label_metric_name() -> None:
-    for mod in ("label.py", "build_tracking.py"):
-        text = (SRC / mod).read_text()
-        assert not re.search(r"label\.split\.(train|test|eval|dev)\b", text), mod
+def test_split_metric_names_equal_the_labelled_splits() -> None:
+    for splits in ([TRAIN_SPLIT], [TRAIN_SPLIT, LABEL_SPLITS[1]], list(LABEL_SPLITS)):
+        m = LabelReport(splits=splits).as_metrics()
+        assert {n.split(".")[2] for n in m if n.startswith("label.split.")} == set(splits)
