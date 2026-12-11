@@ -154,6 +154,11 @@ def template_sha256() -> str:
     return hashlib.sha256(_canonical_description().encode("utf-8")).hexdigest()
 
 
+def template_token() -> str:
+    """First 8 hex of :func:`template_sha256`: a short filesystem-safe name part (task G.5)."""
+    return template_sha256()[:8]
+
+
 def template_info() -> dict[str, str | bool]:
     """``{"id", "sha256", "provisional"}`` for the dataset manifest and MLflow."""
     return {"id": TEMPLATE_ID, "sha256": template_sha256(), "provisional": PROVISIONAL}
