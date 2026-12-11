@@ -245,8 +245,29 @@ retrieve, label (store only), variants and write, and logs one MLflow run. What 
   refuses it, so the eval of record must be chosen by hand until grounded publishing exists.
 - Open item (grounded publish): the Hub freeze check does not cover grounded files, and the build
   directory does not tell a scored from an unscored eval; the local freeze ignores
-  `retrieval.called_at` only. Making `scored` part of the freeze needs a contract change
-  (follow-up, not done here).
+  `retrieval.called_at` only. **Contract written in G.11** (spec §2.4 "Grounded eval freeze",
+  ADR-018 amendment 6; code to follow): a freeze index under `$CXV_RUNS_DIR/freeze/` keyed on
+  (template id, `E`) that survives build-directory changes, `--freeze-unscored-eval` (provisional
+  freeze), `--replace-provisional-eval` (a scored build replaces a provisional freeze),
+  `--allow-provisional` (publish and eval), approval refused for a provisional eval, and
+  `cxv data freeze register` to record `eval-grounded-v2` and `eval-grounded-v1` as provisional
+  (v1 is never published; owner decisions 2026-12-11). Until that code lands,
+  the rules above still apply.
+- **Freeze index recovery** (once the G.11 code lands; index at `$CXV_RUNS_DIR/freeze/`, spec §2.4).
+  - *Artifact log failed* (warning `eval_freeze artifact not logged`): log the key file again on
+    the run named in the warning, e.g. `uv run mlflow artifacts log-artifact --local-file
+    $CXV_RUNS_DIR/freeze/grounded-eval/<template_id>/eval-grounded-v<E>.json --run-id <run id>
+    --artifact-path eval_freeze` (MLflow credentials from the repo `.env`).
+  - *`published` write failed after a Hub push* (warning naming `vN`): run
+    `uv run cxv data freeze mark-published vN`; it reads the Hub manifest and tags of `vN` and is
+    idempotent.
+  - *Corrupt key file* (every command refuses with exit 3): move the bad file aside (do not
+    delete it), download the newest `eval_freeze/eval-grounded-v<E>.json` artifact of the runs
+    that wrote the key (MLflow search: artifact path `eval_freeze`, newest run first; the
+    publish run is newer than the build run), check it parses, its entries' blobs exist under
+    `blobs/` with matching sha256, and its current entry matches the Hub tag when one exists,
+    then put it back at the key path. A missing blob is restored from the build directory
+    or the Hub file of a tagged `vN` (sha256 must match).
 
 ### Result of the G.9 full CPU build (2026-12-10, provisional, unscored)
 
