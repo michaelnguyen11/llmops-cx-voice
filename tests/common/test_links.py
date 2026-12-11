@@ -400,7 +400,12 @@ def test_standard_library_and_contract_only() -> None:
         # a lead-in is looked for after the last comma only (review)
         ("Sure, here's the link: {{link:2}}", "Sure"),
         ("Sure, here you go, check it out: {{link:2}}", "Sure"),
-        ("Here you go, check it out: {{link:2}}", ""),
+        ("Sure, here you go, here's the link: {{link:2}}", "Sure"),
+        # review C1: the text before the comma is content, whatever its last word
+        ("Fill it out, see {{link:2}}", "Fill it out"),
+        ("Print the page, see {{link:2}}", "Print the page"),
+        ("Read more, see {{link:2}}", "Read more"),
+        ("Before you go, check {{link:2}}", "Before you go"),
         # a closing phrase goes with its comma, as a whole-word suffix
         ("Renew online, for more information, please visit {{link:2}}", "Renew online"),
         ("Thanks! So, for more info, check out: {{link:2}}", "Thanks! So"),
@@ -408,6 +413,8 @@ def test_standard_library_and_contract_only() -> None:
         # a mid-line lead-in goes whole
         ("You can check here: {{link:2}} Thanks", "Thanks"),
         ("Hi. Details: {{link:2}} Thanks", "Hi. Thanks"),
+        ("Sure, here's the link: {{link:2}} You need your ID.", "Sure. You need your ID."),
+        ("See here - {{link:2}} - for rates.", "for rates."),
     ],
 )
 def test_render_tidy_keeps_content(reply: str, text: str) -> None:

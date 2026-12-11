@@ -233,10 +233,12 @@ def _phrase_head(c: str) -> str | None:
     return None
 
 
-def _strip_lead_in(clause: str) -> str | None:
+def _strip_lead_in(clause: str, *, leaf_ok: bool = True) -> str | None:
     """``clause`` without its lead-in: ``""`` when all of it is one, the part that stays when
     only a closing phrase or the part after the last comma is, ``None`` when it is content (or
-    holds another placeholder: removing it would drop a valid link)."""
+    holds another placeholder: removing it would drop a valid link). ``leaf_ok=False`` (the text
+    before a comma) does not apply the bare short-clause test: "Fill it out, see" keeps "Fill it
+    out"; only a closing phrase or a lead-in after another comma goes."""
     c = clause.strip()
     if LINK_RE.search(c):
         return None
@@ -245,7 +247,7 @@ def _strip_lead_in(clause: str) -> str | None:
         return _rest(head) if head else ""
     idx = max(c.rfind(","), c.rfind(";"))
     if idx < 0:
-        return "" if _is_leaf_lead_in(c) else None
+        return "" if leaf_ok and _is_leaf_lead_in(c) else None
     if c[idx + 1 :].strip() and _is_leaf_lead_in(c[idx + 1 :].strip()):
         return _rest(c[:idx].rstrip())
     return None
@@ -253,8 +255,9 @@ def _strip_lead_in(clause: str) -> str | None:
 
 def _rest(head: str) -> str:
     """What stays of ``head`` once a lead-in after it is gone: ``head`` less its own trailing
-    lead-in ("Sure, here you go" gives "Sure"; "Here you go" gives ``""``)."""
-    kept = _strip_lead_in(head)
+    lead-in, but only a closing phrase or one after another comma ("Sure, here you go" gives
+    "Sure"; "Fill it out" and "Here you go" stay)."""
+    kept = _strip_lead_in(head, leaf_ok=False)
     return head if kept is None else kept
 
 
@@ -269,6 +272,8 @@ _CONJ_BEFORE_LINK = re.compile(r"(?:and|or)\s+(?=\{\{link:)")
 """``and {{link:1}}`` at the start of a tail: the conjunction joined the removed link."""
 
 
+_ORPHAN_DASH = re.compile(r"^[-\u2013\u2014]\s+")
+"""A dash left at the start of a tail by a removed ``lead-in - link -``."""
 _DANGLING = re.compile(r"(?:\s+[-\u2013\u2014]|:)$")
 """A ``:`` or a spaced dash left at the end of a head by a removed link."""
 _LIST_COMMA = re.compile(r",\s*(?=\{\{link:)")
@@ -327,7 +332,10 @@ def _remove(text: str, start: int, end: int) -> str:
         kept = _strip_lead_in(left[_sentence_start(left) :]) if _ends_lead_in(left) else None
         if kept is not None:  # "You can check here: {{link:2}} Thanks": the lead-in goes
             cut = _sentence_start(left)
-            line = _join((left[:cut] + kept).rstrip(), right)
+            head, tail = (left[:cut] + kept).rstrip(), _ORPHAN_DASH.sub("", right.lstrip())
+            if head and head[-1] not in ".!?" and tail[:1].isupper():
+                head += "."  # keep the sentence boundary the lead-in marked
+            line = _join(head, tail)
         else:
             line = _join(left, right)
     if line.strip():
