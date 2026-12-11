@@ -399,9 +399,10 @@ def cached_hf_revision(hf_id: str) -> str | None:
 
 def source_data(config: Path) -> dict[str, Any]:
     """Where the mined text came from, for reproducibility: per source its dataset id (or url)
-    and the revision read. ABCD is pinned by the loader (commit and file sha256); the Hugging
-    Face sources are NOT pinned by the config (the loader reads the default branch), so the
-    cached ``refs/main`` commit is recorded as what this run most likely read."""
+    and the revision read. ABCD is pinned by the loader (commit and file sha256). A Hugging Face
+    source is pinned when the config sets ``revision`` (the loader reads exactly that commit);
+    otherwise the loader reads the default branch and the cached ``refs/main`` commit is
+    recorded as what this run most likely read."""
     from cx_voice.common.config import load_data_config
     from cx_voice.data.loaders import abcd
 
@@ -420,8 +421,8 @@ def source_data(config: Path) -> dict[str, Any]:
         else:
             out[name] = {
                 "hf_id": src.hf_id,
-                "revision": cached_hf_revision(src.hf_id or ""),
-                "pinned": False,
+                "revision": src.revision or cached_hf_revision(src.hf_id or ""),
+                "pinned": src.revision is not None,
                 "license": src.license,
             }
     return out
