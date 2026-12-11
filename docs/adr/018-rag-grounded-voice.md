@@ -295,6 +295,7 @@ Code PR notes (G.11, not owner decisions; interpretations the review may challen
 
 - Publish checks the sha256 of the uploaded **grounded** files against `grounded/manifest.json`; plain files keep their existing checks (a plain build stays unchanged apart from the pre-1.6 path refusal).
 - `eval_state` stays `untagged_provisional` for a provisional publish; the plain check result is recorded separately as `plain_eval_state` (`new` / `identical`), and the command JSON adds `grounded_eval_state`.
+- The preflight refusal of an unscored grounded publish (without `--freeze-unscored-eval`, or without `--allow-provisional`) applies only to a build that has `eval` in `--label-splits`, the only build that would produce or skip a grounded eval. An unscored grounded build that does not label `eval` (for example `--no-label`) follows the plain rules: with `--freeze-unscored-eval` it may create a new plain `eval-vE`, and its version cannot be approved (decision 14). Decision 1 is unchanged.
 - `--allow-provisional` on a config without a `grounded` block is refused with exit 3, like `--replace-provisional-eval`.
 - `mark-published` finds the entry by (template id, `E`) and sha256 from the Hub manifest's `eval_freeze`, superseded entries included; it is idempotent on (repo, version).
 - `--card-note` (repeatable) puts a line under the card banner and in `manifest.json` `build.card_notes`; no other effect.
