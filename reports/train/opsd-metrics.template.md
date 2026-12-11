@@ -24,11 +24,11 @@ $completion_summary
 
 $completion_steps
 
-## KL to the voice SFT checkpoint on the probe set
+## KL to the start weights on the probe set
 
-KL(policy ‖ SFT start weights), exact over the vocabulary, per completion token, on a fixed set
-of $probe_n probe prompts (sha256 `$probe_sha`); sampled at T=1 every `kl_every` steps. Compare
-runs only when the probe sha256 matches.
+KL(policy ‖ start weights), exact over the vocabulary, per completion token. The start weights
+are $reference. Probe: $probe_n fixed prompts (sha256 `$probe_sha`), one completion each,
+sampled at T=1 every `kl_every` steps. Compare runs only when the probe sha256 matches.
 
 $probe_table
 

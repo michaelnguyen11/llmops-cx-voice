@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -43,7 +44,7 @@ COMPLETION_KEYS = (
     ("slop_per_100", "slop phrases per 100 replies", ""),
 )
 PROBE_KEYS = ("cxv/probe_kl", "cxv/probe_kl_seq", "cxv/probe_len_mean")
-PROBE_STEP0 = "cxv/probe_kl_step0"
+STEP0_SUFFIX = "_step0"  # the plugin logs the start-of-training probe as <key>_step0 at step 0
 TRAIN_KEYS = ("loss", "grad_norm", "learning_rate")
 RUN_TAGS = (
     ("cxv.session", "session"),
@@ -51,7 +52,16 @@ RUN_TAGS = (
     ("cxv.pr", "PR"),
     ("mlflow.parentRunId", "parent run (cxv train run)"),
     ("cxv.train.run_id", "cxv train run id"),
-    ("cxv.config_hash", "config hash"),
+    ("cxv.dataset_version", "dataset version"),
+    ("cxv.dataset_repo", "dataset repo"),
+    ("cxv.dataset_config_hash", "dataset config hash"),
+    ("config_hash", "run config hash"),
+    ("cxv.base_model", "base model"),
+    ("cxv.base_revision", "base revision"),
+    ("cxv.start_adapter_ref", "start adapter (KL reference)"),
+    ("cxv.max_steps", "max steps"),
+    ("cxv.experiment_only", "experiment only"),
+    ("cxv.dataset_partial", "dataset partial"),
     ("cxv.persona_version", "persona version"),
     ("cxv.persona_sha256", "persona sha256"),
     ("cxv.probe_sha256", "probe sha256"),
@@ -59,6 +69,7 @@ RUN_TAGS = (
     ("cxv.opsd_metrics_config_sha256", "metrics settings sha256"),
 )
 MAX_STEP_ROWS = 12
+_OPSD = re.compile(r"^opsd-(\d+)$")  # drift model names, as in cx_voice.eval.drift
 DRIFT_METRICS = ("parsed", "schema_valid", "name_match", "exact_match")
 
 
@@ -120,21 +131,25 @@ def collect(client: Client, run_id: str) -> RunData:
     """Tags and metric histories of an OPSD run.
 
     ``run_id`` is the ``cxv train run`` parent (``cxv.kind=train``) or its ``train.swift`` child,
-    where ms-swift and the callback log; the parent's tags are read under the child's.
+    where ms-swift and the callback log. Either way both are read: metrics from the child, the
+    parent's tags (lineage, ``config_hash``) under the child's, the parent's name.
     """
     run = client.get_run(run_id)
-    tags = dict(run.data.tags)
-    kind = tags.get("cxv.kind")
-    name = str(run.info.run_name or run_id)
+    kind = run.data.tags.get("cxv.kind")
     if kind == "train":
-        parent_tags = tags
-        run = _swift_child(client, run)
-        tags = {**parent_tags, **run.data.tags}
-    elif kind != "train.swift":
+        parent, run = run, _swift_child(client, run)
+    elif kind == "train.swift":
+        pid = run.data.tags.get("mlflow.parentRunId")
+        if not pid:
+            raise ReportError(f"run {run_id}: train.swift run without a parent run")
+        parent = client.get_run(pid)
+    else:
         raise ReportError(f"run {run_id} is a {kind!r} run, not a cxv train run")
+    tags = {**parent.data.tags, **run.data.tags}
+    name = str(parent.info.run_name or parent.info.run_id)
     run_id = run.info.run_id
     started = datetime.fromtimestamp(run.info.start_time / 1000, tz=UTC)
-    keys = [COMPLETION + k for k, _, _ in COMPLETION_KEYS] + [*PROBE_KEYS, PROBE_STEP0, *TRAIN_KEYS]
+    keys = [COMPLETION + k for k, _, _ in COMPLETION_KEYS] + [*PROBE_KEYS, *TRAIN_KEYS]
     data = RunData(
         run_id=run_id,
         run_name=name,
@@ -147,6 +162,11 @@ def collect(client: Client, run_id: str) -> RunData:
         points = _series(client, run_id, key)
         if points:
             data.series[key] = points
+    for key in PROBE_KEYS:  # the step-0 probe is a separate key: fold it in as step 0
+        step0 = _series(client, run_id, key + STEP0_SUFFIX)
+        if step0:
+            rest = [p for p in data.series.get(key, []) if p[0] != 0]
+            data.series[key] = [(0, step0[-1][1]), *rest]
     if not any(k.startswith(COMPLETION) for k in data.series):
         raise ReportError(
             f"run {run_id} has no {COMPLETION}* metrics: not an OPSD run with the "
@@ -221,7 +241,21 @@ def _probe_table(data: RunData) -> str:
     ]
     if not any(k in data.series for k, _, _ in keys):
         return "Not logged: the KL probe was off (`kl_every: 0`, a resumed run, or no probe rows)."
-    return _step_table(data, keys, "Step 0 is the start weights (the SFT adapter): KL ≈ 0.")
+    has0 = any(s == 0 for k, _, _ in keys for s, _ in data.series.get(k, []))
+    title = (
+        "Step 0 is the start weights themselves, a set-up check: KL should be ≈ 0."
+        if has0
+        else "No step-0 row: the start-of-training probe was not logged."
+    )
+    return _step_table(data, keys, title)
+
+
+def reference(tags: Mapping[str, str]) -> str:
+    """What the probe KL is measured against: the start weights of the run."""
+    ref = tags.get("cxv.start_adapter_ref")
+    if ref:
+        return f"the start adapter `{ref}` (the voice SFT LoRA the run resumed)"
+    return "the base model (the run had no `--adapter`)"
 
 
 def _drift_section(drift: Mapping[str, Any] | None) -> str:
@@ -233,8 +267,8 @@ def _drift_section(drift: Mapping[str, Any] | None) -> str:
     counts = drift.get("counts", {})
     lines = [
         f"L1 tool-call validity on `{drift.get('eval_file')}`: {counts.get('tool', 0)} tool items, "
-        f"{counts.get('policy', 0)} policy items. Baseline `{drift.get('baseline')}`. Rates with "
-        "Wilson 95% intervals; delta vs baseline with a paired bootstrap 95% interval.",
+        f"{counts.get('policy', 0)} policy items. Baseline `{drift.get('baseline')}`. Rate "
+        "[Wilson 95% interval]; then the delta vs baseline [paired bootstrap 95% interval].",
         "",
         "| Model | " + " | ".join(m.replace("_", " ") for m in DRIFT_METRICS) + " |",
         "|---" * (len(DRIFT_METRICS) + 1) + "|",
@@ -242,7 +276,8 @@ def _drift_section(drift: Mapping[str, Any] | None) -> str:
     for model, entry in drift.get("models", {}).items():
         cells = []
         for m in DRIFT_METRICS:
-            cell = _fmt(entry[m]["rate"], "%")
+            r = entry[m]
+            cell = f"{_fmt(r['rate'], '%')} [{_fmt(r.get('lo'), '%')}, {_fmt(r.get('hi'), '%')}]"
             d = entry.get("delta", {}).get(m)
             if d and d.get("delta") is not None:
                 cell += (
@@ -278,7 +313,10 @@ def reading(data: RunData, drift: Mapping[str, Any] | None) -> list[str]:
         )
     if drift:
         models = list(drift.get("models", {}).items())
-        last = [(m, e) for m, e in models if "delta" in e]
+        last = sorted(
+            ((m, e) for m, e in models if "delta" in e and _OPSD.match(m)),
+            key=lambda me: int(_OPSD.match(me[0]).group(1)),  # type: ignore[union-attr]
+        )
         if last:
             name, entry = last[-1]
             d = entry["delta"]["exact_match"]
@@ -338,6 +376,7 @@ def render(
         run_table=_run_table(data),
         completion_summary=_completion_summary(data),
         completion_steps=_step_table(data, keys, "By step (up to 12 logged steps, evenly spread):"),
+        reference=reference(data.tags),
         probe_n=data.tags.get("cxv.probe_n", "n/a"),
         probe_sha=data.tags.get("cxv.probe_sha256", "n/a")[:16],
         probe_table=_probe_table(data),
