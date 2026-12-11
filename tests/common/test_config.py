@@ -588,8 +588,10 @@ def test_plain_v1_config_hashes_and_store_keys_are_unchanged() -> None:
     cfg = load_data_config(ROOT / "configs/data/phase-minus-1.yaml", env=_GOLDEN_ENV)
     assert data_config_hash(cfg) == "971e9bc17fa8"
     assert config_hash(cfg) == "178277d0926f"
+    # the sample key also hashes the score.py source (task 1.7 added StoredOnlyJudge there); the
+    # sample stage is never cached (the key is only recorded), so a new value reuses nothing
     assert _sample_key("a" * 64, cfg) == (
-        "cafbcf1d25a6b3ba755f12cac3a53e51461b33b13bb40efc9e8889a46117c5e7"
+        "d4c206533d2506c188687999d6602a017f4205abeb1e30c511314fe741ae231f"
     )
     assert score_run_name(cfg) == "judge-d4828ac42a866e8a"
     assert legacy_score_run_name(cfg) == "aff1052e54b2"

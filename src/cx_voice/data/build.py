@@ -24,7 +24,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from cx_voice.common import schemas as schemas_mod
 from cx_voice.common.config import DataConfig, SourceRole
@@ -419,13 +419,16 @@ def _both(a: Callable[[int], None], b: Callable[[int], None] | None) -> Callable
     return call
 
 
-def _last_build_partial(out_dir: Path) -> bool:
-    """Whether the build last written to ``out_dir`` was partial (its eval file froze nothing)."""
+def _last_build_state(out_dir: Path) -> Literal["partial", "complete"] | None:
+    """How the build last written to ``out_dir`` ended: ``partial`` (its eval file froze nothing),
+    ``complete``, or ``None`` (no finished manifest)."""
     try:
-        manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    return bool((manifest.get("build") or {}).get("partial", False))
+        build = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8")).get("build")
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not isinstance(build, dict):
+        return None
+    return "partial" if build.get("partial") else "complete"
 
 
 def build_dataset(
@@ -614,9 +617,11 @@ def build_dataset(
         _count("score" if scorer is not None else "score_skipped", len(to_score), scored_convs)
     )
     is_partial = stored_only and score_rep.eligible_turns > score_rep.scored
-    # a partial build freezes no eval set: neither this one nor the last one written to this dir
-    # (its eval file is a leftover, not a frozen set), so the local eval file is overwritten
-    check_frozen = not (is_partial or _last_build_partial(out_dir))
+    # a partial build freezes no eval set, so a dir whose last build was partial (or that has no
+    # finished build, when this one is partial) holds a leftover eval file that is overwritten; a
+    # dir whose last build was complete keeps its check, also against a partial build
+    last = _last_build_state(out_dir)
+    check_frozen = last == "complete" or (last is None and not is_partial)
     pass_rep: PassReport | None = score_pass_rates(scored_convs, cfg) if scorer else None
     score_metrics = {**score_rep.as_metrics(), **(pass_rep.as_metrics() if pass_rep else {})}
     stage_done("score", len(to_score), len(scored_convs), score_metrics if scorer else None)

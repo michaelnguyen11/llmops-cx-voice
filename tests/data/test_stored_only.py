@@ -606,4 +606,17 @@ def test_grounded_complete_stored_only_run_after_a_partial_one_in_the_same_dir(
     assert gname.read_bytes() != b"{}\n"
     gname.write_bytes(b"{}\n")  # after a complete build the grounded eval file is checked again
     code, out = cli_ops.run_build(settings, opts, print, analyzer=lambda t: [])
-    assert code != 0 and gname.read_bytes() == b"{}\n", out
+    assert code == cli_ops.EXIT_REFUSED and "bump the eval version" in out["error"], out
+    assert gname.read_bytes() == b"{}\n"
+
+
+def test_partial_build_into_a_complete_dir_keeps_its_frozen_eval(tmp_path: Path) -> None:
+    full, part = tmp_path / "full_store", tmp_path / "part_store"
+    fill_store(full, tmp_path, keep=1.0)
+    fill_store(part, tmp_path, keep=0.3)
+    assert not stored_build(tmp_path, full, "same").partial
+    eval_file = tmp_path / "same" / "eval" / "eval-v1.jsonl"
+    frozen = eval_file.read_bytes()
+    with pytest.raises(FrozenEvalError):
+        stored_build(tmp_path, part, "same")
+    assert eval_file.read_bytes() == frozen

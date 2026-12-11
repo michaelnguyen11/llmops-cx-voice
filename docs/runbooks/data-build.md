@@ -240,8 +240,9 @@ CXV_CLAUDE_BIN=/nonexistent uv run cxv data build --config configs/data/phase-mi
   the file atomically, so the earlier build's copy is never changed), for example
   `mkdir -p <stored dir>/.stages && ln <earlier dir>/.stages/* <stored dir>/.stages/`. Re-running into
   the same dir after the store grew is fine, also when that run is complete: a partial build freezes no
-  eval file, so its local `eval/` file is a leftover and is simply rewritten (the local check comes
-  back once the dir's last build was complete; the Hub `eval-vE` check always runs).
+  eval file, so its local `eval/` file is a leftover and is simply rewritten. Once the dir's last build
+  was complete its eval files are checked again, also by a partial build (`FrozenEvalError`: use
+  another dir); the Hub `eval-vE` check always runs on a complete publish.
 - A partial publish uploads a staged copy: the local `manifest.json` keeps its eval entries (and
   gets the MLflow run id); only the Hub and MLflow copies are stripped. The Hub upload adds files and
   deletes none, so if the repo's `main` already holds an eval file from an earlier full version, that
