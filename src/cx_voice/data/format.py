@@ -3,7 +3,7 @@
 Pipeline position: load -> clean -> redact -> de-macro -> score -> **format + split** -> publish
 (1.7). Input is ``Conversation`` rows; output is a directory::
 
-    sft/train.jsonl  sft/dev.jsonl        voice SFT rows (SFTRow)
+    sft/train.jsonl  sft/test.jsonl       voice SFT rows (SFTRow)
     opsd/voice.jsonl opsd/base.jsonl      OPSD prompt rows (OPSDRow), train split only
     eval/eval-v<N>.jsonl                  frozen eval items (EvalItem)
     manifest.json                         counts, seed, config hash, file hashes,
@@ -11,11 +11,11 @@ Pipeline position: load -> clean -> redact -> de-macro -> score -> **format + sp
 
 Split (first, by conversation)
 ------------------------------
-``sha256("<seed>:<key>")`` mapped to [0, 1): below ``eval`` -> eval, below ``eval + dev`` -> dev,
+``sha256("<seed>:<key>")`` mapped to [0, 1): below ``eval`` -> eval, below ``eval + test`` -> test,
 else train. The key is the ``conversation_id``, or ``<source>:dialogue:<dialogue_key>`` when the
 conversation has ``meta.dialogue_key``, so overlapping windows of one dialogue never straddle
 splits. Hash-based, so the result does not depend on input order and fractions are approximate.
-OPSD prompts come from the train split only (the dev and eval conversations stay unseen).
+OPSD prompts come from the train split only (the test and eval conversations stay unseen).
 
 SFT rows (``voice`` sources)
 ----------------------------
@@ -87,7 +87,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Final, Literal
 
 from pydantic import ValidationError
 
@@ -107,8 +107,23 @@ from cx_voice.common.schemas import (
 from cx_voice.data.clean import is_short_target
 from cx_voice.train.privileged import build_teacher_prompt
 
-Split = Literal["train", "dev", "eval"]
-SPLITS: tuple[Split, ...] = ("train", "dev", "eval")
+Split = Literal["train", "test", "eval"]
+SPLITS: tuple[Split, ...] = ("train", "test", "eval")
+
+LEGACY_SPLIT_NAMES: Final = {"test": "dev"}
+"""Deliberate compatibility shim (owner decision 2026-12-11, task 1.6): the ``test`` split was
+called ``dev`` until then. Local build directories, stage caches, attempt groups and label
+samples were keyed by the old name; :func:`legacy_split` keeps the old name in exactly those
+hash and name inputs (``data_config_hash`` and ``cli_ops.legacy_score_run_name`` via
+:func:`legacy_dump`, ``cli_ops.local_dir`` / ``attempt_ledger``, ``label.ordered_pool``) so a
+rename does not orphan existing builds. Nothing else uses it."""
+
+
+def legacy_split(name: str) -> str:
+    """The pre-rename name of a split (``test`` -> ``dev``); other names are unchanged."""
+    return LEGACY_SPLIT_NAMES.get(name, name)
+
+
 Row = SFTRow | OPSDRow | EvalItem
 
 _ROLE: dict[str, MessageRole] = {"customer": "user", "agent": "assistant"}
@@ -126,7 +141,7 @@ _JSON_TYPES = {
 }
 
 SFT_TRAIN = "sft/train.jsonl"
-SFT_DEV = "sft/dev.jsonl"
+SFT_TEST = "sft/test.jsonl"
 OPSD_VOICE = "opsd/voice.jsonl"
 OPSD_BASE = "opsd/base.jsonl"
 MANIFEST = "manifest.json"
@@ -169,8 +184,8 @@ def split_of(conv: Conversation, cfg: SplitConfig) -> Split:
     u = int.from_bytes(digest[:8], "big") / 2**64
     if u < cfg.eval:
         return "eval"
-    if u < cfg.eval + cfg.dev:
-        return "dev"
+    if u < cfg.eval + cfg.test:
+        return "test"
     return "train"
 
 
@@ -289,7 +304,7 @@ class FormattedDataset:
     seed: int
     config_hash: str
     sft_train: list[SFTRow] = field(default_factory=list)
-    sft_dev: list[SFTRow] = field(default_factory=list)
+    sft_test: list[SFTRow] = field(default_factory=list)
     opsd_voice: list[OPSDRow] = field(default_factory=list)
     opsd_base: list[OPSDRow] = field(default_factory=list)
     eval_items: list[EvalItem] = field(default_factory=list)
@@ -545,9 +560,29 @@ def _sample(rows: list[OPSDRow], n: int, seed: int, teacher_id: TeacherId) -> li
 # --- entry point -----------------------------------------------------------------------------
 
 
+def legacy_dump(cfg: DataConfig) -> dict[str, Any]:
+    """``cfg`` as JSON with the renamed split keys under their legacy names (see the hash)."""
+    dump = cfg.model_dump(mode="json")
+    dump["split"] = _legacy_keys(dump["split"])
+    resplit = (dump.get("grounded") or {}).get("resplit")
+    if resplit is not None:
+        dump["grounded"]["resplit"] = _legacy_keys(resplit)
+    return dump
+
+
+def _legacy_keys(d: dict[str, Any]) -> dict[str, Any]:
+    return {legacy_split(k): v for k, v in d.items()}
+
+
 def data_config_hash(cfg: DataConfig) -> str:
-    """First 12 hex chars of SHA-256 over the validated config (``run_config_hash`` convention)."""
-    blob = json.dumps(cfg.model_dump(mode="json"), sort_keys=True, allow_nan=False)
+    """First 12 hex chars of SHA-256 over the validated config (``run_config_hash`` convention).
+
+    Deliberate shim (task 1.6): the split renamed ``dev`` -> ``test`` is dumped under its legacy
+    key (``split.dev``, ``grounded.resplit.dev``), so the hash, and with it every local build
+    directory and stage cache keyed by it, is the same as before the rename. Key order is
+    irrelevant (``sort_keys``).
+    """
+    blob = json.dumps(legacy_dump(cfg), sort_keys=True, allow_nan=False)
     return hashlib.sha256(blob.encode()).hexdigest()[:12]
 
 
@@ -599,8 +634,8 @@ def format_dataset(
             if split == "train":
                 ds.sft_train += sft_rows(conv, rep, min_score)
                 voice_prompts += opsd_voice_rows(conv, persona, rep, min_score)
-            elif split == "dev":
-                ds.sft_dev += sft_rows(conv, rep, min_score)
+            elif split == "test":
+                ds.sft_test += sft_rows(conv, rep, min_score)
             else:
                 ds.eval_items += voice_eval_items(conv, rep)
         elif role == "base":
@@ -611,7 +646,7 @@ def format_dataset(
                 item = tool_eval_item(conv, rep)
                 ds.eval_items += [item] if item else []
             else:
-                rep.excluded["base_dev"] += 1
+                rep.excluded["base_test"] += 1
         elif role == "grounded":  # only the grounded build reads these (ADR-018)
             rep.excluded["grounded_source"] += 1
         elif split == "eval":
@@ -676,7 +711,7 @@ def _count_rows(ds: FormattedDataset, rep: FormatReport) -> None:
 def _files(ds: FormattedDataset) -> dict[str, Sequence[Row]]:
     return {
         SFT_TRAIN: ds.sft_train,
-        SFT_DEV: ds.sft_dev,
+        SFT_TEST: ds.sft_test,
         OPSD_VOICE: ds.opsd_voice,
         OPSD_BASE: ds.opsd_base,
         eval_path(ds.eval_version): ds.eval_items,

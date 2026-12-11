@@ -168,7 +168,7 @@ def test_seed_change_misses_redact(tmp_path: Path) -> None:
     run(out, [])
     reset_outputs(out)
     notes: list[str] = []
-    run(out, notes, cfg_with(split={"dev": 0.3, "eval": 0.3, "seed": 7}))
+    run(out, notes, cfg_with(split={"test": 0.3, "eval": 0.3, "seed": 7}))
     assert "redact" not in cached(notes) and "clean" not in cached(notes)
 
 

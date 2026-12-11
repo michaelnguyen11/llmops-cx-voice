@@ -119,9 +119,9 @@ def test_refuses_bad_max_steps(deps: RunDeps) -> None:
 @pytest.mark.parametrize(
     ("swift", "kind", "variant", "files", "val"),
     [
-        (SFT, "sft", "plain", ["sft/train.jsonl", "sft/dev.jsonl"], True),
+        (SFT, "sft", "plain", ["sft/train.jsonl", "sft/test.jsonl"], True),
         (OPSD, "rlhf", "plain", ["opsd/voice.jsonl", "opsd/base.jsonl"], False),
-        (SFT_G, "sft", "grounded", ["grounded/sft/train.jsonl"], False),  # dev is empty
+        (SFT_G, "sft", "grounded", ["grounded/sft/train.jsonl"], False),  # test is empty
         (OPSD_G, "rlhf", "grounded", ["grounded/opsd/voice.jsonl"], False),
     ],
 )
@@ -134,7 +134,7 @@ def test_injected_keys(
     resolved = yaml.safe_load(Path(out["resolved"]).read_text())
     run_dir = deps.settings.cxv_runs_dir / out["run_id"]
     data = run_dir / "inputs" / "data"
-    train_files = [f for f in files if "dev" not in f]
+    train_files = [f for f in files if not f.endswith("sft/test.jsonl")]
     assert resolved["dataset"] == [str(data / f) for f in train_files]
     assert ("val_dataset" in resolved) is val
     assert resolved["output_dir"] == str(run_dir / "output")
@@ -148,11 +148,11 @@ def test_injected_keys(
 
 
 def test_empty_dev_leaves_out_val_and_reports(deps: RunDeps, hub: FakeHub) -> None:
-    hub.dataset_files["sft/dev.jsonl"] = ""
+    hub.dataset_files["sft/test.jsonl"] = ""
     _, out = run(deps, dry_run=True)
     assert "val_dataset" not in yaml.safe_load(Path(out["resolved"]).read_text())
-    assert "sft/dev.jsonl" in out["val_note"]
-    hub.dataset_files["sft/dev.jsonl"] = '{"messages": []}\n'
+    assert "sft/test.jsonl" in out["val_note"]
+    hub.dataset_files["sft/test.jsonl"] = '{"messages": []}\n'
     _, out = run(deps, dry_run=True)
     assert "val_dataset" in yaml.safe_load(Path(out["resolved"]).read_text())
     assert "val_note" not in out

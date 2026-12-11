@@ -131,7 +131,7 @@ def data_build(
     ] = False,
     label_splits: Annotated[
         str,
-        typer.Option(help="Grounded: splits to label, comma-separated of train,dev,eval"),
+        typer.Option(help="Grounded: splits to label, comma-separated of train,test,eval"),
     ] = "train",
     label_cache_only: Annotated[
         bool,

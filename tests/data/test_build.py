@@ -100,9 +100,9 @@ def test_without_scores_keeps_all_targets_and_is_marked(tmp_path: Path) -> None:
     assert unscored.manifest["build"]["score_model"] is None
     assert unscored.stages[4].stage == "score_skipped"
     assert "score.scored" not in unscored.metrics
-    rows = unscored.dataset.sft_train + unscored.dataset.sft_dev
+    rows = unscored.dataset.sft_train + unscored.dataset.sft_test
     assert rows and all(r.score is None for r in rows)
-    assert len(rows) >= len(scored.dataset.sft_train + scored.dataset.sft_dev)
+    assert len(rows) >= len(scored.dataset.sft_train + scored.dataset.sft_test)
     assert scored.scored and scored.manifest["build"]["score_model"] == "claude-test"
     assert all(r.score == 0.9 for r in scored.dataset.sft_train)
 

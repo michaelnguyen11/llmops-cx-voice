@@ -6,7 +6,7 @@ open the MLflow run, push one commit, tag ``vN`` (and ``eval-vE`` when new), the
 is refused before anything is pushed; if it is identical the file is not pushed again.
 
 A PARTIAL build (``--stored-only`` with eligible turns still unscored) is published without any
-eval file and without an ``eval-vE`` tag or check, so it freezes no test set; the card says so on
+eval file and without an ``eval-vE`` tag or check, so it freezes no eval set; the card says so on
 top, the MLflow run is tagged ``cxv.partial=true`` and :func:`approve` refuses it (no override).
 
 A build without scores is published with ``scored=false`` (MLflow tag, manifest, card) and
@@ -96,7 +96,7 @@ def is_eval_file(name: str) -> bool:
 def partial_banner(result: BuildResult) -> str:
     return (
         f"PARTIAL: {result.turns_scored} of {result.turns_total} turns scored (stored-only "
-        "build); test set not included or frozen; not for approval; the complete scored set "
+        "build); eval set not included or frozen; not for approval; the complete scored set "
         "will be a later version"
     )
 
@@ -185,7 +185,7 @@ def _eval_lines(result: BuildResult, ev: int) -> list[str]:
     if result.partial:
         return [
             "No eval file is included and no `eval-v*` tag is created: eval membership depends on "
-            "scoring, so the test set is frozen only by the complete scored version. "
+            "scoring, so the eval set is frozen only by the complete scored version. "
             "Thinking is off for training and serving."
         ]
     return [
@@ -631,10 +631,10 @@ def approve(
     # no override flag: only the complete scored version is approved
     if hub_partial or run_tags.get(PARTIAL_TAG) == "true":
         raise PublishRefused(
-            f"{version} is a PARTIAL dataset (stored-only build, not all turns scored, no test "
+            f"{version} is a PARTIAL dataset (stored-only build, not all turns scored, no eval "
             "set) and cannot be approved; approve the complete scored version instead"
         )
-    if not has_eval:  # only a version with its frozen test set is approved
+    if not has_eval:  # only a version with its frozen eval set is approved
         raise PublishRefused(f"{version} has no eval file in its {MANIFEST}; approval is refused")
     run_scored = run_tags.get("scored") == "true"
     try:

@@ -17,7 +17,7 @@ from cx_voice.common.schemas import Conversation, Turn
 from cx_voice.data import label as lb
 from cx_voice.data.format import FrozenEvalError, split_key, split_of
 from cx_voice.data.grounded import RetrieveReport, retrieve_all
-from cx_voice.data.resplit import DEV, EVAL, TRAIN, plan_resplit
+from cx_voice.data.resplit import EVAL, TEST, TRAIN, plan_resplit
 from cx_voice.data.score import custom_id_for
 from cx_voice.data.variants import write_variants
 
@@ -35,27 +35,27 @@ def corpus(n: int = 400) -> list[Conversation]:
     return out
 
 
-def cfg(dev: float = 0.05, eval_: float = 0.05, seed: int = 42) -> DataConfig:
-    base = make_cfg(dev=0.2, eval_=0.2)  # the corpus's own split: 20% dev, 20% eval
+def cfg(test: float = 0.05, eval_: float = 0.05, seed: int = 42) -> DataConfig:
+    base = make_cfg(test=0.2, eval_=0.2)  # the corpus's own split: 20% test, 20% eval
     raw = base.model_dump(mode="json", by_alias=True)
-    raw["grounded"]["resplit"] = {"from": "train", "dev": dev, "eval": eval_, "seed": seed}
+    raw["grounded"]["resplit"] = {"from": "train", "test": test, "eval": eval_, "seed": seed}
     return DataConfig.model_validate(raw)
 
 
 def test_config_accepts_from_and_validates() -> None:
     c = cfg()
     assert c.grounded is not None and c.grounded.resplit == ResplitConfig(
-        **{"from": "train", "dev": 0.05, "eval": 0.05, "seed": 42}
+        **{"from": "train", "test": 0.05, "eval": 0.05, "seed": 42}
     )
     assert issubclass(ResplitConfig, ConfigModel)
-    for bad in ({"from": "dev"}, {"dev": 0.0}, {"dev": 0.3, "eval": 0.3}, {"x": 1}):
+    for bad in ({"from": "test"}, {"test": 0.0}, {"test": 0.3, "eval": 0.3}, {"x": 1}):
         with pytest.raises(ValueError):
             ResplitConfig.model_validate(bad)
     assert make_cfg().grounded is not None and make_cfg().grounded.resplit is None
 
 
 def test_no_resplit_is_an_empty_plan() -> None:
-    plan = plan_resplit(corpus(40), make_cfg(dev=0.2, eval_=0.2))
+    plan = plan_resplit(corpus(40), make_cfg(test=0.2, eval_=0.2))
     assert not plan.assign and not plan.unused
 
 
@@ -71,7 +71,7 @@ def test_moves_whole_conversations_from_train_only() -> None:
     cs, c = corpus(), cfg()
     plan = plan_resplit(cs, c)
     by_id = {x.conversation_id: x for x in cs}
-    assert plan.assign and set(plan.assign.values()) == {DEV, EVAL}
+    assert plan.assign and set(plan.assign.values()) == {TEST, EVAL}
     for cid in plan.assign:
         assert split_of(by_id[cid], c.split) == TRAIN  # only train conversations move
     groups: dict[str, set[str]] = {}
@@ -86,23 +86,23 @@ def test_moves_whole_conversations_from_train_only() -> None:
 def test_no_overlap_between_train_and_dev_eval() -> None:
     cs, c = corpus(), cfg()
     plan = plan_resplit(cs, c)
-    final: dict[str, set[str]] = {TRAIN: set(), DEV: set(), EVAL: set()}
+    final: dict[str, set[str]] = {TRAIN: set(), TEST: set(), EVAL: set()}
     for x in cs:
         if x.conversation_id not in plan.unused:
             final[plan.split_of(x, c)].add(x.conversation_id)
-    assert not (final[TRAIN] & final[DEV]) and not (final[TRAIN] & final[EVAL])
-    assert not (final[DEV] & final[EVAL])
-    assert not any(plan.unused & s for s in final.values())  # old dev / eval are out
+    assert not (final[TRAIN] & final[TEST]) and not (final[TRAIN] & final[EVAL])
+    assert not (final[TEST] & final[EVAL])
+    assert not any(plan.unused & s for s in final.values())  # old test / eval are out
     assert plan.unused == {x.conversation_id for x in cs if split_of(x, c.split) != TRAIN}
     assert sum(len(s) for s in final.values()) + len(plan.unused) == len(cs)
 
 
 def test_per_domain_proportions() -> None:
-    cs, c = corpus(), cfg(dev=0.1, eval_=0.1)
+    cs, c = corpus(), cfg(test=0.1, eval_=0.1)
     plan = plan_resplit(cs, c)
     n_train = Counter(str((x.meta or {})["domain"]) for x in cs if split_of(x, c.split) == TRAIN)
     for d in DOMAINS:
-        for split in (DEV, EVAL):
+        for split in (TEST, EVAL):
             got = plan.moved[(d, split)]
             assert abs(got - 0.1 * n_train[d]) <= 2  # whole dialogues of 2 may overshoot by one
 
@@ -131,7 +131,7 @@ def test_retrieve_stage_drops_unused_and_counts() -> None:
 
 def test_moved_conversation_keeps_its_label_request() -> None:
     """The label prompt and custom_id do not depend on the split, so the store is hit."""
-    cs, c = corpus(60), cfg(dev=0.2, eval_=0.2)
+    cs, c = corpus(60), cfg(test=0.2, eval_=0.2)
     plan = plan_resplit(cs, c)
     moved_id = next(iter(plan.assign))
     before = next(x for x in cs if x.conversation_id == moved_id)
@@ -147,7 +147,7 @@ def test_moved_conversation_keeps_its_label_request() -> None:
         texts[name] = [(i.custom_id, i.user_text) for i in judge.seen]
     assert texts["train"] and texts["train"] == texts["moved"]
     assert texts["moved"][0][0] == custom_id_for(moved_id, 1)
-    # --label-splits train alone would skip the moved conversation: it must name dev / eval
+    # --label-splits train alone would skip the moved conversation: it must name test / eval
     judge = FakeJudge()
     _, rep = lb.label_conversations(
         [after], CHUNKS, SCORE, judge, seed=42, label_all=True, splits=("train",)
@@ -156,7 +156,7 @@ def test_moved_conversation_keeps_its_label_request() -> None:
 
 
 def test_answer_in_context_and_conversion_apply_per_split() -> None:
-    """Moved conversations are ordinary dev / eval conversations for the variants stage."""
+    """Moved conversations are ordinary test / eval conversations for the variants stage."""
     c = make_cfg(eval_=0.999)
     abcd = [x for x in abcd_pool(8, 20) if split_of(x, c.split) == EVAL]
     md = [md_conv(f"g{k}", GOOD, split=EVAL) for k in range(12)] + free_nc(3, split=EVAL)
@@ -187,11 +187,11 @@ def test_label_guard_requires_dev_and_eval_with_a_resplit() -> None:
 
     opts, p = cli_ops.BuildOptions, Path("x.yaml")
     c = cfg()
-    for splits in (("train",), ("train", "dev"), ("train", "eval")):
+    for splits in (("train",), ("train", "test"), ("train", "eval")):
         msg = cli_ops.label_guard(c, opts(p, label_all=True, label_splits=splits)) or ""
-        assert "--label-splits train,dev,eval" in msg and "resplit" in msg
+        assert "--label-splits train,test,eval" in msg and "resplit" in msg
     assert cli_ops.label_guard(c, opts(p, label_all=True, label_splits=lb.LABEL_SPLITS)) is None
-    assert cli_ops.label_guard(c, opts(p, label_limit=5, label_splits=("eval", "dev"))) is None
+    assert cli_ops.label_guard(c, opts(p, label_limit=5, label_splits=("eval", "test"))) is None
     # no resplit: train only stays valid; --no-label is not a labelling run
     assert cli_ops.label_guard(make_cfg(), opts(p, label_all=True)) is None
     assert cli_ops.label_guard(c, opts(p, no_label=True)) is None
@@ -211,7 +211,7 @@ def _conv_in(cid: str, domain: str, key: str, *, agent: bool = True) -> Conversa
 
 
 def test_a_dialogue_key_moves_whole_across_domains_and_without_agent_turns() -> None:
-    c = cfg(dev=0.2, eval_=0.2)
+    c = cfg(test=0.2, eval_=0.2)
     train_keys = [f"k{k}" for k in range(200) if True]
     cs: list[Conversation] = []
     for n, key in enumerate(train_keys):

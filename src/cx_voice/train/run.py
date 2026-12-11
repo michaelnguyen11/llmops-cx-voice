@@ -242,7 +242,7 @@ def file_plan(kind: Kind, variant: str) -> FilePlan:
     """Dataset files to inject (spec 3.3); ``variant`` is ``grounded`` or ``plain``."""
     pre = "grounded/" if variant == "grounded" else ""
     if kind == "sft":
-        return FilePlan((f"{pre}sft/train.jsonl",), f"{pre}sft/dev.jsonl")
+        return FilePlan((f"{pre}sft/train.jsonl",), f"{pre}sft/test.jsonl")
     if variant == "grounded":
         return FilePlan(("grounded/opsd/voice.jsonl",), None)
     return FilePlan(("opsd/voice.jsonl", "opsd/base.jsonl"), None)

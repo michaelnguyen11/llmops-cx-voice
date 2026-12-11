@@ -29,7 +29,7 @@ DATA: dict[str, Any] = {
         "bitext": {"role": "negative", "hf_id": "x/bitext", "license": "CDLA-Sharing-1.0"},
     },
     "score": {"judge": {"backend": "anthropic", "model": "claude-test"}},
-    "split": {"dev": 0.3, "eval": 0.3, "seed": 42},
+    "split": {"test": 0.3, "eval": 0.3, "seed": 42},
 }
 
 
