@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from cx_voice.common.config import JudgeBackend, JudgeConfig
-from cx_voice.common.env import Settings, SettingsError, load_settings
+from cx_voice.common.env import Settings, SettingsError, load_settings, resolve_runs_dir
 from cx_voice.common.judge import CLI_BACKEND, JudgeError, Scorer, make_client
 from cx_voice.common.judge_cli import ClaudeCliJudge, JudgeAuthError, JudgeLimitReached
 from cx_voice.common.schemas import EvalItem
@@ -47,6 +47,10 @@ class GroundedOptions:
     judge_models: Sequence[str] = field(default_factory=tuple)
     """Judge only these replies (default: all)."""
     notes: Sequence[str] = field(default_factory=tuple)
+    allow_provisional: bool = False
+    """Accept a provisional, superseded or unregistered eval file (G.11)."""
+    runs_dir: Path | None = None
+    """Freeze index root (default: ``CXV_RUNS_DIR`` of the env / repo ``.env``)."""
 
 
 def judge_config(opts: GroundedOptions, settings: Settings) -> JudgeConfig:
@@ -122,8 +126,16 @@ def run_grounded(
             l2.build_spec(cfg)  # refuses a missing model before any call
             scorer = scorer or make_judge(opts, settings, log)
             fn = judge_fn(scorer, opts, cfg, log)
+        runs_dir = opts.runs_dir or (settings.cxv_runs_dir if settings else resolve_runs_dir())
         compare_opts = CompareOptions(
-            opts.eval_path, opts.replies, opts.out_dir, opts.name, opts.seed, opts.notes
+            opts.eval_path,
+            opts.replies,
+            opts.out_dir,
+            opts.name,
+            opts.seed,
+            opts.notes,
+            runs_dir,
+            opts.allow_provisional,
         )
         return run(compare_opts, fn)
     except (PreconditionError, JudgeAuthError, l2.JudgeModelMissing) as exc:

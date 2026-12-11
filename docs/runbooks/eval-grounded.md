@@ -12,9 +12,13 @@
 ```bash
 uv run cxv eval grounded --eval eval-grounded-v1.jsonl \
   --replies plain=plain.jsonl --replies grounded=grounded.jsonl --name pilot
+# a file that is not the final eval of record (provisional, superseded, unregistered, e.g. a
+# synthetic smoke file) is refused unless you add --allow-provisional; the report is then marked
 # add the judge (Claude subscription; CXV_JUDGE_MODEL set, `claude` logged in):
 uv run cxv eval grounded ... --judge --judge-limit 100 [--judge-model grounded]
 ```
+
+The eval file is looked up in the freeze index (`$CXV_RUNS_DIR/freeze/`, spec §2.4): by the `E` of its name `eval-grounded-v<E>.jsonl`, then by sha256 within that key. The G.7 smoke runs use unregistered synthetic files, so they pass `--allow-provisional`; the JSON then has `eval_freeze.status: unregistered` and the Markdown opens with `PROVISIONAL EVAL (unregistered): not the eval of record`. An unreadable index always refuses (exit 3).
 
 Writes `reports/eval/grounded-compare-<name>.md` and `.json` (`--out-dir` to change). Input files are recorded by name and sha256 only.
 

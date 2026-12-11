@@ -1,9 +1,15 @@
 """Publish a built dataset to the Hub and MLflow, and approve it (task 1.7, spec 1, 2.4, 4).
 
-Publish order: checks that need no write (repo exists, version free, ``eval-vE`` frozen rule),
-open the MLflow run, push one commit, tag ``vN`` (and ``eval-vE`` when new), then log lineage.
+Publish order: checks that need no write (repo exists, version free, ``eval-vE`` and
+``eval-grounded-vE`` frozen rules, the freeze index, provisional), open the MLflow run, push one
+commit, tag (``eval-grounded-vE``, ``eval-vE`` when new, then ``vN``), then log lineage.
 ``eval-vE`` is frozen once pushed: if the Hub tag exists with a different ``sha256`` the publish
 is refused before anything is pushed; if it is identical the file is not pushed again.
+
+A grounded build (G.11, spec 2.4 Grounded eval freeze) also uploads its ``grounded/`` files. A
+PROVISIONAL grounded eval (frozen from an unscored build) is published only with
+``allow_provisional`` and creates no eval tag at all, neither ``eval-grounded-vE`` nor
+``eval-vE``; both tags come from the final scored version.
 
 A PARTIAL build (``--stored-only`` with eligible turns still unscored) is published without any
 eval file and without an ``eval-vE`` tag or check, so it freezes no eval set; the card says so on
@@ -21,7 +27,8 @@ import json
 import re
 import shutil
 import tempfile
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -29,24 +36,24 @@ from cx_voice.common.config import DataConfig
 from cx_voice.common.hub import HubClient, check_tag
 from cx_voice.common.lineage import UNKNOWN, LineageRecord
 from cx_voice.common.tracking import Tracker, default_http_retries
+from cx_voice.data import eval_freeze as fz
+from cx_voice.data import grounded_publish as gp
 from cx_voice.data.build import BuildResult
 from cx_voice.data.format import MANIFEST, data_config_hash, eval_path
+from cx_voice.data.publish_errors import EvalFrozenError as EvalFrozenError
+from cx_voice.data.publish_errors import PublishRefused as PublishRefused
+from cx_voice.data.variants import GROUNDED_MANIFEST
 
 CARD = "README.md"
 RUN_NAME_PREFIX = "data-build"
 VERSION_TAG = "dataset_version"
 _VERSION = re.compile(r"^v(\d+)$")
-EvalState = Literal["new", "identical", "skipped"]
-"""``skipped``: a partial build; ``eval-vE`` is neither checked nor created."""
+EvalState = Literal["new", "identical", "skipped", "untagged_provisional"]
+"""``skipped``: a partial build; ``eval-vE`` is neither checked nor created.
+``untagged_provisional``: the grounded eval is provisional, so neither eval tag is created."""
 PARTIAL_TAG = "cxv.partial"
-
-
-class PublishRefused(RuntimeError):
-    """A precondition failed (CLI exit 3). Nothing was pushed."""
-
-
-class EvalFrozenError(PublishRefused):
-    """``eval-vE`` exists on the Hub with a different ``sha256`` (spec 2.4, ADR-015)."""
+PROVISIONAL_TAG = gp.PROVISIONAL_TAG
+CARD_NOTES_PARAM = "card_notes"
 
 
 @dataclass(frozen=True)
@@ -58,6 +65,14 @@ class Published:
     eval_state: EvalState
     scored: bool
     partial: bool = False
+    plain_eval_state: EvalState | None = None
+    """Result of the plain ``eval-vE`` check; recorded separately when ``eval_state`` is
+    ``untagged_provisional`` (``new`` or ``identical``)."""
+    grounded_eval_state: EvalState | None = None
+    """``new`` / ``identical`` for ``eval-grounded-vE`` of a final eval, ``untagged_provisional``,
+    or ``None`` (no grounded eval file)."""
+    grounded_provisional: bool | None = None
+    warnings: tuple[str, ...] = field(default_factory=tuple)
 
 
 # --- version and eval checks -----------------------------------------------------------------
@@ -69,21 +84,22 @@ def next_version(tags: list[str]) -> str:
 
 
 def check_eval_frozen(
-    hub: HubClient, repo: str, eval_version: int, manifest: dict[str, Any], tags: list[str]
+    hub: HubClient, repo: str, tag: str, path: str, sha256: str, tags: list[str]
 ) -> EvalState:
-    """``new`` if no ``eval-vE`` tag exists, ``identical`` if its file has the same sha256.
+    """``new`` if ``tag`` does not exist, ``identical`` if its ``path`` has the same sha256.
 
-    Raises :class:`EvalFrozenError` when the published file differs from the one just built.
+    Used for (``eval-vE``, ``eval/eval-vE.jsonl``) and (``eval-grounded-vE``,
+    ``grounded/eval/eval-grounded-vE.jsonl``). Raises :class:`EvalFrozenError` when the published
+    file differs from the one just built.
     """
-    tag, path = f"eval-v{eval_version}", eval_path(eval_version)
     if tag not in tags:
         return "new"
     published = hashlib.sha256(hub.read_file(repo, "dataset", path, tag)).hexdigest()
-    built = str(manifest["files"][path]["sha256"])
-    if published != built:
+    if published != sha256:
+        version = int(tag.rsplit("-v", 1)[1])
         raise EvalFrozenError(
             f"{tag} is frozen: {repo}@{tag} has {path} sha256 {published[:12]}, this build has "
-            f"{built[:12]}. Rebuild with a new eval version (--eval-version {eval_version + 1})."
+            f"{sha256[:12]}. Rebuild with a new eval version (--eval-version {version + 1})."
         )
     return "identical"
 
@@ -181,7 +197,13 @@ def _status(result: BuildResult) -> str:
     return "**UNSCORED**" if not result.scored else "scored"
 
 
-def _eval_lines(result: BuildResult, ev: int) -> list[str]:
+def _eval_lines(result: BuildResult, ev: int, prov: bool = False) -> list[str]:
+    if prov:
+        return [
+            f"`eval/eval-v{ev}.jsonl` is in this commit but NOT tagged `eval-v{ev}`: the grounded "
+            f"eval is provisional, so neither `eval-v{ev}` nor `eval-grounded-v{ev}` is tagged by "
+            "this version (decision 13). Thinking is off for training, eval and serving."
+        ]
     if result.partial:
         return [
             "No eval file is included and no `eval-v*` tag is created: eval membership depends on "
@@ -260,6 +282,14 @@ def _mlflow_lines(build: dict[str, Any]) -> list[str]:
     return out
 
 
+@dataclass(frozen=True)
+class GroundedCard:
+    """What the card needs of a grounded build: its manifest and the registered eval (or none)."""
+
+    manifest: dict[str, Any]
+    eval: gp.GroundedEval | None
+
+
 def render_card(
     cfg: DataConfig,
     result: BuildResult,
@@ -267,15 +297,32 @@ def render_card(
     *,
     git_commit: str,
     git_dirty: bool,
+    grounded: GroundedCard | None = None,
+    card_notes: Sequence[str] = (),
 ) -> str:
-    """The dataset ``README.md``: sources, licences, redaction, tool turns, scoring, prompt hash."""
+    """The dataset ``README.md``: sources, licences, redaction, tool turns, scoring, prompt hash.
+
+    ``card_notes``: one line each, directly under the PARTIAL / PROVISIONAL banner (or at the top
+    of the card without a banner); no other effect.
+    """
     m = result.manifest
+    filler = cfg.grounded.filler_source if cfg.grounded is not None else ""
+    g_eval = grounded.eval if grounded is not None else None
+    prov = g_eval is not None and g_eval.provisional
+    g_status = ""
+    if grounded is not None:
+        g_status = "; grounded eval: " + (
+            "none" if g_eval is None else "PROVISIONAL" if prov else "final"
+        )
     files = m["files"]
     internal = _internal_only(m.get("licenses", {}))
     ev = m["eval_version"]
     surrogates = "" if cfg.redact.surrogates else " off"
     commit = f"`{git_commit}`" + (" (dirty tree)" if git_dirty else "")
-    banner = [f"> **{partial_banner(result)}**", ""] if result.partial else []
+    banners = [partial_banner(result)] if result.partial else []
+    if grounded is not None and g_eval is not None and prov:
+        banners.append(gp.provisional_banner(grounded.manifest, g_eval, filler))
+    banner = gp.banner_and_notes(banners, card_notes)
     lines = [
         "---",
         "language: [en]",
@@ -289,7 +336,7 @@ def render_card(
         "",
         "Private dataset for fine-tuning the CX Voice agent (built by `cxv data build`).",
         "",
-        f"- Status: {_status(result)}; approval is the Hub tag `{version}-approved`"
+        f"- Status: {_status(result)}{g_status}; approval is the Hub tag `{version}-approved`"
         f"{' (refused for a partial version)' if result.partial else ''}.",
         f"- Git commit of the build: {commit}",
         f"- Config hash: `{m['config_hash']}`; seed: {m['seed']}; eval version: "
@@ -340,9 +387,14 @@ def render_card(
             if not (result.partial and is_eval_file(n))
         ),
         "",
-        *_eval_lines(result, ev),
+        *_eval_lines(result, ev, prov),
         "",
     ]
+    if grounded is not None:
+        lines += [
+            *gp.card_files(grounded.manifest),
+            *gp.card_eval_section(grounded.manifest, g_eval, filler),
+        ]
     return "\n".join(lines)
 
 
@@ -371,7 +423,13 @@ def _stage_params(result: BuildResult) -> dict[str, str]:
     return out
 
 
-def _run_tags(result: BuildResult, version: str, eval_state: EvalState) -> dict[str, str]:
+def _run_tags(
+    result: BuildResult,
+    version: str,
+    eval_state: EvalState,
+    plain_state: EvalState | None = None,
+    grounded_provisional: bool | None = None,
+) -> dict[str, str]:
     partial = (
         {
             PARTIAL_TAG: "true",
@@ -381,8 +439,14 @@ def _run_tags(result: BuildResult, version: str, eval_state: EvalState) -> dict[
         if result.partial
         else {}
     )
+    extra: dict[str, str] = {}
+    if eval_state == "untagged_provisional":
+        extra["plain_eval_state"] = str(plain_state)
+    if grounded_provisional is not None:
+        extra[PROVISIONAL_TAG] = "true" if grounded_provisional else "false"
     return {
         **partial,
+        **extra,
         VERSION_TAG: version,
         "scored": "true" if result.scored else "false",
         "score_model": result.score_model or "none",
@@ -392,6 +456,77 @@ def _run_tags(result: BuildResult, version: str, eval_state: EvalState) -> dict[
         "eval_state": eval_state,
         "job_type": "data_build",
     }
+
+
+@dataclass(frozen=True)
+class _EvalPlan:
+    """Every eval check of a publish, taken before any write."""
+
+    plain: EvalState
+    gm: dict[str, Any] | None = None
+    grounded: gp.GroundedEval | None = None
+    grounded_state: EvalState | None = None
+
+    @property
+    def provisional(self) -> bool:
+        return self.grounded is not None and self.grounded.provisional
+
+    @property
+    def state(self) -> EvalState:
+        return "untagged_provisional" if self.provisional else self.plain
+
+    @property
+    def grounded_tag_new(self) -> bool:
+        return self.grounded_state == "new" and not self.provisional
+
+    @property
+    def plain_tag_new(self) -> bool:
+        return self.plain == "new" and not self.provisional
+
+
+def _plan_eval(
+    hub: HubClient,
+    repo: str,
+    result: BuildResult,
+    ev: int,
+    tags: list[str],
+    index: fz.FreezeIndex | None,
+    allow_provisional: bool,
+) -> _EvalPlan:
+    """Checks 1-3 of spec 2.4 Publish (each refusal exits 3); nothing is written."""
+    m = result.manifest
+    gm = gp.load_grounded_manifest(m, result.out_dir)
+    gp.refuse_legacy_paths(m, *([gm] if gm is not None else []))
+    if gm is not None:
+        gp.verify_files(result.out_dir, gm)
+    # a partial build never touches the eval tags: no check, no file, no tag (nothing is frozen)
+    path = eval_path(ev)
+    plain: EvalState = (
+        "skipped"
+        if result.partial
+        else check_eval_frozen(
+            hub, repo, f"eval-v{ev}", path, str(m["files"][path]["sha256"]), tags
+        )
+    )
+    found = None if result.partial or gm is None else gp.grounded_eval_file(gm)
+    if gm is None or found is None:
+        return _EvalPlan(plain, gm)
+    gpath, gsha, gver = found
+    tag = fz.grounded_tag(gver)
+    gstate = check_eval_frozen(hub, repo, tag, gpath, gsha, tags)  # check 1
+    registered = gp.registered_eval(index, gm, found)  # check 2
+    if registered.provisional:  # check 3
+        if not allow_provisional:
+            raise PublishRefused(
+                f"the grounded eval {tag} is PROVISIONAL (frozen from an unscored build) and "
+                "publish refuses it without --allow-provisional; with it no eval tag is created"
+            )
+        if tag in tags:
+            raise PublishRefused(
+                f"{tag} exists on the Hub but the freeze index says the current entry is "
+                "provisional: the index or the Hub was changed by hand; fix that first"
+            )
+    return _EvalPlan(plain, gm, registered, gstate)
 
 
 def publish(
@@ -405,6 +540,9 @@ def publish(
     freeze_unscored_eval: bool = False,
     run_id: str | None = None,
     attempt_group: str | None = None,
+    allow_provisional: bool = False,
+    freeze_index: fz.FreezeIndex | None = None,
+    card_notes: Sequence[str] = (),
 ) -> Published:
     """Check, push one commit, tag, and log the MLflow run. Raises :class:`PublishRefused`.
 
@@ -415,8 +553,13 @@ def publish(
     An unscored build would freeze an eval set that a later scored build cannot reproduce (spec
     2.4), so it may only create a new ``eval-vE`` tag with ``freeze_unscored_eval``.
 
+    A grounded build also pushes its ``grounded/`` files; its eval must be the CURRENT entry of
+    ``freeze_index`` and, when provisional, needs ``allow_provisional`` and creates no eval tag.
+
     The run id and ``attempt_group`` (the usage-limit resume group of the build) go into
     ``manifest["build"]`` and the dataset card, so a Hub revision names its MLflow run.
+    ``card_notes`` are lines under the card's banner (also in ``manifest["build"]`` and an MLflow
+    param); they have no other effect.
     """
     repo = cfg.output_repo
     if result.score_limit is not None:
@@ -434,11 +577,8 @@ def publish(
     if not _VERSION.fullmatch(version) or version in tags:
         raise PublishRefused(f"{version} is not a free vN tag in {repo}")
     ev = result.dataset.eval_version
-    # a partial build never touches eval-vE: no check, no file, no tag (nothing is frozen)
-    eval_state: EvalState = (
-        "skipped" if result.partial else check_eval_frozen(hub, repo, ev, result.manifest, tags)
-    )
-    if eval_state == "new" and not result.scored and not freeze_unscored_eval:
+    plan = _plan_eval(hub, repo, result, ev, tags, freeze_index, allow_provisional)
+    if plan.plain_tag_new and not result.scored and not freeze_unscored_eval:
         raise PublishRefused(
             f"this build has no scores and would freeze eval-v{ev}; a later scored build changes "
             "eval membership and would need a new eval version. Pass --freeze-unscored-eval to "
@@ -452,18 +592,77 @@ def publish(
             run_id = tracker.create_child_run(name)
         else:
             tracker.rename_run(run_id, name)
+    warnings: list[str] = []
     try:
-        card = _link_run(cfg, result, version, git, run_id, attempt_group)
-        revision = _push(hub, repo, result, version, ev, eval_state, head)
+        card = _link_run(cfg, result, version, git, run_id, attempt_group, plan, card_notes)
+        revision = _push(hub, repo, result, version, ev, plan, head)
+        key = _record_published(freeze_index, plan, repo, version, revision, warnings)
         with default_http_retries():
-            _log_run(tracker, run_id, cfg, result, version, revision, git, eval_state, card)
+            _log_run(tracker, run_id, cfg, result, version, revision, git, plan, card, card_notes)
+            _log_key(tracker, run_id, key, warnings)
     except BaseException:
         if own_run:
             tracker.finish_run(run_id, ok=False)
         raise
     if own_run:
         tracker.finish_run(run_id)
-    return Published(version, repo, revision, run_id, eval_state, result.scored, result.partial)
+    return Published(
+        version,
+        repo,
+        revision,
+        run_id,
+        plan.state,
+        result.scored,
+        result.partial,
+        plain_eval_state=plan.plain,
+        grounded_eval_state="untagged_provisional" if plan.provisional else plan.grounded_state,
+        grounded_provisional=None if plan.grounded is None else plan.provisional,
+        warnings=tuple(warnings),
+    )
+
+
+def _record_published(
+    index: fz.FreezeIndex | None,
+    plan: _EvalPlan,
+    repo: str,
+    version: str,
+    revision: str,
+    warnings: list[str],
+) -> fz.FreezeKeyFile | None:
+    """After the push: the current entry's ``published`` gains this version (an index write).
+
+    A failure after the Hub push never fails the publish: it warns and names the recovery command.
+    Returns the key file written (``None`` when nothing was written).
+    """
+    g = plan.grounded
+    if g is None or index is None:
+        return None
+    ref = fz.PublishedRef(repo=repo, version=version, revision=revision, tagged=not g.provisional)
+    try:
+        with index.transaction() as tx:
+            path, key = tx.record_published(g.key.template_id, g.eval_version, g.sha256, ref)
+    except Exception as exc:
+        warnings.append(
+            f"freeze index published-write failed for {version} ({type(exc).__name__}); the push "
+            f"and tags stand: run `cxv data freeze mark-published {version}`"
+        )
+        return None
+    return key if path is not None else None
+
+
+def _log_key(
+    tracker: Tracker, run_id: str, key: fz.FreezeKeyFile | None, warnings: list[str]
+) -> None:
+    """MLflow copy of an index write; a failure warns (the local key file is the truth)."""
+    if key is None:
+        return
+    try:
+        tracker.log_text(run_id, key.text(), f"{fz.ARTIFACT_DIR}/{key.tag}.json")
+    except Exception as exc:
+        warnings.append(
+            f"eval_freeze artifact not logged ({type(exc).__name__}): log {key.tag}.json again on "
+            f"run {run_id} (docs/runbooks/grounded-training.md, Freeze index recovery)"
+        )
 
 
 def _link_run(
@@ -473,15 +672,48 @@ def _link_run(
     git: tuple[str, bool],
     run_id: str,
     attempt_group: str | None,
+    plan: _EvalPlan,
+    card_notes: Sequence[str] = (),
 ) -> str:
     """Add the MLflow links to the manifest (file and dict), then write the card; returns it."""
     build = result.manifest["build"]
     build["mlflow_run_id"] = run_id
     build["attempt_group"] = attempt_group
+    if card_notes:
+        build["card_notes"] = [" ".join(n.split()) for n in card_notes]
+    _mark_hub_tagged(result, plan)
     _write_manifest(result.out_dir, result.manifest)  # local copy stays whole (Hub copy is cut)
-    card = render_card(cfg, result, version, git_commit=git[0], git_dirty=git[1])
+    grounded = None
+    if plan.gm is not None:
+        (result.out_dir / GROUNDED_MANIFEST).write_text(
+            json.dumps(plan.gm, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        grounded = GroundedCard(plan.gm, plan.grounded)
+    card = render_card(
+        cfg,
+        result,
+        version,
+        git_commit=git[0],
+        git_dirty=git[1],
+        grounded=grounded,
+        card_notes=card_notes,
+    )
     (result.out_dir / CARD).write_text(card, encoding="utf-8")
     return card
+
+
+def _mark_hub_tagged(result: BuildResult, plan: _EvalPlan) -> None:
+    """``eval_freeze.hub_tagged`` in the grounded manifest and its summary in the plain one."""
+    if plan.gm is None:
+        return
+    tagged = plan.grounded is not None and not plan.provisional
+    summary = ((result.manifest["build"].get("grounded") or {}).get("variants") or {}).get(
+        "eval_freeze"
+    )
+    for record in (plan.gm.get("eval_freeze"), summary):
+        if isinstance(record, dict):
+            record["hub_tagged"] = tagged
 
 
 def _write_manifest(folder: Path, manifest: dict[str, Any]) -> None:
@@ -496,25 +728,40 @@ def _push(
     result: BuildResult,
     version: str,
     ev: int,
-    state: EvalState,
+    plan: _EvalPlan,
     head: str,
 ) -> str:
     """One commit on top of ``head`` (a racing build fails instead of leaving an untagged commit).
 
-    Only the manifest's files plus ``manifest.json`` and ``README.md`` are uploaded. The eval file
-    is always part of the commit (identical bytes change nothing). ``eval-vE`` is tagged first, so
-    a failure between the tags never leaves a ``vN`` without its eval tag.
+    Only the manifests' files plus ``manifest.json``, ``grounded/manifest.json`` and
+    ``README.md`` are uploaded. The eval files are always part of the commit (identical bytes
+    change nothing). Tags, only for a final grounded eval or a plain build: ``eval-grounded-vE``
+    (when new), ``eval-vE`` (when new), then ``vN``, so a failure between the tags never leaves a
+    ``vN`` without its eval tags. A provisional grounded eval creates only ``vN``.
     """
     files = [n for n in result.manifest["files"] if not (result.partial and is_eval_file(n))]
-    allow = [*files, MANIFEST, CARD]
+    gfiles: list[str] = []
+    if plan.gm is not None:
+        gfiles = [n for n in plan.gm["files"] if not (result.partial and is_eval_file(n))]
+        gfiles.append(GROUNDED_MANIFEST)
+    allow = [*files, *gfiles, MANIFEST, CARD]
     with tempfile.TemporaryDirectory() as tmp:
         folder = result.out_dir
         if result.partial:  # upload a staged copy: the eval-stripped manifest is the Hub's only
             folder = Path(tmp)
-            for name in [*files, CARD]:
+            for name in [*files, *gfiles, CARD]:
+                if name == GROUNDED_MANIFEST:
+                    continue
                 (folder / name).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(result.out_dir / name, folder / name)
             _write_manifest(folder, published_manifest(result))
+            if plan.gm is not None:
+                (folder / GROUNDED_MANIFEST).parent.mkdir(parents=True, exist_ok=True)
+                (folder / GROUNDED_MANIFEST).write_text(
+                    json.dumps(_strip_eval(plan.gm), indent=2, sort_keys=True, ensure_ascii=False)
+                    + "\n",
+                    encoding="utf-8",
+                )
         revision = hub.upload_folder(
             repo,
             "dataset",
@@ -523,7 +770,9 @@ def _push(
             allow_patterns=allow,
             parent_commit=head,
         )
-    if state == "new":  # never for "identical" or a partial build ("skipped")
+    if plan.grounded_tag_new and plan.grounded is not None:
+        hub.create_tag(repo, "dataset", plan.grounded.key.tag, revision=revision)
+    if plan.plain_tag_new:  # never for "identical" or a partial build ("skipped")
         hub.create_tag(repo, "dataset", f"eval-v{ev}", revision=revision)
     hub.create_tag(repo, "dataset", version, revision=revision)
     return revision
@@ -537,13 +786,24 @@ def _log_run(
     version: str,
     revision: str,
     git: tuple[str, bool],
-    eval_state: EvalState,
+    plan: _EvalPlan,
     card: str,
+    card_notes: Sequence[str] = (),
 ) -> None:
     repo = cfg.output_repo
     tracker.log_config(run_id, cfg.model_dump(mode="json"), data_config_hash(cfg))
     tracker.log_lineage(run_id, _lineage(cfg, repo, revision, git))
-    tracker.set_tags(run_id, _run_tags(result, version, eval_state))
+    tracker.set_tags(
+        run_id,
+        _run_tags(
+            result,
+            version,
+            plan.state,
+            plan.plain,
+            None if plan.grounded is None else plan.provisional,
+        ),
+    )
+    notes = {CARD_NOTES_PARAM: json.dumps([" ".join(n.split()) for n in card_notes])}
     tracker.log_params(
         run_id,
         {
@@ -557,6 +817,7 @@ def _log_run(
             "score_cli_version": result.score_cli_version or "none",
             "redact_workers": str(result.redact_workers or "cached"),
             **_stage_params(result),
+            **(notes if card_notes else {}),
         },
     )
     tracker.log_metrics(run_id, result.metrics)
@@ -608,7 +869,9 @@ def approve(
 
     Refuses (exit 3) when ``vN`` is not on the Hub, when no build run is found, when the version
     is PARTIAL (MLflow tag ``cxv.partial`` or manifest ``build.partial``; no override), when the
-    Hub manifest cannot be read or lists no eval file, and, unless
+    Hub manifest cannot be read or lists no eval file, when its manifest has ``build.grounded``
+    without a final grounded eval (provisional, none, unreadable; no override, decision 14), and,
+    unless
     ``allow_unscored``, when the build has no scores. Missing or unreadable score info counts as
     unscored (fail closed).
     """
@@ -636,6 +899,16 @@ def approve(
         )
     if not has_eval:  # only a version with its frozen eval set is approved
         raise PublishRefused(f"{version} has no eval file in its {MANIFEST}; approval is refused")
+    try:  # decision 14: a grounded version needs a FINAL grounded eval, no override; fail closed
+        hub_manifest = json.loads(hub.read_file(repo, "dataset", MANIFEST, version))
+        gp.check_approvable(hub_manifest, run_tags)
+    except PublishRefused:
+        raise
+    except Exception:
+        raise PublishRefused(
+            f"cannot check the grounded eval of {version} in its {MANIFEST} on the Hub; approval "
+            "is refused"
+        ) from None
     run_scored = run_tags.get("scored") == "true"
     try:
         scored = run_scored and _hub_scored(hub, repo, version)

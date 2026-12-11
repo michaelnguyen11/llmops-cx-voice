@@ -9,13 +9,16 @@ from typing import Literal
 from huggingface_hub import HfApi, snapshot_download
 
 RepoType = Literal["dataset", "model"]
-_TAG = re.compile(r"^(v\d+|v\d+-approved|eval-v\d+)$")
+_TAG = re.compile(r"^(v\d+|v\d+-approved|eval-v\d+|eval-grounded-v\d+)$")
 
 
 def check_tag(tag: str) -> str:
-    """Accept ``vN`` (version), ``vN-approved`` (approval, spec 4) or ``eval-vE`` (eval set)."""
+    """Accept ``vN`` (version), ``vN-approved`` (approval, spec 4), ``eval-vE`` (eval set) or
+    ``eval-grounded-vE`` (grounded eval set, G.11)."""
     if not _TAG.fullmatch(tag):
-        raise ValueError(f"invalid tag '{tag}': expected vN, vN-approved or eval-vE")
+        raise ValueError(
+            f"invalid tag '{tag}': expected vN, vN-approved, eval-vE or eval-grounded-vE"
+        )
     return tag
 
 

@@ -167,7 +167,7 @@ def test_grounded_build_with_prompt_v2_is_published(tracker: Tracker, built: Bui
     from cx_voice.common.rag_prompt import TEMPLATE_ID
 
     hub = FakeHub()
-    built.manifest["build"]["grounded"] = {"variants": {"template": {"id": TEMPLATE_ID}}}
+    built.manifest["build"]["grounded"] = {"template": {"id": TEMPLATE_ID}}  # retrieve-only build
     run_publish(hub, tracker, built)
     assert len(hub.uploads) == 1
     assert not hasattr(pub, "link_targets_refusal")

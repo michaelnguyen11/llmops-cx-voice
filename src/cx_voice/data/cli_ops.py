@@ -29,9 +29,11 @@ from cx_voice.common.judge_cli import (
 )
 from cx_voice.common.prompt_registry import sync_prompts
 from cx_voice.common.tracking import Tracker, TrackingError, TrackingServerError
+from cx_voice.data import freeze_ops
 from cx_voice.data.attempts import LEDGER_FILE, AttemptLedger, group_id
 from cx_voice.data.build import BuildResult, build_dataset
 from cx_voice.data.build_tracking import BuildRecorder
+from cx_voice.data.eval_freeze import FreezeIndex, FreezeRefused
 from cx_voice.data.format import FrozenEvalError, data_config_hash, legacy_dump, legacy_split
 from cx_voice.data.label import (
     LABEL_SPLITS,
@@ -94,6 +96,12 @@ class BuildOptions:
     stored_only: bool = False
     """Score from the verdicts already in the judge store only: no ``claude``, no API call. A turn
     without a stored verdict stays unscored and the build is partial (see ``publish``)."""
+    replace_provisional_eval: bool = False
+    """Grounded: a scored build replaces the provisional freeze of the same (template id, E)."""
+    allow_provisional: bool = False
+    """Grounded publish: accept a provisional grounded eval (creates no eval tag)."""
+    card_notes: tuple[str, ...] = ()
+    """``--card-note``: one line each under the dataset card's banner (no other effect)."""
 
 
 Result = tuple[int, dict[str, Any]]
@@ -533,9 +541,11 @@ def _execute(
             load_data_config(opts.config, env=config_env(settings, no_score=opts.no_score)),
             opts.judge_backend,
         )
-        refusal = label_guard(cfg, opts)
+        refusal = label_guard(cfg, opts) or freeze_ops.freeze_guard(cfg, opts)
         if refusal:
             return _fail(EXIT_REFUSED, refusal)
+        if freeze_ops.would_freeze(cfg, opts):
+            freeze_ops.check_index(settings, opts)  # an unreadable index refuses before the build
         cfg_hash = data_config_hash(cfg)
         # The loaders (`datasets`, gated xLAM) read HF_TOKEN from the process env; a token that
         # only lives in the repo .env would otherwise reach the Hub as an anonymous request.
@@ -561,6 +571,15 @@ def _execute(
             settings, tracker, cfg, cfg_hash, run_params(cfg, opts, None), git,
             publish=not opts.no_publish, ledger=attempt_ledger(settings, cfg, cfg_hash, opts),
         )  # fmt: skip
+        freeze = None
+        if cfg.grounded is not None:
+            if freeze_ops.would_freeze(cfg, opts) and rec.run_id is None:
+                return _fail(
+                    EXIT_REFUSED,
+                    "a build that would freeze the grounded eval needs an MLflow run (the freeze "
+                    "index records it), even with --no-publish: MLflow is not reachable",
+                )
+            freeze = freeze_ops.make_context(settings, opts, rec, cfg_hash, git)
         rec.sync_prompts(git)
         rec.start_system_metrics(settings)
         rec.attach_judge(
@@ -599,9 +618,12 @@ def _execute(
             on_metrics=rec.stage_metrics,
             on_progress=rec.progress,
             on_items=rec.items,
+            freeze=freeze,
         )
         rec.after_build(result)
         payload = {"status": "built_local", **_summary(result)}
+        if result.freeze_warnings:
+            payload["warnings"] = list(result.freeze_warnings)
         if opts.no_publish:
             return 0, payload
         pub = publish(
@@ -614,12 +636,15 @@ def _execute(
             freeze_unscored_eval=opts.freeze_unscored_eval,
             run_id=rec.run_id,
             attempt_group=rec.scoring_group,
+            allow_provisional=opts.allow_provisional,
+            freeze_index=FreezeIndex(settings.cxv_runs_dir),
+            card_notes=opts.card_notes,
         )
     except JudgeLimitReached as exc:
         return EXIT_ERROR, {"status": "paused_usage_limit", "reset": exc.reset, "error": str(exc)}
     except JudgeAuthError as exc:
         return _fail(EXIT_REFUSED, str(exc), exc)
-    except (PublishRefused, FrozenEvalError, TrackingServerError) as exc:
+    except (PublishRefused, FrozenEvalError, FreezeRefused, TrackingServerError) as exc:
         return _fail(EXIT_REFUSED, str(exc), exc)
     except (JudgeError, LoaderError, RetrieverError, TrackingError, ValueError, OSError) as exc:
         return _fail(EXIT_ERROR, f"{type(exc).__name__}: {exc}", exc)
@@ -632,6 +657,12 @@ def _execute(
         eval_state=pub.eval_state,
         partial=pub.partial,
     )
+    if pub.plain_eval_state is not None and pub.eval_state == "untagged_provisional":
+        payload["plain_eval_state"] = pub.plain_eval_state
+    if pub.grounded_eval_state is not None:
+        payload["grounded_eval_state"] = pub.grounded_eval_state
+    if pub.warnings:
+        payload["warnings"] = [*payload.get("warnings", []), *pub.warnings]
     return 0, payload
 
 

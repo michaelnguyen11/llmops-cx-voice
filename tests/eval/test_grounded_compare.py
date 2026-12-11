@@ -31,6 +31,12 @@ from cx_voice.eval.grounded_l2 import NOT_SAMPLED, L2Score
 runner = CliRunner()
 
 
+@pytest.fixture(autouse=True)
+def _runs_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The freeze index is read from ``$CXV_RUNS_DIR``: never the developer's real one."""
+    monkeypatch.setenv("CXV_RUNS_DIR", str(tmp_path / "runs"))
+
+
 def _items() -> list[EvalItem]:
     return [
         item("a1", public=[1]),
@@ -185,7 +191,8 @@ def test_compare_link_rates_are_not_applicable_without_applicable_items() -> Non
     assert "n/a (0/0)" in md
 
 
-def _cli(files: dict[str, Path], out: Path, *extra: str) -> Any:
+def _cli(files: dict[str, Path], out: Path, *extra: str, provisional: bool = True) -> Any:
+    """G.7 smoke runs use unregistered synthetic files, so they pass ``--allow-provisional``."""
     return runner.invoke(
         app,
         [
@@ -199,6 +206,7 @@ def _cli(files: dict[str, Path], out: Path, *extra: str) -> Any:
             "t",
             "--out-dir",
             str(out),
+            *(["--allow-provisional"] if provisional else []),
             *extra,
         ],
     )
@@ -290,6 +298,7 @@ def test_judge_path_with_fake_scorer(files: dict[str, Path], tmp_path: Path) -> 
         name="j",
         out_dir=tmp_path / "out",
         judge_models=("good",),
+        allow_provisional=True,
     )
     judge = FakeJudge(lambda it: GOOD)
     code, payload = cli_ops.run_grounded(
@@ -314,6 +323,7 @@ def test_judge_model_must_name_a_replies_file(files: dict[str, Path], tmp_path: 
         judge=True,
         out_dir=tmp_path / "out",
         judge_models=("nope",),
+        allow_provisional=True,
     )
     code, payload = cli_ops.run_grounded(
         opts, lambda _: None, settings=_settings(tmp_path), scorer=FakeJudge(lambda it: GOOD)
@@ -363,3 +373,127 @@ def test_template_from_manifest_or_code(tmp_path: Path) -> None:
     assert t["source"] == "grounded/manifest.json" and t["matches_code"] is True
     manifest.write_text(json.dumps({"template": {**template_info(), "sha256": "0" * 64}}))
     assert template_for(ev)["matches_code"] is False
+
+
+# --- freeze status (G.11) --------------------------------------------------------------------
+
+
+def _register(tmp_path: Path, eval_file: Path, *, scored: bool, version: int = 1) -> Any:
+    """Put ``eval_file`` in the index under its name's E as the current entry."""
+    from cx_voice.data import eval_freeze as fz
+
+    data = eval_file.read_bytes()
+    idx = fz.FreezeIndex(tmp_path / "runs")
+    with idx.transaction() as tx:
+        plan = tx.decide(
+            template_id="tmpl-1", template_sha256="t" * 64, eval_version=version, data=data,
+            content_digest=fz.sha256_hex(data)[::-1], rows=5, scored=scored,
+            freeze_unscored_eval=True, replace_provisional_eval=False,
+            provenance=fz.Provenance("/b", "cfg", "run9", "g" * 40, False),
+        )  # fmt: skip
+        tx.commit(plan)
+    return idx
+
+
+def _named(files: dict[str, Path], tmp_path: Path, name: str = "eval-grounded-v1.jsonl") -> Path:
+    named = tmp_path / name
+    named.write_bytes(files["eval"].read_bytes())
+    return named
+
+
+def test_unregistered_eval_is_refused_without_the_flag(
+    files: dict[str, Path], tmp_path: Path
+) -> None:
+    res = _cli(files, tmp_path / "out", provisional=False)
+    assert res.exit_code == 3, res.output
+    err = json.loads(res.output)["error"]
+    assert "unregistered" in err and "--allow-provisional" in err
+    assert not (tmp_path / "out").exists()  # nothing was read further or written
+
+
+def test_unregistered_eval_with_the_flag_is_marked_in_json_and_markdown(
+    files: dict[str, Path], tmp_path: Path
+) -> None:
+    res = _cli(files, tmp_path / "out")
+    assert res.exit_code == 0, res.output
+    data = json.loads((tmp_path / "out" / "grounded-compare-t.json").read_text())
+    ef = data["eval_freeze"]
+    assert ef["status"] == "unregistered" and ef["sha256"] == data["meta"]["eval"]["sha256"]
+    assert ef["tag"] is None and ef["provisional"] is None
+    md = (tmp_path / "out" / "grounded-compare-t.md").read_text()
+    assert md.splitlines()[2] == "> **PROVISIONAL EVAL (unregistered): not the eval of record**"
+
+
+def test_final_eval_runs_without_the_flag_and_has_no_banner(
+    files: dict[str, Path], tmp_path: Path
+) -> None:
+    named = _named(files, tmp_path)
+    _register(tmp_path, named, scored=True)
+    files["eval"] = named
+    res = _cli(files, tmp_path / "out", provisional=False)
+    assert res.exit_code == 0, res.output
+    data = json.loads((tmp_path / "out" / "grounded-compare-t.json").read_text())
+    assert data["eval_freeze"] == {
+        "status": "final", "tag": "eval-grounded-v1", "template_id": "tmpl-1",
+        "eval_version": 1, "sha256": data["meta"]["eval"]["sha256"], "scored": True,
+        "provisional": False, "mlflow_run_id": "run9",
+    }  # fmt: skip
+    assert "PROVISIONAL" not in (tmp_path / "out" / "grounded-compare-t.md").read_text()
+
+
+def test_provisional_eval_needs_the_flag_and_gets_the_banner(
+    files: dict[str, Path], tmp_path: Path
+) -> None:
+    named = _named(files, tmp_path)
+    _register(tmp_path, named, scored=False)
+    files["eval"] = named
+    res = _cli(files, tmp_path / "out", provisional=False)
+    assert res.exit_code == 3 and "provisional" in json.loads(res.output)["error"]
+    res = _cli(files, tmp_path / "out")
+    assert res.exit_code == 0, res.output
+    data = json.loads((tmp_path / "out" / "grounded-compare-t.json").read_text())
+    assert data["eval_freeze"]["status"] == "provisional" and data["eval_freeze"]["scored"] is False
+    md = (tmp_path / "out" / "grounded-compare-t.md").read_text()
+    assert "PROVISIONAL EVAL (provisional): not the eval of record" in md
+
+
+def test_status_is_per_key_and_per_file_name(files: dict[str, Path], tmp_path: Path) -> None:
+    """Identical bytes registered under another E, or a file named otherwise, do not count."""
+    registered = _named(files, tmp_path, "eval-grounded-v1.jsonl")
+    _register(tmp_path, registered, scored=True)
+    files["eval"] = _named(files, tmp_path, "eval-grounded-v2.jsonl")
+    res = _cli(files, tmp_path / "out", provisional=False)
+    assert res.exit_code == 3 and "unregistered" in json.loads(res.output)["error"]
+    files["eval"] = _named(files, tmp_path, "renamed.jsonl")  # same bytes, not the key's name
+    res = _cli(files, tmp_path / "out", provisional=False)
+    assert res.exit_code == 3 and "unregistered" in json.loads(res.output)["error"]
+
+
+def test_superseded_eval_is_not_final(files: dict[str, Path], tmp_path: Path) -> None:
+    from cx_voice.data import eval_freeze as fz
+
+    named = _named(files, tmp_path)
+    idx = _register(tmp_path, named, scored=False)
+    with idx.transaction() as tx:
+        plan = tx.decide(
+            template_id="tmpl-1", template_sha256="t" * 64, eval_version=1,
+            data=b'{"id": "other"}\n', content_digest="d" * 64, rows=1, scored=True,
+            freeze_unscored_eval=False, replace_provisional_eval=True,
+            provenance=fz.Provenance("/b", "cfg", "run10", "g" * 40, False),
+        )  # fmt: skip
+        tx.commit(plan)
+    files["eval"] = named
+    res = _cli(files, tmp_path / "out", provisional=False)
+    assert res.exit_code == 3 and "superseded" in json.loads(res.output)["error"]
+
+
+def test_unreadable_index_always_refuses_even_with_the_flag(
+    files: dict[str, Path], tmp_path: Path
+) -> None:
+    named = _named(files, tmp_path)
+    idx = _register(tmp_path, named, scored=True)
+    idx.key_path("tmpl-1", 1).write_text("{")
+    files["eval"] = named
+    res = _cli(files, tmp_path / "out")  # --allow-provisional given
+    assert res.exit_code == 3 and "freeze key file" in json.loads(res.output)["error"]
+    assert not (tmp_path / "out").exists()

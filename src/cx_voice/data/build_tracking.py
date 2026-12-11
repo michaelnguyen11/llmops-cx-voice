@@ -529,8 +529,23 @@ class BuildRecorder:
         if result.review_sample.get("turn"):
             t.log_table(run_id, result.review_sample, "review_sample.json")
         t.set_tags(run_id, {"cxv.scored": _text(result.scored)})
+        self._log_freeze(t, run_id, result)
         if result.stored_only:
             t.set_tags(run_id, {"cxv.stored_only": "true", "cxv.partial": _text(result.partial)})
+
+    @staticmethod
+    def _log_freeze(t: Tracker, run_id: str, result: BuildResult) -> None:
+        """G.11: the grounded eval freeze state of the build (spec 2.4 Manifest fields)."""
+        grounded = result.manifest["build"].get("grounded") or {}
+        freeze = (grounded.get("variants") or {}).get("eval_freeze")
+        if not isinstance(freeze, dict):
+            return
+        tags = {"cxv.eval_grounded_state": str(freeze.get("state"))}
+        if isinstance(freeze.get("provisional"), bool):
+            tags["cxv.eval_provisional"] = _text(freeze["provisional"])
+        t.set_tags(run_id, tags)
+        if freeze.get("sha256"):
+            t.log_params(run_id, {"eval_grounded_sha256": str(freeze["sha256"])})
 
     # -- publish -----------------------------------------------------------------------------
 

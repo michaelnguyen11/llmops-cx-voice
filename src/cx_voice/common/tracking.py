@@ -24,11 +24,13 @@ import json
 import logging
 import os
 import re
+import tempfile
 import threading
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import yaml
@@ -592,9 +594,36 @@ class Tracker:
             )
         return str(runs[0].info.run_id) if runs else None
 
+    def find_run_by_param(self, key: str, value: str) -> str | None:
+        """Newest run of the experiment with param ``key=value`` (``None`` if there is none)."""
+        safe = value.replace("'", "''")
+        exp_id = self.lookup_experiment_id()
+        if exp_id is None:
+            return None
+        with self._guard("find_run_by_param"):
+            runs = self.client.search_runs(
+                [exp_id],
+                filter_string=f"params.`{key}` = '{safe}'",
+                order_by=["attributes.start_time DESC"],
+                max_results=1,
+            )
+        return str(runs[0].info.run_id) if runs else None
+
     def get_run_tags(self, run_id: str) -> dict[str, str]:
         with self._guard("get_run"):
             return dict(self.client.get_run(run_id).data.tags)
+
+    def get_run_end_time(self, run_id: str) -> int | None:
+        """End time of a run in epoch milliseconds (``None`` while it is running)."""
+        with self._guard("get_run"):
+            end = self.client.get_run(run_id).info.end_time
+        return int(end) if end is not None else None
+
+    def load_json_artifact(self, run_id: str, artifact_file: str) -> Any:
+        """The parsed JSON of a run artifact (``TrackingError`` when it is missing)."""
+        with tempfile.TemporaryDirectory() as tmp, self._guard("download_artifacts"):
+            local = self.client.download_artifacts(run_id, artifact_file, tmp)
+            return json.loads(Path(local).read_text(encoding="utf-8"))
 
     def finish_run(self, run_id: str, ok: bool = True) -> None:
         self.end_run(run_id, "FINISHED" if ok else "FAILED")
