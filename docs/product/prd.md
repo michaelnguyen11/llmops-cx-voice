@@ -62,7 +62,7 @@ Priority: **M** = must for Phase −1, **S** = should, **C** = could.
 | FR-D4 | Drop or tag templated replies and near-duplicates | M |
 | FR-D5 | Score agent turns with the judge model and drop low scores as training targets, within a scoring budget (`score.max_turns`): sources marked `sample` are sampled by whole conversation to fit it (ADR-017) | S |
 | FR-D6 | Build ms-swift SFT records, OPSD prompts (`teacher_id`, `teacher_prompt` for voice rows) and eval items | M |
-| FR-D7 | Split by conversation into train, dev and a frozen eval set | M |
+| FR-D7 | Split by conversation into train, test (was dev) and a frozen eval set | M |
 | FR-D8 | Publish a dataset version to a private HF Hub repo with a tag and a dataset card; log it to MLflow as an input (Hub repo and tag) | M |
 | FR-D9 | Keep source and license on every row | M |
 

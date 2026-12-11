@@ -383,7 +383,7 @@ def test_build_dataset_hook_labels_grounded(
     assert v["template"] == template_info() and v["top_k"] == 3
     assert set(v["files"]) == {
         vm.GROUNDED_SFT_TRAIN,
-        vm.GROUNDED_SFT_DEV,
+        vm.GROUNDED_SFT_TEST,
         vm.GROUNDED_OPSD_VOICE,
         vm.grounded_eval_path(1),
     }
@@ -446,17 +446,17 @@ def test_cli_label_flag_rules(settings: Any, tmp_path: Path) -> None:
 
 def test_label_splits_widen_the_pool_without_reordering_train() -> None:
     convs = pool_convs()
-    convs.append(conv("dv", split="dev", domain="ssa"))
+    convs.append(conv("dv", split="test", domain="ssa"))
     train = lb.ordered_pool(lb.eligible_targets(convs), 42)
-    both = lb.ordered_pool(lb.eligible_targets(convs, ("train", "dev", "eval")), 42)
-    assert {t.split for t in both} == {"train", "dev", "eval"}
+    both = lb.ordered_pool(lb.eligible_targets(convs, ("train", "test", "eval")), 42)
+    assert {t.split for t in both} == {"train", "test", "eval"}
     assert [t for t in both if t.split == "train"] == train  # cached train verdicts stay valid
     with pytest.raises(ValueError, match="label split"):
-        lb.eligible_targets(convs, ("test",))
+        lb.eligible_targets(convs, ("validation",))
     _, rep = lb.label_conversations(
-        convs, CHUNKS, SCORE, FakeJudge(), seed=42, limit=60, splits=("dev", "train")
+        convs, CHUNKS, SCORE, FakeJudge(), seed=42, limit=60, splits=("test", "train")
     )
-    assert rep.splits == ["train", "dev"] and rep.as_dict()["label_splits"] == ["train", "dev"]
+    assert rep.splits == ["train", "test"] and rep.as_dict()["label_splits"] == ["train", "test"]
     assert rep.pool == 48 + 1
 
 

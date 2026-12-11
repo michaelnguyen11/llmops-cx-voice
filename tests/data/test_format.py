@@ -45,7 +45,7 @@ def _no_short_target_rule(monkeypatch: pytest.MonkeyPatch) -> None:
 PERSONA = "Plain, short, specific. Never claim to be human."
 GOLD_FILES = [
     "sft/train.jsonl",
-    "sft/dev.jsonl",
+    "sft/test.jsonl",
     "opsd/voice.jsonl",
     "opsd/base.jsonl",
     "eval/eval-v1.jsonl",
@@ -53,7 +53,7 @@ GOLD_FILES = [
 ]
 
 
-def make_cfg(dev: float = 0.3, eval_: float = 0.3, seed: int = 42) -> DataConfig:
+def make_cfg(test: float = 0.3, eval_: float = 0.3, seed: int = 42) -> DataConfig:
     src: dict[str, Any] = {
         "abcd": {"role": "voice", "url": "https://example.com/abcd", "license": "MIT"},
         "twitter": {"role": "voice", "hf_id": "x/twitter"},
@@ -66,7 +66,7 @@ def make_cfg(dev: float = 0.3, eval_: float = 0.3, seed: int = 42) -> DataConfig
             "output_repo": "org/data",
             "sources": src,
             "score": {"judge": {"backend": "anthropic", "model": "m"}},
-            "split": {"dev": dev, "eval": eval_, "seed": seed},
+            "split": {"test": test, "eval": eval_, "seed": seed},
         }
     )
 
@@ -111,13 +111,13 @@ def test_no_conversation_in_more_than_one_split() -> None:
     seen: dict[str, str] = {}
     groups: dict[str, list[Any]] = {
         "train": [*ds.sft_train, *ds.opsd_voice, *ds.opsd_base],
-        "dev": list(ds.sft_dev),
+        "test": list(ds.sft_test),
         "eval": list(ds.eval_items),
     }
     for split, rows in groups.items():
         for r in rows:
             assert seen.setdefault(conv_of(r.id), split) == split
-    assert set(seen.values()) == {"train", "dev", "eval"}
+    assert set(seen.values()) == {"train", "test", "eval"}
 
 
 def test_split_counts_cover_every_conversation_once() -> None:
@@ -136,25 +136,25 @@ def test_dialogue_key_groups_share_a_split() -> None:
     assert all(len(s) == 1 for s in by_key.values())
     # the key, not the id, decides: same key, different ids -> same split for any seed
     for seed in range(20):
-        sc = SplitConfig(dev=0.3, eval=0.3, seed=seed)
+        sc = SplitConfig(test=0.3, eval=0.3, seed=seed)
         a = mk("a", ("customer", "x"), ("agent", "y"), source="ubuntu", meta={"dialogue_key": "k"})
         b = mk("b", ("customer", "x"), ("agent", "y"), source="ubuntu", meta={"dialogue_key": "k"})
         assert split_of(a, sc) == split_of(b, sc)
 
 
 def test_split_fractions_roughly_hold() -> None:
-    sc = SplitConfig(dev=0.1, eval=0.2, seed=1)
-    counts = {"train": 0, "dev": 0, "eval": 0}
+    sc = SplitConfig(test=0.1, eval=0.2, seed=1)
+    counts = {"train": 0, "test": 0, "eval": 0}
     for i in range(4000):
         counts[split_of(mk(str(i), ("customer", "a"), ("agent", "b")), sc)] += 1
     assert abs(counts["eval"] / 4000 - 0.2) < 0.03
-    assert abs(counts["dev"] / 4000 - 0.1) < 0.03
+    assert abs(counts["test"] / 4000 - 0.1) < 0.03
 
 
 def test_seed_changes_the_split() -> None:
     convs = [mk(str(i), ("customer", "a"), ("agent", "b")) for i in range(200)]
-    a = [split_of(c, SplitConfig(seed=1, dev=0.3, eval=0.3)) for c in convs]
-    b = [split_of(c, SplitConfig(seed=2, dev=0.3, eval=0.3)) for c in convs]
+    a = [split_of(c, SplitConfig(seed=1, test=0.3, eval=0.3)) for c in convs]
+    b = [split_of(c, SplitConfig(seed=2, test=0.3, eval=0.3)) for c in convs]
     assert a != b
 
 
@@ -163,7 +163,7 @@ def test_seed_changes_the_split() -> None:
 
 def test_sft_rows_shape() -> None:
     ds, _ = run()
-    rows = ds.sft_train + ds.sft_dev
+    rows = ds.sft_train + ds.sft_test
     assert rows
     for r in rows:
         assert r.messages[0].role == "system" and r.messages[0].content == student_system()
@@ -222,7 +222,7 @@ def test_history_starts_with_customer_and_merges() -> None:
 
 def test_sft_rows_carry_license_and_score() -> None:
     ds, _ = run()
-    lic = {r.source: r.license for r in ds.sft_train + ds.sft_dev}
+    lic = {r.source: r.license for r in ds.sft_train + ds.sft_test}
     assert lic["twitter"] == "CC-BY-NC-SA-4.0" and lic["ubuntu"] == "unknown"
 
 
@@ -418,8 +418,8 @@ def test_mix_applied_and_recorded() -> None:
 
 
 def test_mix_sampling_is_seeded() -> None:
-    cfg1 = make_cfg(dev=0.05, eval_=0.05, seed=1)
-    cfg2 = make_cfg(dev=0.05, eval_=0.05, seed=2)
+    cfg1 = make_cfg(test=0.05, eval_=0.05, seed=1)
+    cfg2 = make_cfg(test=0.05, eval_=0.05, seed=2)
     a, _ = run(cfg=cfg1)
     b, _ = run(cfg=cfg1)
     c, _ = run(cfg=cfg2)
@@ -523,10 +523,10 @@ def test_rescore_changes_eval_membership_and_is_refused(tmp_path: Path) -> None:
 
 def test_bitext_never_in_sft_or_opsd(tmp_path: Path) -> None:
     ds, _ = run()
-    for r in [*ds.sft_train, *ds.sft_dev, *ds.opsd_voice, *ds.opsd_base]:
+    for r in [*ds.sft_train, *ds.sft_test, *ds.opsd_voice, *ds.opsd_base]:
         assert not r.id.startswith("bitext:") and r.source != "bitext"
     write_dataset(ds, tmp_path)
-    for rel in ("sft/train.jsonl", "sft/dev.jsonl", "opsd/voice.jsonl", "opsd/base.jsonl"):
+    for rel in ("sft/train.jsonl", "sft/test.jsonl", "opsd/voice.jsonl", "opsd/base.jsonl"):
         text = (tmp_path / rel).read_text()
         assert "bitext" not in text and "frustration" not in text
 
@@ -534,7 +534,7 @@ def test_bitext_never_in_sft_or_opsd(tmp_path: Path) -> None:
 def test_eval_conversations_never_train() -> None:
     ds, _ = run()
     eval_ids = {conv_of(i.id) for i in ds.eval_items}
-    train_ids = {conv_of(r.id) for r in ds.sft_train + ds.sft_dev + ds.opsd_voice + ds.opsd_base}
+    train_ids = {conv_of(r.id) for r in ds.sft_train + ds.sft_test + ds.opsd_voice + ds.opsd_base}
     assert not eval_ids & train_ids
 
 
@@ -578,7 +578,7 @@ def test_every_written_row_validates(tmp_path: Path) -> None:
     write_dataset(run()[0], tmp_path)
     models: dict[str, Any] = {
         "sft/train.jsonl": SFTRow,
-        "sft/dev.jsonl": SFTRow,
+        "sft/test.jsonl": SFTRow,
         "opsd/voice.jsonl": OPSDRow,
         "opsd/base.jsonl": OPSDRow,
         "eval/eval-v1.jsonl": EvalItem,

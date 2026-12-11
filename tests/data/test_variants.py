@@ -44,10 +44,10 @@ LONG = " with enough words to be a usable filler chunk for another domain of the
 
 
 def make_cfg(
-    *, dev: float = 0.0, eval_: float = 0.0, seed: int = 42, **grounded: Any
+    *, test: float = 0.0, eval_: float = 0.0, seed: int = 42, **grounded: Any
 ) -> DataConfig:
     raw = json.loads(json.dumps(DATA))
-    raw["split"] = {"dev": dev, "eval": eval_, "seed": seed}
+    raw["split"] = {"test": test, "eval": eval_, "seed": seed}
     raw["sources"]["multidoc2dial"] = {
         "role": "grounded",
         "url": "https://example.com/md2d",
@@ -554,7 +554,7 @@ def _grounded_result(md: Sequence[Conversation]) -> GroundedResult:
 def test_min_grounded_share_refuses_a_full_build(tmp_path: Path) -> None:
     md = [md_conv(f"g{k}", GOOD) for k in range(3)]
     md += [md_conv(f"u{k}", None) for k in range(40)]  # unlabelled: eligible, no rows
-    md += [md_conv(f"d{k}", None, split="dev") for k in range(40)]  # dev: not labelled
+    md += [md_conv(f"d{k}", None, split="test") for k in range(40)]  # test: not labelled
     cfg = make_cfg(min_grounded_share=0.5)
     kw = {"persona": PERSONA, "eval_version": 1, "retriever": FakeRetriever(GOV)}
     with pytest.raises(MixError, match="min_grounded_share"):
@@ -565,12 +565,12 @@ def test_min_grounded_share_refuses_a_full_build(tmp_path: Path) -> None:
     )
     gs = m["grounded_share"]
     assert any("WARNING" in n for n in notes) and not gs["ok"]
-    # supply over TRAIN only (dev is not labelled), re-checked after option (a): 3 candidates,
+    # supply over TRAIN only (test is not labelled), re-checked after option (a): 3 candidates,
     # 1 converted to not_covered -> 2 / 43 eligible train turns
     assert gs["splits"] == ["train"] and gs["eligible_turns"] == 43
     assert gs["grounded_supply_before_conversion"] == 3 and m["converted"]["planned"] == 1
     assert gs["grounded_supply"] == 2 and gs["share"] == pytest.approx(2 / 43)
-    assert gs["eligible_by_split"]["dev"] == 40
+    assert gs["eligible_by_split"]["test"] == 40
     assert gs["projected_share"] == pytest.approx(2 / 3)  # of 3 labelled eligible turns
 
 
@@ -867,7 +867,7 @@ def test_full_build_skips_an_empty_eval_file(tmp_path: Path) -> None:
 
 
 def test_hold_pool_texts_never_cross_splits() -> None:
-    cfg = make_cfg(dev=0.3, eval_=0.3)
+    cfg = make_cfg(test=0.3, eval_=0.3)
     convs = [
         abcd_conv(f"h{k}", "Can you help?", f"Let me check that, one moment {'.' * k}")
         for k in range(40)
@@ -895,19 +895,20 @@ def test_label_splits_are_checked() -> None:
     assert "--no-publish" in (check(opts(p, label_limit=5)) or "")
     assert check(opts(p, no_publish=True, label_limit=5)) is None
     assert check(opts(p, label_all=True)) is None  # a full label run may publish (no cite stage)
-    assert "--label-splits" in (check(opts(p, no_publish=True, label_splits=("test",))) or "")
+    assert "--label-splits" in (check(opts(p, no_publish=True, label_splits=("validation",))) or "")
     assert check(opts(p, no_publish=True, label_splits=("train", "train"))) is not None
-    assert check(opts(p, no_publish=True, label_splits=("train", "dev", "eval"))) is None
+    assert check(opts(p, no_publish=True, label_splits=("train", "test", "eval"))) is None
     g = make_cfg()
     assert "--no-label" in (
-        cli_ops.label_guard(g, opts(p, no_label=True, label_splits=("dev",))) or ""
+        cli_ops.label_guard(g, opts(p, no_label=True, label_splits=("test",))) or ""
     )
     from cx_voice.common.env import Settings
 
     s = Settings.model_construct(cxv_cache_dir=Path("/c"))
     name = lambda **kw: cli_ops.local_dir(s, opts(p, **kw), "h").name  # noqa: E731
     assert name(label_limit=3).endswith("-label3")
-    assert name(label_splits=("train", "dev")).endswith("-lstrain+dev")
+    # legacy name in the dir (shim, task 1.6; tests/data/test_split_rename.py)
+    assert name(label_splits=("train", "test")).endswith("-lstrain+dev")
 
 
 def test_opsd_rows_over_the_length_guard_are_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1254,7 +1255,7 @@ def test_link_counts_are_over_written_rows() -> None:
     rep = VariantReport()
     appended = LinkTarget("a\nL {{link:1}}", appended="L {{link:n}}", main_linkable=True)
     vm._count_links(LinkTarget("a {{link:1}}", mapped=2, main_linkable=True), "train", rep)
-    vm._count_links(appended, "dev", rep)
+    vm._count_links(appended, "test", rep)
     vm._count_links(LinkTarget("plain", main_linkable=False), "train", rep)
     vm._count_links(None, "train", rep)
     vm._count_links(LinkTarget("long", append_skipped=True, main_linkable=True), "train", rep)
@@ -1262,4 +1263,4 @@ def test_link_counts_are_over_written_rows() -> None:
     assert lk["append_skipped_too_long"] == 1
     assert (lk["mapped"], lk["appended"], lk["rows_with_mapped_link"]) == (2, 1, 1)
     assert lk["appended_by_phrase"] == {"L {{link:n}}": 1} and lk["main_not_linkable"] == 1
-    assert lk["by_split"] == {"dev": {"appended": 1}, "train": {"mapped": 1, "none": 2}}
+    assert lk["by_split"] == {"test": {"appended": 1}, "train": {"mapped": 1, "none": 2}}

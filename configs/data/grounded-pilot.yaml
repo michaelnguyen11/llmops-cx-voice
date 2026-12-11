@@ -45,7 +45,7 @@ data:
     opd_prompts: {voice: 0.7, base: 0.3}
   split:
     by: conversation
-    dev: 0.05
+    test: 0.05
     eval: 0.05
     seed: 42
   grounded:
@@ -58,7 +58,8 @@ data:
     min_grounded_share: 0.2
     filler_source: abcd        # real ABCD agent turns for small_talk and not_covered targets
     # Owner decision 2026-12-10 (ADR-018 amendment 4, option C): 5% of the labelled train
-    # conversations (per domain, whole conversations, seed 42) become validation and 5% the
-    # frozen test split. The corpus's own dev / eval conversations are not used (unlabelled).
-    # Build with --label-splits train,dev,eval (enforced, exit 3) so the moved conversations' labels are read.
-    resplit: {from: train, dev: 0.05, eval: 0.05, seed: 42}
+    # conversations (per domain, whole conversations, seed 42) become `test` (held out during
+    # development; was `dev`) and 5% the frozen `eval` split. The corpus's own validation / test
+    # conversations are not used (unlabelled).
+    # Build with --label-splits train,test,eval (enforced, exit 3) so the moved conversations' labels are read.
+    resplit: {from: train, test: 0.05, eval: 0.05, seed: 42}

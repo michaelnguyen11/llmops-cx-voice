@@ -42,7 +42,7 @@ def options(path: Path, tmp_path: Path, **kw: Any) -> cli_ops.BuildOptions:
         "no_publish": True,
         "no_score": True,
         "label_limit": 50,
-        "label_splits": ("train", "dev", "eval"),
+        "label_splits": ("train", "test", "eval"),
         "out_dir": tmp_path / "out",
     }
     return cli_ops.BuildOptions(path, **{**base, **kw})

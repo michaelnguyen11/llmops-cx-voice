@@ -265,7 +265,7 @@ def test_partial_publish_pushes_no_eval_and_creates_no_eval_tag(
     assert hub.events == ["v1"] and set(hub.tags) == {"v1"}
     files = hub.uploads[0]["files"]
     assert not any("eval" in f.split("/")[:-1] or "eval" in f for f in files if f != "README.md")
-    assert {"sft/train.jsonl", "sft/dev.jsonl", "opsd/voice.jsonl", "manifest.json"} <= set(files)
+    assert {"sft/train.jsonl", "sft/test.jsonl", "opsd/voice.jsonl", "manifest.json"} <= set(files)
     assert any(pub.is_eval_file(n) for n in partial_build.manifest["files"])  # built, not pushed
     pushed = json.loads(hub.read_file(REPO, "dataset", "manifest.json", "v1"))
     assert not any(pub.is_eval_file(n) for n in pushed["files"])
@@ -298,7 +298,7 @@ def test_partial_card_banner_is_on_top_and_lists_no_eval_file(
     r = partial_build
     assert body.startswith(
         f"> **PARTIAL: {r.turns_scored} of {r.turns_total} turns scored (stored-only build); "
-        "test set not included or frozen; not for approval; the complete scored set will be a "
+        "eval set not included or frozen; not for approval; the complete scored set will be a "
         "later version**"
     )
     assert "eval/eval-v1.jsonl" not in card and "No eval file is included" in card
@@ -469,7 +469,7 @@ def grounded_opts(path: Path, tmp_path: Path, **kw: Any) -> cli_ops.BuildOptions
     base: dict[str, Any] = {
         "no_publish": True,
         "stored_only": True,
-        "label_splits": ("train", "dev", "eval"),
+        "label_splits": ("train", "test", "eval"),
         "out_dir": tmp_path / "g",
     }
     return cli_ops.BuildOptions(path, **{**base, **kw})

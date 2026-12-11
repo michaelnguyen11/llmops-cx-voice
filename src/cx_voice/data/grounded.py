@@ -83,7 +83,7 @@ class RetrieveReport:
     resplit_moved: Counter[tuple[str, str]] = field(default_factory=Counter)
     """Conversations moved out of train by ``grounded.resplit``, by ``(domain, new split)``."""
     resplit_unused: Counter[str] = field(default_factory=Counter)
-    """Conversations of the corpus's own dev / eval, unused with a re-split, by original split."""
+    """Conversations of the data.split test / eval, unused with a re-split, by original split."""
 
     @staticmethod
     def _sum(c: Counter[tuple[str, str]], domain: str | None, split: str | None) -> int:
@@ -435,7 +435,7 @@ def run_variants(
     link rules (ADR-018 amendment 5, G.5: a matching URL becomes ``{{link:n}}``, a reply with no
     link gets one mined closing line); there are no citation markers (amendment 3).
     Refuses a full build under ``min_grounded_share``
-    (:class:`GroundedShareError`, measured on supply over the labelled train/dev splits); a pilot
+    (:class:`GroundedShareError`, measured on supply over the labelled train/test splits); a pilot
     build only warns.
     """
     assert cfg.grounded is not None

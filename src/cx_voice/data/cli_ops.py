@@ -32,7 +32,7 @@ from cx_voice.common.tracking import Tracker, TrackingError, TrackingServerError
 from cx_voice.data.attempts import LEDGER_FILE, AttemptLedger, group_id
 from cx_voice.data.build import BuildResult, build_dataset
 from cx_voice.data.build_tracking import BuildRecorder
-from cx_voice.data.format import FrozenEvalError, data_config_hash
+from cx_voice.data.format import FrozenEvalError, data_config_hash, legacy_dump, legacy_split
 from cx_voice.data.label import (
     LABEL_SPLITS,
     label_run_name,
@@ -42,7 +42,7 @@ from cx_voice.data.label import (
 from cx_voice.data.loaders import LoaderError
 from cx_voice.data.publish import PublishRefused, approve, publish
 from cx_voice.data.redact import Analyzer
-from cx_voice.data.resplit import DEV, EVAL
+from cx_voice.data.resplit import EVAL, TEST
 from cx_voice.data.retrieve import RetrieverError
 from cx_voice.data.score import (
     StoredOnlyJudge,
@@ -88,7 +88,7 @@ class BuildOptions:
     no_stage_cache: bool = False
     """Recompute every stage instead of reusing ``<build_dir>/.stages``."""
     label_splits: tuple[str, ...] = ("train",)
-    """Grounded: splits the label stage labels (``--label-splits``; dev / eval: owner decision)."""
+    """Grounded: splits the label stage labels (``--label-splits``; test / eval: owner decision)."""
     label_cache_only: bool = False
     """Grounded: read labels from the store and fail on the first miss; no judge is started."""
     stored_only: bool = False
@@ -150,9 +150,11 @@ def score_run_name(cfg: DataConfig) -> str:
 def legacy_score_run_name(cfg: DataConfig) -> str:
     """The pre-ADR-017 store name: the whole data-config hash with the backend neutralised.
 
-    Kept only so :func:`migrate_score_store` can find the pilot store (``f21d819be0bf``).
+    Kept only so :func:`migrate_score_store` can find the pilot store (``f21d819be0bf``). The
+    renamed split keys are dumped under their legacy names (shim, task 1.6: the store name is a
+    hash of the config dump as it was).
     """
-    dump = with_backend(cfg, "anthropic").model_dump(mode="json")
+    dump = legacy_dump(with_backend(cfg, "anthropic"))
     dump["score"].pop("max_turns", None)
     for src in dump["sources"].values():
         src.pop("sample", None)
@@ -218,6 +220,10 @@ def attempt_ledger(
     the label judge (``--no-score --label-all`` / ``--label-limit N``) keys it on the label
     store, so a label run that spans usage-limit windows has its own group and cumulative
     ``judge.label.*`` counters.
+
+    Deliberate shim (task 1.6): ``label_splits`` enter the group with their legacy names
+    (``test`` -> ``dev``), so the group of a build started before the rename (the paused v1
+    usage-limit attempts) is the same group.
     """
     if opts.stored_only:  # no judge call, so no usage-limit pause to resume
         return None
@@ -229,7 +235,7 @@ def attempt_ledger(
         kind, store = "score", score_run_name(cfg)
     flags = (
         opts.limit, opts.score_limit, opts.label_limit, opts.label_all, opts.no_label,
-        opts.label_splits, opts.eval_version,
+        tuple(legacy_split(s) for s in opts.label_splits), opts.eval_version,
     )  # fmt: skip
     return AttemptLedger(
         settings.cxv_runs_dir / kind / store / LEDGER_FILE, group_id(cfg_hash, store, flags)
@@ -305,10 +311,10 @@ def label_guard(cfg: DataConfig, opts: BuildOptions) -> str | None:
             "a grounded build labels every train turn with the judge: pass --label-limit N (pilot, "
             "needs --no-publish), --label-all (full run, owner approval) or --no-label"
         )
-    if cfg.grounded.resplit is not None and not {DEV, EVAL} <= set(opts.label_splits):
+    if cfg.grounded.resplit is not None and not {TEST, EVAL} <= set(opts.label_splits):
         return (
-            "data.grounded.resplit moves train conversations to dev / eval: pass "
-            "--label-splits train,dev,eval (their labels are read from the label store); "
+            "data.grounded.resplit moves train conversations to test / eval: pass "
+            "--label-splits train,test,eval (their labels are read from the label store); "
             f"got {','.join(opts.label_splits)}"
         )
     return None
@@ -379,7 +385,9 @@ def local_dir(settings: Settings, opts: BuildOptions, cfg_hash: str) -> Path:
     sample = f"-limit{opts.limit}" if opts.limit is not None else ""
     sample += f"-score{opts.score_limit}" if opts.score_limit is not None else ""
     sample += f"-label{opts.label_limit}" if opts.label_limit is not None else ""
-    sample += f"-ls{'+'.join(opts.label_splits)}" if opts.label_splits != ("train",) else ""
+    # legacy names (test -> dev) keep the directory of builds made before the rename (task 1.6)
+    legacy = "+".join(legacy_split(s) for s in opts.label_splits)
+    sample += f"-ls{legacy}" if opts.label_splits != ("train",) else ""
     return settings.cxv_cache_dir / "data" / f"{cfg_hash}-e{opts.eval_version}-{kind}{sample}"
 
 
@@ -409,6 +417,11 @@ def _check_options(opts: BuildOptions) -> str | None:
         return "--label-cache-only needs --label-limit N or --label-all (it reads, never sends)"
     if sum([opts.label_limit is not None, opts.label_all, opts.no_label]) > 1:
         return "use only one of --label-limit, --label-all, --no-label"
+    if "dev" in opts.label_splits:
+        return (
+            "--label-splits: the split `dev` was renamed to `test` (dev -> test; eval is "
+            f"unchanged): use {','.join(LABEL_SPLITS)}"
+        )
     bad = [s for s in opts.label_splits if s not in LABEL_SPLITS]
     if not opts.label_splits or bad or len(set(opts.label_splits)) != len(opts.label_splits):
         return f"--label-splits takes distinct values of {','.join(LABEL_SPLITS)}"

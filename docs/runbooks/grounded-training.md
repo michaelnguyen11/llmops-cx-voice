@@ -6,7 +6,7 @@ ms-swift line it relies on (commit `93e0f54`).
 
 | Config | Command | Data (dataset `vN`) | Changes from the plain config |
 |---|---|---|---|
-| `configs/swift/sft-qwen35-4b-grounded.yaml` | `swift sft` | `grounded/sft/train.jsonl`, `grounded/sft/dev.jsonl` | `max_length` 4096 → 3072 |
+| `configs/swift/sft-qwen35-4b-grounded.yaml` | `swift sft` | `grounded/sft/train.jsonl`, `grounded/sft/test.jsonl` | `max_length` 4096 → 3072 |
 | `configs/swift/opsd-qwen35-4b-grounded.yaml` | `swift rlhf --rlhf_type gkd` | `grounded/opsd/voice.jsonl`; `--adapter` = the grounded SFT LoRA | `max_completion_length` 256 → 128, `vllm_gpu_memory_utilization` 0.5 → 0.25, new `vllm_max_model_len: 4096`, new `vllm_limit_mm_per_prompt: '{"image": 0, "video": 0}'` (`max_length` stays 4096) |
 
 Everything else is unchanged and fixed by the owner: LoRA r64/α128 on all linear layers,
@@ -37,7 +37,8 @@ uv run cxv train run configs/swift/opsd-qwen35-4b-grounded.yaml --data vN --adap
 ```
 
 For these two configs (file stem ending `-grounded`) it injects the `grounded/...` files and leaves
-`val_dataset` out while `grounded/sft/dev.jsonl` is empty (G.3 labels train turns only).
+`val_dataset` out while `grounded/sft/test.jsonl` is empty (G.3 labels train turns only). The file
+was called `dev.jsonl` before task 1.6.
 
 **By hand (fallback):** through the queue (as in `ms-swift-spike.md`). `swift <cmd> <file.yaml>`
 expands the YAML into flags placed before the ones that follow, so later flags win
@@ -66,11 +67,11 @@ but `swift rlhf --adapters <local dir>` (ms-swift).
    RUN=grounded-sft-$(date -u +%Y%m%dT%H%M%SZ); OUT=$CXV_RUNS_DIR/$RUN
    uv run cxv queue submit --image swift -- \
      swift sft configs/swift/sft-qwen35-4b-grounded.yaml \
-     --dataset "$DATA/grounded/sft/train.jsonl" --val_dataset "$DATA/grounded/sft/dev.jsonl" \
+     --dataset "$DATA/grounded/sft/train.jsonl" --val_dataset "$DATA/grounded/sft/test.jsonl" \
      --output_dir "$OUT" --add_version false --run_name "$RUN"
    ```
 
-   Drop `--val_dataset` when `grounded/sft/dev.jsonl` is empty (today it is: only train turns are
+   Drop `--val_dataset` when `grounded/sft/test.jsonl` is empty (today it is: only train turns are
    labelled), and then there is no eval during SFT.
 
 4. **OPSD**, from the SFT checkpoint directory:
@@ -210,17 +211,17 @@ the label stage's prompts and cache keys do not change, so no label is re-reques
 ## Option C re-split (G.9)
 
 `data.grounded.resplit` (set in `configs/data/grounded-pilot.yaml`) moves 5% + 5% of the train
-conversations (whole, per domain, seed 42) to dev and eval; the corpus's own dev / eval conversations
-are not used. Build with `--label-splits train,dev,eval`: moved conversations keep their label
+conversations (whole, per domain, seed 42) to test and eval; the conversations `data.split` put in
+test / eval are not used. Build with `--label-splits train,test,eval`: moved conversations keep their label
 `custom_id`, so the verdicts come from the label store and nothing new is sent. Check
 `retrieve` report `resplit` (moved per domain and split, unused per original split). The
-eval file is frozen like `eval-grounded-v1`; a different plan needs a new eval version. Dev / eval
+eval file is frozen like `eval-grounded-v1`; a different plan needs a new eval version. Test / eval
 documents also appear in train (ADR-018 amendment 4, accepted).
 
 ## Full CPU build with no judge call (G.9)
 
 `cxv data build --config configs/data/grounded-pilot.yaml --no-score --no-publish --label-all
---label-splits train,dev,eval --label-cache-only` runs load, clean, redact, de-macro, sample, format,
+--label-splits train,test,eval --label-cache-only` runs load, clean, redact, de-macro, sample, format,
 retrieve, label (store only), variants and write, and logs one MLflow run. What can call `claude`:
 
 - **score** (v1 scoring, `claude_cli`): skipped with `--no-score`. The score stores hold about a
@@ -238,7 +239,7 @@ retrieve, label (store only), variants and write, and logs one MLflow run. What 
 - **Provisional freeze.** A `--no-score` build's `grounded/eval/eval-grounded-v1.jsonl` is an
   unscored, local, provisional freeze, not the eval of record: its ABCD items (abstain and
   small_talk, 283 of 1,186 in the first build; sha256 `3e307cc7...`) are not filtered by
-  `min_score`. The grounded train and dev files' ABCD `small_talk` / `not_covered` rows are
+  `min_score`. The grounded train and test files' ABCD `small_talk` / `not_covered` rows are
   affected the same way. `grounded/manifest.json` records `scored: false`. A later scored build
   writes a different directory (the config hash and `-scored` are in its name) and nothing
   refuses it, so the eval of record must be chosen by hand until grounded publishing exists.
@@ -248,6 +249,12 @@ retrieve, label (store only), variants and write, and logs one MLflow run. What 
   (follow-up, not done here).
 
 ### Result of the G.9 full CPU build (2026-12-10, provisional, unscored)
+
+Historical record, written before task 1.6 renamed the `dev` split to `test` (owner decision
+2026-12-11): `dev` below is today's `test`, `sft/dev.jsonl` is `sft/test.jsonl` and the directory
+suffix `-lstrain+dev+eval` is kept on purpose (the build directory hash and suffix keep the legacy
+name, so a rebuild with `--label-splits train,test,eval` lands in the same directory; it then
+writes `sft/test.jsonl` next to the old `sft/dev.jsonl`). `eval` is unchanged.
 
 Built from a clean worktree at `154a9de` with the command above; MLflow run
 `bc570d85355f42f8909412b8670e4b0e` (first run, from a dirty tree: `1263ef51ec324d02b29054224e33f0d2`).
@@ -320,9 +327,9 @@ use. So these are derived, not measured:
   ends of the ranges (35% MFU) may be optimistic on a 273 GB/s memory system with ~2k-token
   micro-batches.
 - Padding: batches of 4 padded to their longest row, simulated from the measured lengths.
-- SFT eval: every 200 optimizer steps on dev (`eval_steps` = `save_steps`,
-  `swift/arguments/sft_args.py:419-428`): plain dev ≈ 2.1k rows. Grounded SFT has no eval while
-  `grounded/sft/dev.jsonl` is empty, so none is counted.
+- SFT eval: every 200 optimizer steps on the test split (`eval_steps` = `save_steps`,
+  `swift/arguments/sft_args.py:419-428`): plain test ≈ 2.1k rows. Grounded SFT has no eval while
+  `grounded/sft/test.jsonl` is empty, so none is counted.
 - OPSD per optimizer step: one rollout of 16 prompts (`steps_per_generation` defaults to
   `gradient_accumulation_steps`, `swift/rlhf_trainers/args_mixin.py:205-207`). Generation 3–5 s
   (decode is bandwidth-bound: 9.3 GB of weights / 273 GB/s ≈ 34 ms per token step for the whole

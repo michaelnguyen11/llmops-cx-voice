@@ -204,16 +204,32 @@ class MixConfig(ConfigModel):
         return v
 
 
+def _refuse_renamed_dev(data: Any, where: str) -> Any:
+    """Task 1.6 rename: the ``dev`` key is refused with a pointer to ``test`` (no silent alias)."""
+    if isinstance(data, dict) and "dev" in data:
+        raise ValueError(
+            f"{where}.dev was renamed to {where}.test (dev -> test); eval is unchanged"
+        )
+    return data
+
+
 class SplitConfig(ConfigModel):
     by: Literal["conversation"] = "conversation"
-    dev: float = Field(default=0.05, ge=0.0, lt=1.0)
+    test: float = Field(default=0.05, ge=0.0, lt=1.0)
+    """Share held out during development (ms-swift ``val_dataset``); named ``dev`` before 1.6."""
     eval: float = Field(default=0.05, ge=0.0, lt=1.0)
+    """Share of the frozen final eval set (``eval/eval-v1.jsonl``, Hub tag ``eval-v1``)."""
     seed: int = 42
+
+    @model_validator(mode="before")
+    @classmethod
+    def _refuse_dev(cls, data: Any) -> Any:
+        return _refuse_renamed_dev(data, "data.split")
 
     @model_validator(mode="after")
     def _train_left(self) -> SplitConfig:
-        if self.dev + self.eval >= 1.0:
-            raise ValueError(f"split.dev + split.eval must be < 1, got {self.dev + self.eval:g}")
+        if self.test + self.eval >= 1.0:
+            raise ValueError(f"split.test + split.eval must be < 1, got {self.test + self.eval:g}")
         return self
 
 
@@ -335,22 +351,29 @@ def _default_variants() -> dict[Variant, float]:
 
 class ResplitConfig(ConfigModel):
     """Re-split of the docs corpus (ADR-018 amendment 4, option C): move whole conversations out
-    of train into dev and eval; the corpus's own dev / eval conversations are then unused."""
+    of train into test and eval; the corpus's own validation / test conversations are then unused.
+    ``test`` is the held-out set used during development (named ``dev`` before 1.6); ``eval`` is
+    the frozen final set (``grounded/eval/eval-grounded-v1.jsonl``, Hub tag ``eval-v1``)."""
 
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     from_: Literal["train"] = Field(default="train", alias="from")
     """The split the conversations are taken from (only ``train``)."""
-    dev: float = Field(default=0.05, gt=0.0, lt=0.5)
-    """Share of ``from`` conversations (per domain) that becomes validation."""
+    test: float = Field(default=0.05, gt=0.0, lt=0.5)
+    """Share of ``from`` conversations (per domain) that becomes the ``test`` split."""
     eval: float = Field(default=0.05, gt=0.0, lt=0.5)
-    """Share of ``from`` conversations (per domain) that becomes the test split."""
+    """Share of ``from`` conversations (per domain) that becomes the frozen ``eval`` split."""
     seed: int = 42
+
+    @model_validator(mode="before")
+    @classmethod
+    def _refuse_dev(cls, data: Any) -> Any:
+        return _refuse_renamed_dev(data, "data.grounded.resplit")
 
     @model_validator(mode="after")
     def _train_left(self) -> ResplitConfig:
-        if self.dev + self.eval >= 0.5:
-            raise ValueError("resplit.dev + resplit.eval must be < 0.5 (train keeps the majority)")
+        if self.test + self.eval >= 0.5:
+            raise ValueError("resplit.test + resplit.eval must be < 0.5 (train keeps the majority)")
         return self
 
 

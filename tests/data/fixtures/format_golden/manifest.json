@@ -2,15 +2,15 @@
   "config_hash": "8fbbec298dc7",
   "conversations": {
     "by_split_role": {
-      "dev": {
-        "base": 3,
-        "negative": 3,
-        "voice": 5
-      },
       "eval": {
         "base": 5,
         "negative": 3,
         "voice": 4
+      },
+      "test": {
+        "base": 3,
+        "negative": 3,
+        "voice": 5
       },
       "train": {
         "base": 8,
@@ -19,18 +19,18 @@
       }
     },
     "by_split_source": {
-      "dev": {
-        "abcd": 2,
-        "bitext": 3,
-        "twitter": 1,
-        "ubuntu": 2,
-        "xlam": 3
-      },
       "eval": {
         "abcd": 3,
         "bitext": 3,
         "twitter": 1,
         "xlam": 5
+      },
+      "test": {
+        "abcd": 2,
+        "bitext": 3,
+        "twitter": 1,
+        "ubuntu": 2,
+        "xlam": 3
       },
       "train": {
         "abcd": 1,
@@ -74,7 +74,7 @@
       "rows": 8,
       "sha256": "3bef4e203ad670b4a8653a0bcf03ceb35cfd72fda13557c0e79e8e4447c375fb"
     },
-    "sft/dev.jsonl": {
+    "sft/test.jsonl": {
       "by_source": {
         "abcd": 3,
         "twitter": 2,
