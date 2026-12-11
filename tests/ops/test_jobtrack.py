@@ -40,6 +40,7 @@ class FakeTracker:
         self.ended: list[tuple[str, str]] = []
         self.records: list[dict[str, object]] = []
         self.env_seen: list[str | None] = []  # the fast-timeout env during each call
+        self.contexts: list[dict[str, str] | None] = []  # run context passed per created run
 
     def _enter(self) -> None:
         self.env_seen.append(os.environ.get(TIMEOUT_VAR))
@@ -55,6 +56,7 @@ class FakeTracker:
     ) -> str:
         self._enter()
         self.created.append((job_id, parent_run_id))
+        self.contexts.append(None if context is None else dict(context))
         return f"run-of-{job_id}"
 
     def log_job_record(
@@ -100,6 +102,17 @@ def test_job_with_run_gets_params_metrics_and_tags(queue: JobQueue, make_deps: M
     assert metrics["host.mem_peak_delta_gb"] == 0.0
     assert tags["cxv.queue.status"] == DONE and tags["cxv.queue.job_id"] == job.job_id
     assert "cxv.watchdog" not in tags
+
+
+def test_job_run_gets_the_submitters_context_not_the_workers(
+    queue: JobQueue, make_deps: MakeDeps, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tr = FakeTracker()
+    job = queue.submit(sh("true"), env={"CXV_SESSION": "submitter", "CXV_TASK": "1.5"})
+    monkeypatch.setenv("CXV_PR", "99")  # the worker's own env must not reach the job's run
+    queue.worker(make_deps(tracker=tr), once=True)
+    assert tr.created == [(job.job_id, None)]
+    assert tr.contexts == [{"cxv.session": "submitter", "cxv.task": "1.5"}]
 
 
 def test_job_without_run_gets_a_run_before_it_starts(
