@@ -594,3 +594,12 @@ def test_context_env_default_and_explicit_override(
     assert (job.env["CXV_SESSION"], job.env["CXV_TASK"], job.env["CXV_PR"]) == ("mine", "2.1", "66")
     assert job.env["MLFLOW_RUN_ID"] == out["child_run_id"]
     assert job.env["CXV_PARENT_RUN_ID"] == out["parent_run_id"]
+
+
+@pytest.mark.parametrize(
+    "ref", ["../x", "runs/../x", "/runs/x", "runs//x", "runs/./x", "runs/x/", "@main", "."]
+)
+def test_adapter_path_traversal_refused(deps: RunDeps, ref: str) -> None:
+    code, out = run(deps, OPSD, adapter=ref, dry_run=True)
+    assert code == 3 and "relative" in out["error"]
+    assert not list(deps.settings.cxv_runs_dir.glob("*"))

@@ -49,10 +49,21 @@ REFUSED_SWIFT_KEYS: tuple[str, ...] = (
 or inputs/outputs that bypass lineage (pre-tokenised caches, Hub pushes outside ``cxv``,
 resuming from an unrecorded checkpoint)."""
 
+MODEL_REF_KEYS: tuple[str, ...] = ("model", "teacher_model", "ref_model", "reward_model")
+"""Keys naming a model (string or list); none may point at a CX Voice model repo."""
+REFUSED_ADAPTER_KEYS: tuple[str, ...] = ("teacher_adapters", "ref_adapters", "ref_adapter")
+"""Adapter keys a checked-in file must not set: trained weights enter only through
+``cxv train run --adapter``, where their provenance is checked."""
+OWN_MODEL_MARKER = "cx-voice-"
+
 UNPINNED_REVISIONS = frozenset({"main", "master", "HEAD"})
 
 _SCI_STRING = re.compile(r"^[-+]?(\d+\.?\d*|\.\d+)[eE][-+]?\d+$")
 """PyYAML (YAML 1.1) reads ``1e-4`` as a string; write ``1.0e-4`` (spec 3.4)."""
+
+
+def _as_list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else [value]
 
 
 def _report_to_ok(value: Any) -> bool:
@@ -63,8 +74,9 @@ def check_swift_config(cfg: Mapping[str, Any]) -> list[str]:
     """Return the errors in a checked-in ms-swift config dict; an empty list means OK.
 
     Rules (spec 3.2-3.4): every required key is present; ``use_hf`` is ``true``;
-    ``report_to`` includes ``mlflow``; ``enable_thinking`` is ``false`` and
-    ``add_non_thinking_prefix`` is not turned off; ``model_revision``
+    ``report_to`` includes ``mlflow``; no model key points at a ``cx-voice-`` repo and no
+    ``teacher_adapters`` / ``ref_adapters`` / ``ref_adapter`` is set; ``enable_thinking`` is
+    ``false`` and ``add_non_thinking_prefix`` is not turned off; ``model_revision``
     is pinned (not a branch such as ``main``); no injected or refused key is set; no value is
     a scientific-notation string (``1e-4``, which PyYAML reads as text); and a config that
     routes teachers by ``teacher_tag_key`` sets ``remove_unused_columns: false`` so the
@@ -94,6 +106,18 @@ def check_swift_config(cfg: Mapping[str, Any]) -> list[str]:
     )
     errors.extend(
         f"key '{k}' is refused (secret or lineage bypass)" for k in REFUSED_SWIFT_KEYS if k in cfg
+    )
+    errors.extend(
+        f"key '{k}' names a CX Voice model repo ({v!r}); trained weights enter only through "
+        "`cxv train run --adapter`"
+        for k in MODEL_REF_KEYS
+        for v in _as_list(cfg.get(k))
+        if isinstance(v, str) and OWN_MODEL_MARKER in v
+    )
+    errors.extend(
+        f"key '{k}' is refused: trained adapters enter only through `cxv train run --adapter`"
+        for k in REFUSED_ADAPTER_KEYS
+        if k in cfg
     )
     errors.extend(
         f"key '{k}' is the string {v!r}; write a YAML float such as 1.0e-4"

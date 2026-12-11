@@ -65,9 +65,9 @@ runs `cxv.experiment_only=true`, `cxv.dataset_approved=false` (plus `cxv.dataset
 dataset `manifest.json` has a boolean `partial`). The pushed `lineage.json` records
 `experiment_only`. `Tracker.set_alias` refuses `candidate`, `uat` and `champion` for a model version
 whose source run or parent run has any of these tags, so such an adapter can never be promoted
-The guard fails closed: a version needs `cxv.dataset_approved=true` on its source run or that run's
-parent, so register with `register_version(..., train_tags=...)` copying the training run's
-`cxv.*` data tags (or a `CXV_PARENT_RUN_ID` of the training parent).
+The guard fails closed: a version needs `cxv.dataset_approved=true` on its own register run (the
+parent cannot give approval), so register with `register_version(..., train_tags=...)` copying the training run's
+`cxv.*` data tags (task 5.1 should derive them from the pushed `runs/<id>/lineage.json` at the registered revision).
 
 `--adapter` cannot launder: the start adapter's pushed `lineage.json` is read at its commit; a
 missing file, `experiment_only`, `dataset_approved: false` or `dataset_partial: true` makes the new run

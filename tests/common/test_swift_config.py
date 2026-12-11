@@ -112,3 +112,26 @@ def test_host_code_never_imports_swift() -> None:
             elif isinstance(node, ast.ImportFrom) and node.module:
                 names = [node.module]
             assert not any(n == "swift" or n.startswith("swift.") for n in names), path
+
+
+@pytest.mark.parametrize("key", ["model", "teacher_model", "ref_model", "reward_model"])
+@pytest.mark.parametrize("value", ["acme/cx-voice-qwen35-4b", ["Qwen/x", "acme/cx-voice-other"]])
+def test_own_model_repo_refused(key: str, value: Any) -> None:
+    errors = check_swift_config({**OK, key: value})
+    assert any(f"key '{key}' names a CX Voice model repo" in e for e in errors)
+
+
+@pytest.mark.parametrize("key", ["teacher_adapters", "ref_adapters", "ref_adapter"])
+def test_trained_adapter_keys_refused(key: str) -> None:
+    errors = check_swift_config({**OK, key: ["/some/adapter"]})
+    assert any(f"key '{key}' is refused" in e for e in errors)
+
+
+def test_checked_in_swift_configs_pass() -> None:
+    from cx_voice.common.config import load_yaml
+
+    root = Path(__file__).resolve().parents[2] / "configs" / "swift"
+    for path in sorted(root.rglob("*.yaml")):
+        cfg = load_yaml(path, env={"HF_ORG": "acme"})
+        own = [e for e in check_swift_config(cfg) if "CX Voice model repo" in e or "adapter" in e]
+        assert own == [], f"{path}: {own}"

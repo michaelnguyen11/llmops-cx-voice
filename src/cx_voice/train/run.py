@@ -351,10 +351,12 @@ def resolve_adapter(deps: RunDeps, ref: str) -> AdapterRef:
     """``<path>[@<revision>]`` in the model repo, resolved to a commit sha, with the provenance
     its pushed ``lineage.json`` records."""
     path, _, rev = ref.partition("@")
-    path = path.strip("/")
     rev = rev or "main"
-    if not path:
-        raise Refused(f"adapter ref '{ref}' has no path (expected <path>[@<revision>])")
+    segments = path.split("/")
+    if not path or ref.startswith("/") or any(seg in ("", ".", "..") for seg in segments):
+        raise Refused(
+            f"adapter ref '{ref}': the path must be relative, without empty, '.' or '..' segments"
+        )
     if not deps.hub.repo_exists(deps.model_repo, "model"):
         raise Refused(f"adapter {ref}: model repo {deps.model_repo} does not exist")
     try:
