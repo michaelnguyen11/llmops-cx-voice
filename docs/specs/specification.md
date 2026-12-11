@@ -381,7 +381,9 @@ l2:
 # configs/data/phase-minus-1.yaml   (typed: DataConfig) — the scorer takes a JudgeConfig like
 # l2.judge (score.judge_model is replaced); twitter and ubuntu are sampled to the budget (ADR-017):
 #   sources:
-#     <name>: {role, url | hf_id, weight: 1.0, license, sample: false}   # sample: voice only
+#     <name>: {role, url | hf_id, weight: 1.0, license, sample: false, revision: <40-hex>}
+#         # sample: voice only; revision: optional, hf_id sources only (a dataset commit the loader
+#         # reads instead of the default branch); absent from dumps when unset, so hashes do not move
 #   score:
 #     judge: {backend: claude_cli, model: "${CXV_JUDGE_MODEL}", batch_size: 1}   # default backend; or anthropic (batch_size 1)
 #     min_score: 0.6
