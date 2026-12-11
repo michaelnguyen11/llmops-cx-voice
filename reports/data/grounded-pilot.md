@@ -63,7 +63,7 @@ Chunk labels (one label per chunk shown to the judge):
 | test (`eval`) | not_covered | 85 | 237 | 237 | 237 | 152 | 0 |
 | test (`eval`) | small_talk | 248 | 237 | 237 | 237 | 0 | 0 |
 
-Option (a) (ADR-018 amendment 2): 3,201 grounded-eligible turns are converted to not_covered (their target is an ABCD hold turn; supports and partial chunks are removed), the fewest that meet the not_covered target, in proportion to grounded supply by domain. Rows by split and domain: dev dmv 48, ssa 39, studentaid 29, va 45; eval dmv 43, ssa 34, studentaid 29, va 46; train dmv 807, ssa 669, studentaid 563, va 849. Answer-in-context exclusions: {'dev': 84, 'eval': 90, 'train': 1484}.
+Option (a) (ADR-018 amendment 2): 3,201 grounded-eligible turns are converted to not_covered (their target is an ABCD hold turn; supports and partial chunks are removed), the fewest that meet the not_covered target, in proportion to grounded supply by domain. Rows by split and domain: validation (`dev`) dmv 48, ssa 39, studentaid 29, va 45; test (`eval`) dmv 43, ssa 34, studentaid 29, va 46; train dmv 807, ssa 669, studentaid 563, va 849. Answer-in-context exclusions: {'dev': 84, 'eval': 90, 'train': 1484}.
 
 Small talk binds in train: 3,113 available against a 4,250 target (shortfall 1,137), after the 3-per-identical-exchange cap. not_covered train: 4,250 planned, 4,247 realised (the gap is `not_covered.abcd_no_retrieval`, 3).
 
@@ -89,7 +89,7 @@ A target never holds a raw URL or a citation marker. The model links a linkable 
 | of which not linkable | 0 |
 | rule 1: URLs mapped to `{{link:n}}` | 0 |
 | rule 3: closing lines appended | 14,169 (every kept grounded row) |
-| appended, by split | {'dev': {'appended': 706}, 'eval': {'appended': 712}, 'train': {'appended': 12751}} |
+| appended, by split | validation (`dev`) 706, test (`eval`) 712, train 12,751 |
 | append skipped (too long) | 0 |
 | rows whose main chunk is not linkable | 0 |
 | rows dropped: `link_line_not_identical` | 0 |
@@ -161,35 +161,7 @@ Chunks taken out of rows that are still built (not drops): irrelevant chunks of 
 
 ## Domain x variant
 
-Domain = MultiDoc2Dial domain of the conversation (`dmv`, `ssa`, `studentaid`, `va`) or `abcd`. ABCD-native `not_covered` rows show MultiDoc2Dial chunks retrieved for a retail message: **assumed irrelevant** (government docs vs a retail question), not labelled.
-
-| domain (all splits) | grounded | not_covered | small_talk |
-|---|---|---|---|
-| abcd | 0 | 784 | 3579 |
-| dmv | 3976 | 1144 | 2 |
-| ssa | 3285 | 888 | 0 |
-| studentaid | 2749 | 734 | 4 |
-| va | 4159 | 1169 | 0 |
-
-dev:
-
-| domain | grounded | not_covered | small_talk |
-|---|---|---|---|
-| abcd | 0 | 37 | 233 |
-| dmv | 211 | 56 | 0 |
-| ssa | 171 | 46 | 0 |
-| studentaid | 125 | 39 | 2 |
-| va | 199 | 57 | 0 |
-
-eval:
-
-| domain | grounded | not_covered | small_talk |
-|---|---|---|---|
-| abcd | 0 | 46 | 237 |
-| dmv | 200 | 54 | 0 |
-| ssa | 162 | 42 | 0 |
-| studentaid | 136 | 39 | 0 |
-| va | 214 | 56 | 0 |
+Domain = MultiDoc2Dial domain of the conversation or `abcd`. ABCD-native `not_covered` rows show MultiDoc2Dial chunks retrieved for a retail message: **assumed irrelevant**, not labelled. Small talk is almost all ABCD and grounded rows are all MultiDoc2Dial.
 
 train:
 
@@ -200,6 +172,26 @@ train:
 | ssa | 2952 | 800 | 0 |
 | studentaid | 2488 | 656 | 2 |
 | va | 3746 | 1056 | 0 |
+
+validation (`dev`):
+
+| domain | grounded | not_covered | small_talk |
+|---|---|---|---|
+| abcd | 0 | 37 | 233 |
+| dmv | 211 | 56 | 0 |
+| ssa | 171 | 46 | 0 |
+| studentaid | 125 | 39 | 2 |
+| va | 199 | 57 | 0 |
+
+test (`eval`):
+
+| domain | grounded | not_covered | small_talk |
+|---|---|---|---|
+| abcd | 0 | 46 | 237 |
+| dmv | 200 | 54 | 0 |
+| ssa | 162 | 42 | 0 |
+| studentaid | 136 | 39 | 0 |
+| va | 214 | 56 | 0 |
 
 ## 20 rendered examples per variant
 

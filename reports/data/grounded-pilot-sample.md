@@ -1,6 +1,6 @@
 # Grounded pilot sample: build of record, 20 seeded examples per variant (G.9 refresh)
 
-Rows built by the variants stage (ADR-018, spec 2.2-2.4, 2.7). Every target is real human agent text, unchanged; Claude only labelled chunks (G.3). Targets carry no citation markers; a URL is kept only when it is a shown chunk's verbatim url (ADR-018 amendment 3, section Links).
+Rows built by the variants stage (ADR-018, spec 2.2-2.4, 2.7). Every target is the real human agent text, unchanged byte for byte, except that a grounded target gets one appended mined closing line with `{{link:n}}` for its main supporting chunk; Claude only labelled chunks (G.3). Targets carry no citation markers. A URL in the real reply is mapped to `{{link:n}}` when it matches a shown supporting chunk, otherwise the row is dropped (ADR-018 amendment 5, G.5).
 
 > **PROVISIONAL prompt layout** `provisional-last-user-v2` (sha256 `b0c41c49e7344922...`): not OSCAR's production layout. A layout change re-renders these rows (new `vN`, retrain).
 
