@@ -62,6 +62,31 @@ optimizer, scheduler, RNG or `global_step*` state) plus `lineage.json` and `reso
 Loss curves are in the child run (the ms-swift MLflow callback logs into `MLFLOW_RUN_ID`).
 State lives in `$CXV_RUNS_DIR/<run_id>/train_run.json`.
 
+## Replies of a finished run: `generate` (task 2.2)
+
+```bash
+uv run cxv train generate <run_id>                 # queue swift infer, wait, log to MLflow
+uv run cxv train generate <run_id> --no-wait       # prints the job id and the eval run id
+uv run cxv train generate <run_id> --score-only    # log the replies once the job is done
+uv run cxv train generate <run_id> --adapter <dir> # another local adapter than the last checkpoint
+```
+
+Needs a running queue worker (GPU job, one at a time; the queue stops `cx-voice-serve`). Inputs come
+from `$CXV_RUNS_DIR/<run_id>/`: the model and revision from `resolved.yaml`, the whole val file the
+run used (`val_file` in `train_run.json`, never the `-subset-N` file; no val file: exit 3), and the
+last checkpoint (final record of `output/logging.jsonl`, else the highest `checkpoint-N`).
+Files land in `<run_dir>/generate/` (`input.jsonl`, `items.json`, `replies.jsonl`, `state.json`).
+
+The MLflow run `gen-<run_id>` nests under the training parent (`cxv.kind=eval_gen`,
+`cxv.parent_run`, `cxv.experiment_only` copied). It holds one trace per reply (inputs: the context
+messages; outputs: the reply; attributes: id, reference, reply_chars), the `replies.jsonl` artifact,
+`sample.json` (first 50 rows) and metrics: `n`, `n_empty`, `reply_chars_mean`, `reply_chars_p95`,
+`l1.markdown_rate`, `l1.slop_rate`, `gen.wall_time_s`, `queue.*`. Failed job: run FAILED, the queue
+note in tag `cxv.failure`. A second `generate` for the same run is refused; delete `generate/` to
+start over. Tracing is best effort (stops at the first error or after 300 s); the artifact and
+metrics are logged regardless. `claims_human` is a judge flag with no per-reply text check, so it is
+not computed here: run the L1 eval for it.
+
 ## A parent run left RUNNING
 
 The parent stays RUNNING until `finish` ends it: after `--no-wait`, after an upload failure, or after

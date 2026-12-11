@@ -329,6 +329,39 @@ def train_finish(
     _emit(payload, code)
 
 
+@train_app.command("generate")
+def train_generate(
+    run_id: Annotated[str, typer.Argument(help="Finished SFT train run id")],
+    adapter: Annotated[
+        Path | None,
+        typer.Option(help="Local adapter dir (default: the run's last checkpoint)"),
+    ] = None,
+    wait: Annotated[bool, typer.Option("--wait/--no-wait", help="Wait for the job")] = True,
+    score_only: Annotated[
+        bool,
+        typer.Option("--score-only", help="Log the replies of an earlier --no-wait generation"),
+    ] = False,
+    session: Annotated[
+        str | None, typer.Option(help="Tag cxv.session (default: env CXV_SESSION)")
+    ] = None,
+    task: Annotated[
+        str | None, typer.Option(help="Tag cxv.task (default: env CXV_TASK, else 2.2)")
+    ] = None,
+    pr: Annotated[str | None, typer.Option(help="Tag cxv.pr (default: env CXV_PR)")] = None,
+) -> None:
+    """Generate replies for the run's whole val file (queued `swift infer`), log them to MLflow.
+
+    One eval run `gen-<run_id>` under the training run, one trace per reply, a replies artifact
+    and metrics. A queue worker must be running. Ctrl-C leaves the job alone; resume with
+    `--score-only`.
+    """
+    from cx_voice.train import generate as gen
+
+    opts = gen.GenOptions(run_id, adapter, wait, score_only, session, task, pr)
+    code, payload = gen.generate(_train_deps(_settings()), opts, _err)
+    _emit(payload, code)
+
+
 def _train_deps(settings: Settings) -> Any:
     from cx_voice.common.hub import HubClient
     from cx_voice.common.tracking import Tracker

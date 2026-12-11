@@ -1,0 +1,569 @@
+"""``cxv train generate <run_id>``: replies of a finished SFT run on its whole val file (task 2.2).
+
+FR-T5 (the run's replies are inspectable), FR-O1 (every generation is a trace). The logic lives
+here with the dependencies of ``cx_voice.train.run`` (``RunDeps``); nothing imports ``swift``:
+generation is ``swift infer`` queued in the ``swift`` image, built by
+:func:`cx_voice.eval.drift.infer_command` (the same vLLM settings as the drift check).
+
+Steps: read ``train_run.json`` / ``resolved.yaml`` of the run, pick the adapter (the final record's
+``last_model_checkpoint``, else the highest ``checkpoint-N``, or ``--adapter``), write
+``<run_dir>/generate/input.jsonl`` + ``items.json`` from the FULL val file the run used (never the
+``-subset-N`` file), open the MLflow eval run ``gen-<run_id>`` nested under the training parent,
+queue the job, and once it is done log traces, the ``replies.jsonl`` artifact, a sample table and
+metrics.
+
+ms-swift facts at the pinned commit ``93e0f54`` (``swift/pipelines/infer/infer.py``):
+
+* ``--val_dataset`` rows are read in file order, not shuffled (``val_dataset_shuffle`` defaults
+  false; ``_prepare_val_dataset`` ``:181-201``) and ``infer_dataset`` (``:236-283``) writes each
+  result to ``--result_path`` as ``{'response': <text>, ..., **row}``, one line per input row, in
+  input order (``jsonl_writer.append``, ``:97``, ``:265-277``).
+* The writer APPENDS, so an old ``replies.jsonl`` is removed before every submit.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import math
+import os
+import time
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager, suppress
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol, cast
+
+import yaml
+
+from cx_voice.common.env import context_tags
+from cx_voice.common.judge_trace import MlflowTraceSink, TraceSink
+from cx_voice.common.tracking import TrackingError, TrackingServerError
+from cx_voice.eval import drift
+from cx_voice.eval.reply_checks import has_markdown, load_slop_patterns, percentile, slop_matches
+from cx_voice.ops.launcher import capture_job_vars
+from cx_voice.ops.queue import CANCELLED, DONE, FAILED, QUEUED, RUNNING, Job, job_metrics
+from cx_voice.train.run import (
+    _TERMINAL,
+    EXIT_ERROR,
+    EXIT_OK,
+    EXIT_REFUSED,
+    Refused,
+    Result,
+    RunDeps,
+    TrackerLike,
+    _load_state,
+    find_checkpoint,
+    job_context_env,
+    last_record,
+    ms_swift_commit,
+)
+
+log = logging.getLogger(__name__)
+
+GEN_DIR = "generate"
+INPUT_FILE = "input.jsonl"
+ITEMS_FILE = "items.json"
+REPLIES_FILE = "replies.jsonl"
+STATE_FILE = "state.json"
+DEFAULT_TASK = "2.2"
+SAMPLE_ROWS = 50
+TRACE_BUDGET_S = 300.0
+"""Wall-clock cap on trace emission; the rest of the replies are still logged as an artifact."""
+TraceBackend = Callable[[str], AbstractContextManager[TraceSink]]
+
+
+class GenTracker(TrackerLike, Protocol):
+    def log_params(self, run_id: str, params: Mapping[str, str]) -> None: ...
+    def log_table(self, run_id: str, rows: Mapping[str, list[Any]], artifact_file: str) -> None: ...
+
+
+@dataclass(frozen=True)
+class GenOptions:
+    run_id: str
+    adapter: Path | None = None
+    wait: bool = True
+    score_only: bool = False
+    session: str | None = None
+    task: str | None = None
+    pr: str | None = None
+
+
+# --- inputs -----------------------------------------------------------------------------------
+
+
+def eval_file_of(state: Mapping[str, Any], run_dir: Path) -> tuple[str, Path]:
+    """The FULL val file the run used: ``val_file`` of ``train_run.json`` under ``inputs/data``."""
+    rel = state.get("val_file")
+    if not isinstance(rel, str) or not rel:
+        raise Refused(f"train run {state.get('run_id')} had no val file: nothing to generate on")
+    path = run_dir / "inputs" / "data" / rel
+    if "-subset-" in path.name or not path.is_file():
+        raise Refused(f"val file {path} not found under the run's inputs/data")
+    return rel, path
+
+
+def find_adapter(run_dir: Path, override: Path | None) -> Path:
+    """``--adapter``, else the final record's ``last_model_checkpoint``, else the highest
+    ``checkpoint-N`` under ``output``."""
+    if override is not None:
+        if not override.is_dir():
+            raise Refused(f"--adapter {override} is not a directory")
+        return override.resolve()
+    output = run_dir / "output"
+    with suppress(Refused):
+        return find_checkpoint(output, last_record(output / "logging.jsonl"))
+    try:
+        found = drift.checkpoints(run_dir)
+    except drift.DriftError as exc:
+        raise Refused(str(exc)) from None
+    if not found:
+        raise Refused(f"no checkpoint under {output}: pass --adapter <dir>")
+    return found[-1][1]
+
+
+def _split(row: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
+    """``(context messages, reference reply)``: the messages minus the final assistant turn."""
+    msgs = row.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        raise Refused("a val row has no messages")
+    last = msgs[-1]
+    if isinstance(last, dict) and last.get("role") == "assistant":
+        content = last.get("content")
+        return list(msgs[:-1]), content if isinstance(content, str) else ""
+    return list(msgs), ""
+
+
+def prepare_inputs(eval_path: Path, gen_dir: Path) -> dict[str, Any]:
+    """Write ``input.jsonl`` (``messages`` minus the final assistant turn, ``tools`` kept) and
+    ``items.json`` (ids, references, the eval file's sha256). Returns the items document."""
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    items: list[dict[str, Any]] = []
+    lines: list[str] = []
+    with eval_path.open(encoding="utf-8") as fh:
+        for index, raw in enumerate(line for line in fh if line.strip()):
+            row = json.loads(raw)
+            if not isinstance(row, dict):
+                raise Refused(f"{eval_path} line {index + 1} is not an object")
+            context, reference = _split(row)
+            if not context:
+                raise Refused(f"{eval_path} line {index + 1}: no context left after the reply")
+            out: dict[str, Any] = {"messages": context}
+            if row.get("tools"):
+                out["tools"] = row["tools"]
+            lines.append(json.dumps(out, ensure_ascii=False))
+            rid = row.get("id")
+            ident = str(rid) if isinstance(rid, str | int) and not isinstance(rid, bool) else None
+            items.append(
+                {
+                    "id": ident or f"#{index}",
+                    "reference": reference,
+                    "context": context,
+                }
+            )
+    if not items:
+        raise Refused(f"{eval_path} has no rows")
+    (gen_dir / INPUT_FILE).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    doc = {
+        "eval_file": eval_path.name,
+        "eval_sha256": hashlib.sha256(eval_path.read_bytes()).hexdigest(),
+        "n": len(items),
+        "items": items,
+    }
+    (gen_dir / ITEMS_FILE).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    return doc
+
+
+def infer_argv(resolved: Mapping[str, Any], adapter: Path, gen_dir: Path) -> list[str]:
+    """The ``swift infer`` argv for the queue: ``drift.infer_command`` minus its
+    ``cxv queue submit --image swift --`` prefix (we submit in-process)."""
+    full = drift.infer_command(
+        str(resolved["model"]),
+        str(resolved["model_revision"]),
+        adapter,
+        gen_dir / INPUT_FILE,
+        gen_dir / REPLIES_FILE,
+        int(resolved.get("lora_rank", 64)),
+    )
+    return full[full.index("--") + 1 :]
+
+
+def infer_params(resolved: Mapping[str, Any]) -> dict[str, str]:
+    return {
+        "model": str(resolved["model"]),
+        "revision": str(resolved["model_revision"]),
+        "lora_rank": str(int(resolved.get("lora_rank", 64))),
+        "temperature": "0",
+        "max_new_tokens": str(drift.MAX_NEW_TOKENS),
+        "enable_thinking": "false",
+        "infer_backend": "vllm",
+        "vllm_gpu_memory_utilization": str(drift.VLLM_GPU_MEMORY_UTILIZATION),
+        "vllm_max_model_len": str(drift.VLLM_MAX_MODEL_LEN),
+    }
+
+
+# --- run --------------------------------------------------------------------------------------
+
+
+def context_of(opts: GenOptions) -> dict[str, str]:
+    """``cxv.session`` / ``cxv.task`` / ``cxv.pr``: env, then options; the task defaults to 2.2."""
+    ctx = context_tags()
+    for tag, value in (("cxv.session", opts.session), ("cxv.task", opts.task), ("cxv.pr", opts.pr)):
+        if value:
+            ctx[tag] = value
+    ctx.setdefault("cxv.task", DEFAULT_TASK)
+    return ctx
+
+
+def run_tags(
+    state: Mapping[str, Any],
+    ctx: Mapping[str, str],
+    rel: str,
+    sha: str,
+    adapter: Path,
+) -> dict[str, str]:
+    tags = {
+        **ctx,
+        "cxv.kind": "eval_gen",
+        "cxv.parent_run": str(state["parent_run_id"]),
+        "cxv.train.run_id": str(state["run_id"]),
+        "cxv.eval_file": rel,
+        "cxv.eval_sha256": sha,
+        "cxv.adapter": str(adapter),
+    }
+    if state.get("adapter_ref"):
+        tags["cxv.adapter_ref"] = str(state["adapter_ref"])
+    if state.get("experiment_only"):
+        tags["cxv.experiment_only"] = "true"
+    return tags
+
+
+def generate(
+    deps: RunDeps,
+    opts: GenOptions,
+    log_: Callable[[str], None],
+    backend: TraceBackend | None = None,
+) -> Result:
+    return _guarded(lambda: _generate(deps, opts, log_, backend))
+
+
+def _guarded(fn: Callable[[], Result]) -> Result:
+    try:
+        return fn()
+    except Refused as exc:
+        return EXIT_REFUSED, {"status": "refused", "error": str(exc)}
+    except TrackingServerError as exc:
+        return EXIT_REFUSED, {"status": "refused", "error": str(exc)}
+    except (TrackingError, OSError, ValueError, LookupError, RuntimeError) as exc:
+        return EXIT_ERROR, {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _generate(
+    deps: RunDeps, opts: GenOptions, log_: Callable[[str], None], backend: TraceBackend | None
+) -> Result:
+    run_dir = deps.settings.cxv_runs_dir / opts.run_id
+    if opts.score_only:
+        return _finish(deps, opts, run_dir, log_, backend)
+    state = _load_state(deps, opts.run_id)
+    gen_dir = run_dir / GEN_DIR
+    if (gen_dir / STATE_FILE).is_file():
+        raise Refused(
+            f"{gen_dir / STATE_FILE} exists: use --score-only, or remove {gen_dir} to start over"
+        )
+    resolved = yaml.safe_load((run_dir / "resolved.yaml").read_text())
+    rel, eval_path = eval_file_of(state, run_dir)
+    adapter = find_adapter(run_dir, opts.adapter)
+    deps.tracker.check_server()
+    doc = prepare_inputs(eval_path, gen_dir)
+    (gen_dir / REPLIES_FILE).unlink(missing_ok=True)  # ms-swift appends to result_path
+    ctx = context_of(opts)
+    tags = run_tags(state, ctx, rel, doc["eval_sha256"], adapter)
+    params = {**infer_params(resolved), "ms_swift_commit": ms_swift_commit(deps.repo)}
+    params["adapter"] = str(adapter)
+    params["n"] = str(doc["n"])
+    gen_state = _start(
+        deps, opts, state, (tags, params, ctx), infer_argv(resolved, adapter, gen_dir)
+    )
+    gen_state.update(eval_file=rel, eval_sha256=doc["eval_sha256"], n=doc["n"])
+    gen_state["adapter"] = str(adapter)
+    _save(gen_dir, gen_state)
+    if not opts.wait:
+        return EXIT_OK, {"status": "submitted", **_ids(gen_state)}
+    return _wait(deps, opts, run_dir, log_, backend)
+
+
+def _start(
+    deps: RunDeps,
+    opts: GenOptions,
+    state: Mapping[str, Any],
+    meta: tuple[dict[str, str], dict[str, str], dict[str, str]],
+    argv: list[str],
+) -> dict[str, Any]:
+    tags, params, ctx = meta
+    tracker = cast(GenTracker, deps.tracker)
+    tracker.experiment_id()  # the configured experiment, never Default
+    eval_run = tracker.create_child_run(f"gen-{opts.run_id}", str(state["parent_run_id"]), tags)
+    job_id: str | None = None
+    try:
+        tracker.log_params(eval_run, params)
+        env = {k: v for k, v in capture_job_vars(_environ()).items() if k != "MLFLOW_RUN_ID"}
+        env.update(job_context_env(ctx))
+        env["CXV_PARENT_RUN_ID"] = eval_run  # the queue-<job> run nests under the eval run
+        job = deps.queue.submit(argv, "swift", env)
+        job_id = job.job_id
+    except BaseException:
+        if job_id:
+            with suppress(Exception):
+                deps.queue.cancel(job_id)
+        with suppress(Exception):
+            tracker.fail_run_if_running(eval_run)
+        raise
+    return {
+        "run_id": opts.run_id,
+        "eval_run_id": eval_run,
+        "parent_run_id": state["parent_run_id"],
+        "job_id": job_id,
+        "finished": False,
+        "result": None,
+    }
+
+
+def _environ() -> Mapping[str, str]:
+    return os.environ
+
+
+def _ids(gen_state: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: gen_state[k] for k in ("run_id", "eval_run_id", "parent_run_id", "job_id")}
+
+
+def _save(gen_dir: Path, gen_state: Mapping[str, Any]) -> None:
+    tmp = gen_dir / f"{STATE_FILE}.tmp"
+    tmp.write_text(json.dumps(gen_state, indent=2))
+    tmp.replace(gen_dir / STATE_FILE)
+
+
+def _wait(
+    deps: RunDeps,
+    opts: GenOptions,
+    run_dir: Path,
+    log_: Callable[[str], None],
+    backend: TraceBackend | None,
+) -> Result:
+    gen_state = json.loads((run_dir / GEN_DIR / STATE_FILE).read_text())
+    last = ""
+    try:
+        while True:
+            job = deps.queue.status(gen_state["job_id"])
+            if job.status != last:
+                log_(f"job {job.job_id}: {job.status}")
+                last = job.status
+            if job.status in _TERMINAL:
+                break
+            deps.sleep(deps.poll_s)
+    except KeyboardInterrupt:
+        return EXIT_ERROR, {
+            "status": "interrupted",
+            "run_id": opts.run_id,
+            "hint": f"the job keeps running; resume with `cxv train generate {opts.run_id} "
+            "--score-only`",
+        }
+    return _finish(deps, opts, run_dir, log_, backend)
+
+
+# --- score ------------------------------------------------------------------------------------
+
+
+def _finish(
+    deps: RunDeps,
+    opts: GenOptions,
+    run_dir: Path,
+    log_: Callable[[str], None],
+    backend: TraceBackend | None,
+) -> Result:
+    path = run_dir / GEN_DIR / STATE_FILE
+    if not path.is_file():
+        raise Refused(f"no generation was started for {opts.run_id} (no {path})")
+    gen_state: dict[str, Any] = json.loads(path.read_text())
+    if gen_state.get("finished"):
+        return EXIT_OK, {**gen_state["result"], "already_finished": True}
+    job = deps.queue.status(gen_state["job_id"])
+    ids = _ids(gen_state)
+    if job.status in (QUEUED, RUNNING):
+        return EXIT_ERROR, {"status": "not_finished", "job_status": job.status, **ids}
+    tracker = cast(GenTracker, deps.tracker)
+    if job.status in (FAILED, CANCELLED):
+        return _fail(tracker, gen_state, job, ids)
+    assert job.status == DONE
+    try:
+        result = log_results(deps, run_dir, gen_state, job, backend or real_backend(deps), log_)
+    except Refused as exc:
+        with suppress(Exception):
+            tracker.set_tags(gen_state["eval_run_id"], {"cxv.failure": str(exc)[:500]})
+            tracker.fail_run_if_running(gen_state["eval_run_id"])
+        raise
+    tracker.finish_run_if_running(gen_state["eval_run_id"])
+    gen_state["result"], gen_state["finished"] = result, True
+    _save(run_dir / GEN_DIR, gen_state)
+    return EXIT_OK, result
+
+
+def _fail(
+    tracker: GenTracker, gen_state: Mapping[str, Any], job: Job, ids: dict[str, Any]
+) -> Result:
+    run = gen_state["eval_run_id"]
+    with suppress(Exception):
+        tracker.set_tags(run, {"cxv.failure": f"queue job {job.status}: {job.note}"[:500]})
+        metrics = _job_metrics(job)
+        if metrics:
+            tracker.log_metrics(run, metrics)
+    end = tracker.fail_run_if_running if job.status == FAILED else tracker.kill_run_if_running
+    with suppress(Exception):
+        end(run)
+    return EXIT_ERROR, {"status": job.status, "note": job.note, **ids}
+
+
+def _job_metrics(job: Job) -> dict[str, float]:
+    return job_metrics(job)
+
+
+def read_replies(path: Path, n: int) -> list[str]:
+    """The ``response`` of every ``swift infer`` result row, in input order; ``n`` rows exactly."""
+    if not path.is_file():
+        raise Refused(f"{path} not found: the job left no replies")
+    out: list[str] = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        if not raw.strip():
+            continue
+        row = json.loads(raw)
+        resp = row.get("response") if isinstance(row, dict) else None
+        out.append(resp if isinstance(resp, str) else "")
+    if len(out) != n:
+        raise Refused(f"{path} has {len(out)} replies for {n} inputs (ms-swift dropped rows?)")
+    return out
+
+
+def reply_metrics(replies: list[str], items: list[dict[str, Any]]) -> dict[str, float]:
+    """Counts, lengths and the reply-level L1 text checks that exist (markdown, slop).
+
+    ``claims_human`` has no per-reply check in ``cx_voice.eval.reply_checks`` (it is a judge flag),
+    so it is not computed here.
+    """
+    n = len(replies)
+    chars = [float(len(r)) for r in replies]
+    patterns = load_slop_patterns()
+    out = {
+        "n": float(n),
+        "n_empty": float(sum(not r.strip() for r in replies)),
+        "reply_chars_mean": sum(chars) / n if n else 0.0,
+        "reply_chars_p95": percentile(chars, 95) if n else 0.0,
+        "l1.markdown_rate": sum(has_markdown(r) for r in replies) / n if n else 0.0,
+        "l1.slop_rate": sum(slop_matches(r, patterns) > 0 for r in replies) / n if n else 0.0,
+    }
+    refs = [str(i["reference"]) for i in items]
+    out["reference_chars_mean"] = sum(len(r) for r in refs) / n if n else 0.0
+    return {k: round(v, 4) if math.isfinite(v) else 0.0 for k, v in out.items()}
+
+
+def log_results(
+    deps: RunDeps,
+    run_dir: Path,
+    gen_state: Mapping[str, Any],
+    job: Job,
+    backend: TraceBackend,
+    log_: Callable[[str], None],
+) -> dict[str, Any]:
+    gen_dir = run_dir / GEN_DIR
+    doc = json.loads((gen_dir / ITEMS_FILE).read_text())
+    items: list[dict[str, Any]] = doc["items"]
+    replies = read_replies(gen_dir / REPLIES_FILE, len(items))
+    tracker = cast(GenTracker, deps.tracker)
+    run = gen_state["eval_run_id"]
+    rows = [
+        {"id": it["id"], "reply": rep, "reference": it["reference"]}
+        for it, rep in zip(items, replies, strict=True)
+    ]
+    metrics = {**reply_metrics(replies, items), **_job_metrics(job)}
+    if "queue.run_s" in metrics:
+        metrics["gen.wall_time_s"] = metrics["queue.run_s"]
+    traced = log_traces(backend, run, items, replies, job, log_)
+    metrics["traces_logged"] = float(traced)
+    tracker.log_text(
+        run, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), REPLIES_FILE
+    )
+    sample = rows[:SAMPLE_ROWS]
+    tracker.log_table(
+        run, {k: [r[k] for r in sample] for k in ("id", "reply", "reference")}, "sample.json"
+    )
+    tracker.log_metrics(run, metrics)
+    return {
+        "status": "finished",
+        **_ids(gen_state),
+        "n": len(rows),
+        "traces_logged": traced,
+        "metrics": metrics,
+        "replies": str(gen_dir / REPLIES_FILE),
+    }
+
+
+def log_traces(
+    backend: TraceBackend,
+    run_id: str,
+    items: list[dict[str, Any]],
+    replies: list[str],
+    job: Job,
+    log_: Callable[[str], None],
+    clock: Callable[[], float] = time.monotonic,
+) -> int:
+    """One trace per generation, linked to the eval run. Best effort and bounded: the first sink
+    error or the time budget ends it (the artifact and metrics are logged regardless)."""
+    start = job.started_at or job.submitted_at
+    end = job.finished_at or start
+    start_ns, end_ns = int(start * 1e9), int(end * 1e9)
+    done = 0
+    began = clock()
+    try:
+        with backend(run_id) as sink:
+            for it, rep in zip(items, replies, strict=True):
+                if clock() - began > TRACE_BUDGET_S:
+                    log_(f"warning: trace budget of {TRACE_BUDGET_S:g}s used up after {done}")
+                    break
+                sink.emit(
+                    "train.generate",
+                    inputs={"messages": it["context"]},
+                    outputs={"reply": rep},
+                    attributes={
+                        "id": it["id"],
+                        "reference": it["reference"],
+                        "reply_chars": len(rep),
+                    },
+                    tags={},
+                    start_ns=start_ns,
+                    end_ns=end_ns,
+                    ok=bool(rep.strip()),
+                )
+                done += 1
+    except Exception as exc:  # tracing must never fail the run
+        log_(f"warning: tracing stopped after {done} traces ({type(exc).__name__})")
+    return done
+
+
+def real_backend(deps: RunDeps) -> TraceBackend:
+    """MLflow traces for the configured experiment, linked to the run; flushed on exit."""
+
+    @contextmanager
+    def backend(run_id: str) -> Iterator[TraceSink]:
+        import mlflow
+
+        tracker: Any = deps.tracker
+        exp_id = tracker.experiment_id()
+        previous = mlflow.get_tracking_uri()
+        with tracker.credentials_in_env():
+            mlflow.set_tracking_uri(deps.settings.mlflow_tracking_uri)
+            try:
+                yield MlflowTraceSink(exp_id, run_id)
+                mlflow.flush_trace_async_logging()
+            finally:
+                mlflow.set_tracking_uri(previous)
+
+    return backend
