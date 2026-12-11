@@ -664,6 +664,81 @@ def _fix_possessive_location(text: str, spans: list[Span]) -> list[Span]:
     return out
 
 
+FIELD_LABEL_WORDS = frozenset(
+    {
+        "order",
+        "account",
+        "acct",
+        "username",
+        "user",
+        "email",
+        "e-mail",
+        "mail",
+        "address",
+        "adress",
+        "zip",
+        "zipcode",
+        "postal",
+        "code",
+        "membership",
+        "member",
+        "id",
+        "number",
+        "phone",
+        "password",
+        "pin",
+        "name",
+        "full",
+        "first",
+        "last",
+        "level",
+        "status",
+        # membership tiers ("I'm a Bronze member")
+        "guest",
+        "bronze",
+        "silver",
+        "gold",
+        "platinum",
+    }
+)
+"""Words of CX form-field labels ("Order ID", "Email Address", "Zip Code", "Membership level")
+and membership tiers. spaCy tags them as PERSON or LOCATION; the literal pass would then replace
+the word everywhere in the conversation (case-insensitive), so "order" became a fake name. A span
+is dropped only when every token is a non-name word ("Nate Silver" is kept)."""
+
+ABCD_STORE_WORDS = frozenset({"acme", "acmebrands"})
+"""The fictional ABCD store name ("Thanks for contacting AcmeBrands"), read as PERSON."""
+
+NON_NAME_WORDS = FIELD_LABEL_WORDS | ABCD_STORE_WORDS
+
+_LABEL_ENTITIES = frozenset({PERSON, LOCATION})
+_TOKEN_EDGE = ".,;:!?()[]\"'#"
+
+
+def _label_token(tok: str) -> bool:
+    t = tok.strip(_TOKEN_EDGE).casefold()
+    for poss in _POSSESSIVE:
+        t = t.removesuffix(poss)
+    if not t or t in NON_NAME_WORDS:
+        return True
+    parts = t.split("-")  # "zip-code"
+    return len(parts) > 1 and all(p in NON_NAME_WORDS for p in parts)
+
+
+def _is_field_label(value: str) -> bool:
+    toks = [t for t in value.split() if t.strip(_TOKEN_EDGE)]
+    return bool(toks) and all(_label_token(t) for t in toks)
+
+
+def _drop_field_labels(text: str, spans: list[Span]) -> list[Span]:
+    """Drop NER person/location spans made only of non-name words (``NON_NAME_WORDS``)."""
+    return [
+        s
+        for s in spans
+        if s.entity not in _LABEL_ENTITIES or not _is_field_label(text[s.start : s.end])
+    ]
+
+
 class _Detector:
     """Cached detection: the analyzer runs once per distinct string."""
 
@@ -673,7 +748,8 @@ class _Detector:
 
     def spans(self, text: str) -> list[Span]:
         if text not in self._cache:
-            found = _fix_possessive_location(text, self._analyzer(text))
+            found = _drop_field_labels(text, self._analyzer(text))
+            found = _fix_possessive_location(text, found)
             self._cache[text] = resolve(text, [*found, *regex_spans(text)])
         return self._cache[text]
 
