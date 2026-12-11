@@ -731,24 +731,62 @@ def _is_field_label(value: str) -> bool:
     return bool(toks) and all(_label_token(t) for t in toks)
 
 
-ABCD_BRANDS = re.compile(r"\b(?:calvin\s+klein|mich(?:ae|ea)l\s+kors|tommy\s+hilf\w*)\b", re.I)
-"""ABCD product brands (and their common typos), read as PERSON: "a Calvin Klein jacket"."""
+ABCD_BRANDS = re.compile(
+    r"\b(?:calvin\s+kl(?:ei|i)ne?|mich(?:ae|ea)l\s+kore?s|tommy\s+hilf\w*)\b", re.IGNORECASE
+)
+"""ABCD product brands and their common typos, read as PERSON: "a Calvin Klein jacket"."""
+
+PRODUCT_WORDS = frozenset(
+    {"boot", "boots", "shirt", "shirts", "tshirt", "jacket", "jackets", "jean", "jeans", "coat"}
+    | {"dress", "shoes"}
+)
+"""ABCD product words that follow a brand ("Calvin Klein Jeans"): not names either."""
+
+_WORD = re.compile(r"[\w'\u2019-]+")
 
 
-def _is_brand(value: str) -> bool:
-    return ABCD_BRANDS.search(value) is not None
+def _trim_brands(text: str, spans: list[Span]) -> list[Span]:
+    """Keep spans off ABCD brand mentions. A span overlapping a brand keeps only the pieces
+    outside it that still hold a capitalized non-label word ("Michael Kors Anna" -> "Anna");
+    "Calvin Klein jacket" or "Michael Kors Jeans" is dropped."""
+    brands = [m.span() for m in ABCD_BRANDS.finditer(text)]
+    if not brands:
+        return spans
+    out: list[Span] = []
+    for s in spans:
+        cuts = [(a, b) for a, b in brands if a < s.end and b > s.start]
+        if not cuts:
+            out.append(s)
+            continue
+        start = s.start
+        pieces = []
+        for a, b in sorted(cuts):
+            pieces.append((start, max(start, a)))
+            start = max(start, b)
+        pieces.append((start, s.end))
+        for a, b in pieces:
+            words = [m for m in _WORD.finditer(text, a, b)]
+            names = [
+                m
+                for m in words
+                if m.group(0)[:1].isupper()
+                and not _label_token(m.group(0))
+                and m.group(0).casefold() not in PRODUCT_WORDS
+            ]
+            if names:
+                out.append(Span(s.entity, names[0].start(), names[-1].end(), s.score))
+    return out
 
 
 def _drop_field_labels(text: str, spans: list[Span]) -> list[Span]:
-    """Drop NER person/location spans made only of non-name words (``NON_NAME_WORDS``) or naming
-    an ABCD brand (``ABCD_BRANDS``)."""
-    out = []
-    for s in spans:
-        value = text[s.start : s.end]
-        if s.entity in _LABEL_ENTITIES and (_is_field_label(value) or _is_brand(value)):
-            continue
-        out.append(s)
-    return out
+    """Drop NER person/location spans made only of non-name words (``NON_NAME_WORDS``), and keep
+    every span off ABCD brand mentions (:func:`_trim_brands`)."""
+    kept = [
+        s
+        for s in spans
+        if s.entity not in _LABEL_ENTITIES or not _is_field_label(text[s.start : s.end])
+    ]
+    return _trim_brands(text, kept)
 
 
 class _Detector:
@@ -1016,19 +1054,72 @@ NAME_LOCALES = (
 """Faker locales whose ASCII first and last names make up the known-name lexicon."""
 
 
+LEXICON_STOPWORDS = frozenset(
+    {
+        "server",
+        "floor",
+        "edit",
+        "else",
+        "said",
+        "till",
+        "ties",
+        "chase",
+        "forum",
+        "canal",
+        "kick",
+        "harsh",
+        "loot",
+        "lope",
+        "laze",
+        "lore",
+        "mart",
+        "mats",
+        "meta",
+        "nail",
+        "peer",
+        "pier",
+        "raid",
+        "sole",
+        "veer",
+        "cord",
+        "grit",
+        "harm",
+        "ante",
+        "marine",
+        "corona",
+        "urban",
+        "lucky",
+        "destiny",
+        "summer",
+        "autumn",
+        "angel",
+        "diamond",
+        "faith",
+        "grace",
+        "joy",
+        "harmony",
+        "melody",
+        "pastor",
+    }
+)
+"""Everyday words among Faker first names (checked against a dictionary): not known names."""
+
+
 @functools.cache
 def known_names() -> frozenset[str]:
-    """Casefolded ASCII person names from Faker's ``NAME_LOCALES``, minus ``COMMON_WORD_NAMES``."""
+    """Casefolded ASCII first names from Faker's ``NAME_LOCALES``, minus ``COMMON_WORD_NAMES`` and
+    ``LEXICON_STOPWORDS``. Surnames are left out: many are everyday words ("best", "field",
+    "street"). Names with a hyphen or apostrophe ("Mary-Jane") are left out too."""
     import importlib
 
     names: set[str] = set()
     for loc in NAME_LOCALES:
         provider = importlib.import_module(f"faker.providers.person.{loc}").Provider
-        for attr in ("first_names", "last_names", "first_names_male", "first_names_female"):
+        for attr in ("first_names", "first_names_male", "first_names_female"):
             for n in getattr(provider, attr, ()) or ():
                 if n.isascii() and n.isalpha():
                     names.add(n.casefold())
-    return frozenset(names - COMMON_WORD_NAMES)
+    return frozenset(names - COMMON_WORD_NAMES - LEXICON_STOPWORDS)
 
 
 _CASED_ENTITIES = frozenset({PERSON, LOCATION})
@@ -1039,8 +1130,8 @@ def _literal_part(entity: str, v: str, ci_keys: frozenset[str]) -> str:
 
     Case-insensitive for slot-derived values and for values of 4+ characters, except a one-word
     NER name or place: that matches its own, Capitalized and UPPER forms, and its lowercase form
-    only when it is a known person name (``known_names``). So "Order" tagged PERSON no longer
-    turns every "order" into a name, while "anna" after "Anna" is still replaced.
+    only when it is a PERSON with a known first name (``known_names``); a place never. So "Order"
+    tagged PERSON no longer turns every "order" into a name, while "anna" after "Anna" still goes.
     """
     body = re.escape(v).replace("\\ ", r"\s+")
     norm = _norm(v)
@@ -1048,7 +1139,8 @@ def _literal_part(entity: str, v: str, ci_keys: frozenset[str]) -> str:
         return f"(?i:{body})"
     if len(v) < 4:
         return body
-    if entity in _CASED_ENTITIES and len(v.split()) == 1 and norm not in known_names():
+    one_word = entity in _CASED_ENTITIES and len(v.split()) == 1
+    if one_word and not (entity == PERSON and norm in known_names()):
         forms = sorted({v, v.capitalize(), v.upper(), v.title()}, key=lambda x: (-len(x), x))
         return "(?:" + "|".join(re.escape(f) for f in forms) + ")"
     return f"(?i:{body})"
@@ -1087,8 +1179,7 @@ class _Redactor:
                 ent = self._entity.get(_norm(m.group(0)))
                 if ent is not None:
                     spans.append(Span(ent, m.start(), m.end(), LITERAL_SCORE))
-        brands = [m.span() for m in ABCD_BRANDS.finditer(text)]
-        spans = [s for s in spans if all(s.end <= a or s.start >= b for a, b in brands)]
+        spans = _trim_brands(text, spans)
         text = self._replace(text, resolve(text, spans), count=True)
         return self._sweep(text)
 

@@ -749,12 +749,39 @@ def test_multi_word_name_still_matches_any_case() -> None:
 
 def test_known_names_lexicon() -> None:
     names = R.known_names()
-    assert {"anna", "lee", "priya"} <= names
-    assert not names & {"will", "page", "white", "order", "email", "pending"}
+    assert {"anna", "maria", "john"} <= names
+    assert not names & {"will", "page", "white", "order", "email", "pending", "server", "best"}
+
+
+def test_place_never_spreads_to_lowercase_even_if_a_name() -> None:
+    found = {"Jordan": R.LOCATION}
+    c = conv(("customer", "I live in Jordan."), ("customer", "jordan again"))
+    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer(found), seed=1)
+    assert "Jordan" not in out.turns[0].text and out.turns[1].text == "jordan again"
+
+
+def test_name_merged_into_a_brand_span_is_kept_as_a_name() -> None:
+    found = {"Michael Kors Anna": R.PERSON, "Calvin Klein Jeans": R.PERSON}
+    text = "Michael Kors Anna asked about Calvin Klein Jeans."
+    out = redact_conversation(
+        conv(("customer", text)), CFG, report=RedactReport(), analyzer=fake_analyzer(found), seed=1
+    )
+    t = out.turns[0].text
+    assert t.startswith("Michael Kors ") and t.endswith(" asked about Calvin Klein Jeans.")
+    assert "Anna" not in t
 
 
 @pytest.mark.parametrize(
-    "brand", ["Calvin Klein", "Michael Kors", "Micheal Kors", "Tommy Hilfiger", "Tommy Hilfinger"]
+    "brand",
+    [
+        "Calvin Klein",
+        "Calvin Kline",
+        "Michael Kors",
+        "Micheal Kors",
+        "Michael Kores",
+        "Tommy Hilfiger",
+        "Tommy Hilfinger",
+    ],
 )
 def test_abcd_brand_tagged_as_person_is_kept(brand: str) -> None:
     text = f"I bought a {brand} jacket, Michael."
