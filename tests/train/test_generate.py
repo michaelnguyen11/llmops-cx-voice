@@ -479,3 +479,22 @@ def test_reply_metrics_no_think_tags_after_strip() -> None:
     reply = gen.strip_non_thinking_prefix(gen.NON_THINKING_PREFIX + "ok")
     m = gen.reply_metrics([reply], [{"reference": "x"}])
     assert m["l1.think_tag_rate"] == 0.0
+
+
+def test_logged_outputs_use_the_stripped_reply(deps: RunDeps, train_run: Path) -> None:
+    out = submit(deps)
+    finish_job(deps, train_run, out["job_id"])
+    p = gen.NON_THINKING_PREFIX
+    write_replies(train_run, [p + "Hello there.", p + p + "twice", p + "ok"])
+    sink = FakeSink()
+    code, res = gen.generate(deps, opts(score_only=True), lambda _m: None, fake_backend(sink))
+    assert code == 0
+    first = sink.calls[0]
+    assert first["outputs"] == {"reply": "Hello there."}
+    assert first["attributes"]["reply_chars"] == 12
+    # a prefix the model generated itself survives one strip and is flagged
+    assert sink.calls[1]["outputs"] == {"reply": p + "twice"}
+    assert res["metrics"]["l1.think_tag_rate"] == pytest.approx(1 / 3, abs=1e-4)
+    art = deps.tracker.client.download_artifacts(out["eval_run_id"], gen.REPLIES_FILE)
+    logged = [json.loads(ln) for ln in Path(art).read_text().splitlines() if ln.strip()]
+    assert "<think>" not in json.dumps(logged[0]) and "<think>" in json.dumps(logged[1])
