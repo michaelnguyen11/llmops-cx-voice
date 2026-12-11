@@ -336,6 +336,11 @@ class LabelReport:
     """Verdicts read from the store (cache-only runs)."""
     stats: CallStats = field(default_factory=CallStats)
     """Real ``claude`` calls of this run (latency, retries, per-call tokens); see ``calls``."""
+    pool_by_split: Counter[str] = field(default_factory=Counter)
+    sent_by_split: Counter[str] = field(default_factory=Counter)
+    labelled_by_split: Counter[str] = field(default_factory=Counter)
+    """Per split of :attr:`splits` (names from ``LABEL_SPLITS``): the pool, the turns sent and
+    the turns with a valid verdict; ``label.split.<split>.{pool,sent,labelled}`` in MLflow."""
 
     def as_metrics(self) -> dict[str, float]:
         out: dict[str, float] = {
@@ -358,6 +363,13 @@ class LabelReport:
         calls = replace(self.stats, calls=self.calls)
         out.update(stats_metrics("label", calls, self.sent))
         out["label.failed_items"] = sum(self.failures.values())
+        out["label.skipped"] = 0.0
+        for name, counts in (
+            ("pool", self.pool_by_split),
+            ("sent", self.sent_by_split),
+            ("labelled", self.labelled_by_split),
+        ):
+            out.update({f"label.split.{s}.{name}": float(counts[s]) for s in self.splits})
         out.update({f"label.failure.{k}": v for k, v in sorted(self.failures.items())})
         out.update({f"label.chunk.{k}": v for k, v in sorted(self.chunk_labels.items())})
         out.update({f"label.gold.{k}": v for k, v in sorted(self.gold_labels.items())})
@@ -377,6 +389,14 @@ class LabelReport:
             "pool": self.pool,
             "sent": self.sent,
             "labelled": self.labelled,
+            "by_split": {
+                s: {
+                    "pool": self.pool_by_split[s],
+                    "sent": self.sent_by_split[s],
+                    "labelled": self.labelled_by_split[s],
+                }
+                for s in self.splits
+            },
             "failures": dict(sorted(self.failures.items())),
             "chunk_labels": dict(sorted(self.chunk_labels.items())),
             "gold_labels": dict(sorted(self.gold_labels.items())),
@@ -544,6 +564,7 @@ def label_conversations(
     pool = ordered_pool(eligible_targets(all_convs, rep.splits), seed)
     sent = pool if limit is None else pool[:limit]
     rep.model, rep.label_limit, rep.pool, rep.sent = cfg.judge.model, limit, len(pool), len(sent)
+    rep.pool_by_split, rep.sent_by_split = (Counter(t.split for t in g) for g in (pool, sent))
     rep.backend = str(getattr(judge, "backend", "anthropic"))
     rep.judge_digest = build_label_spec(cfg).digest()
     items: list[_Item] = []
@@ -608,6 +629,7 @@ def _store(
     t = it.target
     _count(rep, convs[t.conv], t, it.cands, by_n)
     rep.labelled += 1
+    rep.labelled_by_split[t.split] += 1
     rep.has_claims += verdict.has_factual_claims
     rep.all_supported += verdict.all_claims_supported
     labels.setdefault(t.conv, {})[str(t.turn)] = {
