@@ -23,6 +23,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from cx_voice.common.env import context_tags
 from cx_voice.common.judge import JudgeItem, Usage, Verdict
 from cx_voice.common.judge_cli import CallStats
 from cx_voice.common.judge_stats import input_tokens, percentile, stats_metrics
@@ -82,7 +83,7 @@ class MlflowTraceSink:
             span_type="LLM",
             inputs=dict(inputs),
             attributes=dict(attributes),
-            tags=dict(tags),
+            tags={**context_tags(), **tags},  # cxv.session / task / pr, as on the run
             experiment_id=self._experiment_id,
             start_time_ns=start_ns,
             run_id=self._run_id,

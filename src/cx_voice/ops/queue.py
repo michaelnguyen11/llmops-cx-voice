@@ -30,7 +30,7 @@ from dataclasses import asdict, dataclass, field, fields
 from datetime import UTC, datetime
 from pathlib import Path
 
-from cx_voice.common.env import Settings
+from cx_voice.common.env import Settings, context_tags
 from cx_voice.ops.jobtrack import (
     SAMPLE_INTERVAL_S,
     TRACK_DEADLINE_S,
@@ -144,7 +144,8 @@ def job_metrics(job: Job) -> dict[str, float]:
 
 
 def job_tags(job: Job) -> dict[str, str]:
-    tags = {"cxv.queue.job_id": job.job_id, "cxv.queue.status": job.status}
+    """Queue tags, plus ``cxv.session`` / ``cxv.task`` / ``cxv.pr`` of the submitting command."""
+    tags = {**context_tags(job.env), "cxv.queue.job_id": job.job_id, "cxv.queue.status": job.status}
     if job.killed_by_watchdog:
         tags["cxv.watchdog"] = "killed"
     return tags
@@ -402,7 +403,8 @@ class JobQueue:
         parent = job.env.get("CXV_PARENT_RUN_ID") or None
         try:
             job.track_run_id = run_bounded(
-                lambda: tracker.create_gpu_job_run(job.job_id, parent), deps.track_deadline_s
+                lambda: tracker.create_gpu_job_run(job.job_id, parent, context_tags(job.env)),
+                deps.track_deadline_s,
             )
         except Exception as exc:  # noqa: BLE001 - tracking must not touch the job
             log.warning("mlflow run for %s not created (%s)", job.job_id, type(exc).__name__)
@@ -434,7 +436,7 @@ class JobQueue:
         own_run = run_id is None
         if run_id is None:
             run_id = job.track_run_id or tracker.create_gpu_job_run(
-                job.job_id, job.env.get("CXV_PARENT_RUN_ID") or None
+                job.job_id, job.env.get("CXV_PARENT_RUN_ID") or None, context_tags(job.env)
             )
         try:
             tracker.log_job_record(

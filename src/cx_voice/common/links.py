@@ -46,15 +46,19 @@ customer:
 
 * when the link ends its sentence (only closing punctuation after it on the line) and the clause
   before it, from the last sentence end on that line, is a *lead-in* (it holds no other
-  placeholder, and it is empty, ends with ``:`` or a dash, or has at most
-  :data:`LEAD_IN_MAX_WORDS` words, no comma, and ends with a :data:`LEAD_IN_WORDS` word: "See",
-  "Here you go", "Check it out"), the whole clause goes:
+  placeholder, and it is empty, or is one of the :data:`LEAD_IN_PHRASES` (the closing phrases
+  mined from real agents), or ends with ``:`` or a dash and has at most
+  :data:`LEAD_IN_COLON_MAX_WORDS` words ending in a lead-in word ("Details:", "Here's the
+  link:", "here -"), or has at most :data:`LEAD_IN_MAX_WORDS` words, no comma, and ends with a
+  :data:`LEAD_IN_WORDS` word: "See", "Here you go", "Check it out"), the whole clause goes:
   ``"Hope that helps. Here's the article: {{link:9}}"`` becomes ``"Hope that helps."``, and a
   line left empty is removed with its line break;
 * when the clause is not a lead-in but its last comma- or semicolon-separated part is (``"You can
   renew online, see {{link:2}}"``), that part goes with its comma: ``"You can renew online"``;
 * otherwise only the link goes, with the space before it, a ``:`` right before it, an empty
-  ``()`` around it, a ``,`` / ``;`` left before punctuation, and an ``and`` / ``or`` only when it
+  ``()`` around it, a ``,`` / ``;`` left before punctuation, a ``,`` between the removed link and
+  another link, a dangling ``:`` or dash, a preposition (:data:`DANGLING_PREPOSITIONS`) that
+  directly preceded the link at the end of its clause, and an ``and`` / ``or`` only when it
   joined the removed link to another link (``"See {{link:2}} and {{link:1}}"`` and ``"See
   {{link:1}} and {{link:2}}"`` keep ``"See {{link:1}}"``; ``"Here you go {{link:2}} or call
   555-1234."`` keeps its ``or``): ``"You can apply on the SSA website {{link:2}}"`` becomes
@@ -133,6 +137,33 @@ LEAD_IN_MAX_WORDS: Final = 3
 """A colon-less clause longer than this is content, not a lead-in, and is kept ("You can apply
 for benefits on the SSA website {{link:2}}" keeps everything but the link)."""
 
+LEAD_IN_COLON_WORDS: Final[frozenset[str]] = LEAD_IN_WORDS | {"details", "info", "information"}
+"""The last word of a clause that ends with ``:`` or a dash and is a lead-in ("Details:")."""
+LEAD_IN_COLON_MAX_WORDS: Final = 4
+"""A clause ending with ``:`` or a dash is a lead-in only up to this many words and with a
+:data:`LEAD_IN_COLON_WORDS` last word. "Your claim was approved: {{link:3}}" is content: only
+the link and the colon go."""
+LEAD_IN_PHRASES: Final[frozenset[str]] = frozenset(
+    {
+        "for more info, check out",
+        "more info here",
+        "here's the link",
+        "we have more info about this here",
+        "for more information, please visit",
+        "take a look here",
+        "you can read more here",
+        "here's more info",
+        "you can check here",
+    }
+)
+"""The closing phrases of ``resources/link_phrases.json`` (spec 2.2), lower case, without the
+placeholder or the final ``:``. Longer than the word caps allow, they still go whole; a test
+checks every phrase of the resource is here."""
+DANGLING_PREPOSITIONS: Final[frozenset[str]] = frozenset({"at", "via"})
+"""A preposition left at the end of a clause by a removed link ("Apply online at") goes too.
+Only words that are never a particle: "Turn it on", "Hold on", "Where is this coming from",
+"It depends on" keep theirs."""
+
 _CLOSING = ".,;:!?)]}\"' \t"
 """What may follow a link that ends its sentence."""
 _SENTENCE_END = re.compile(r"[.!?]+[\"')\]]*\s+")
@@ -163,19 +194,76 @@ def _sentence_start(left: str) -> int:
     return cut
 
 
-def _is_lead_in(clause: str) -> bool:
-    """Empty, ends with ``:`` or a dash, or at most :data:`LEAD_IN_MAX_WORDS` words, no comma or
-    semicolon, ending with a :data:`LEAD_IN_WORDS` word. A clause holding another placeholder is
-    never a lead-in (removing it would drop a valid link)."""
-    c = clause.strip()
-    if LINK_RE.search(c):
-        return False
-    if not c or c.endswith(_LEAD_IN_END):
+def _phrase_key(clause: str) -> str:
+    """``clause`` lower case, one space between words, curly quotes straight, no final ``:`` or
+    punctuation: the form :data:`LEAD_IN_PHRASES` are written in."""
+    c = clause.replace("\u2019", "'").casefold()
+    return " ".join(c.split()).rstrip(":.!- ")
+
+
+def _is_leaf_lead_in(c: str) -> bool:
+    """``c`` (no comma, no placeholder) ends with ``:`` or a dash and has at most
+    :data:`LEAD_IN_COLON_MAX_WORDS` words ending in a :data:`LEAD_IN_COLON_WORDS` word, or has at
+    most :data:`LEAD_IN_MAX_WORDS` words ending in a :data:`LEAD_IN_WORDS` word."""
+    if not c:
         return True
-    if "," in c or ";" in c:  # "Renew online, see": the part after the comma is tested alone
-        return False
+    if c.endswith(_LEAD_IN_END):
+        words = c.rstrip("".join(_LEAD_IN_END) + " ").split()
+        return not words or (
+            len(words) <= LEAD_IN_COLON_MAX_WORDS
+            and words[-1].strip(".!?\"'()").casefold() in LEAD_IN_COLON_WORDS
+        )
     words = [w.strip(".!?\"'()").casefold() for w in c.split()]
     return len(words) <= LEAD_IN_MAX_WORDS and words[-1] in LEAD_IN_WORDS
+
+
+def _phrase_head(c: str) -> str | None:
+    """What stays of ``c`` when it ends with a :data:`LEAD_IN_PHRASES` phrase (whole words),
+    that phrase and the comma before it removed; ``None`` when it does not. The phrase must be
+    all of ``c`` or follow a comma or semicolon ("Renew online, for more information, please
+    visit"); "Please take a look here" is not cut at the phrase."""
+    for m in re.finditer(r"\S+", c):
+        i = m.start()
+        if _phrase_key(c[i:]) in LEAD_IN_PHRASES:
+            head = c[:i].rstrip()
+            if not head:
+                return ""
+            if head[-1] in ",;":
+                return head[:-1].rstrip()
+    return None
+
+
+def _strip_lead_in(clause: str, *, leaf_ok: bool = True) -> str | None:
+    """``clause`` without its lead-in: ``""`` when all of it is one, the part that stays when
+    only a closing phrase or the part after the last comma is, ``None`` when it is content (or
+    holds another placeholder: removing it would drop a valid link). ``leaf_ok=False`` (the text
+    before a comma) does not apply the bare short-clause test: "Fill it out, see" keeps "Fill it
+    out"; only a closing phrase or a lead-in after another comma goes."""
+    c = clause.strip()
+    if LINK_RE.search(c):
+        return None
+    head = _phrase_head(c)
+    if head is not None:
+        return _rest(head) if head else ""
+    idx = max(c.rfind(","), c.rfind(";"))
+    if idx < 0:
+        return "" if leaf_ok and _is_leaf_lead_in(c) else None
+    if c[idx + 1 :].strip() and _is_leaf_lead_in(c[idx + 1 :].strip()):
+        return _rest(c[:idx].rstrip())
+    return None
+
+
+def _rest(head: str) -> str:
+    """What stays of ``head`` once a lead-in after it is gone: ``head`` less its own trailing
+    lead-in, but only a closing phrase or one after another comma ("Sure, here you go" gives
+    "Sure"; "Fill it out" and "Here you go" stay)."""
+    kept = _strip_lead_in(head, leaf_ok=False)
+    return head if kept is None else kept
+
+
+def _is_lead_in(clause: str) -> bool:
+    """The whole ``clause`` is a lead-in (:func:`_strip_lead_in`)."""
+    return _strip_lead_in(clause) == ""
 
 
 _CONJ_AFTER_LINK = re.compile(r"(\}\})\s+(?:and|or)\s*$")
@@ -184,22 +272,40 @@ _CONJ_BEFORE_LINK = re.compile(r"(?:and|or)\s+(?=\{\{link:)")
 """``and {{link:1}}`` at the start of a tail: the conjunction joined the removed link."""
 
 
+_ORPHAN_DASH = re.compile(r"^[-\u2013\u2014]\s+")
+"""A dash left at the start of a tail by a removed ``lead-in - link -``."""
+_DANGLING = re.compile(r"(?:\s+[-\u2013\u2014]|:)$")
+"""A ``:`` or a spaced dash left at the end of a head by a removed link."""
+_LIST_COMMA = re.compile(r",\s*(?=\{\{link:)")
+"""A ``,`` at the start of a tail that is followed by another link."""
+_TRAILING_PREP = re.compile(
+    r"(?<=\S)\s+(?:" + "|".join(sorted(DANGLING_PREPOSITIONS)) + r")$", re.IGNORECASE
+)
+"""A preposition directly before the removed link, at the end of its clause."""
+
+
 def _join(head: str, tail: str) -> str:
     """``head`` and ``tail`` around a removed link: a ``:`` before it and an ``and`` / ``or``
     that only joined it to another link go; a ``,`` / ``;`` before punctuation goes."""
-    head = head.rstrip()
-    if head.endswith(":"):
-        head = head[:-1].rstrip()
+    head = _DANGLING.sub("", head.rstrip())
     tail = tail.lstrip()
+    comma = _LIST_COMMA.match(tail)
+    if head and comma:  # "Use {{link:2}}, {{link:1}}": the comma only joined two links
+        tail = tail[comma.end() :]
     conj = _CONJ_BEFORE_LINK.match(tail)
     if conj and LINK_RE.search(tail):
         tail = tail[conj.end() :]
     elif not tail[:1].isalnum():
         head = _CONJ_AFTER_LINK.sub(r"\1", head)
     if not tail or tail[:1] in tuple(".,;:!?)"):
-        head = head.rstrip(",;").rstrip()
+        head = _TRAILING_PREP.sub("", head.rstrip(",;").rstrip())
         return head + tail
     return head + (" " if head else "") + tail
+
+
+def _ends_lead_in(left: str) -> bool:
+    """``left`` ends with ``:`` or a spaced dash (the link followed it)."""
+    return bool(_DANGLING.search(left.rstrip()))
 
 
 def _remove(text: str, start: int, end: int) -> str:
@@ -214,15 +320,24 @@ def _remove(text: str, start: int, end: int) -> str:
     if not right.strip(_CLOSING):  # the link ends its sentence
         cut = _sentence_start(left)
         clause = left[cut:]
-        part = max(clause.rfind(","), clause.rfind(";"))
-        if _is_lead_in(clause):
+        kept = _strip_lead_in(clause)
+        if kept == "":
             line = left[:cut].rstrip()
-        elif part >= 0 and clause[part + 1 :].strip() and _is_lead_in(clause[part + 1 :]):
-            line = left[: cut + part].rstrip() + right.strip()
+        elif kept is not None:
+            line = left[:cut] + clause[: len(clause) - len(clause.lstrip())] + kept
+            line += right.strip()
         else:
             line = _join(left, right.strip())
     else:
-        line = _join(left, right)
+        kept = _strip_lead_in(left[_sentence_start(left) :]) if _ends_lead_in(left) else None
+        if kept is not None:  # "You can check here: {{link:2}} Thanks": the lead-in goes
+            cut = _sentence_start(left)
+            head, tail = (left[:cut] + kept).rstrip(), _ORPHAN_DASH.sub("", right.lstrip())
+            if head and head[-1] not in ".!?" and tail[:1].isupper():
+                head += "."  # keep the sentence boundary the lead-in marked
+            line = _join(head, tail)
+        else:
+            line = _join(left, right)
     if line.strip():
         return text[:line_start] + line + text[line_end:]
     if line_end < len(text):  # drop the line and its line break
