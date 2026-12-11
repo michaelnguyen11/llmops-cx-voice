@@ -28,6 +28,7 @@ from cx_voice.common.judge_cli import (
     signals_as_interrupt,
 )
 from cx_voice.common.prompt_registry import sync_prompts
+from cx_voice.common.rag_prompt import template_token
 from cx_voice.common.tracking import Tracker, TrackingError, TrackingServerError
 from cx_voice.data import freeze_ops
 from cx_voice.data.attempts import LEDGER_FILE, AttemptLedger, group_id
@@ -386,7 +387,14 @@ def redact_workers(settings: Settings, opts: BuildOptions, log: Callable[[str], 
     return min(want, fits)
 
 
-def local_dir(settings: Settings, opts: BuildOptions, cfg_hash: str) -> Path:
+def local_dir(
+    settings: Settings, opts: BuildOptions, cfg_hash: str, *, grounded: bool = False
+) -> Path:
+    """Default build directory; ``grounded`` adds ``-t<template sha8>`` (task G.5).
+
+    The prompt template is not in ``data_config_hash`` (that would move every hash), so two
+    grounded builds of one config with different templates would share a directory.
+    """
     if opts.out_dir is not None:
         return opts.out_dir
     kind = "unscored" if opts.no_score else "stored" if opts.stored_only else "scored"
@@ -396,6 +404,7 @@ def local_dir(settings: Settings, opts: BuildOptions, cfg_hash: str) -> Path:
     # legacy names (test -> dev) keep the directory of builds made before the rename (task 1.6)
     legacy = "+".join(legacy_split(s) for s in opts.label_splits)
     sample += f"-ls{legacy}" if opts.label_splits != ("train",) else ""
+    sample += f"-t{template_token()}" if grounded else ""
     return settings.cxv_cache_dir / "data" / f"{cfg_hash}-e{opts.eval_version}-{kind}{sample}"
 
 
@@ -600,7 +609,7 @@ def _execute(
         rec.attach_label_judge(settings, cfg, labeller, label_limit=opts.label_limit)
         result = build_dataset(
             cfg,
-            local_dir(settings, opts, cfg_hash),
+            local_dir(settings, opts, cfg_hash, grounded=cfg.grounded is not None),
             eval_version=opts.eval_version,
             limit=opts.limit,
             scorer=None if opts.no_score else scorer,
