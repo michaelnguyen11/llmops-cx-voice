@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -87,7 +89,7 @@ def test_nothing_to_render_is_unchanged(reply: str) -> None:
         # ends its sentence but the clause is content: keep the clause, drop the link
         ("You can renew your licence online at the state office {{link:2}}.",
          "You can renew your licence online at the state office."),
-        ("Apply online at {{link:2}}.", "Apply online at."),  # "at" is not a lead-in word
+        ("Apply online at {{link:2}}.", "Apply online."),  # G.10: the dangling "at" goes too
         # review B2: a long clause is content even when it ends with a lead-in word
         ("You can apply for benefits on the SSA website {{link:2}}",
          "You can apply for benefits on the SSA website"),
@@ -363,3 +365,47 @@ def test_standard_library_and_contract_only() -> None:
         "assert not bad, bad\n"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+# --- G.10 render tidy: colon / dash clauses keep content --------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("reply", "text"),
+    [
+        ("Rates vary by state - {{link:2}}", "Rates vary by state"),
+        ("The fee is $25 - {{link:2}}", "The fee is $25"),
+        ("Your claim was approved: {{link:3}}", "Your claim was approved"),
+        ("Rates vary by state \u2013 {{link:2}}.", "Rates vary by state."),
+        # short lead-ins still go whole
+        ("Hi! Here's the link: {{link:2}}", "Hi!"),
+        ("Hi! More info here: {{link:2}}", "Hi!"),
+        ("Hi! Details: {{link:2}}", "Hi!"),
+        ("Hi!\nhere - {{link:2}}", "Hi!"),
+        # artefacts of the #53 review
+        ("Use {{link:2}}, {{link:1}} or call us.", f"Use {URL1} or call us."),
+        ("Apply online at {{link:2}}.", "Apply online."),
+        ("Apply online on {{link:2}}", "Apply online"),
+        ("Pay via {{link:2}}, then wait.", "Pay, then wait."),
+        ("Order from {{link:2}}.", "Order."),
+    ],
+)
+def test_render_tidy_keeps_content(reply: str, text: str) -> None:
+    out = render_links(reply, [WITH_URL, MD2D, MD2D])
+    assert out.text == text
+    assert out.flags and "empty_reply" not in out.flags
+
+
+def test_every_mined_closing_phrase_is_removed_whole() -> None:
+    path = Path(__file__).resolve().parents[2] / "resources" / "link_phrases.json"
+    phrases = json.loads(path.read_text(encoding="utf-8"))["phrases"]
+    assert len(phrases) == 9
+    for p in phrases:
+        template: str = p["template"]
+        for prefix in ("", "Renew online. ", "Renew online.\n"):
+            out = _r(prefix + template.replace("{{link:n}}", "{{link:2}}"))
+            assert out.text == prefix.strip(), template
+            assert out.flags == ("link_not_linkable",) or out.flags == (
+                "link_not_linkable",
+                "empty_reply",
+            )
