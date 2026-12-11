@@ -112,6 +112,20 @@ CXV_DOCKER_CMD="sg docker -c"
 or export it for one command: `CXV_DOCKER_CMD="sg docker -c" uv run cxv queue worker --once`.
 Log out and back in to remove the need.
 
+Symptom: the worker refuses a job with `cannot stop cx-voice-serve: ctl.sh down failed: permission
+denied ... docker.sock`. `ctl.sh` already uses `CXV_DOCKER_CMD`; check that the line in `.env` is
+not empty (`CXV_DOCKER_CMD=` means plain `docker`).
+
+## Empty root-owned `.env` in a worktree
+
+Before the fix for this, a job submitted from a git worktree without its own `.env` left an empty,
+root-owned, mode-644 `.env` there (docker creates a missing bind-mount target), and every `cxv`
+command in that worktree then refused it as "accessible by others". Delete that file
+(`rm .env`, the worktree directory is yours) and use `CXV_ENV_FILE`.
+
+The launcher now masks only env files that exist when the job starts. A `.env` created in the repo
+while a job runs is visible inside its container, so don't copy secrets into a worktree.
+
 ## Stale job files
 
 Job folders from before the re-scaffold (the previous setup) may still be in
