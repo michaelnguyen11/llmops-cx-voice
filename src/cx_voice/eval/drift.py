@@ -10,6 +10,7 @@ Roadmap step 1, item 3. Three steps, ``python -m cx_voice.eval.drift <step>``:
     tool-only and the report says so.
 
 ``plan --input <dir> --sft-adapter <path> --run-dir <opsd run dir>``
+    ``--base`` adds the base model first (name ``base``, no adapter), as the baseline.
     Prints one ``cxv queue submit --image swift -- swift infer ...`` per model: the SFT adapter
     (name ``sft``) and every ``<run-dir>/output/**/checkpoint-<N>`` (name ``opsd-<N>``), greedy,
     thinking off, no vision tower, with the run's base model and revision from
@@ -21,7 +22,9 @@ Roadmap step 1, item 3. Three steps, ``python -m cx_voice.eval.drift <step>``:
     ``lora_rank``.
 
 ``score --input <dir> --replies name=path [--replies ...] --name <report>``
-    The first ``--replies`` is the baseline; every later name must be ``opsd-<N>``.
+    The first ``--replies`` is the baseline; every later name must be ``opsd-<N>``, except
+    ``sft`` right after a ``base`` baseline. MLflow: ``base`` logs ``base.tool.<metric>`` at step
+    0 (``sft`` keeps ``tool.<metric>`` there), plus params ``model`` / ``model_revision``.
     Reads each ``swift infer`` result file (a ``response`` per row, in input order), runs
     :func:`cx_voice.eval.tool_l1.check_tool_item` on the tool items, and writes
     ``reports/eval/drift-<report>.md`` / ``.json``: per model the rates of ``parsed``,
@@ -131,20 +134,30 @@ def checkpoints(run_dir: Path) -> list[tuple[int, Path]]:
 
 
 def infer_command(
-    model: str, revision: str, adapter: Path, input_path: Path, result: Path, lora_rank: int = 64
+    model: str,
+    revision: str,
+    adapter: Path | None,
+    input_path: Path,
+    result: Path,
+    lora_rank: int = 64,
 ) -> list[str]:
+    """One ``swift infer`` job; ``adapter=None`` is the base model (no LoRA)."""
+    lora = (
+        ["--adapters", str(adapter)] + ["--vllm_max_lora_rank", str(max(16, lora_rank))]
+        if adapter is not None
+        else []
+    )
     return [
         "cxv", "queue", "submit", "--image", "swift", "--",
         "swift", "infer",
         "--model", model,
         "--model_revision", revision,
         "--use_hf", "true",
-        "--adapters", str(adapter),
+        *lora,
         "--val_dataset", str(input_path),
         "--infer_backend", "vllm",
         "--vllm_gpu_memory_utilization", str(VLLM_GPU_MEMORY_UTILIZATION),
         "--vllm_max_model_len", str(VLLM_MAX_MODEL_LEN),
-        "--vllm_max_lora_rank", str(max(16, lora_rank)),
         "--vllm_limit_mm_per_prompt", VLLM_LIMIT_MM,
         "--temperature", "0",
         "--max_new_tokens", str(MAX_NEW_TOKENS),
@@ -154,23 +167,30 @@ def infer_command(
     ]  # fmt: skip
 
 
-def plan(input_dir: Path, sft_adapter: Path, run_dir: Path) -> list[list[str]]:
+def plan(input_dir: Path, sft_adapter: Path, run_dir: Path, base: bool = False) -> list[list[str]]:
+    """Commands for ``sft`` and every ``opsd-<N>``; ``base``: first the base model, no adapter.
+
+    With ``base`` the base model is the baseline of the drift deltas: a voice-only SFT start
+    point can already sit at the floor of tool calling (pilot A: 0.1% parsed vs 93.2% for the
+    base model), so OPSD-vs-SFT deltas alone cannot show the loss.
+    """
     resolved = yaml.safe_load((run_dir / "resolved.yaml").read_text())
     model, revision = str(resolved["model"]), str(resolved["model_revision"])
     rank = int(resolved.get("lora_rank", 64))  # OPSD resumes the SFT LoRA: same rank
     inp = input_dir / INPUT_FILE
     if not inp.is_file():
         raise DriftError(f"{inp} missing: run `prepare` first")
-    models = [("sft", sft_adapter)] + [(f"opsd-{n}", p) for n, p in checkpoints(run_dir)]
+    models: list[tuple[str, Path | None]] = [("base", None)] if base else []
+    models += [("sft", sft_adapter)] + [(f"opsd-{n}", p) for n, p in checkpoints(run_dir)]
     if len(models) == 1:
-        raise DriftError(f"no checkpoint-<N> under {run_dir / 'output'}")
+        raise DriftError(f"no checkpoint-<N> under {run_dir / 'output'} (or pass --base)")
     resolved_bytes = (run_dir / "resolved.yaml").read_bytes()
     record = {
         "model": model,
         "model_revision": revision,
         "opsd_run_dir": str(run_dir),
         "opsd_resolved_sha256": hashlib.sha256(resolved_bytes).hexdigest(),
-        "adapters": {name: str(path) for name, path in models},
+        "adapters": {name: str(path) if path else None for name, path in models},
     }
     (input_dir / PLAN_FILE).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     return [
@@ -234,8 +254,12 @@ def score(input_dir: Path, eval_path: Path, replies: Sequence[tuple[str, Path]])
     names = [n for n, _ in replies]
     if len(set(names)) != len(names) or not all(_NAME.match(n) for n in names):
         raise DriftError(f"replies names must be unique, lower case [a-z0-9._-]: {names}")
-    if not all(_OPSD_NAME.match(n) for n in names[1:]):
-        raise DriftError(f"after the baseline, every --replies name must be opsd-<N>: {names}")
+    later = names[2:] if names[:2] == ["base", "sft"] else names[1:]
+    if not all(_OPSD_NAME.match(n) for n in later):
+        raise DriftError(
+            "after the baseline (and `sft` after `base`), every --replies name must be "
+            f"opsd-<N>: {names}"
+        )
     plan_path = input_dir / PLAN_FILE
     planned = json.loads(plan_path.read_text()) if plan_path.is_file() else None
     if planned is None:
@@ -295,7 +319,8 @@ def render(report: Mapping[str, Any], name: str) -> str:
         "",
         f"L1 tool-call validity on `{report['eval_file']}` "
         f"(sha256 `{report['eval_sha256'][:16]}…`): "
-        f"{counts['tool']} xLAM held-out tool items. Baseline: `{report['baseline']}`.",
+        f"{counts['tool']} xLAM held-out tool items. Baseline: `{report['baseline']}`"
+        + (" (the base model, no adapter)." if report["baseline"] == "base" else "."),
         "",
     ]
     if counts.get("policy", 0) == 0:
@@ -358,6 +383,9 @@ def log_mlflow(report: Mapping[str, Any], name: str, tracker: Any = None) -> str
             tags["cxv.drift.opsd_resolved_sha256"] = plan_rec["opsd_resolved_sha256"]
         tracker.set_tags(rid, tags)
         params = {"eval_sha256": report["eval_sha256"], "baseline": report["baseline"]}
+        if plan_rec:  # the base model every adapter sits on (and the `base` reference itself)
+            params["model"] = plan_rec["model"]
+            params["model_revision"] = plan_rec["model_revision"]
         for model, entry in report["models"].items():
             params[f"{model}.replies_sha256"] = entry["replies_sha256"]
             if entry.get("adapter"):
@@ -366,8 +394,9 @@ def log_mlflow(report: Mapping[str, Any], name: str, tracker: Any = None) -> str
         for model, entry in report["models"].items():
             found = _OPSD_NAME.match(model)
             step = int(found.group(1)) if found else 0
+            key = "base.tool" if model == "base" else "tool"  # base and sft share step 0
             metrics = {
-                f"tool.{m}": entry[m]["rate"] for m in METRICS if entry[m]["rate"] is not None
+                f"{key}.{m}": entry[m]["rate"] for m in METRICS if entry[m]["rate"] is not None
             }
             for m in METRICS:
                 d = entry.get("delta", {}).get(m, {}).get("delta")
@@ -397,6 +426,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p = sub.add_parser("plan")
     p.add_argument("--input", type=Path, required=True, dest="input_dir")
     p.add_argument("--sft-adapter", type=Path, required=True)
+    p.add_argument("--base", action="store_true", help="also run the base model (no adapter)")
     p.add_argument("--run-dir", type=Path, required=True)
     p = sub.add_parser("score")
     p.add_argument("--input", type=Path, required=True, dest="input_dir")
@@ -411,7 +441,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             meta = prepare(args.eval_path, args.out)
             print(json.dumps({"counts": meta["counts"], "eval_sha256": meta["eval_sha256"]}))
         elif args.cmd == "plan":
-            for cmd in plan(args.input_dir, args.sft_adapter, args.run_dir):
+            for cmd in plan(args.input_dir, args.sft_adapter, args.run_dir, base=args.base):
                 print(shlex.join(cmd))
         else:
             if not _NAME.match(args.name):

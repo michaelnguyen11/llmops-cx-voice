@@ -45,7 +45,16 @@ CXV_SESSION=post-train-measure CXV_TASK=3.7 CXV_PR=<n> uv run python -m cx_voice
   --replies sft=$W/replies/sft.jsonl --replies opsd-50=$W/replies/opsd-50.jsonl ...
 ```
 
-The first `--replies` is the baseline; every later name must be `opsd-<N>` (its MLflow step). Output: `reports/eval/drift-<name>.md` and `.json`.
+The first `--replies` is the baseline; every later name must be `opsd-<N>` (its MLflow step),
+except `sft` right after a `base` baseline.
+
+**Use the base model as the baseline** (`plan --base`, then `--replies base=... --replies sft=...
+--replies opsd-50=...`). Voice-only SFT can erase tool calling: SFT pilot A
+(`sft-20261211T104452Z-13e36f`, checkpoint-1200, no tool rows in its train set) parsed 0.1% of
+the 3,039 xLAM items against 93.2% for base Qwen3.5-4B (exact match 0.0% vs 59.8%; drift runs
+`5b71b7a3f0ba45f5ac9afa1859d74afc` and `74f5acf3e78f43deba11feb69f324365`). Against an SFT
+baseline at the floor, OPSD deltas cannot show a loss. `base` logs `base.tool.<metric>` at step 0;
+the base model and revision are params `model` / `model_revision`. Output: `reports/eval/drift-<name>.md` and `.json`.
 
 ## Metrics
 

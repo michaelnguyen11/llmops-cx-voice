@@ -197,6 +197,7 @@ class FakeTracker:
 
 def _run_dir(tmp_path: Path, steps: Sequence[int], folder: str = "v0-x") -> Path:
     run = tmp_path / "run"
+    run.mkdir(parents=True, exist_ok=True)
     for step in steps:
         (run / "output" / folder / f"checkpoint-{step}").mkdir(parents=True, exist_ok=True)
     (run / "resolved.yaml").write_text("model: m\nmodel_revision: r\nlora_rank: 64\n")
@@ -284,3 +285,44 @@ def test_score_refuses_names_the_plan_does_not_know(
     good = _write(tmp_path / "g.jsonl", [_call(str(i)) for i in range(n)])
     with pytest.raises(drift.DriftError, match="no adapter for"):
         drift.score(inp, eval_path, [("sft", good), ("opsd-75", good)])
+
+
+# --- base-model reference (owner decision 2026-12-11) -----------------------------------------
+
+
+def test_plan_base_comes_first_without_adapter(
+    setup: tuple[Path, Path, int], tmp_path: Path
+) -> None:
+    _, inp, _ = setup
+    cmds = drift.plan(inp, tmp_path / "sft-adapter", _run_dir(tmp_path, [50]), base=True)
+    names = [c[c.index("--result_path") + 1].rsplit("/", 1)[1] for c in cmds]
+    assert names == ["base.jsonl", "sft.jsonl", "opsd-50.jsonl"]
+    assert "--adapters" not in cmds[0] and "--vllm_max_lora_rank" not in cmds[0]
+    assert "--adapters" in cmds[1]
+    rec = json.loads((inp / drift.PLAN_FILE).read_text())
+    assert rec["adapters"]["base"] is None and rec["model_revision"] == "r"
+
+
+def test_plan_base_and_sft_alone_is_enough(setup: tuple[Path, Path, int], tmp_path: Path) -> None:
+    _, inp, _ = setup
+    cmds = drift.plan(inp, tmp_path / "sft-adapter", _run_dir(tmp_path, []), base=True)
+    assert len(cmds) == 2
+
+
+def test_score_base_baseline_logs_separately(setup: tuple[Path, Path, int], tmp_path: Path) -> None:
+    eval_path, inp, n = setup
+    drift.plan(inp, tmp_path / "sft-adapter", _run_dir(tmp_path, [50]), base=True)
+    good = _write(tmp_path / "b.jsonl", [_call(str(i)) for i in range(n)])
+    prose = _write(tmp_path / "s.jsonl", ["Let me check that for you."] * n)
+    files = [("base", good), ("sft", prose), ("opsd-50", prose)]
+    report = drift.score(inp, eval_path, files)
+    assert report["models"]["sft"]["delta"]["parsed"]["delta"] == pytest.approx(-1.0)
+    assert "(the base model, no adapter)" in drift.render(report, "unit")
+    fake = FakeTracker()
+    drift.log_mlflow(report, "unit", tracker=fake)
+    step0 = [m for s, m in fake.metrics if s == 0]
+    assert {"base.tool.parsed": 1.0}.items() <= step0[0].items()
+    assert step0[1]["tool.parsed"] == 0.0 and step0[1]["tool.parsed_delta"] == pytest.approx(-1.0)
+    assert fake.params["model_revision"] == "r" and "base.adapter" not in fake.params
+    with pytest.raises(drift.DriftError, match="opsd-<N>"):
+        drift.score(inp, eval_path, [("sft", good), ("base", good)])
