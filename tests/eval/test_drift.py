@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -160,3 +162,113 @@ def test_cli_score_writes_report(setup: tuple[Path, Path, int], tmp_path: Path) 
     assert drift.main([*argv, "--name", "t", "--out-dir", str(out), "--no-mlflow"]) == 0
     assert (out / "drift-t.md").is_file() and (out / "drift-t.json").is_file()
     assert drift.main([*argv, "--name", "Bad Name", "--out-dir", str(out), "--no-mlflow"]) == 3
+
+
+# --- review of #86 ----------------------------------------------------------------------------
+
+
+class FakeTracker:
+    def __init__(self) -> None:
+        self.tags: dict[str, str] = {}
+        self.params: dict[str, str] = {}
+        self.metrics: list[tuple[int, dict[str, float]]] = []
+
+    def check_server(self) -> None:
+        pass
+
+    def run(self, name: str, params: object, config_hash: str) -> Any:
+        import contextlib
+
+        self.name = name
+        return contextlib.nullcontext("run-1")
+
+    def set_tags(self, rid: str, tags: dict[str, str]) -> None:
+        self.tags.update(tags)
+
+    def log_params(self, rid: str, params: dict[str, str]) -> None:
+        self.params.update(params)
+
+    def log_metrics(self, rid: str, metrics: dict[str, float], step: int = 0) -> None:
+        self.metrics.append((step, dict(metrics)))
+
+    def log_dict(self, rid: str, data: object, artifact_file: str) -> None:
+        self.artifact = artifact_file
+
+
+def _run_dir(tmp_path: Path, steps: Sequence[int], folder: str = "v0-x") -> Path:
+    run = tmp_path / "run"
+    for step in steps:
+        (run / "output" / folder / f"checkpoint-{step}").mkdir(parents=True, exist_ok=True)
+    (run / "resolved.yaml").write_text("model: m\nmodel_revision: r\nlora_rank: 64\n")
+    return run
+
+
+def test_plan_disables_vision_and_records_lineage(
+    setup: tuple[Path, Path, int], tmp_path: Path
+) -> None:
+    _, inp, _ = setup
+    run = _run_dir(tmp_path, [50])
+    cmds = drift.plan(inp, tmp_path / "sft-adapter", run)
+    assert all(json.loads(c[c.index("--vllm_limit_mm_per_prompt") + 1]) == {"image": 0, "video": 0}
+               for c in cmds)  # fmt: skip
+    rec = json.loads((inp / drift.PLAN_FILE).read_text())
+    assert rec["adapters"] == {
+        "sft": str(tmp_path / "sft-adapter"),
+        "opsd-50": str(run / "output" / "v0-x" / "checkpoint-50"),
+    }
+    assert len(rec["opsd_resolved_sha256"]) == 64
+
+
+def test_plan_refuses_duplicate_steps(setup: tuple[Path, Path, int], tmp_path: Path) -> None:
+    _, inp, _ = setup
+    run = _run_dir(tmp_path, [50])
+    _run_dir(tmp_path, [50], folder="v1-y")  # resumed run
+    with pytest.raises(drift.DriftError, match="more than once"):
+        drift.plan(inp, tmp_path / "a", run)
+
+
+def test_score_and_mlflow_carry_lineage_and_steps(
+    setup: tuple[Path, Path, int], tmp_path: Path
+) -> None:
+    eval_path, inp, n = setup
+    drift.plan(inp, tmp_path / "sft-adapter", _run_dir(tmp_path, [50, 100]))
+    files = [
+        ("sft", _write(tmp_path / "sft.jsonl", [_call(str(i)) for i in range(n)])),
+        (
+            "opsd-100",
+            _write(tmp_path / "o100.jsonl", ["no"] * 3 + [_call(str(i)) for i in range(3, n)]),
+        ),
+        ("opsd-50", _write(tmp_path / "o50.jsonl", [_call(str(i)) for i in range(n)])),
+    ]
+    report = drift.score(inp, eval_path, files)
+    assert report["models"]["opsd-50"]["adapter"].endswith("checkpoint-50")
+    assert len(report["models"]["sft"]["replies_sha256"]) == 64
+    fake = FakeTracker()
+    assert drift.log_mlflow(report, "unit", tracker=fake) == "run-1"
+    assert fake.name == "drift-unit" and fake.tags["cxv.kind"] == "eval_drift"
+    assert fake.params["opsd-100.adapter"].endswith("checkpoint-100")
+    by_step = dict(fake.metrics)
+    assert set(by_step) == {0, 50, 100}
+    assert by_step[0]["tool.exact_match"] == 1.0 and "tool.exact_match_delta" not in by_step[0]
+    assert by_step[100]["tool.parsed_delta"] == pytest.approx(-3 / n)
+
+
+def test_score_refuses_names_that_are_not_checkpoints(
+    setup: tuple[Path, Path, int], tmp_path: Path
+) -> None:
+    eval_path, inp, n = setup
+    good = _write(tmp_path / "g.jsonl", [_call(str(i)) for i in range(n)])
+    with pytest.raises(drift.DriftError, match="opsd-<N>"):
+        drift.score(inp, eval_path, [("sft", good), ("other", good)])
+
+
+def test_thinking_off_prefix_scores_like_bare(
+    setup: tuple[Path, Path, int], tmp_path: Path
+) -> None:
+    eval_path, inp, n = setup
+    pre = _write(
+        tmp_path / "p.jsonl", ["<think>\n\n</think>\n\n" + _call(str(i)) for i in range(n)]
+    )
+    assert (
+        drift.score(inp, eval_path, [("sft", pre)])["models"]["sft"]["exact_match"]["rate"] == 1.0
+    )

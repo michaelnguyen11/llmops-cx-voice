@@ -12,12 +12,16 @@ Roadmap step 1, item 3. Three steps, ``python -m cx_voice.eval.drift <step>``:
 ``plan --input <dir> --sft-adapter <path> --run-dir <opsd run dir>``
     Prints one ``cxv queue submit --image swift -- swift infer ...`` per model: the SFT adapter
     (name ``sft``) and every ``<run-dir>/output/**/checkpoint-<N>`` (name ``opsd-<N>``), greedy,
-    thinking off, with the run's base model and revision from ``<run-dir>/resolved.yaml``. It
+    thinking off, no vision tower, with the run's base model and revision from
+    ``<run-dir>/resolved.yaml``; refuses a step that appears twice (a resumed run). It writes
+    ``<dir>/drift-plan.json`` (each name's adapter path, the run dir and its ``resolved.yaml``
+    sha256), which ``score`` copies into the report and the MLflow run as lineage. It
     submits nothing: GPU jobs need the owner's go-ahead and go through ``cxv queue``. vLLM gets
     half the unified memory, ``max_model_len`` 8192 and ``max_lora_rank`` from the run's
     ``lora_rank``.
 
 ``score --input <dir> --replies name=path [--replies ...] --name <report>``
+    The first ``--replies`` is the baseline; every later name must be ``opsd-<N>``.
     Reads each ``swift infer`` result file (a ``response`` per row, in input order), runs
     :func:`cx_voice.eval.tool_l1.check_tool_item` on the tool items, and writes
     ``reports/eval/drift-<report>.md`` / ``.json``: per model the rates of ``parsed``,
@@ -55,6 +59,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 REPORT_DIR = REPO_ROOT / "reports" / "eval"
 INPUT_FILE = "drift-input.jsonl"
 ITEMS_FILE = "drift-items.json"
+PLAN_FILE = "drift-plan.json"
 KINDS = ("tool", "policy")
 MAX_NEW_TOKENS = 512
 # vLLM in `swift infer` (swift/rlhf_trainers/args_mixin.py:37-81 at 93e0f54; InferArguments
@@ -64,6 +69,10 @@ MAX_NEW_TOKENS = 512
 # (default 16; our configs use 64).
 VLLM_GPU_MEMORY_UTILIZATION = 0.5
 VLLM_MAX_MODEL_LEN = 8192
+# No vision tower: Qwen3.5 is multimodal, and with every limit 0 vLLM neither builds nor profiles
+# the vision encoder (its Conv3d is the sm_121 cuDNN problem; docs/runbooks/gb10-notes.md), as in
+# the OPSD configs (args_mixin.py:45).
+VLLM_LIMIT_MM = '{"image": 0, "video": 0}'
 _CKPT = re.compile(r"checkpoint-(\d+)$")
 _OPSD_NAME = re.compile(r"^opsd-(\d+)$")
 _NAME = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
@@ -109,12 +118,16 @@ def prepare(eval_path: Path, out_dir: Path) -> dict[str, Any]:
 
 def checkpoints(run_dir: Path) -> list[tuple[int, Path]]:
     """``(step, path)`` of every ``checkpoint-<N>`` directory under ``<run_dir>/output``."""
-    found = [
+    found = sorted(
         (int(m.group(1)), p)
         for p in (run_dir / "output").rglob("checkpoint-*")
         if p.is_dir() and (m := _CKPT.search(p.name))
-    ]
-    return sorted(found)
+    )
+    steps = [n for n, _ in found]
+    if len(set(steps)) != len(steps):  # a resumed run: checkpoint-N in two vX-* folders
+        dup = sorted({n for n in steps if steps.count(n) > 1})
+        raise DriftError(f"checkpoint steps {dup} appear more than once under {run_dir / 'output'}")
+    return found
 
 
 def infer_command(
@@ -132,6 +145,7 @@ def infer_command(
         "--vllm_gpu_memory_utilization", str(VLLM_GPU_MEMORY_UTILIZATION),
         "--vllm_max_model_len", str(VLLM_MAX_MODEL_LEN),
         "--vllm_max_lora_rank", str(max(16, lora_rank)),
+        "--vllm_limit_mm_per_prompt", VLLM_LIMIT_MM,
         "--temperature", "0",
         "--max_new_tokens", str(MAX_NEW_TOKENS),
         "--enable_thinking", "false",
@@ -150,6 +164,15 @@ def plan(input_dir: Path, sft_adapter: Path, run_dir: Path) -> list[list[str]]:
     models = [("sft", sft_adapter)] + [(f"opsd-{n}", p) for n, p in checkpoints(run_dir)]
     if len(models) == 1:
         raise DriftError(f"no checkpoint-<N> under {run_dir / 'output'}")
+    resolved_bytes = (run_dir / "resolved.yaml").read_bytes()
+    record = {
+        "model": model,
+        "model_revision": revision,
+        "opsd_run_dir": str(run_dir),
+        "opsd_resolved_sha256": hashlib.sha256(resolved_bytes).hexdigest(),
+        "adapters": {name: str(path) for name, path in models},
+    }
+    (input_dir / PLAN_FILE).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     return [
         infer_command(model, revision, path, inp, input_dir / "replies" / f"{name}.jsonl", rank)
         for name, path in models
@@ -211,6 +234,10 @@ def score(input_dir: Path, eval_path: Path, replies: Sequence[tuple[str, Path]])
     names = [n for n, _ in replies]
     if len(set(names)) != len(names) or not all(_NAME.match(n) for n in names):
         raise DriftError(f"replies names must be unique, lower case [a-z0-9._-]: {names}")
+    if not all(_OPSD_NAME.match(n) for n in names[1:]):
+        raise DriftError(f"after the baseline, every --replies name must be opsd-<N>: {names}")
+    plan_path = input_dir / PLAN_FILE
+    planned = json.loads(plan_path.read_text()) if plan_path.is_file() else None
     checks: dict[str, list[ToolCheck]] = {}
     for name, path in replies:
         resp = _responses(path, len(items))
@@ -234,12 +261,18 @@ def score(input_dir: Path, eval_path: Path, replies: Sequence[tuple[str, Path]])
             entry["broke"] = {m: sum(a == 1 and b == 0 for a, b in pairs_by[m]) for m in METRICS}
             entry["fixed"] = {m: sum(a == 0 and b == 1 for a, b in pairs_by[m]) for m in METRICS}
         models[name] = entry
+    for name, path in replies:  # lineage: which file, and which adapter made it (from `plan`)
+        models[name]["replies_file"] = str(path)
+        models[name]["replies_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        if planned:
+            models[name]["adapter"] = planned["adapters"].get(name)
     return {
         "eval_file": meta["eval_file"],
         "eval_sha256": meta["eval_sha256"],
         "counts": meta["counts"],
         "baseline": base_name,
         "models": models,
+        "plan": planned,
     }
 
 
@@ -303,16 +336,29 @@ def render(report: Mapping[str, Any], name: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def log_mlflow(report: Mapping[str, Any], name: str) -> str:
-    from cx_voice.common.env import load_settings
-    from cx_voice.common.tracking import Tracker
+def log_mlflow(report: Mapping[str, Any], name: str, tracker: Any = None) -> str:
+    """Log the report as MLflow run ``drift-<name>``; ``tracker``: a ``Tracker`` (tests: a fake)."""
+    if tracker is None:
+        from cx_voice.common.env import load_settings
+        from cx_voice.common.tracking import Tracker
 
-    tracker = Tracker(load_settings())
+        tracker = Tracker(load_settings())
     tracker.check_server()
     with tracker.run(
         f"drift-{name}", {"report": name}, config_hash=report["eval_sha256"][:12]
     ) as rid:
-        tracker.set_tags(rid, {"cxv.kind": "eval_drift", "cxv.eval_file": report["eval_file"]})
+        tags = {"cxv.kind": "eval_drift", "cxv.eval_file": report["eval_file"]}
+        plan_rec = report.get("plan") or {}
+        if plan_rec:
+            tags["cxv.drift.opsd_run_dir"] = plan_rec["opsd_run_dir"]
+            tags["cxv.drift.opsd_resolved_sha256"] = plan_rec["opsd_resolved_sha256"]
+        tracker.set_tags(rid, tags)
+        params = {"eval_sha256": report["eval_sha256"], "baseline": report["baseline"]}
+        for model, entry in report["models"].items():
+            params[f"{model}.replies_sha256"] = entry["replies_sha256"]
+            if entry.get("adapter"):
+                params[f"{model}.adapter"] = entry["adapter"]
+        tracker.log_params(rid, params)
         for model, entry in report["models"].items():
             found = _OPSD_NAME.match(model)
             step = int(found.group(1)) if found else 0
@@ -325,7 +371,7 @@ def log_mlflow(report: Mapping[str, Any], name: str) -> str:
                     metrics[f"tool.{m}_delta"] = d
             tracker.log_metrics(rid, metrics, step=step)
         tracker.log_dict(rid, dict(report), f"drift-{name}.json")
-        return rid
+        return str(rid)
 
 
 # --- CLI ----------------------------------------------------------------------------------------
