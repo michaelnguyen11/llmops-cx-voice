@@ -641,6 +641,64 @@ def test_bare_digits_in_action_are_ids_even_if_detector_says_phone() -> None:
         assert new_id in out.turns[0].text
 
 
+# --- field labels are not names (NER tags "Order" in "Order ID" as PERSON) --------------------
+
+
+@pytest.mark.parametrize(
+    ("value", "label"),
+    [
+        ("Order", True),
+        ("Email Address", True),
+        ("Zip Code", True),
+        ("Membership", True),
+        ("Username,", True),
+        ("Full Name", True),
+        ("Anna", False),
+        ("Anna Lee", False),
+        ("Order Anna", False),
+        ("Jordan", False),
+    ],
+)
+def test_is_field_label(value: str, label: bool) -> None:
+    assert R._is_field_label(value) is label
+
+
+def test_field_label_tagged_as_person_is_kept_everywhere() -> None:
+    found = {"Order": R.PERSON, "Email Address": R.PERSON, "Zip Code": R.LOCATION, **FOUND}
+    action = {"name": "pull-up-account", "values": ["Anna Lee"]}
+    c = abcd_conv(
+        [
+            ("customer", "Hi, I am Anna Lee, my order never came."),
+            ("agent", "I also need your Username, email address and Order ID."),
+            ("customer", "Email Address: anna.lee@gmail.com, and my order id is 2195995924"),
+            ("agent", "Thanks Anna, what is your Zip Code?"),
+        ],
+        action,
+        "Account has been pulled up for Anna Lee.",
+    )
+    rep = RedactReport()
+    out = redact_conversation(c, CFG, report=rep, analyzer=fake_analyzer(found), seed=1)
+    t = [x.text for x in out.turns]
+    assert t[1] == "I also need your Username, email address and Order ID."
+    assert t[0].endswith(", my order never came.")
+    assert t[2].startswith("Email Address: ") and "my order id is " in t[2]
+    assert t[3].endswith("what is your Zip Code?")
+    # real values are still replaced, consistently
+    text = all_text(out)
+    for secret in ("Anna", "Lee", "anna.lee@gmail.com", "2195995924"):
+        assert secret not in text, secret
+    first = t[0].removeprefix("Hi, I am ").split()[0]
+    assert t[3].startswith(f"Thanks {first},")
+    assert not rep.entities[("abcd", R.LOCATION)]
+
+
+def test_name_next_to_a_label_word_is_still_redacted() -> None:
+    found = {"Order Anna": R.PERSON, "Anna": R.PERSON}
+    c = conv(("agent", "Order Anna asked about it, and Anna will call back."))
+    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer(found), seed=1)
+    assert "Anna" not in out.turns[0].text
+
+
 # --- real Presidio + spaCy model -------------------------------------------------------------
 
 have_model = importlib.util.find_spec("en_core_web_lg") is not None
@@ -690,6 +748,25 @@ def test_real_presidio_leaves_plain_support_text(real: R.Analyzer) -> None:
         conv(("customer", text)), CFG, report=RedactReport(), analyzer=real, seed=1
     )
     assert out.turns[0].text == text
+
+
+@pytest.mark.presidio
+@needs_model
+def test_real_presidio_keeps_field_labels_and_redacts_names(real: R.Analyzer) -> None:
+    ask = "I also need your Username, email address and Order ID to validate the purchase."
+    c = conv(
+        ("customer", "Hi, my name is Maria Gonzalez and my order is late."),
+        ("agent", ask),
+        ("customer", "Email Address: maria.gonzalez@gmail.com"),
+        ("agent", "Thanks Maria, I see the order."),
+    )
+    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=real, seed=1)
+    assert out.turns[1].text == ask
+    assert out.turns[2].text.startswith("Email Address: ")
+    assert out.turns[3].text.endswith(", I see the order.")
+    text = all_text(out)
+    for secret in ("Maria", "Gonzalez", "maria.gonzalez"):
+        assert secret not in text, secret
 
 
 def test_xlam_gold_arguments_agree_with_the_redacted_query() -> None:

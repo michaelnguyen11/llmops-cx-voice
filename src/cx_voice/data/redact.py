@@ -664,6 +664,59 @@ def _fix_possessive_location(text: str, spans: list[Span]) -> list[Span]:
     return out
 
 
+FIELD_LABEL_WORDS = frozenset(
+    {
+        "order",
+        "account",
+        "acct",
+        "username",
+        "user",
+        "email",
+        "e-mail",
+        "mail",
+        "address",
+        "zip",
+        "zipcode",
+        "postal",
+        "code",
+        "membership",
+        "member",
+        "id",
+        "number",
+        "phone",
+        "password",
+        "pin",
+        "name",
+        "full",
+        "first",
+        "last",
+        "level",
+        "status",
+    }
+)
+"""Words of CX form-field labels ("Order ID", "Email Address", "Zip Code", "Membership level").
+spaCy tags a capitalized label as PERSON or LOCATION; the literal pass would then replace that
+word everywhere in the conversation (case-insensitive), so "order" became a fake name."""
+
+_LABEL_ENTITIES = frozenset({PERSON, LOCATION})
+_TOKEN_EDGE = ".,;:!?()[]\"'"
+
+
+def _is_field_label(value: str) -> bool:
+    toks = [t.strip(_TOKEN_EDGE).casefold() for t in value.split()]
+    toks = [t for t in toks if t]
+    return bool(toks) and all(t in FIELD_LABEL_WORDS for t in toks)
+
+
+def _drop_field_labels(text: str, spans: list[Span]) -> list[Span]:
+    """Drop NER person/location spans made only of field-label words (``FIELD_LABEL_WORDS``)."""
+    return [
+        s
+        for s in spans
+        if s.entity not in _LABEL_ENTITIES or not _is_field_label(text[s.start : s.end])
+    ]
+
+
 class _Detector:
     """Cached detection: the analyzer runs once per distinct string."""
 
@@ -673,7 +726,8 @@ class _Detector:
 
     def spans(self, text: str) -> list[Span]:
         if text not in self._cache:
-            found = _fix_possessive_location(text, self._analyzer(text))
+            found = _drop_field_labels(text, self._analyzer(text))
+            found = _fix_possessive_location(text, found)
             self._cache[text] = resolve(text, [*found, *regex_spans(text)])
         return self._cache[text]
 
