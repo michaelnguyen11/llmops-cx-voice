@@ -458,3 +458,24 @@ def test_real_backend_writes_traces_linked_to_the_run(deps: RunDeps, train_run: 
         locations=[deps.tracker.experiment_id()], run_id=out["eval_run_id"]
     )
     assert len(traces) == 1
+
+
+def test_read_replies_strips_echoed_non_thinking_prefix(deps: RunDeps, train_run: Path) -> None:
+    """ms-swift prepends the prompt's non-thinking prefix to every decoded reply (pilot A: all
+    1,352 replies began with it); only that exact prefix is removed."""
+    submit(deps)
+    items = json.loads((train_run / "generate" / "items.json").read_text())["items"]
+    raw = [gen.NON_THINKING_PREFIX + "Can I have your order ID?", "<think>\nhmm</think>\n\nHi"]
+    raw += ["plain"] * (len(items) - len(raw))
+    write_replies(train_run, raw)
+    got = gen.read_replies(train_run / "generate" / "replies.jsonl", items)
+    assert got[0] == "Can I have your order ID?"
+    assert got[1] == "<think>\nhmm</think>\n\nHi"  # real thinking content is kept, and flagged:
+    m = gen.reply_metrics(got, items)
+    assert m["l1.think_tag_rate"] == pytest.approx(1 / len(items), abs=1e-4)
+
+
+def test_reply_metrics_no_think_tags_after_strip() -> None:
+    reply = gen.strip_non_thinking_prefix(gen.NON_THINKING_PREFIX + "ok")
+    m = gen.reply_metrics([reply], [{"reference": "x"}])
+    assert m["l1.think_tag_rate"] == 0.0
