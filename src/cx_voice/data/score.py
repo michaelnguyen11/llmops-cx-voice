@@ -218,6 +218,8 @@ class ScoreReport:
     min_score: float = 0.0
     score_limit: int | None = None
     """Pilot: only the first N eligible turns were sent to the judge."""
+    stored_only: bool = False
+    """``--stored-only``: only verdicts already in the judge store were used (no judge call)."""
     conversations: int = 0
     unscored_sources: int = 0
     """Conversations of ``base``/``negative`` sources (not scored by design)."""
@@ -269,6 +271,7 @@ class ScoreReport:
             "score.truncated_contexts": self.truncated_contexts,
             "score.no_target_conversations": self.no_target_conversations,
             "score.min_score": self.min_score,
+            "score.stored_only": float(self.stored_only),
         }
         out.update({f"score.skipped.{k}": v for k, v in sorted(self.skipped.items())})
         out.update({f"score.unscored.{k}": v for k, v in sorted(self.unscored.items())})
@@ -349,6 +352,52 @@ def make_judge(
             spec, store=store, concurrency=concurrency, timeout_s=timeout_s, claude=claude
         )
     return Judge(client or make_client(), spec, store=store)
+
+
+class StoredMiss(JudgeError):
+    """:meth:`StoredOnlyJudge.run` got an item with no stored verdict (nothing was sent)."""
+
+
+class StoredOnlyJudge:
+    """Reads verdicts from an existing judge store and can never judge (``--stored-only``).
+
+    The no-call guarantee is structural: this class holds only a read-only
+    :class:`~cx_voice.common.judge.JudgeStore`. It has no ``claude`` binary path, no Anthropic
+    client, no subprocess and no ``check_ready``, so there is nothing to start. The scorer
+    filters its items with :meth:`has` first; :meth:`run` raises :class:`StoredMiss` for an item
+    that slipped through instead of returning a partial answer.
+    """
+
+    stored_only = True
+    backend = "stored_only"
+
+    def __init__(self, store: JudgeStore) -> None:
+        if not store.read_only:
+            raise ValueError("StoredOnlyJudge needs a read-only JudgeStore")
+        self.store = store
+
+    def has(self, item: JudgeItem) -> bool:
+        return self.store.get(item) is not None
+
+    def run(self, items: Sequence[JudgeItem], *, mode: Mode = "batch") -> dict[str, Verdict]:
+        out: dict[str, Verdict] = {}
+        for item in items:
+            got = self.store.get(item)
+            if got is None:
+                raise StoredMiss(f"no stored verdict for {item.custom_id}; nothing was sent")
+            out[item.custom_id] = got
+        return out
+
+
+def make_stored_only_judge(cfg: ScoreConfig, run_dir: Path) -> StoredOnlyJudge:
+    """Store reader for ``run_dir``; fails on a missing or empty store and never creates one."""
+    verdicts = run_dir / "verdicts.jsonl"
+    if not (verdicts.is_file() and verdicts.stat().st_size > 0):
+        raise JudgeError(
+            f"--stored-only: the judge store {run_dir} is missing or empty (it is not created); "
+            "check CXV_RUNS_DIR and CXV_JUDGE_MODEL, which name the store"
+        )
+    return StoredOnlyJudge(JudgeStore(run_dir, build_spec(cfg), read_only=True))
 
 
 @dataclass(frozen=True)
@@ -442,6 +491,11 @@ def score_conversations(
     sent = targets if score_limit is None else targets[:score_limit]
     if len(sent) < len(targets):
         rep.unscored["score_limit"] += len(targets) - len(sent)
+    if isinstance(judge, StoredOnlyJudge):  # drop what the store lacks, before any run call
+        rep.stored_only = True
+        stored = [t for t in sent if judge.has(t.item)]
+        rep.unscored["stored_only"] += len(sent) - len(stored)
+        sent = stored
     if on_plan is not None:
         on_plan(_plan_text(rep.backend, len(sent), judge))
     sent_items = [t.item for t in sent]
@@ -531,6 +585,8 @@ def rubric_sha(rubric: str | None = None) -> str:
 
 
 def _plan_text(backend: str, n_calls: int, judge: Scorer) -> str:
+    if isinstance(judge, StoredOnlyJudge):
+        return f"score: {n_calls} turns read from the judge store only (--stored-only, no calls)"
     if backend == CLI_BACKEND:
         conc = int(getattr(judge, "concurrency", DEFAULT_CONCURRENCY))
         size = int(getattr(getattr(judge, "spec", None), "batch_size", 1))

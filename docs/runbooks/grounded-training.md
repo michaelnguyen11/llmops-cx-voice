@@ -235,7 +235,7 @@ retrieve, label (store only), variants and write, and logs one MLflow run. What 
 - Redact has no cache hit after the redact library list changed (the cache key covers library
   versions): expect about 45 minutes for 797k conversations on 8 workers. It needs
   `uv sync --extra dev --extra data` (Presidio, spaCy model).
-- `--label-cache-only` needs `--no-score` (exit 3 otherwise: the score stage would run
+- `--label-cache-only` needs `--no-score` or `--stored-only` (exit 3 otherwise: the score stage would run
   `claude auth status` and `claude -p`) and a non-empty label store (checked before the pipeline).
 - **Provisional freeze.** A `--no-score` build's `grounded/eval/eval-grounded-v1.jsonl` is an
   unscored, local, provisional freeze, not the eval of record: its ABCD items (abstain and

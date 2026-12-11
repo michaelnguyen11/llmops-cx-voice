@@ -5,6 +5,10 @@ open the MLflow run, push one commit, tag ``vN`` (and ``eval-vE`` when new), the
 ``eval-vE`` is frozen once pushed: if the Hub tag exists with a different ``sha256`` the publish
 is refused before anything is pushed; if it is identical the file is not pushed again.
 
+A PARTIAL build (``--stored-only`` with eligible turns still unscored) is published without any
+eval file and without an ``eval-vE`` tag or check, so it freezes no test set; the card says so on
+top, the MLflow run is tagged ``cxv.partial=true`` and :func:`approve` refuses it (no override).
+
 A build without scores is published with ``scored=false`` (MLflow tag, manifest, card) and
 :func:`approve` refuses it unless a person passes ``allow_unscored``.
 Host code only; the Hub and MLflow clients come from ``cx_voice.common``.
@@ -15,6 +19,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -30,7 +36,9 @@ CARD = "README.md"
 RUN_NAME_PREFIX = "data-build"
 VERSION_TAG = "dataset_version"
 _VERSION = re.compile(r"^v(\d+)$")
-EvalState = Literal["new", "identical"]
+EvalState = Literal["new", "identical", "skipped"]
+"""``skipped``: a partial build; ``eval-vE`` is neither checked nor created."""
+PARTIAL_TAG = "cxv.partial"
 
 
 class PublishRefused(RuntimeError):
@@ -49,6 +57,7 @@ class Published:
     run_id: str
     eval_state: EvalState
     scored: bool
+    partial: bool = False
 
 
 # --- version and eval checks -----------------------------------------------------------------
@@ -77,6 +86,38 @@ def check_eval_frozen(
             f"{built[:12]}. Rebuild with a new eval version (--eval-version {eval_version + 1})."
         )
     return "identical"
+
+
+def is_eval_file(name: str) -> bool:
+    """``eval/eval-vE.jsonl`` and anything under an ``eval`` directory (grounded eval included)."""
+    return "eval" in Path(name).parts[:-1]
+
+
+def partial_banner(result: BuildResult) -> str:
+    return (
+        f"PARTIAL: {result.turns_scored} of {result.turns_total} turns scored (stored-only "
+        "build); test set not included or frozen; not for approval; the complete scored set "
+        "will be a later version"
+    )
+
+
+def _strip_eval(node: Any) -> Any:
+    """Copy of a manifest part without the ``files`` entries of eval files, at any depth."""
+    if isinstance(node, dict):
+        return {
+            k: (
+                {n: v for n, v in _strip_eval(val).items() if not is_eval_file(n)}
+                if k in ("files", "skipped_files") and isinstance(val, dict)
+                else _strip_eval(val)
+            )
+            for k, val in node.items()
+        }
+    return node
+
+
+def published_manifest(result: BuildResult) -> dict[str, Any]:
+    """The manifest that goes to the Hub and MLflow: for a partial build without eval entries."""
+    return _strip_eval(result.manifest) if result.partial else result.manifest
 
 
 # --- dataset card ----------------------------------------------------------------------------
@@ -119,11 +160,37 @@ def _scoring_lines(result: BuildResult) -> list[str]:
             "that passed cleaning and de-macro is a training target. It must not be approved "
             "unless a person decides so (`cxv data approve --allow-unscored`).",
         ]
+    if result.partial:
+        return [
+            f"Only verdicts already stored by the judge (`{result.score_model}` "
+            f"{_via(result.score_backend)}) were used: {result.turns_scored} of "
+            f"{result.turns_total} eligible agent turns are scored. The others are unscored, so "
+            "they are not training targets, and eval membership is not final.",
+        ]
     return [
         f"Agent turns are scored 0-1 by an LLM judge (`{result.score_model}` "
         f"{_via(result.score_backend)}, rubric "
         f"`resources/scorer_rubric.md`). Targets below `{result.min_score}` and turns flagged "
         "`claims_human` or `unsafe` are not used as training targets. `scored=true`.",
+    ]
+
+
+def _status(result: BuildResult) -> str:
+    if result.partial:
+        return "**PARTIAL**"
+    return "**UNSCORED**" if not result.scored else "scored"
+
+
+def _eval_lines(result: BuildResult, ev: int) -> list[str]:
+    if result.partial:
+        return [
+            "No eval file is included and no `eval-v*` tag is created: eval membership depends on "
+            "scoring, so the test set is frozen only by the complete scored version. "
+            "Thinking is off for training and serving."
+        ]
+    return [
+        f"`eval/eval-v{ev}.jsonl` is frozen once tagged `eval-v{ev}`. "
+        "Thinking is off for training, eval and serving."
     ]
 
 
@@ -208,6 +275,7 @@ def render_card(
     ev = m["eval_version"]
     surrogates = "" if cfg.redact.surrogates else " off"
     commit = f"`{git_commit}`" + (" (dirty tree)" if git_dirty else "")
+    banner = [f"> **{partial_banner(result)}**", ""] if result.partial else []
     lines = [
         "---",
         "language: [en]",
@@ -216,12 +284,13 @@ def render_card(
         "tags: [cx-voice, customer-support]",
         "---",
         "",
+        *banner,
         f"# CX Voice data {version}",
         "",
         "Private dataset for fine-tuning the CX Voice agent (built by `cxv data build`).",
         "",
-        f"- Status: {'**UNSCORED**' if not result.scored else 'scored'}; approval is the Hub tag "
-        f"`{version}-approved`.",
+        f"- Status: {_status(result)}; approval is the Hub tag `{version}-approved`"
+        f"{' (refused for a partial version)' if result.partial else ''}.",
         f"- Git commit of the build: {commit}",
         f"- Config hash: `{m['config_hash']}`; seed: {m['seed']}; eval version: "
         f"`eval-v{m['eval_version']}`",
@@ -265,10 +334,13 @@ def render_card(
         "",
         "| File | Rows | sha256 |",
         "|---|---|---|",
-        *(f"| `{n}` | {f['rows']} | `{f['sha256'][:16]}` |" for n, f in sorted(files.items())),
+        *(
+            f"| `{n}` | {f['rows']} | `{f['sha256'][:16]}` |"
+            for n, f in sorted(files.items())
+            if not (result.partial and is_eval_file(n))
+        ),
         "",
-        f"`eval/eval-v{ev}.jsonl` is frozen once tagged `eval-v{ev}`. "
-        "Thinking is off for training, eval and serving.",
+        *_eval_lines(result, ev),
         "",
     ]
     return "\n".join(lines)
@@ -300,7 +372,17 @@ def _stage_params(result: BuildResult) -> dict[str, str]:
 
 
 def _run_tags(result: BuildResult, version: str, eval_state: EvalState) -> dict[str, str]:
+    partial = (
+        {
+            PARTIAL_TAG: "true",
+            "cxv.turns_scored": str(result.turns_scored),
+            "cxv.turns_total": str(result.turns_total),
+        }
+        if result.partial
+        else {}
+    )
     return {
+        **partial,
         VERSION_TAG: version,
         "scored": "true" if result.scored else "false",
         "score_model": result.score_model or "none",
@@ -352,7 +434,10 @@ def publish(
     if not _VERSION.fullmatch(version) or version in tags:
         raise PublishRefused(f"{version} is not a free vN tag in {repo}")
     ev = result.dataset.eval_version
-    eval_state = check_eval_frozen(hub, repo, ev, result.manifest, tags)
+    # a partial build never touches eval-vE: no check, no file, no tag (nothing is frozen)
+    eval_state: EvalState = (
+        "skipped" if result.partial else check_eval_frozen(hub, repo, ev, result.manifest, tags)
+    )
     if eval_state == "new" and not result.scored and not freeze_unscored_eval:
         raise PublishRefused(
             f"this build has no scores and would freeze eval-v{ev}; a later scored build changes "
@@ -378,7 +463,7 @@ def publish(
         raise
     if own_run:
         tracker.finish_run(run_id)
-    return Published(version, repo, revision, run_id, eval_state, result.scored)
+    return Published(version, repo, revision, run_id, eval_state, result.scored, result.partial)
 
 
 def _link_run(
@@ -393,13 +478,16 @@ def _link_run(
     build = result.manifest["build"]
     build["mlflow_run_id"] = run_id
     build["attempt_group"] = attempt_group
-    (result.out_dir / MANIFEST).write_text(
-        json.dumps(result.manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+    _write_manifest(result.out_dir, result.manifest)  # local copy stays whole (Hub copy is cut)
     card = render_card(cfg, result, version, git_commit=git[0], git_dirty=git[1])
     (result.out_dir / CARD).write_text(card, encoding="utf-8")
     return card
+
+
+def _write_manifest(folder: Path, manifest: dict[str, Any]) -> None:
+    (folder / MANIFEST).write_text(
+        json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
 
 
 def _push(
@@ -417,16 +505,25 @@ def _push(
     is always part of the commit (identical bytes change nothing). ``eval-vE`` is tagged first, so
     a failure between the tags never leaves a ``vN`` without its eval tag.
     """
-    allow = [*result.manifest["files"], MANIFEST, CARD]
-    revision = hub.upload_folder(
-        repo,
-        "dataset",
-        result.out_dir,
-        f"cx-voice data {version}",
-        allow_patterns=allow,
-        parent_commit=head,
-    )
-    if state == "new":
+    files = [n for n in result.manifest["files"] if not (result.partial and is_eval_file(n))]
+    allow = [*files, MANIFEST, CARD]
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = result.out_dir
+        if result.partial:  # upload a staged copy: the eval-stripped manifest is the Hub's only
+            folder = Path(tmp)
+            for name in [*files, CARD]:
+                (folder / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(result.out_dir / name, folder / name)
+            _write_manifest(folder, published_manifest(result))
+        revision = hub.upload_folder(
+            repo,
+            "dataset",
+            folder,
+            f"cx-voice data {version}",
+            allow_patterns=allow,
+            parent_commit=head,
+        )
+    if state == "new":  # never for "identical" or a partial build ("skipped")
         hub.create_tag(repo, "dataset", f"eval-v{ev}", revision=revision)
     hub.create_tag(repo, "dataset", version, revision=revision)
     return revision
@@ -469,7 +566,7 @@ def _log_run(
         revision[:16],
         f"https://huggingface.co/datasets/{repo}/tree/{revision}",
     )
-    tracker.log_dict(run_id, result.manifest, MANIFEST)
+    tracker.log_dict(run_id, published_manifest(result), MANIFEST)
     tracker.log_text(run_id, card, CARD)
 
 
@@ -491,6 +588,14 @@ def _hub_scored(hub: HubClient, repo: str, version: str) -> bool:
     return bool((manifest.get("build") or {}).get("scored", False))
 
 
+def _hub_partial(hub: HubClient, repo: str, version: str) -> tuple[bool, bool]:
+    """``(partial, has_eval)`` from the Hub manifest of ``version``; raises when unreadable."""
+    manifest = json.loads(hub.read_file(repo, "dataset", MANIFEST, version))
+    files = manifest["files"]
+    partial = bool((manifest.get("build") or {}).get("partial", False))
+    return partial, any(is_eval_file(name) for name in files)
+
+
 def approve(
     hub: HubClient,
     tracker: Tracker,
@@ -501,7 +606,9 @@ def approve(
 ) -> Approved:
     """Hub tag ``vN-approved`` plus MLflow tag ``approved=true`` on the build run.
 
-    Refuses (exit 3) when ``vN`` is not on the Hub, when no build run is found, and, unless
+    Refuses (exit 3) when ``vN`` is not on the Hub, when no build run is found, when the version
+    is PARTIAL (MLflow tag ``cxv.partial`` or manifest ``build.partial``; no override), when the
+    Hub manifest cannot be read or lists no eval file, and, unless
     ``allow_unscored``, when the build has no scores. Missing or unreadable score info counts as
     unscored (fail closed).
     """
@@ -513,7 +620,23 @@ def approve(
     run_id = tracker.find_run_by_tag(VERSION_TAG, version)
     if run_id is None:
         raise PublishRefused(f"no MLflow build run tagged {VERSION_TAG}={version}")
-    run_scored = tracker.get_run_tags(run_id).get("scored") == "true"
+    run_tags = tracker.get_run_tags(run_id)
+    try:  # fail closed: the MLflow tag OR the Hub manifest says partial; unreadable = refuse
+        hub_partial, has_eval = _hub_partial(hub, repo, version)
+    except Exception:
+        raise PublishRefused(
+            f"cannot read {MANIFEST} of {version} on the Hub, so it cannot be shown not to be a "
+            "PARTIAL dataset; approval is refused"
+        ) from None
+    # no override flag: only the complete scored version is approved
+    if hub_partial or run_tags.get(PARTIAL_TAG) == "true":
+        raise PublishRefused(
+            f"{version} is a PARTIAL dataset (stored-only build, not all turns scored, no test "
+            "set) and cannot be approved; approve the complete scored version instead"
+        )
+    if not has_eval:  # only a version with its frozen test set is approved
+        raise PublishRefused(f"{version} has no eval file in its {MANIFEST}; approval is refused")
+    run_scored = run_tags.get("scored") == "true"
     try:
         scored = run_scored and _hub_scored(hub, repo, version)
     except Exception:  # unreadable manifest: fail closed

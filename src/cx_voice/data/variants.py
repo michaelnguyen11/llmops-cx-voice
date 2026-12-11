@@ -1802,6 +1802,7 @@ def write_variants(
     pilot: bool,
     note: Callable[[str], None] | None = None,
     scored: bool | None = None,
+    check_frozen: bool = True,
 ) -> dict[str, Any]:
     """Write the grounded files and ``grounded/manifest.json``; returns the manifest.
 
@@ -1833,7 +1834,7 @@ def write_variants(
             )
     blobs = {name: _jsonl(rows) for name, rows in files.items()}
     frozen = out_dir / eval_name
-    if eval_name in blobs and frozen.exists():
+    if check_frozen and eval_name in blobs and frozen.exists():
         kept = frozen.read_bytes()
         try:
             same = freeze_digest(kept) == freeze_digest(blobs[eval_name])

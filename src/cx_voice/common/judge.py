@@ -410,9 +410,16 @@ class JudgeStore:
     stored, only ids, content hashes, validated payloads, reasons and usage.
     """
 
-    def __init__(self, root: Path, spec: JudgeSpec) -> None:
+    def __init__(self, root: Path, spec: JudgeSpec, *, read_only: bool = False) -> None:
         self.root = root
-        root.mkdir(parents=True, exist_ok=True)
+        self.read_only = read_only
+        """Read-only (``--stored-only``): nothing is created, written or truncated; the store may
+        belong to a paused or running scorer. A missing store is a :class:`JudgeError`."""
+        if read_only:
+            if not root.is_dir():
+                raise JudgeError(f"judge store {root} does not exist (read-only: not created)")
+        else:
+            root.mkdir(parents=True, exist_ok=True)
         self._meta = root / "meta.json"
         self._batches = root / "batches.json"
         self._verdicts = root / "verdicts.jsonl"
@@ -436,6 +443,8 @@ class JudgeStore:
 
     def _check_spec(self, digest: str) -> None:
         meta = self._read_json(self._meta, {})
+        if not meta and self.read_only:
+            raise JudgeError(f"judge store {self.root} has no meta.json (read-only: not created)")
         if not meta:
             self._write_atomic(self._meta, {"spec_digest": digest})
         elif meta.get("spec_digest") != digest:
@@ -486,7 +495,8 @@ class JudgeStore:
                 if i != last:
                     raise JudgeError("corrupt verdicts.jsonl") from None
                 self.torn_lines += 1
-                os.truncate(self._verdicts, start)
+                if not self.read_only:
+                    os.truncate(self._verdicts, start)
                 log.warning(
                     "judge store: skipped a truncated last line in verdicts.jsonl (%d bytes); "
                     "that turn will be scored again",
@@ -500,6 +510,8 @@ class JudgeStore:
 
     def put(self, item_sha: str, verdict: Verdict) -> None:
         """Persist a final (non-retryable) verdict."""
+        if self.read_only:
+            raise JudgeError("judge store is read-only")
         if verdict.retryable:
             return
         self._stored[verdict.custom_id] = (item_sha, verdict)
