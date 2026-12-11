@@ -24,11 +24,11 @@ class FakeHub:
         self.tags: dict[str, str] = {"v1": DATA_SHA, "v1-approved": DATA_SHA}
         self.dataset_files: dict[str, str] = {
             "sft/train.jsonl": '{"messages": []}\n',
-            "sft/dev.jsonl": '{"messages": []}\n',
+            "sft/test.jsonl": '{"messages": []}\n',
             "opsd/voice.jsonl": '{"messages": []}\n',
             "opsd/base.jsonl": '{"messages": []}\n',
             "grounded/sft/train.jsonl": '{"messages": []}\n',
-            "grounded/sft/dev.jsonl": "",
+            "grounded/sft/test.jsonl": "",
             "grounded/opsd/voice.jsonl": '{"messages": []}\n',
             "manifest.json": json.dumps({"files": {}}),
         }
