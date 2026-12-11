@@ -29,6 +29,7 @@ from typing import Any, Literal
 from cx_voice.common import schemas as schemas_mod
 from cx_voice.common.config import DataConfig, SourceRole
 from cx_voice.common.judge import JudgeItem, Scorer
+from cx_voice.common.prompts import persona_record
 from cx_voice.common.schemas import Conversation
 from cx_voice.data import clean as clean_mod
 from cx_voice.data import demacro as demacro_mod
@@ -640,6 +641,7 @@ def build_dataset(
         report=fmt_rep,
         strict_mix=not pilot,
     )
+    ds.persona = persona_record(persona_path)  # task 3.6: the persona in the teacher_prompt rows
     if ds.mix.get("empty_sources"):
         emit("WARNING: " + mix_error_message(ds.mix["empty_sources"], ds.mix["available"]))
     by_source = _format_by_source(ds)
@@ -675,6 +677,7 @@ def build_dataset(
                 grounded,
                 filler,
                 persona=load_persona(persona_path),
+                persona_meta=ds.persona,
                 eval_version=eval_version,
                 pilot=pilot,
                 note=note,

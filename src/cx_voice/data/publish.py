@@ -272,6 +272,23 @@ def budget_lines(build: dict[str, Any]) -> list[str]:
     return lines
 
 
+def _persona_lines(persona: Any) -> list[str]:
+    """Card line for the teacher persona of the ``teacher_prompt`` rows (task 3.6)."""
+    if not isinstance(persona, dict):
+        return []
+    return [f"- Teacher persona: `{persona.get('version')}` (sha256 `{persona.get('sha256')}`)"]
+
+
+def _persona_params(persona: Any) -> dict[str, str]:
+    """MLflow params ``persona_version`` / ``persona_sha256`` when the manifest records them."""
+    if not isinstance(persona, dict):
+        return {}
+    return {
+        "persona_version": str(persona.get("version")),
+        "persona_sha256": str(persona.get("sha256")),
+    }
+
+
 def _mlflow_lines(build: dict[str, Any]) -> list[str]:
     """Card lines linking the Hub dataset to its MLflow run (empty for a pre-link manifest)."""
     out: list[str] = []
@@ -342,6 +359,7 @@ def render_card(
         f"- Config hash: `{m['config_hash']}`; seed: {m['seed']}; eval version: "
         f"`eval-v{m['eval_version']}`",
         f"- `student_system_sha256`: `{m['student_system_sha256']}`",
+        *_persona_lines(m.get("persona")),
         *_mlflow_lines(m.get("build", {})),
         "",
         "## Sources and licences",
@@ -812,6 +830,7 @@ def _log_run(
             "git_commit": git[0],
             "git_dirty": str(git[1]).lower(),
             "student_system_sha256": str(result.manifest["student_system_sha256"]),
+            **_persona_params(result.manifest.get("persona")),
             "scored": str(result.scored).lower(),
             "score_backend": result.score_backend or "none",
             "score_cli_version": result.score_cli_version or "none",

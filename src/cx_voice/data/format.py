@@ -315,6 +315,8 @@ class FormattedDataset:
     roles: dict[str, str] = field(default_factory=dict)
     student_system_sha256: str = field(default_factory=student_system_sha256)
     """Hash of the student system prompt the rows were built with (spec 2.6)."""
+    persona: dict[str, str] | None = None
+    """Version and sha256 of the teacher persona in the ``teacher_prompt`` rows (task 3.6)."""
 
 
 # --- SFT / eval voice ------------------------------------------------------------------------
@@ -757,6 +759,7 @@ def build_manifest(ds: FormattedDataset, blobs: Mapping[str, bytes]) -> dict[str
         "roles": ds.roles,
         "licenses": ds.licenses,
         "student_system_sha256": ds.student_system_sha256,
+        **({"persona": dict(ds.persona)} if ds.persona is not None else {}),
     }
 
 
