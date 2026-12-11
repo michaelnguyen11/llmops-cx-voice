@@ -45,7 +45,8 @@ Only an agent turn can trigger the persona mapping, and only in the agent's firs
 ## Known misses and false positives
 
 - Misses: lowercase or rare names ("my name is priya"), non-English and non-US addresses, ids without a keyword or prefix, names inside URLs.
-- False positives: countries and regions become random cities ("Europe"); product or bank names read as PERSON; `ABC-12345` style part numbers read as ids.
+- False positives: countries and regions become random cities ("Europe"); product or bank names read as PERSON (ABCD brands such as "Calvin Klein" and "Michael Kors" still become fake names); `ABC-12345` style part numbers read as ids.
+- Field labels: spaCy tags capitalized form labels ("Order" in "Order ID", "Email Address", "Zipcode"), membership tiers ("Bronze") and the ABCD store name ("AcmeBrands") as PERSON or LOCATION. Because originals of 4+ characters match case-insensitively across the conversation, one such span used to turn every "order" in it into a fake name. A PERSON or LOCATION span made only of `FIELD_LABEL_WORDS` (`redact.py`) is dropped before resolving; a span with any other token ("Nate Silver", "Order Anna") is kept. A real name that is itself a listed word, standing alone (a lone "Silver"), is no longer replaced.
 - The English model is applied to every language.
 - The L1 PII-leak check with canaries is M4 (4.1), not here.
 - Detector confusions seen with the real model: "Crystal's" and "I'm Crystal" are often tagged LOCATION (replaced by a city, still hidden but unnatural). A LOCATION span followed by `'s` and account/order/profile/ticket/... is re-typed PERSON ("Crystal Minh's account"), other possessives are not; `jane_doe(at)gmail.com` (only `(at)`/`[at]` with a TLD after a dot or `(dot)` is caught when written fully); a phone extension ("ext 23") is dropped with the number; the persona name is a module constant, to move to `resources/persona.md` or a config field in a contract PR.
