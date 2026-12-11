@@ -27,6 +27,7 @@ uv run cxv train run configs/swift/opsd-qwen35-4b.yaml --data v1 --adapter runs/
 - `--no-wait`: prints `run_id`, `job_id`, `parent_run_id`, `child_run_id` and exits 0.
 - The default waits (polling the queue every 10 s, progress on stderr). Ctrl-C leaves the job
   running and prints how to resume.
+- Datasets published before task 1.6 (PARTIAL v1) have `sft/dev.jsonl` and no `sft/test.jsonl`: SFT then uses `dev.jsonl` as the val set (`val_note` says so; tags `cxv.val_file`, `cxv.val_legacy_split=true`). A `test.jsonl` that exists, even empty, is never replaced by `dev.jsonl`.
 - Grounded configs (stem ends `-grounded`) use `grounded/...` files. A missing or empty dev file
   means no `val_dataset` (`val_note` in the JSON); an empty train file is refused.
 - Tags on parent and child: `cxv.session` (flag or `CXV_SESSION`), `cxv.task` (default `2.3` for sft,

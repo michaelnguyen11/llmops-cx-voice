@@ -244,7 +244,7 @@ ms-swift cannot pin Hub revisions for inputs: its dataset syntax is `[hf::]<id>[
 | Key | Value |
 |---|---|
 | `dataset` | local paths of the `vN` split files, e.g. `$CXV_RUNS_DIR/<run_id>/inputs/data/sft/train.jsonl` (OPSD: `opsd/voice.jsonl`, `opsd/base.jsonl`; grounded configs, file stem ending `-grounded`: `grounded/sft/train.jsonl`, `grounded/opsd/voice.jsonl`) |
-| `val_dataset` | the matching `test` file (`sft/test.jsonl`; `grounded/sft/test.jsonl` for grounded SFT; called `dev.jsonl` before task 1.6); left out when the file is missing or empty; none for OPSD |
+| `val_dataset` | the matching `test` file (`sft/test.jsonl`; `grounded/sft/test.jsonl` for grounded SFT; called `dev.jsonl` before task 1.6); left out when the file is missing or empty; none for OPSD. Legacy shim (SFT only): a dataset revision with no `test.jsonl` at all but the pre-1.6 `dev.jsonl` uses `dev.jsonl`; a `test.jsonl` that exists, even empty, is never replaced by `dev.jsonl`. Both runs are tagged `cxv.val_file` and `cxv.val_legacy_split` |
 | `max_steps` | only with `--max-steps N` (smoke or pilot runs); not injected otherwise |
 | `adapters` | local path of the `--adapter` snapshot (OPSD starts from the voice LoRA) |
 | `output_dir` | `$CXV_RUNS_DIR/<run_id>/output` |
