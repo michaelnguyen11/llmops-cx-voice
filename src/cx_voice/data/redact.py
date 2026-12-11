@@ -693,33 +693,45 @@ FIELD_LABEL_WORDS = frozenset(
         "last",
         "level",
         "status",
-        # membership tiers ("I'm a Bronze member") and the ABCD store name
+        # membership tiers ("I'm a Bronze member")
         "guest",
         "bronze",
         "silver",
         "gold",
         "platinum",
-        "acme",
-        "acmebrands",
     }
 )
-"""Words of CX form-field labels ("Order ID", "Email Address", "Zip Code", "Membership level"),
-membership tiers and the ABCD store name. spaCy tags them as PERSON or LOCATION; the literal pass
-would then replace the word everywhere in the conversation (case-insensitive), so "order" became a
-fake name. A span is dropped only when every token is in this set ("Nate Silver" is kept)."""
+"""Words of CX form-field labels ("Order ID", "Email Address", "Zip Code", "Membership level")
+and membership tiers. spaCy tags them as PERSON or LOCATION; the literal pass would then replace
+the word everywhere in the conversation (case-insensitive), so "order" became a fake name. A span
+is dropped only when every token is a non-name word ("Nate Silver" is kept)."""
+
+ABCD_STORE_WORDS = frozenset({"acme", "acmebrands"})
+"""The fictional ABCD store name ("Thanks for contacting AcmeBrands"), read as PERSON."""
+
+NON_NAME_WORDS = FIELD_LABEL_WORDS | ABCD_STORE_WORDS
 
 _LABEL_ENTITIES = frozenset({PERSON, LOCATION})
-_TOKEN_EDGE = ".,;:!?()[]\"'"
+_TOKEN_EDGE = ".,;:!?()[]\"'#"
+
+
+def _label_token(tok: str) -> bool:
+    t = tok.strip(_TOKEN_EDGE).casefold()
+    for poss in _POSSESSIVE:
+        t = t.removesuffix(poss)
+    if not t or t in NON_NAME_WORDS:
+        return True
+    parts = t.split("-")  # "zip-code"
+    return len(parts) > 1 and all(p in NON_NAME_WORDS for p in parts)
 
 
 def _is_field_label(value: str) -> bool:
-    toks = [t.strip(_TOKEN_EDGE).casefold() for t in value.split()]
-    toks = [t for t in toks if t]
-    return bool(toks) and all(t in FIELD_LABEL_WORDS for t in toks)
+    toks = [t for t in value.split() if t.strip(_TOKEN_EDGE)]
+    return bool(toks) and all(_label_token(t) for t in toks)
 
 
 def _drop_field_labels(text: str, spans: list[Span]) -> list[Span]:
-    """Drop NER person/location spans made only of field-label words (``FIELD_LABEL_WORDS``)."""
+    """Drop NER person/location spans made only of non-name words (``NON_NAME_WORDS``)."""
     return [
         s
         for s in spans

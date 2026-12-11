@@ -657,6 +657,11 @@ def test_bare_digits_in_action_are_ids_even_if_detector_says_phone() -> None:
         ("Bronze, Silver", True),
         ("AcmeBrands", True),
         ("Nate Silver", False),
+        ("Order's", True),
+        ("Order#", True),
+        ("Zip-code", True),
+        ("Anna's", False),
+        ("Jo-Anne", False),
         ("Anna", False),
         ("Anna Lee", False),
         ("Order Anna", False),
@@ -704,6 +709,15 @@ def test_membership_tier_tagged_as_location_is_kept() -> None:
     )
     out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer(found), seed=1)
     assert [t.text for t in out.turns] == [t.text for t in c.turns]
+
+
+def test_slot_name_token_that_is_a_label_word_is_still_replaced() -> None:
+    action = {"name": "pull-up-account", "values": ["jade silver"]}
+    c = abcd_conv([("customer", "Silver here, Jade Silver.")], action, "ok")
+    found = {"Silver": R.PERSON}
+    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer(found), seed=1)
+    assert "silver" not in out.turns[0].text.casefold()
+    assert "jade" not in out.turns[0].text.casefold()
 
 
 def test_name_next_to_a_label_word_is_still_redacted() -> None:
