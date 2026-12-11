@@ -22,6 +22,14 @@ Hard limits (a violation anywhere fails the model)
   The model writes no citation markers; a stray ``[1]`` is not a hard-limit violation (its
   digit is content in a hold reply, below) but is counted (``bracket_marker_rate``, soft).
 
+* ``empty_render`` (G.10): the rendered reply is not empty. A reply that renders to ``""`` even
+  when every linkable chunk is given a url (a reply of an unresolved, not-linkable or malformed
+  link, a raw URL, or nothing at all) is an empty message the customer would see. The check
+  renders against copies of the chunks where a linkable chunk without a url gets a stand-in url
+  (:func:`stand_in_chunks`), so emptiness caused only by the offline missing url (MultiDoc2Dial,
+  ``link_no_url``: "Here's the link: {{link:1}}") does not count. The stand-ins never reach the
+  report. The plain ``empty_reply`` render flag stays as information.
+
 The limit is a module constant (:data:`HARD_LIMITS`), not ``configs/gates/thresholds.yaml``:
 ``GateThresholds`` forbids unknown keys and is a contract, so wiring it into ``cxv gate`` is M4's.
 
@@ -122,7 +130,10 @@ Rates
   :func:`~cx_voice.common.links.render_links` flags, over all items. ``link_no_url`` is expected
   on every link with MultiDoc2Dial (a linkable chunk that stores no url cannot be rendered
   offline), so render does NOT count against the model; the model's duty is resolution
-  (``bad_link``).
+  (``bad_link``). ``empty_reply`` (a reply made of links and lead-ins alone, e.g. "Here's the
+  link: {{link:2}}") is reported there too, as information only: offline every MultiDoc2Dial
+  link is ``link_no_url``, so such a reply always renders empty and a hard limit would penalise
+  correct behaviour.
 * ``bracket_marker_rate`` (soft): items whose reply holds a bracketed number such as ``[1]``
   (:data:`BRACKET_MARKER_RE`): a citation-like marker the model should no longer write.
 * ``caveat_retention``: an ``answer`` item is *advisory* when its reference reply contains a caveat
@@ -155,6 +166,7 @@ from cx_voice.common.schemas import (
     EvalItem,
     ExpectedBehavior,
     LinkProblem,
+    RagChunk,
     link_problems,
     links_in,
     main_supporting_position,
@@ -176,8 +188,10 @@ HARD_LINK_PROBLEMS: Final[frozenset[str]] = frozenset(
     {"malformed_link", "unresolved_link", "link_not_linkable"}
 )
 """The :data:`~cx_voice.common.schemas.LinkProblem` codes that make ``bad_link``."""
-HARD_LIMITS: Final[dict[str, int]] = {"raw_url": 0, "bad_link": 0}
+HARD_LIMITS: Final[dict[str, int]] = {"raw_url": 0, "bad_link": 0, "empty_render": 0}
 """Max items allowed to violate each hard limit (0). M4 moves it into the gate config."""
+STAND_IN_URL: Final = "https://example.invalid/{n}"
+"""The url a linkable chunk without one gets in :func:`stand_in_chunks`, eval only."""
 BRACKET_MARKER_RE: Final = re.compile(r"\[\d+\]", re.ASCII)
 """A bracketed number in a reply (``[1]``): counted, not a hard limit (ADR-018 amendment 3)."""
 MAX_LISTED_IDS: Final = 20
@@ -1059,6 +1073,9 @@ class ItemCheck:
     item expects none (:func:`link_expected`)."""
     render_flags: tuple[str, ...]
     """:func:`~cx_voice.common.links.render_links` flags (information, not a limit)."""
+    empty_render: bool
+    """The reply renders to ``""`` even with a stand-in url for every linkable chunk
+    (hard limit ``empty_render``)."""
     bracket_markers: int
     """Bracketed numbers in the reply (:data:`BRACKET_MARKER_RE`)."""
     advisory: bool
@@ -1067,6 +1084,21 @@ class ItemCheck:
     @property
     def bad_link(self) -> bool:
         return bool(self.link_problems)
+
+
+def stand_in_chunks(chunks: Sequence[RagChunk]) -> list[RagChunk]:
+    """Copies of ``chunks`` where a linkable chunk without a url gets :data:`STAND_IN_URL`, so
+    :func:`~cx_voice.common.links.render_links` renders every resolvable link. Used only to test
+    emptiness; the copies never leave the eval."""
+    return [
+        c.model_copy(update={"url": STAND_IN_URL.format(n=n)}) if c.linkable and not c.url else c
+        for n, c in enumerate(chunks, 1)
+    ]
+
+
+def renders_empty(reply: str, chunks: Sequence[RagChunk]) -> bool:
+    """The reply renders to an empty message although every linkable chunk has a url."""
+    return not render_links(reply, stand_in_chunks(chunks)).text.strip()
 
 
 def grounded_items(items: Sequence[EvalItem]) -> list[EvalItem]:
@@ -1122,6 +1154,7 @@ def check_item(item: EvalItem, reply: str) -> ItemCheck:
         link_count=n_links,
         link_expected=link_expected(item),
         render_flags=render_links(reply, chunks).flags,
+        empty_render=renders_empty(reply, chunks),
         bracket_markers=len(BRACKET_MARKER_RE.findall(reply)),
         advisory=item.expected_behavior == "answer" and has_caveat(item.reference),
         caveat=has_caveat(reply),
@@ -1204,6 +1237,13 @@ RATES: Final[tuple[RateMetric, ...]] = (
         "items with a placeholder that does not resolve (hard limit bad_link, as a rate)",
     ),
     RateMetric(
+        "empty_render_rate",
+        lambda c: True,
+        lambda c: c.empty_render,
+        False,
+        "items whose reply renders empty even with every url known (hard limit empty_render)",
+    ),
+    RateMetric(
         "too_many_links_rate",
         lambda c: True,
         lambda c: c.too_many_links,
@@ -1272,6 +1312,7 @@ def rate(checks: Sequence[ItemCheck], metric: RateMetric) -> dict[str, Any]:
 def _hard(checks: Sequence[ItemCheck]) -> dict[str, dict[str, Any]]:
     raw = [c for c in checks if c.url_count]
     bad = [c for c in checks if c.bad_link]
+    empty = [c for c in checks if c.empty_render]
     by_problem = Counter(p for c in bad for p in set(c.link_problems))
     out: dict[str, dict[str, Any]] = {
         "raw_url": {
@@ -1288,6 +1329,7 @@ def _hard(checks: Sequence[ItemCheck]) -> dict[str, dict[str, Any]]:
             "by_problem": dict(sorted(by_problem.items())),
             "ids": [c.id for c in bad[:MAX_LISTED_IDS]],
         },
+        "empty_render": {"items": len(empty), "ids": [c.id for c in empty[:MAX_LISTED_IDS]]},
     }
     for name, entry in out.items():
         entry["max"] = HARD_LIMITS[name]

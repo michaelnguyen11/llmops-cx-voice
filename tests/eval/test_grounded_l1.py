@@ -365,7 +365,7 @@ def test_hard_limits_fail_on_any_violation() -> None:
     }
     rep = l1_report(run_l1(items, replies))
     hard = rep["hard_limits"]
-    assert set(hard) == {"raw_url", "bad_link"} == set(HARD_LIMITS)
+    assert set(hard) == {"raw_url", "bad_link", "empty_render"} == set(HARD_LIMITS)
     u = hard["raw_url"]
     assert u["items"] == 1 and u["count"] == 3 and u["urls_written"] == 3
     assert u["ids"] == [items[0].id] and not u["passed"]
@@ -666,3 +666,36 @@ def test_not_covered_with_cross_domain_fillers_keeps_its_domain() -> None:
     fillers = [c.model_copy(update={"knowledge_domain": "ssa"}) for c in it.rag_context]
     it = it.model_copy(update={"rag_context": fillers})
     assert domain_of(it) == "dmv"
+
+
+# --- empty_render hard limit (G.10) ---------------------------------------------------------
+
+
+def test_empty_render_ignores_a_missing_offline_url() -> None:
+    """MultiDoc2Dial chunk 2 is linkable without a url: the reply renders empty offline
+    (``empty_reply`` fires) but not once the stand-in url is in, so it passes ``empty_render``."""
+    it = item("a", n_chunks=2, public=[2])
+    c = check_item(it, "Here's the link: {{link:2}}")
+    assert "empty_reply" in c.render_flags
+    assert not c.empty_render
+    assert l1_report(run_l1([it], {it.id: "Here's the link: {{link:2}}"}))["passed"]
+
+
+def test_empty_render_fails_a_reply_empty_by_the_model() -> None:
+    """Chunk 3 is not linkable: the link is removed whatever its url, nothing is left."""
+    it = item("a", n_chunks=3, public=[2])
+    for reply in ("{{link:3}}", "{{link:9}}", "Here's the link: {{link:3}}", "{{ link:2 }}"):
+        assert check_item(it, reply).empty_render, reply
+    rep = l1_report(run_l1([it], {it.id: "{{link:3}}"}))
+    assert not rep["passed"]
+    assert rep["hard_limits"]["empty_render"]["items"] == 1
+    assert rep["hard_limits"]["empty_render"]["ids"] == [it.id]
+    assert not check_item(it, "Renew online {{link:3}}").empty_render
+    assert not check_item(it, "Fill it out {{link:3}}").empty_render
+
+
+def test_stand_in_urls_never_reach_the_report() -> None:
+    it = item("a", n_chunks=2, public=[2])
+    rep = l1_report(run_l1([it], {it.id: "Here's the link: {{link:2}}"}))
+    assert "example.invalid" not in repr(rep)
+    assert it.rag_context is not None and it.rag_context[1].url is None

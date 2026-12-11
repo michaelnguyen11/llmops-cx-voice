@@ -239,8 +239,11 @@ def test_placeholders_next_to_punctuation_render(reply: str, text: str) -> None:
 
 def test_raw_url_is_stripped_even_when_it_is_a_chunk_url() -> None:
     """The model never types URLs: a copied chunk url is still a raw URL."""
-    out = _r(f"Install guide: {URL1}")
+    out = _r(f"See the guide: {URL1}")
     assert out.text == "" and out.flags == ("raw_url", "empty_reply")
+    # G.10: "Install guide" holds a content word, so it is not emptied (was "" before)
+    out = _r(f"Install guide: {URL1}")
+    assert out.text == "Install guide" and out.flags == ("raw_url",)
 
 
 def test_too_many_links_are_flagged_but_rendered() -> None:
@@ -445,3 +448,105 @@ def test_every_mined_closing_phrase_is_removed_whole() -> None:
             out = _r(prefix + template.replace("{{link:n}}", "{{link:2}}"))
             assert out.text == prefix.strip(), template
             assert out.flags[0] == "link_not_linkable"
+
+
+# --- G.10: a render never turns a reply that holds content into an empty one ------------------
+
+CONTENT = [
+    "Rates vary by state",
+    "The fee is $25",
+    "Your claim was approved",
+    "Fill it out",
+    "Print the page",
+    "Print this page",
+    "Fill out the form",
+    "Install guide",
+    "Renew online",
+    "Call 555-1234",
+    "It depends on the plan",
+    "Turn it on",
+]
+LEAD_INS = ["See", "Here you go", "Check it out", "Details:", "Here's the link:", "More info here:"]
+SEPS = [" ", ": ", " - ", " \u2013 ", ", ", ". ", "\n", ".\n\n"]
+UNRENDERABLE = [WITH_URL, NO_URL, MD2D]  # 2: not linkable, 3: linkable without url
+LINKS = ["{{link:2}}", "{{link:3}}", "{{link:4}}"]  # no linkable chunk / no url / no chunk
+
+
+def _content_replies() -> list[tuple[str, str]]:
+    """``(reply, content)``: replies whose only text besides lead-ins is ``content``, every link
+    unrenderable."""
+    out: list[tuple[str, str]] = []
+    for content in CONTENT:
+        for link in LINKS:
+            for sep in SEPS:
+                out += [
+                    (f"{content}{sep}{link}", content),
+                    (f"{content}{sep}{link}.", content),
+                    (f"{link}{sep}{content}", content),
+                ]
+                for lead in LEAD_INS:
+                    out += [
+                        (f"{content}{sep}{lead} {link}", content),
+                        (f"{lead} {link}{sep}{content}", content),
+                    ]
+            out.append((f"{content}\n{link}", content))
+            out.append((f"({link}) {content}", content))
+    for phrase in _resource()["phrases"]:
+        template = phrase["template"].replace("{{link:n}}", "{{link:2}}")
+        for content in CONTENT:
+            for sep in SEPS:
+                out.append((f"{content}{sep}{template}", content))
+                out.append((f"{template}{sep}{content}", content))
+    return out
+
+
+def test_a_reply_with_content_is_never_rendered_empty() -> None:
+    replies = _content_replies()
+    assert len(replies) > 2000
+    for reply, content in replies:
+        out = render_links(reply, UNRENDERABLE)
+        assert out.text.strip(), reply
+        assert "empty_reply" not in out.flags, reply
+        assert content in out.text, (reply, out.text)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "Fill it out {{link:2}}",
+        "Print the page {{link:2}}",
+        "Print the page: {{link:2}}",
+        "Fill it out - {{link:2}}",
+        "Fill it out, see {{link:2}}",
+        "Rates vary by state - {{link:2}}",
+        "Your claim was approved: {{link:3}}",
+        "Apply online at {{link:2}}.",
+        "Install guide: {{link:2}}",
+        "Call 555-1234 {{link:2}}",
+    ],
+)
+def test_content_reply_is_not_empty_named_cases(reply: str) -> None:
+    out = render_links(reply, UNRENDERABLE)
+    assert out.text and "empty_reply" not in out.flags
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "{{link:2}}",
+        "Here's the link: {{link:2}}",
+        "More info here: {{link:2}}",
+        "See {{link:2}}",
+        "Check it out {{link:2}}",
+        "{{link:2}} {{link:3}}",
+        "For more info, check out: {{link:2}}",
+    ],
+)
+def test_a_reply_of_only_links_and_lead_ins_may_render_empty(reply: str) -> None:
+    out = render_links(reply, UNRENDERABLE)
+    assert out.text == "" and "empty_reply" in out.flags
+
+
+def test_no_empty_render_before_after() -> None:
+    assert render_links("Fill it out {{link:2}}", UNRENDERABLE).text == "Fill it out"
+    assert render_links("Print the page {{link:2}}", UNRENDERABLE).text == "Print the page"
