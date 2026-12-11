@@ -57,8 +57,14 @@ Idempotent. Job still queued or running: exit 1 "not_finished". Failed or cancel
 KILLED, exit 1. Done: logs `train.global_step`, `train.final_loss`, `train.final_eval_loss`,
 `train.gpu_mem_peak_gib`, `train.wall_time_s`, `train.queue_wait_s` and the `host.mem_*` values on the
 parent, stores `train_result.json` and `log_history.json`, pushes the last checkpoint (without
-optimizer, scheduler, RNG or `global_step*` state) plus `lineage.json` and `resolved.yaml` to
-`runs/<run_id>`, tags the parent `cxv.adapter_ref=runs/<run_id>@<sha>`, ends the parent FINISHED.
+optimizer, scheduler, RNG or `global_step*` state, and without `args.json` / `training_args.bin`,
+which hold host paths) plus `lineage.json`, `resolved.yaml` and a generated model card to
+`runs/<run_id>`. PEFT writes the container's HF cache path as the base model; the card's `base_model`
+and the pushed `adapter_config.json` (`base_model_name_or_path`, `revision`) name the Hub id and its
+revision instead, and the checkpoint on disk is left as PEFT wrote it. A pushed adapter has no
+`args.json`, so `swift infer`/`swift deploy` need `--model` and `--model_revision` (from
+`lineage.json`). After a failed upload `finish` can be re-run: metrics are not logged twice. It tags the
+parent `cxv.adapter_ref=runs/<run_id>@<sha>` and ends the parent FINISHED.
 Loss curves are in the child run (the ms-swift MLflow callback logs into `MLFLOW_RUN_ID`).
 State lives in `$CXV_RUNS_DIR/<run_id>/train_run.json`.
 

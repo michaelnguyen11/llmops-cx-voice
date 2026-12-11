@@ -64,7 +64,9 @@ _VERSION = re.compile(r"^v\d+$")
 _RUN_ID = re.compile(r"^(sft|rlhf)-\d{8}T\d{6}Z-[0-9a-f]{6}$")
 _MS_SWIFT_REF = re.compile(r"^ARG MS_SWIFT_REF=(\S+)\s*$", re.MULTILINE)
 _NUMBER = re.compile(r"^\s*([0-9]*\.?[0-9]+)\s*(GiB|GB|MiB|MB)?\s*$", re.IGNORECASE)
-_PUSH_DROP_FILES = ("optimizer.pt", "scheduler.pt")
+# args.json and training_args.bin hold host and container paths (output_dir, model_dir);
+# lineage.json and resolved.yaml carry the provenance without them.
+_PUSH_DROP_FILES = ("optimizer.pt", "scheduler.pt", "args.json", "training_args.bin")
 _TERMINAL = frozenset({DONE, FAILED, CANCELLED})
 
 
@@ -1128,11 +1130,13 @@ def _hub_metadata(push: Path, run_dir: Path) -> None:
     """
     resolved = yaml.safe_load((run_dir / "resolved.yaml").read_text(encoding="utf-8"))
     model = str(resolved["model"])
-    revision = str(resolved.get("model_revision", ""))
+    revision = str(resolved.get("model_revision") or "")
     cfg_path = push / "adapter_config.json"
     if cfg_path.is_file():
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         cfg["base_model_name_or_path"] = model
+        if revision:  # AutoPeftModel loads the base at this revision
+            cfg["revision"] = revision
         _replace(cfg_path, json.dumps(cfg, indent=2, sort_keys=True) + "\n")
     lineage = json.loads((push / "lineage.json").read_text(encoding="utf-8"))
     experiment_only = bool(lineage.get("experiment_only"))

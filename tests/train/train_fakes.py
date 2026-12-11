@@ -112,6 +112,8 @@ def complete_job(
             "optimizer.pt",
             "scheduler.pt",
             "rng_state_0.pth",
+            "args.json",
+            "training_args.bin",
             "global_step20/zero.pt",
         ):
             (ckpt / name).write_text(name)
