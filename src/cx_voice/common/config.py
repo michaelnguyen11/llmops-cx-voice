@@ -123,11 +123,16 @@ class SourceConfig(ConfigModel):
     sample: bool = False
     """``voice`` only, ``weight > 0``: drawn down by whole conversations to fit
     ``score.max_turns`` (ADR-017). ``False`` keeps the source whole."""
+    revision: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
+    """``hf_id`` sources only: the dataset commit (40 hex) the loader reads. ``None`` reads the
+    default branch (the head at build time)."""
 
     @model_validator(mode="after")
     def _one_location(self) -> SourceConfig:
         if (self.url is None) == (self.hf_id is None):
             raise ValueError("a source needs exactly one of 'url' or 'hf_id'")
+        if self.revision is not None and self.hf_id is None:
+            raise ValueError("'revision' pins a Hugging Face dataset: it needs 'hf_id'")
         if self.sample and self.role != "voice":
             raise ValueError(
                 f"sample: true is only for voice sources (role {self.role!r} is never scored)"
@@ -138,6 +143,19 @@ class SourceConfig(ConfigModel):
                 "budget; give it a weight > 0 or drop sample"
             )
         return self
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_revision(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Leave ``revision`` out of dumps when it is ``None``.
+
+        Keeps ``data_config_hash``, ``run_config_hash``, the local build directory and the
+        legacy score-store name of every config without a pin exactly as before this field
+        existed (task G.5).
+        """
+        out: dict[str, Any] = handler(self)
+        if self.revision is None:
+            out.pop("revision", None)
+        return out
 
 
 def _default_strip() -> list[StripTarget]:
