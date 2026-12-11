@@ -32,4 +32,8 @@ gradient_checkpointing: true                # swift/trainers/arguments.py:135
 deepspeed: zero0                            # HF TrainingArguments field, inherited: swift/trainers/arguments.py:335
 seed: 42                                    # swift/arguments/base_args/base_args.py:139
 report_to: [mlflow]                         # swift/trainers/arguments.py:150
-external_plugins: [plugins/gb10_conv3d_no_cudnn.py]   # swift/arguments/base_args/base_args.py:128; GB10 cuDNN Conv3d gap (gb10-notes.md)
+external_plugins: [plugins/gb10_conv3d_no_cudnn.py, plugins/cxv_opsd_metrics.py]   # swift/arguments/base_args/base_args.py:128; GB10 cuDNN Conv3d gap (gb10-notes.md); OPSD metrics (roadmap step 1)
+# Measurement only (roadmap step 1): per-step completion length, markdown/slop share and probe KL to MLflow.
+callbacks: [cxv_opsd_metrics]              # swift/trainers/arguments.py:177; registered by plugins/cxv_opsd_metrics.py in swift/callbacks/mapping.py callbacks_map
+log_completions: true                      # swift/arguments/rlhf_args.py:167; feeds trainer._logs (gkd_trainer.py:259-268) and <output_dir>/completions.jsonl
+logging_steps: 5                           # swift/trainers/arguments.py:139 (the default, pinned: divides the 50-step KL probe interval)
