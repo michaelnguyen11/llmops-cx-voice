@@ -30,7 +30,7 @@ from dataclasses import asdict, dataclass, field, fields
 from datetime import UTC, datetime
 from pathlib import Path
 
-from cx_voice.common.env import Settings
+from cx_voice.common.env import Settings, context_tags
 from cx_voice.ops.jobtrack import (
     SAMPLE_INTERVAL_S,
     TRACK_DEADLINE_S,
@@ -144,7 +144,8 @@ def job_metrics(job: Job) -> dict[str, float]:
 
 
 def job_tags(job: Job) -> dict[str, str]:
-    tags = {"cxv.queue.job_id": job.job_id, "cxv.queue.status": job.status}
+    """Queue tags, plus ``cxv.session`` / ``cxv.task`` / ``cxv.pr`` of the submitting command."""
+    tags = {**context_tags(job.env), "cxv.queue.job_id": job.job_id, "cxv.queue.status": job.status}
     if job.killed_by_watchdog:
         tags["cxv.watchdog"] = "killed"
     return tags

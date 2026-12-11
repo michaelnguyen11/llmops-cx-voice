@@ -9,6 +9,11 @@ containerised ``swift`` run with ``report_to mlflow``, pre-creates a child run
 (``create_child_run``) and passes ``MLFLOW_RUN_ID=<child>`` (see ``container_env``); the HF
 MLflow callback then logs into that run. Our own jobs read ``CXV_PARENT_RUN_ID`` instead.
 
+Run context: every run this client creates carries ``cxv.session`` / ``cxv.task`` / ``cxv.pr``
+from the optional env vars ``CXV_SESSION`` / ``CXV_TASK`` / ``CXV_PR`` (``context_tags``), so
+runs of parallel work streams can be told apart. Runs go to ``MLFLOW_EXPERIMENT_NAME`` (default
+``cx-voice``); the ``Default`` experiment is refused, any other name is warned about once.
+
 Failure policy: ``check_server`` runs first (callers map ``TrackingServerError`` to exit 3);
 later failures raise ``TrackingError``. Lineage is never skipped silently.
 """
@@ -16,6 +21,7 @@ later failures raise ``TrackingError``. Lineage is never skipped silently.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import threading
@@ -33,10 +39,16 @@ from mlflow.entities.param import Param
 from mlflow.exceptions import MlflowException
 from mlflow.prompt.constants import PROMPT_EXPERIMENT_IDS_TAG_KEY
 
-from cx_voice.common.env import Settings
+from cx_voice.common.env import Settings, context_tags
 from cx_voice.common.lineage import LineageRecord
 
+log = logging.getLogger(__name__)
+
 PARENT_RUN_ENV = "CXV_PARENT_RUN_ID"
+EXPECTED_EXPERIMENT = "cx-voice"
+DEFAULT_EXPERIMENT = ("Default", "0")
+"""MLflow's catch-all experiment (name, id): never a CX Voice run's home."""
+
 PARENT_TAG = "mlflow.parentRunId"
 RUN_NAME_TAG = "mlflow.runName"
 NOTE_TAG = "mlflow.note.content"
@@ -242,15 +254,38 @@ class Tracker:
 
     def experiment_id(self) -> str:
         if self._experiment_id is None:
-            name = self.settings.mlflow_experiment_name
+            name = self._checked_experiment_name()
             with self._guard("experiment lookup"):
                 exp = self.client.get_experiment_by_name(name)
-                self._experiment_id = (
+                exp_id = (
                     exp.experiment_id
                     if exp
                     else self.client.create_experiment(name, self._artifact_location)
                 )
+            if str(exp_id) == DEFAULT_EXPERIMENT[1]:
+                raise TrackingError("refusing to log into MLflow's Default experiment (id 0)")
+            self._experiment_id = exp_id
         return self._experiment_id
+
+    def _checked_experiment_name(self) -> str:
+        """``MLFLOW_EXPERIMENT_NAME``: ``Default`` raises, a name other than ``cx-voice`` warns."""
+        name = self.settings.mlflow_experiment_name
+        if name.strip() == DEFAULT_EXPERIMENT[0]:
+            raise TrackingError(
+                "refusing to log into MLflow's Default experiment; set MLFLOW_EXPERIMENT_NAME "
+                f"to {EXPECTED_EXPERIMENT}"
+            )
+        if name != EXPECTED_EXPERIMENT:
+            log.warning(
+                "MLflow experiment is %r, not %r: runs will not show where the team looks",
+                name,
+                EXPECTED_EXPERIMENT,
+            )
+        return name
+
+    def _create_run(self, tags: Mapping[str, str]) -> Any:
+        """Every run starts here: the run context tags (``context_tags``) under ``tags``."""
+        return self.client.create_run(self.experiment_id(), tags={**context_tags(), **tags})
 
     def lookup_experiment_id(self) -> str | None:
         """The experiment's id, or ``None`` if it does not exist. Never creates it."""
@@ -270,15 +305,13 @@ class Tracker:
             if parent:
                 self.client.get_run(parent)  # unknown parent raises
                 tags[PARENT_TAG] = parent
-            run = self.client.create_run(self.experiment_id(), tags=tags)
+            run = self._create_run(tags)
         return str(run.info.run_id)
 
     def start_cycle(self, name: str) -> str:
         """Parent run of a training cycle; pass its id to children."""
         with self._guard("create_run"):
-            run = self.client.create_run(
-                self.experiment_id(), tags={RUN_NAME_TAG: name, "job_type": "cycle"}
-            )
+            run = self._create_run({RUN_NAME_TAG: name, "job_type": "cycle"})
         return str(run.info.run_id)
 
     def log_config(self, run_id: str, config: Mapping[str, Any], config_hash: str) -> None:
@@ -330,7 +363,7 @@ class Tracker:
         if parent_run_id:
             tags[PARENT_TAG] = parent_run_id
         with self._guard("create_run"):
-            run = self.client.create_run(self.experiment_id(), tags=tags)
+            run = self._create_run(tags)
         return str(run.info.run_id)
 
     def log_job_record(
