@@ -67,9 +67,14 @@ customer:
 
 One rule for every removal: a clause (or the last comma-separated part of one) goes only when it
 is a lead-in in the sense above, a :data:`LEAD_IN_PHRASES` phrase or made only of
-:data:`LEAD_IN_VOCAB` words. Any clause with another word is content: only its link (and the
-``:`` or dash after it) goes, wherever the link sits and whatever follows:
-``"Fill it out {{link:2}}\nThanks"`` becomes ``"Fill it out\nThanks"``. So a render never loses
+:data:`LEAD_IN_VOCAB` words. Any clause with another word is content and stays; only its
+link goes, wherever the link sits and whatever follows: ``"Fill it out {{link:2}}\nThanks"``
+becomes ``"Fill it out\nThanks"``. A content label's ``:`` or dash stays when text follows the
+link on the same line (``"Fees: {{link:2}} $25."`` becomes ``"Fees: $25."``), because that text
+belongs to the label; it goes with the link when the link ends the clause (``"Your claim was
+approved: {{link:3}}"`` becomes ``"Your claim was approved"``) or the text continues the sentence
+with a :data:`SENTENCE_JOINERS` word (``"Renew via: {{link:2}} and pay."`` becomes ``"Renew via
+and pay."``). A lead-in label goes whole with its colon. So a render never loses
 content, and never turns a reply that holds content into an empty one. (A token glued to a
 placeholder, ``Thanks!{{link:1}}``, goes whole with the placeholder, step 2, and counts as part
 of it.) A reply made of links, URLs and lead-ins alone renders empty and is flagged
@@ -152,8 +157,8 @@ for benefits on the SSA website {{link:2}}" keeps everything but the link)."""
 LEAD_IN_FILLER: Final[frozenset[str]] = frozenset(
     {"it", "you", "this", "that", "these", "the", "a", "an", "your", "our", "is", "are", "here's",
      "there's", "please", "now", "for", "to", "can", "we", "i", "just", "also", "at", "on", "in",
-     "of", "and", "or", "about", "with", "some", "all", "look", "take", "find", "get", "further",
-     "full",
+     "of", "and", "or", "us", "about", "with", "some", "all", "look", "take", "find", "get",
+     "further", "full",
      "info", "information", "details", "detail", "click", "open", "follow", "there", "docs",
      "documentation", "resource", "resources", "below", "above", "following", "useful", "helpful"}
 )  # fmt: skip
@@ -163,7 +168,12 @@ LEAD_IN_FILLER: Final[frozenset[str]] = frozenset(
 ``print``) and stay, minus the link."""
 LEAD_IN_VOCAB: Final[frozenset[str]] = LEAD_IN_WORDS | LEAD_IN_FILLER
 
-LEAD_IN_COLON_WORDS: Final[frozenset[str]] = LEAD_IN_WORDS | {"details", "info", "information"}
+LEAD_IN_COLON_WORDS: Final[frozenset[str]] = LEAD_IN_WORDS | {
+    "details",
+    "info",
+    "information",
+    "at",
+}
 """The last word of a clause that ends with ``:`` or a dash and is a lead-in ("Details:")."""
 LEAD_IN_COLON_MAX_WORDS: Final = 4
 """A clause ending with ``:`` or a dash is a lead-in only up to this many words and with a
@@ -190,6 +200,11 @@ DANGLING_PREPOSITIONS: Final[frozenset[str]] = frozenset({"at", "via"})
 Only words that are never a particle: "Turn it on", "Hold on", "Where is this coming from",
 "It depends on" keep theirs."""
 
+SENTENCE_JOINERS: Final[frozenset[str]] = frozenset(
+    {"and", "or", "but", "then", "so", "nor", "yet", "to"}
+)
+"""A word that starts the text after a removed link and continues the sentence the clause before
+it began: the ``:`` or dash before the link goes with the link."""
 _CLOSING = ".,;:!?)]}\"' \t"
 """What may follow a link that ends its sentence."""
 _SENTENCE_END = re.compile(r"[.!?]+[\"')\]]*\s+")
@@ -343,6 +358,16 @@ def _ends_lead_in(left: str) -> bool:
     return bool(_DANGLING.search(left.rstrip()))
 
 
+def _continues_label(tail: str) -> bool:
+    """The text after a removed link is what the label before it announces: it starts with a word
+    or symbol, not closing punctuation, a dash, or a :data:`SENTENCE_JOINERS` word ("Renew via:
+    {{link:2}} and pay." is one sentence, so the colon goes)."""
+    first = tail.split(maxsplit=1)[0].strip(".,;:!?\"'()").casefold() if tail else ""
+    return (
+        bool(tail) and tail[0] not in _CLOSING + "-\u2013\u2014" and first not in SENTENCE_JOINERS
+    )
+
+
 def _remove(text: str, start: int, end: int) -> str:
     """``text`` without ``text[start:end]`` (a link), its line tidied (module docstring)."""
     line_start = text.rfind("\n", 0, start) + 1
@@ -367,9 +392,9 @@ def _remove(text: str, start: int, end: int) -> str:
         cut = _sentence_start(left)
         kept = _strip_lead_in(left[cut:])
         tail = right.lstrip()
-        if kept is None and (tail[:1].isupper() or tail[:1].isdigit()):
-            # content label, text follows ("Fees: {{link:2}} 25 dollars."): only the link goes,
-            # the ``:`` or dash stays because the text after it belongs to the label
+        if kept is None and _continues_label(tail):
+            # content label, text follows ("Fees: {{link:2}} $25."): only the link goes, the
+            # ``:`` or dash stays because the text after it belongs to the label
             line = left.rstrip() + " " + tail
         elif kept is None:
             line = _join(left, right)

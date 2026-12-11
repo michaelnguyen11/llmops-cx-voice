@@ -42,8 +42,6 @@ import render_cases as cases  # noqa: E402
 from cx_voice.common import links as pr_links  # noqa: E402
 from cx_voice.common.schemas import RagChunk  # noqa: E402
 
-OUT_MD = HERE / "render-diff-G10.md"
-OUT_JSON = HERE / "render-diff-G10.json"
 _WORD = re.compile(r"[A-Za-z0-9$'’]+")
 _PLACEHOLDER = re.compile(r"\{\{[^}]*\}?\}?|\}\}")
 _URLISH = re.compile(r"\S*(?:://|\.gov|bit\.ly)\S*")
@@ -248,9 +246,11 @@ def log_mlflow(
 def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=(__doc__ or "").split("\n", 1)[0])
     p.add_argument("--base", default="origin/main")
+    p.add_argument("--out-stem", default="render-diff-G10", help="report file name without suffix")
     p.add_argument("--env-file", type=Path, default=None)
     p.add_argument("--log-mlflow", action="store_true")
     a = p.parse_args(argv)
+    out_md, out_json = HERE / f"{a.out_stem}.md", HERE / f"{a.out_stem}.json"
     meta: dict[str, Any] = {
         "base_ref": a.base,
         "base_sha": _git("rev-parse", a.base),
@@ -261,13 +261,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     with tempfile.TemporaryDirectory() as tmp:
         base = load_base(a.base, Path(tmp))
         result = run(base, replies)
-    OUT_MD.write_text(render_md(result, meta), encoding="utf-8")
-    OUT_JSON.write_text(
+    out_md.write_text(render_md(result, meta), encoding="utf-8")
+    out_json.write_text(
         json.dumps({"meta": meta, **result}, indent=1, ensure_ascii=False) + "\n", encoding="utf-8"
     )
     print(json.dumps(result["counts"]))
     if a.log_mlflow:
-        print("mlflow run", log_mlflow(a.env_file, meta, result["counts"], [OUT_MD, OUT_JSON]))
+        print("mlflow run", log_mlflow(a.env_file, meta, result["counts"], [out_md, out_json]))
     return 0
 
 
