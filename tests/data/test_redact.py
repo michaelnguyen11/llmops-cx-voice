@@ -720,6 +720,52 @@ def test_slot_name_token_that_is_a_label_word_is_still_replaced() -> None:
     assert "jade" not in out.turns[0].text.casefold()
 
 
+def test_one_word_ner_original_does_not_spread_to_lowercase_words() -> None:
+    found = {"Pending": R.PERSON}
+    c = conv(
+        ("agent", "Your refund status is Pending."),
+        ("customer", "why is it still pending? PENDING again, Pending!"),
+    )
+    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer(found), seed=1)
+    text = out.turns[1].text
+    assert text.startswith("why is it still pending? ")
+    assert "Pending" not in all_text(out) and "PENDING" not in text
+
+
+def test_known_name_still_spreads_to_lowercase() -> None:
+    found = {"Anna": R.PERSON, "Berlin": R.LOCATION}
+    c = conv(("customer", "I am Anna from Berlin."), ("customer", "anna again, still in berlin"))
+    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer(found), seed=1)
+    text = out.turns[1].text
+    assert "anna" not in text.casefold()
+    assert text.endswith("still in berlin")  # a place is not a known person name
+
+
+def test_multi_word_name_still_matches_any_case() -> None:
+    c = conv(("customer", "I am Anna Lee."), ("customer", "anna lee here again"))
+    out = run(c)
+    assert "anna lee" not in all_text(out).casefold()
+
+
+def test_known_names_lexicon() -> None:
+    names = R.known_names()
+    assert {"anna", "lee", "priya"} <= names
+    assert not names & {"will", "page", "white", "order", "email", "pending"}
+
+
+@pytest.mark.parametrize(
+    "brand", ["Calvin Klein", "Michael Kors", "Micheal Kors", "Tommy Hilfiger", "Tommy Hilfinger"]
+)
+def test_abcd_brand_tagged_as_person_is_kept(brand: str) -> None:
+    text = f"I bought a {brand} jacket, Michael."
+    found = {f"{brand} jacket": R.PERSON, "Michael": R.PERSON}
+    out = redact_conversation(
+        conv(("customer", text)), CFG, report=RedactReport(), analyzer=fake_analyzer(found), seed=1
+    )
+    assert out.turns[0].text.startswith(f"I bought a {brand} jacket, ")
+    assert not out.turns[0].text.endswith("Michael.")
+
+
 def test_name_next_to_a_label_word_is_still_redacted() -> None:
     found = {"Order Anna": R.PERSON, "Anna": R.PERSON}
     c = conv(("agent", "Order Anna asked about it, and Anna will call back."))
@@ -794,6 +840,24 @@ def test_real_presidio_keeps_field_labels_and_redacts_names(real: R.Analyzer) ->
     assert out.turns[3].text.endswith(", I see the order.")
     text = all_text(out)
     for secret in ("Maria", "Gonzalez", "maria.gonzalez"):
+        assert secret not in text, secret
+
+
+@pytest.mark.presidio
+@needs_model
+def test_real_presidio_keeps_brands_and_still_redacts_names(real: R.Analyzer) -> None:
+    c = conv(
+        (
+            "customer",
+            "Hi, I am Maria Gonzalez. I bought a Calvin Klein jacket and Michael Kors jeans.",
+        ),
+        ("agent", "Thanks Maria, which calvin klein size? maria, please confirm."),
+    )
+    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=real, seed=1)
+    text = all_text(out)
+    assert "Calvin Klein jacket and Michael Kors jeans." in text
+    assert "calvin klein size" in text
+    for secret in ("Maria", "maria", "Gonzalez"):
         assert secret not in text, secret
 
 

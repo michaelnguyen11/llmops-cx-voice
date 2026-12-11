@@ -32,6 +32,7 @@ to every language; the 6+ digit sweep also hits long numbers that are not ids.
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import logging
 import math
@@ -730,13 +731,24 @@ def _is_field_label(value: str) -> bool:
     return bool(toks) and all(_label_token(t) for t in toks)
 
 
+ABCD_BRANDS = re.compile(r"\b(?:calvin\s+klein|mich(?:ae|ea)l\s+kors|tommy\s+hilf\w*)\b", re.I)
+"""ABCD product brands (and their common typos), read as PERSON: "a Calvin Klein jacket"."""
+
+
+def _is_brand(value: str) -> bool:
+    return ABCD_BRANDS.search(value) is not None
+
+
 def _drop_field_labels(text: str, spans: list[Span]) -> list[Span]:
-    """Drop NER person/location spans made only of non-name words (``NON_NAME_WORDS``)."""
-    return [
-        s
-        for s in spans
-        if s.entity not in _LABEL_ENTITIES or not _is_field_label(text[s.start : s.end])
-    ]
+    """Drop NER person/location spans made only of non-name words (``NON_NAME_WORDS``) or naming
+    an ABCD brand (``ABCD_BRANDS``)."""
+    out = []
+    for s in spans:
+        value = text[s.start : s.end]
+        if s.entity in _LABEL_ENTITIES and (_is_field_label(value) or _is_brand(value)):
+            continue
+        out.append(s)
+    return out
 
 
 class _Detector:
@@ -982,15 +994,75 @@ def _forbidden(got: _Collected) -> frozenset[str]:
     return frozenset(out)
 
 
+NAME_LOCALES = (
+    "en_US",
+    "en_GB",
+    "en_IE",
+    "en_IN",
+    "en_NZ",
+    "en_PK",
+    "es_ES",
+    "es_MX",
+    "fr_FR",
+    "de_DE",
+    "it_IT",
+    "pt_BR",
+    "nl_NL",
+    "pl_PL",
+    "tr_TR",
+    "hi_IN",
+    "vi_VN",
+)
+"""Faker locales whose ASCII first and last names make up the known-name lexicon."""
+
+
+@functools.cache
+def known_names() -> frozenset[str]:
+    """Casefolded ASCII person names from Faker's ``NAME_LOCALES``, minus ``COMMON_WORD_NAMES``."""
+    import importlib
+
+    names: set[str] = set()
+    for loc in NAME_LOCALES:
+        provider = importlib.import_module(f"faker.providers.person.{loc}").Provider
+        for attr in ("first_names", "last_names", "first_names_male", "first_names_female"):
+            for n in getattr(provider, attr, ()) or ():
+                if n.isascii() and n.isalpha():
+                    names.add(n.casefold())
+    return frozenset(names - COMMON_WORD_NAMES)
+
+
+_CASED_ENTITIES = frozenset({PERSON, LOCATION})
+
+
+def _literal_part(entity: str, v: str, ci_keys: frozenset[str]) -> str:
+    """Pattern for one original.
+
+    Case-insensitive for slot-derived values and for values of 4+ characters, except a one-word
+    NER name or place: that matches its own, Capitalized and UPPER forms, and its lowercase form
+    only when it is a known person name (``known_names``). So "Order" tagged PERSON no longer
+    turns every "order" into a name, while "anna" after "Anna" is still replaced.
+    """
+    body = re.escape(v).replace("\\ ", r"\s+")
+    norm = _norm(v)
+    if norm in ci_keys:
+        return f"(?i:{body})"
+    if len(v) < 4:
+        return body
+    if entity in _CASED_ENTITIES and len(v.split()) == 1 and norm not in known_names():
+        forms = sorted({v, v.capitalize(), v.upper(), v.title()}, key=lambda x: (-len(x), x))
+        return "(?:" + "|".join(re.escape(f) for f in forms) + ")"
+    return f"(?i:{body})"
+
+
 def _literal_regex(
-    originals: Iterable[str], ci_keys: frozenset[str] = frozenset()
+    originals: Iterable[tuple[str, str]], ci_keys: frozenset[str] = frozenset()
 ) -> re.Pattern[str] | None:
-    """Longest-first alternation, word-bounded; case-insensitive for values of 4+ characters
-    (so "us" is not matched everywhere because "US" was a location)."""
-    parts = []
-    for v in sorted(set(originals), key=lambda x: (-len(x), x)):
-        body = re.escape(v).replace("\\ ", r"\s+")
-        parts.append(f"(?i:{body})" if len(v) >= 4 or _norm(v) in ci_keys else body)
+    """Longest-first alternation of ``(entity, value)`` originals, word-bounded; casing rules in
+    :func:`_literal_part` (so "us" is not matched everywhere because "US" was a location)."""
+    parts = [
+        _literal_part(e, v, ci_keys)
+        for e, v in sorted(set(originals), key=lambda x: (-len(x[1]), x[1], x[0]))
+    ]
     if not parts:
         return None
     return re.compile(r"(?<!\w)(?:" + "|".join(parts) + r")(?!\w)")
@@ -1003,9 +1075,7 @@ class _Redactor:
         self._det = det
         self._sur = sur
         self._entity = {k: e for k, (e, _) in got.originals.items()}
-        self._literal = _literal_regex(
-            (v for _, v in got.originals.values()), frozenset(got.ci_keys)
-        )
+        self._literal = _literal_regex(got.originals.values(), frozenset(got.ci_keys))
         self.counts: Counter[str] = Counter()
         self.sweep: Counter[str] = Counter()
         self.self_name = 0
@@ -1017,6 +1087,8 @@ class _Redactor:
                 ent = self._entity.get(_norm(m.group(0)))
                 if ent is not None:
                     spans.append(Span(ent, m.start(), m.end(), LITERAL_SCORE))
+        brands = [m.span() for m in ABCD_BRANDS.finditer(text)]
+        spans = [s for s in spans if all(s.end <= a or s.start >= b for a, b in brands)]
         text = self._replace(text, resolve(text, spans), count=True)
         return self._sweep(text)
 
