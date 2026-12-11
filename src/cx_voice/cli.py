@@ -255,13 +255,15 @@ def _train_deps(settings: Settings) -> Any:
     from cx_voice.data import cli_ops
     from cx_voice.train.run import RunDeps
 
+    repo = Path(__file__).resolve().parents[2]
     return RunDeps(
         settings=settings,
         hub=HubClient(settings.hf_token.get_secret_value()),
         tracker=Tracker(settings),
         queue=_queue(settings),
-        repo=Path(__file__).resolve().parents[2],
+        repo=repo,
         data_config=cli_ops.DEFAULT_CONFIG,
+        grounded_data_config=repo / "configs" / "data" / "grounded-pilot.yaml",
         base_name=os.environ.get("CXV_BASE_NAME", DEFAULT_BASE_NAME),
     )
 

@@ -56,13 +56,14 @@ CALLER_ALIASES: Mapping[str, frozenset[str]] = {
     "serve": frozenset({"uat", "champion"}),
 }
 ALIASES = frozenset().union(*CALLER_ALIASES.values())
+APPROVED_TAG = "cxv.dataset_approved"
 EXPERIMENT_BLOCKERS: Mapping[str, str] = {
     "cxv.experiment_only": "true",
     "cxv.dataset_approved": "false",
     "cxv.dataset_partial": "true",
 }
-"""Run tags set by ``cxv train run --allow-unapproved-dataset``; an alias is never set on a
-version whose source run (or its parent) carries one of them."""
+"""Run tags that block promotion: an alias is never set on a version whose source run (or its
+parent) carries one of them, and needs ``cxv.dataset_approved=true`` on one of the two."""
 _HUB_TAG = re.compile(r"^v\d+$")
 _MAX_PARAM = 5000
 _BATCH = 100
@@ -625,11 +626,16 @@ class Tracker:
         model_card_md: str,
         *,
         hub_tag: str | None = None,
+        train_tags: Mapping[str, str] | None = None,
     ) -> str:
         """Register ``hub_repo@revision`` as a version of ``cx-voice-<base>``.
 
         Idempotent per Hub commit SHA: an existing version with that ``hub_revision`` is
         returned and nothing is created. Returns the version number as a string.
+
+        ``train_tags`` (the ``cxv.dataset_approved`` / ``cxv.experiment_only`` /
+        ``cxv.dataset_partial`` tags of the training run) are set on the register run; without
+        ``cxv.dataset_approved=true`` there or on its parent, ``set_alias`` refuses the version.
         """
         if not revision:
             raise ValueError("revision (the checkpoint commit sha) is required")
@@ -649,6 +655,8 @@ class Tracker:
         tags = {"hub_repo": hub_repo, "hub_revision": revision, "config_hash": lineage.config_hash}
         if hub_tag:
             tags["hub_tag"] = hub_tag
+        if train_tags:
+            self.set_tags(run_id, train_tags)
         with self._guard("register_version"):
             self.client.log_dict(run_id, manifest, f"{MANIFEST_DIR}/lineage.json")
             self.client.log_text(run_id, model_card_md, f"{MANIFEST_DIR}/MODEL_CARD.md")
@@ -677,20 +685,35 @@ class Tracker:
             self.client.set_registered_model_alias(model_name(base), alias, str(version))
 
     def _check_promotable(self, base: str, version: str, alias: str) -> None:
-        """Refuse if the version's source run or its parent run is experiment-only."""
+        """Fail closed: the version's source run or its parent run must carry
+        ``cxv.dataset_approved=true`` and none of ``EXPERIMENT_BLOCKERS``. A version without a
+        run, or with unreadable run tags, is refused."""
         name = model_name(base)
-        with self._guard("promotion check"):
-            run_id = self.client.get_model_version(name, str(version)).run_id
-            tags = dict(self.client.get_run(run_id).data.tags) if run_id else {}
-            parent = tags.get(PARENT_TAG)
-            parent_tags = dict(self.client.get_run(parent).data.tags) if parent else {}
+        what = f"alias '{alias}' refused for {name} version {version}"
+        try:
+            with self._guard("promotion check"):
+                run_id = self.client.get_model_version(name, str(version)).run_id
+                if not run_id:
+                    raise PromotionRefused(f"{what}: the version has no source run")
+                tags = dict(self.client.get_run(run_id).data.tags)
+                parent = tags.get(PARENT_TAG)
+                parent_tags = dict(self.client.get_run(parent).data.tags) if parent else {}
+        except PromotionRefused:
+            raise
+        except TrackingError as exc:
+            raise PromotionRefused(f"{what}: cannot read its run tags ({exc})") from None
         for where, found in (("run", tags), ("parent run", parent_tags)):
             bad = [f"{k}={v}" for k, v in EXPERIMENT_BLOCKERS.items() if found.get(k) == v]
             if bad:
                 raise PromotionRefused(
-                    f"alias '{alias}' refused for {name} version {version}: its {where} is "
-                    f"{', '.join(bad)} (experiment-only data must not be promoted)"
+                    f"{what}: its {where} is {', '.join(bad)} (experiment-only data must not be "
+                    "promoted)"
                 )
+        if "true" not in (tags.get(APPROVED_TAG), parent_tags.get(APPROVED_TAG)):
+            raise PromotionRefused(
+                f"{what}: neither its run nor its parent run carries {APPROVED_TAG}=true "
+                "(register the version with train_tags from the training run)"
+            )
 
     def alias_exists(self, base: str, alias: str) -> bool:
         """False if the alias (or the model) is absent; ``TrackingServerError`` if unreachable."""

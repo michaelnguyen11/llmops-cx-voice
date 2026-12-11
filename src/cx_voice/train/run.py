@@ -142,12 +142,19 @@ class RunDeps:
     repo: Path
     data_config: Path
     base_name: str
+    grounded_data_config: Path | None = None
     now: Callable[[], datetime] = lambda: datetime.now(UTC)
     sleep: Callable[[float], None] = time.sleep
     token: Callable[[], str] = lambda: secrets.token_hex(3)
     git: Callable[[Path], tuple[str, bool]] = git_state
     image_id: Callable[[], str] = lambda: _image_id()
     poll_s: float = POLL_S
+
+    def data_config_for(self, variant: str) -> Path:
+        """Data config whose hash goes into ``config_hash``: by variant (grounded or plain)."""
+        if variant == "grounded" and self.grounded_data_config is not None:
+            return self.grounded_data_config
+        return self.data_config
 
     @property
     def model_repo(self) -> str:
@@ -173,8 +180,31 @@ class DatasetStatus:
     repo: str
     version: str
     sha: str
-    approved: bool
+    approved: bool  # the true approval state (Hub tags + MLflow tag), whatever the flag says
     partial: bool | None  # None: the manifest does not say
+    config_hash: str | None = None  # data config hash recorded in the dataset manifest
+
+
+@dataclass(frozen=True)
+class AdapterRef:
+    path: str
+    revision: str
+    sha: str
+    clean: bool = True  # its lineage.json says approved, not partial, not experiment-only
+    partial: bool | None = None
+
+    def as_json(self, repo: str) -> dict[str, Any]:
+        return {"repo": repo, "path": self.path, "revision": self.revision, "sha": self.sha}
+
+
+@dataclass(frozen=True)
+class Provenance:
+    """What the run's tags say about its data: drives the promotion guard."""
+
+    experiment_only: bool
+    dataset_approved: bool
+    partial: bool | None
+    reasons: tuple[str, ...] = ()
 
 
 @dataclass
@@ -192,6 +222,8 @@ class Prepared:
     val_note: str | None
     adapter_sha: str | None
     original_yaml: str
+    prov: Provenance
+    start_adapter: dict[str, Any] | None
     tags: dict[str, str] = field(default_factory=dict)
 
 
@@ -234,44 +266,58 @@ def load_swift(deps: RunDeps, path: Path) -> dict[str, Any]:
     return cfg
 
 
-def _manifest_partial(deps: RunDeps, repo: str, sha: str) -> bool | None:
-    """``partial`` from ``manifest.json`` at the dataset sha; ``None`` when absent or unreadable."""
+def _manifest(deps: RunDeps, repo: str, sha: str) -> dict[str, Any]:
+    """``manifest.json`` at the dataset sha; empty when absent or unreadable."""
     try:
         data = json.loads(deps.hub.read_file(repo, "dataset", "manifest.json", sha))
     except Exception:
-        return None
-    flag = data.get("partial") if isinstance(data, dict) else None
-    return flag if isinstance(flag, bool) else None
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def check_dataset(deps: RunDeps, repo: str, version: str, allow_unapproved: bool) -> DatasetStatus:
-    """``vN`` must exist; unless ``allow_unapproved``, ``vN-approved`` must point at the same
-    commit and the MLflow build run must carry ``approved=true`` (what ``approve()`` sets)."""
+    """``vN`` must exist. ``vN-approved`` must point at the same commit and the MLflow build run
+    must carry ``approved=true`` (what ``approve()`` sets): refused when not, unless
+    ``allow_unapproved``, which still records the true state."""
     if not _VERSION.fullmatch(version):
         raise Refused(f"'{version}' is not a dataset version (expected vN)")
     tags = deps.hub.list_tags(repo, "dataset")
     if version not in tags:
         raise Refused(f"{repo} has no tag {version}")
     sha = deps.hub.resolve_revision(repo, "dataset", version)
-    if not allow_unapproved:
-        _check_approved(deps, repo, version, tags, sha)
+    try:
+        problem = _approval_problem(deps, repo, version, tags, sha)
+    except Exception as exc:  # non-fatal with the flag, fatal without it
+        problem = f"cannot check approval ({type(exc).__name__})"
+    if problem and not allow_unapproved:
+        raise Refused(problem)
+    manifest = _manifest(deps, repo, sha)
+    partial, chash = manifest.get("partial"), manifest.get("config_hash")
     return DatasetStatus(
-        repo, version, sha, not allow_unapproved, _manifest_partial(deps, repo, sha)
+        repo,
+        version,
+        sha,
+        problem is None,
+        partial if isinstance(partial, bool) else None,
+        chash if isinstance(chash, str) else None,
     )
 
 
-def _check_approved(deps: RunDeps, repo: str, version: str, tags: list[str], sha: str) -> None:
+def _approval_problem(
+    deps: RunDeps, repo: str, version: str, tags: list[str], sha: str
+) -> str | None:
     approved = f"{version}-approved"
     if approved not in tags:
-        raise Refused(
+        return (
             f"{repo} has no tag {approved}: run `cxv data approve {version}` "
             "(or --allow-unapproved-dataset for an experiment-only run)"
         )
     if deps.hub.resolve_revision(repo, "dataset", approved) != sha:
-        raise Refused(f"{approved} and {version} point at different commits")
+        return f"{approved} and {version} point at different commits"
     build = deps.tracker.find_run_by_tag("dataset_version", version)
     if build is None or deps.tracker.get_run_tags(build).get("approved") != "true":
-        raise Refused(f"the MLflow build run of {version} is not tagged approved=true")
+        return f"the MLflow build run of {version} is not tagged approved=true"
+    return None
 
 
 def check_model_repo(deps: RunDeps) -> None:
@@ -283,8 +329,27 @@ def check_model_repo(deps: RunDeps) -> None:
         )
 
 
-def resolve_adapter(deps: RunDeps, ref: str) -> tuple[str, str, str]:
-    """``<path>[@<revision>]`` in the model repo to ``(path, revision, commit sha)``."""
+def _adapter_lineage_clean(deps: RunDeps, path: str, sha: str) -> tuple[bool, bool | None]:
+    """``(clean, partial)`` from ``<path>/lineage.json`` at the adapter commit. Fails closed:
+    a missing or unreadable file, or one without ``dataset_approved: true``, is not clean."""
+    try:
+        data = json.loads(deps.hub.read_file(deps.model_repo, "model", f"{path}/lineage.json", sha))
+    except Exception:
+        return False, None
+    if not isinstance(data, dict):
+        return False, None
+    partial = data.get("dataset_partial")
+    clean = (
+        data.get("dataset_approved") is True
+        and data.get("experiment_only") is not True
+        and partial is not True
+    )
+    return clean, partial if isinstance(partial, bool) else None
+
+
+def resolve_adapter(deps: RunDeps, ref: str) -> AdapterRef:
+    """``<path>[@<revision>]`` in the model repo, resolved to a commit sha, with the provenance
+    its pushed ``lineage.json`` records."""
     path, _, rev = ref.partition("@")
     path = path.strip("/")
     rev = rev or "main"
@@ -296,7 +361,28 @@ def resolve_adapter(deps: RunDeps, ref: str) -> tuple[str, str, str]:
         sha = deps.hub.resolve_revision(deps.model_repo, "model", rev)
     except Exception:
         raise Refused(f"adapter {ref}: revision {rev} not found in {deps.model_repo}") from None
-    return path, rev, sha
+    clean, partial = _adapter_lineage_clean(deps, path, sha)
+    return AdapterRef(path, rev, sha, clean, partial)
+
+
+def provenance(status: DatasetStatus, flag: bool, adapter: AdapterRef | None) -> Provenance:
+    """Experiment-only when the flag is given or the start adapter is not clean; the run then
+    counts as unapproved even if its own dataset is approved (no laundering via ``--adapter``)."""
+    reasons: list[str] = []
+    if flag:
+        reasons.append("unapproved_dataset" if not status.approved else "flag")
+    if adapter is not None and not adapter.clean:
+        reasons.append("start_adapter")
+    dirty_adapter = adapter is not None and not adapter.clean
+    partial = status.partial
+    if adapter is not None and adapter.partial is True:
+        partial = True
+    return Provenance(
+        experiment_only=bool(reasons),
+        dataset_approved=status.approved and not dirty_adapter,
+        partial=partial,
+        reasons=tuple(reasons),
+    )
 
 
 def ms_swift_commit(repo: Path) -> str:
@@ -354,11 +440,14 @@ def prepare(
     kind, variant = kind_of(cfg), variant_of(opts.swift_yaml)
     plan = file_plan(kind, variant)
     adapter = resolve_adapter(deps, opts.adapter) if opts.adapter else None
+    prov = provenance(status, opts.allow_unapproved, adapter)
     run_id = new_run_id(deps, kind)
     run_dir = deps.settings.cxv_runs_dir / run_id
     run_dir.mkdir(parents=True, exist_ok=False)
     try:
-        return _prepare_in(deps, opts, cfg, status, plan, adapter, run_id, kind, variant, run_dir)
+        return _prepare_in(
+            deps, opts, cfg, (status, prov), plan, adapter, (run_id, kind, variant), run_dir
+        )
     except BaseException:
         shutil.rmtree(run_dir, ignore_errors=True)
         raise
@@ -368,14 +457,14 @@ def _prepare_in(
     deps: RunDeps,
     opts: RunOptions,
     cfg: dict[str, Any],
-    status: DatasetStatus,
+    provenance_: tuple[DatasetStatus, Provenance],
     plan: FilePlan,
-    adapter: tuple[str, str, str] | None,
-    run_id: str,
-    kind: Kind,
-    variant: str,
+    adapter: AdapterRef | None,
+    ids: tuple[str, Kind, str],
     run_dir: Path,
 ) -> Prepared:
+    status, prov = provenance_
+    run_id, kind, variant = ids
     patterns = [*plan.dataset, *([plan.val] if plan.val else [])]
     data_dir = _download(deps, status, run_dir, patterns)
     for rel in plan.dataset:
@@ -391,7 +480,7 @@ def _prepare_in(
     adapter_local: str | None = None
     adapter_sha: str | None = None
     if adapter:
-        path, _, adapter_sha = adapter
+        path, adapter_sha = adapter.path, adapter.sha
         adir = run_dir / "inputs" / "adapter"
         deps.hub.download_snapshot(
             deps.model_repo, "model", adapter_sha, adir, allow_patterns=[f"{path}/*"]
@@ -404,7 +493,7 @@ def _prepare_in(
     injected = [k for k in resolved if k not in cfg or resolved[k] != cfg[k]]
     (run_dir / "resolved.yaml").write_text(yaml.safe_dump(resolved, sort_keys=False))
     env = config_env(deps.settings, no_score=True)
-    data_cfg = load_data_config(deps.data_config, env=env)
+    data_cfg = load_data_config(deps.data_config_for(variant), env=env)
     gates = load_gates(deps.repo / "configs" / "gates" / "thresholds.yaml", env=env)
     chash = run_config_hash(resolved, data_cfg, gates)
     git_sha, dirty = deps.git(deps.repo)
@@ -435,6 +524,8 @@ def _prepare_in(
         val_note=val_note,
         adapter_sha=adapter_sha,
         original_yaml=opts.swift_yaml.read_text(),
+        prov=prov,
+        start_adapter=adapter.as_json(deps.model_repo) if adapter else None,
     )
     prep.tags = run_tags(opts, prep)
     (run_dir / "lineage.json").write_text(json.dumps(lineage_json(prep), indent=2))
@@ -442,29 +533,35 @@ def _prepare_in(
 
 
 def lineage_json(prep: Prepared) -> dict[str, Any]:
-    """Lineage record plus the dataset-status flags that block promotion."""
+    """Lineage record plus the data-status flags that block promotion and the start adapter."""
     out: dict[str, Any] = prep.lineage.model_dump(mode="json")
-    out["experiment_only"] = not prep.status.approved
-    out["dataset_approved"] = prep.status.approved
-    if prep.status.partial is not None:
-        out["dataset_partial"] = prep.status.partial
+    out["experiment_only"] = prep.prov.experiment_only
+    out["dataset_approved"] = prep.prov.dataset_approved
+    if prep.prov.partial is not None:
+        out["dataset_partial"] = prep.prov.partial
+    if prep.prov.reasons:
+        out["experiment_only_reason"] = ",".join(prep.prov.reasons)
+    if prep.start_adapter:
+        out["start_adapter"] = prep.start_adapter
     return out
 
 
 def run_tags(opts: RunOptions, prep: Prepared) -> dict[str, str]:
     """Tags shared by the parent and the child run (owner rule: session, task, PR, data status)."""
+    prov = prep.prov
     tags = {
         "cxv.task": opts.task or DEFAULT_TASK[prep.kind],
-        "cxv.dataset_approved": "true" if prep.status.approved else "false",
+        "cxv.dataset_approved": "true" if prov.dataset_approved else "false",
     }
     if opts.session:
         tags["cxv.session"] = opts.session
     if opts.pr:
         tags["cxv.pr"] = opts.pr
-    if not prep.status.approved:
+    if prov.experiment_only:
         tags["cxv.experiment_only"] = "true"
-    if prep.status.partial is not None:
-        tags["cxv.dataset_partial"] = "true" if prep.status.partial else "false"
+        tags["cxv.experiment_only_reason"] = ",".join(prov.reasons)
+    if prov.partial is not None:
+        tags["cxv.dataset_partial"] = "true" if prov.partial else "false"
     return tags
 
 
@@ -490,13 +587,15 @@ def _run(deps: RunDeps, opts: RunOptions, log: Log) -> Result:
         raise Refused("--max-steps must be at least 1")
     cfg = load_swift(deps, opts.swift_yaml)
     deps.tracker.check_server()
-    data_cfg = load_data_config(deps.data_config, env=config_env(deps.settings, no_score=True))
+    variant = variant_of(opts.swift_yaml)
+    env = config_env(deps.settings, no_score=True)
+    data_cfg = load_data_config(deps.data_config_for(variant), env=env)
     status = check_dataset(deps, data_cfg.output_repo, opts.data, opts.allow_unapproved)
     if opts.push:
         check_model_repo(deps)
     prep = prepare(deps, opts, cfg, status)
-    if status.approved is False:
-        log(f"warning: {opts.data} is not approved: experiment-only run (never promotable)")
+    if prep.prov.experiment_only:
+        log(f"warning: experiment-only run ({','.join(prep.prov.reasons)}); never promotable")
     if opts.dry_run:
         return EXIT_OK, _dry_payload(prep)
     ids = _start(deps, opts, prep)
@@ -515,8 +614,9 @@ def _base_payload(prep: Prepared) -> dict[str, Any]:
         "config_hash": prep.config_hash,
         "dataset_repo": prep.status.repo,
         "dataset_sha": prep.status.sha,
-        "dataset_approved": prep.status.approved,
-        "experiment_only": not prep.status.approved,
+        "dataset_approved": prep.prov.dataset_approved,
+        "experiment_only": prep.prov.experiment_only,
+        "start_adapter": prep.start_adapter,
     }
 
 
@@ -554,6 +654,12 @@ def _create_runs(deps: RunDeps, opts: RunOptions, prep: Prepared) -> tuple[str, 
         "cxv.base_model": prep.lineage.base_model,
         "cxv.base_revision": prep.lineage.base_revision,
     }
+    if st.config_hash:
+        ptags["cxv.dataset_config_hash"] = st.config_hash
+    if prep.start_adapter:
+        sa = prep.start_adapter
+        ptags["cxv.start_adapter_ref"] = f"{sa['path']}@{sa['sha']}"
+        ptags["cxv.start_adapter_repo"] = str(sa["repo"])
     if opts.max_steps is not None:
         ptags["cxv.max_steps"] = str(opts.max_steps)
     parent = t.create_child_run(f"train-{prep.kind}-{prep.run_id}", tags=ptags)
@@ -611,9 +717,12 @@ def _initial_state(
         "data_tag": prep.status.version,
         "data_sha": prep.status.sha,
         "dataset_repo": prep.status.repo,
-        "experiment_only": not prep.status.approved,
-        "dataset_approved": prep.status.approved,
-        "dataset_partial": prep.status.partial,
+        "experiment_only": prep.prov.experiment_only,
+        "experiment_only_reason": ",".join(prep.prov.reasons) or None,
+        "dataset_approved": prep.prov.dataset_approved,
+        "dataset_partial": prep.prov.partial,
+        "start_adapter": prep.start_adapter,
+        "partial_logged": False,
         "max_steps": opts.max_steps,
         "push": opts.push,
         "model_repo": deps.model_repo,
@@ -695,6 +804,7 @@ def _finish(deps: RunDeps, run_id: str, log: Log) -> Result:
             if job.status == FAILED
             else (deps.tracker.kill_run_if_running)
         )
+        _log_partial(deps, state, run_dir, job)
         end(state["parent_run_id"])
         return EXIT_ERROR, {"status": job.status, "note": job.note, **ids}
     try:
@@ -704,16 +814,44 @@ def _finish(deps: RunDeps, run_id: str, log: Log) -> Result:
         raise
 
 
+def _log_partial(deps: RunDeps, state: dict[str, Any], run_dir: Path, job: Job) -> None:
+    """Best effort, once: queue timing and host memory metrics plus the partial per-step log of a
+    failed or cancelled job. Never raises."""
+    if state.get("partial_logged"):
+        return
+    with suppress(Exception):
+        parent = state["parent_run_id"]
+        metrics = train_metrics({}, job)
+        if metrics:
+            deps.tracker.log_metrics(parent, metrics)
+        path = run_dir / "output" / "logging.jsonl"
+        if path.is_file():
+            rows: list[Any] = []
+            for line in path.read_text().splitlines():
+                with suppress(ValueError):
+                    rec = json.loads(line)
+                    if isinstance(rec, dict):
+                        rows.append(rec)
+            if rows:
+                deps.tracker.log_dict(parent, {"log_history": rows[-5000:]}, "log_history.json")
+        state["partial_logged"] = True
+        _save_state(run_dir, state)
+
+
 def last_record(path: Path) -> dict[str, Any]:
-    """The last parseable JSON object of ``logging.jsonl``."""
+    """The ms-swift final summary: the last record of ``logging.jsonl``, which must carry
+    ``global_step`` and ``last_model_checkpoint`` (``swift/pipelines/train/sft.py:212-235``).
+    Any other last record means the run did not end cleanly: refused, no fallback."""
     if not path.is_file():
         raise Refused(f"{path} not found: the job left no training result")
     for line in reversed(path.read_text().splitlines()):
         with suppress(ValueError):
             rec = json.loads(line)
             if isinstance(rec, dict):
-                return rec
-    raise Refused(f"{path} has no readable record")
+                if "global_step" in rec and "last_model_checkpoint" in rec:
+                    return rec
+                break
+    raise Refused(f"{path} has no final summary record (global_step, last_model_checkpoint)")
 
 
 def _num(value: Any) -> float | None:
@@ -722,6 +860,15 @@ def _num(value: Any) -> float | None:
     if isinstance(value, int | float) and math.isfinite(value):
         return float(value)
     return None
+
+
+def _max_in_history(history: Any, key: str) -> float | None:
+    vals = [
+        v
+        for e in (history if isinstance(history, list) else [])
+        if isinstance(e, dict) and (v := _num(e.get(key))) is not None
+    ]
+    return max(vals) if vals else None
 
 
 def _last_in_history(history: Any, key: str) -> float | None:
@@ -753,7 +900,8 @@ def train_metrics(rec: Mapping[str, Any], job: Job) -> dict[str, float]:
         "train.best_metric": _num(rec.get("best_metric")),
         "train.final_loss": _last_in_history(rec.get("log_history"), "loss"),
         "train.final_eval_loss": _last_in_history(rec.get("log_history"), "eval_loss"),
-        "train.gpu_mem_peak_gib": parse_gib(rec.get("memory")),
+        "train.gpu_mem_peak_gib": parse_gib(rec.get("memory"))
+        or _max_in_history(rec.get("log_history"), "memory(GiB)"),
         "host.mem_peak_used_gb": job.peak_used_gb,
         "host.mem_min_available_gb": job.min_available_gb,
     }
@@ -766,21 +914,14 @@ def train_metrics(rec: Mapping[str, Any], job: Job) -> dict[str, float]:
 
 
 def find_checkpoint(output_dir: Path, rec: Mapping[str, Any]) -> Path:
-    """The last checkpoint: named by the record (same absolute path in the container), else the
-    highest ``checkpoint-<step>``."""
+    """The checkpoint named by the final record (same absolute path in the container and on the
+    host, else looked up by name in ``output_dir``). No guessing."""
     named = rec.get("last_model_checkpoint")
     if isinstance(named, str):
-        cand = output_dir / Path(named).name
-        if cand.is_dir():
-            return cand
-    steps = [
-        (int(m.group(1)), p)
-        for p in output_dir.glob("checkpoint-*")
-        if p.is_dir() and (m := re.fullmatch(r"checkpoint-(\d+)", p.name))
-    ]
-    if not steps:
-        raise Refused(f"no checkpoint under {output_dir}")
-    return max(steps, key=lambda s: s[0])[1]
+        for cand in (Path(named), output_dir / Path(named).name):
+            if cand.is_dir() and cand.is_relative_to(output_dir):
+                return cand
+    raise Refused(f"last_model_checkpoint {named!r} not found under {output_dir}")
 
 
 def _skip_push(rel: Path) -> bool:

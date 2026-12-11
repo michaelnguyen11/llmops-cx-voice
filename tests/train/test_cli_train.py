@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 
 import pytest
-from conftest import REPO, SECRET, complete_job
+from train_fakes import REPO, SECRET, complete_job
 from typer.testing import CliRunner
 
 from cx_voice import cli

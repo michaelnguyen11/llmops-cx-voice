@@ -112,8 +112,13 @@ def test_credential_env_scoped_not_global(
     assert t.credential_env()["MLFLOW_TRACKING_PASSWORD"] == "pw-secret"
 
 
+APPROVED = {"cxv.dataset_approved": "true"}
+
+
 def test_register_idempotent_per_sha(tracker: Tracker, lineage: LineageRecord) -> None:
-    v1 = tracker.register_version("qwen35-4b", "acme/cx-voice-qwen35-4b", "sha1", lineage, "card")
+    v1 = tracker.register_version(
+        "qwen35-4b", "acme/cx-voice-qwen35-4b", "sha1", lineage, "card", train_tags=APPROVED
+    )
     again = tracker.register_version(
         "qwen35-4b", "acme/cx-voice-qwen35-4b", "sha1", lineage, "card"
     )
@@ -130,7 +135,7 @@ def test_register_hub_tag_validated(tracker: Tracker, lineage: LineageRecord) ->
         tracker.register_version("b", "o/r", "sha", lineage, "c", hub_tag="latest")
     with pytest.raises(ValueError):
         tracker.register_version("b", "o/r", "", lineage, "c")
-    v = tracker.register_version("b", "o/r", "sha", lineage, "c", hub_tag="v1")
+    v = tracker.register_version("b", "o/r", "sha", lineage, "c", hub_tag="v1", train_tags=APPROVED)
     tracker.set_alias("b", "uat", v, caller="serve")
     assert tracker.resolve_alias("b", "uat").hub_tag == "v1"
 
@@ -153,7 +158,7 @@ def test_alias_exists_false_never_raises_when_absent(
     tracker: Tracker, lineage: LineageRecord
 ) -> None:
     assert tracker.alias_exists("nomodel", "uat") is False  # model missing
-    v = tracker.register_version("m", "o/r", "sha", lineage, "c")
+    v = tracker.register_version("m", "o/r", "sha", lineage, "c", train_tags=APPROVED)
     assert tracker.alias_exists("m", "uat") is False  # alias missing
     assert tracker.get_alias("m", "uat") is None
     tracker.set_alias("m", "uat", v, caller="serve")
@@ -206,3 +211,36 @@ def test_set_alias_refuses_experiment_source_run_and_allows_clean(
     v2 = tracker.register_version("exp2", "o/r", "shaZ", lineage, "c")
     tracker.set_alias("exp2", "uat", v2, caller="serve")
     assert tracker.get_alias("exp2", "uat") == v2
+
+
+def test_set_alias_fails_closed_without_parent_or_approval(
+    tracker: Tracker, lineage: LineageRecord
+) -> None:
+    from cx_voice.common.tracking import PromotionRefused
+
+    v = tracker.register_version("fc", "o/r", "shaA", lineage, "c")  # no parent, no train_tags
+    with pytest.raises(PromotionRefused, match="dataset_approved=true"):
+        tracker.set_alias("fc", "candidate", v, caller="gate")
+    with pytest.raises(PromotionRefused):
+        tracker.set_alias("fc", "uat", "99", caller="serve")  # unknown version: unreadable
+    assert tracker.get_alias("fc", "candidate") is None
+
+
+def test_register_train_tags_make_version_promotable(
+    tracker: Tracker, lineage: LineageRecord
+) -> None:
+    from cx_voice.common.tracking import PromotionRefused
+
+    ok = tracker.register_version("tt", "o/r", "shaB", lineage, "c", train_tags=APPROVED)
+    tracker.set_alias("tt", "candidate", ok, caller="gate")
+    assert tracker.get_alias("tt", "candidate") == ok
+    bad = tracker.register_version(
+        "tt",
+        "o/r",
+        "shaC",
+        lineage,
+        "c",
+        train_tags={"cxv.dataset_approved": "true", "cxv.dataset_partial": "true"},
+    )
+    with pytest.raises(PromotionRefused):
+        tracker.set_alias("tt", "uat", bad, caller="serve")

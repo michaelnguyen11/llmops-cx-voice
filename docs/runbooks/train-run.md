@@ -21,7 +21,7 @@ uv run cxv train run configs/swift/sft-qwen35-4b.yaml --data v1 --session my-ses
 uv run cxv train run configs/swift/opsd-qwen35-4b.yaml --data v1 --adapter runs/<sft run_id>@<sha>
 ```
 
-- `--dry-run`: downloads the files, writes `$CXV_RUNS_DIR/<run_id>/resolved.yaml` and
+- `--dry-run`: leaves a run directory with the downloaded inputs (safe to delete); downloads the files, writes `$CXV_RUNS_DIR/<run_id>/resolved.yaml` and
   `lineage.json`; no MLflow run, no job. Check the injected keys and `val_note` in the JSON.
 - Smoke: `--max-steps 20 --no-push` (injects `max_steps`; the parent gets tag `cxv.max_steps`).
 - `--no-wait`: prints `run_id`, `job_id`, `parent_run_id`, `child_run_id` and exits 0.
@@ -48,6 +48,16 @@ optimizer, scheduler, RNG or `global_step*` state) plus `lineage.json` and `reso
 Loss curves are in the child run (the ms-swift MLflow callback logs into `MLFLOW_RUN_ID`).
 State lives in `$CXV_RUNS_DIR/<run_id>/train_run.json`.
 
+## A parent run left RUNNING
+
+The parent stays RUNNING until `finish` ends it: after `--no-wait`, after an upload failure, or after
+Ctrl-C during the push. Find it in MLflow (experiment `cx-voice`, tag `cxv.kind=train`, status
+RUNNING) or in `$CXV_RUNS_DIR/<run_id>/train_run.json`, then run
+`uv run cxv train finish <run_id>`: it resumes where it stopped (metrics and push are not repeated)
+and closes the parent. A failed or cancelled job is ended FAILED or KILLED by the same command.
+`finish` refuses (exit 3, parent FAILED) when `output/logging.jsonl` has no final ms-swift summary
+record or its `last_model_checkpoint` is missing: it never guesses a checkpoint.
+
 ## Experiment-only runs on an unapproved or partial dataset
 
 `--allow-unapproved-dataset` skips the approval checks (the `vN` tag is still required) and tags both
@@ -55,7 +65,15 @@ runs `cxv.experiment_only=true`, `cxv.dataset_approved=false` (plus `cxv.dataset
 dataset `manifest.json` has a boolean `partial`). The pushed `lineage.json` records
 `experiment_only`. `Tracker.set_alias` refuses `candidate`, `uat` and `champion` for a model version
 whose source run or parent run has any of these tags, so such an adapter can never be promoted
-(register it with `CXV_PARENT_RUN_ID` set to the training parent run).
+The guard fails closed: a version needs `cxv.dataset_approved=true` on its source run or that run's
+parent, so register with `register_version(..., train_tags=...)` copying the training run's
+`cxv.*` data tags (or a `CXV_PARENT_RUN_ID` of the training parent).
+
+`--adapter` cannot launder: the start adapter's pushed `lineage.json` is read at its commit; a
+missing file, `experiment_only`, `dataset_approved: false` or `dataset_partial: true` makes the new run
+experiment-only too (tag `cxv.experiment_only_reason=start_adapter`). The adapter is recorded in tags
+`cxv.start_adapter_ref` / `cxv.start_adapter_repo` and in `lineage.json` / `train_run.json`.
+With `--allow-unapproved-dataset` the true approval state is still checked and recorded.
 
 ## Failure modes
 

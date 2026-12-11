@@ -8,8 +8,7 @@ from typing import Any
 
 import pytest
 import yaml
-from conftest import REPO, SECRET, complete_job
-from train_fakes import DATA_SHA, PUSH_SHA, FakeHub
+from train_fakes import DATA_SHA, PUSH_SHA, REPO, SECRET, FakeHub, complete_job
 
 from cx_voice.common.config import load_data_config, load_gates, load_yaml, run_config_hash
 from cx_voice.common.tracking import Tracker
@@ -441,3 +440,125 @@ def test_stage_push_copies_when_link_fails(tmp_path: Path, monkeypatch: pytest.M
         "lineage.json",
         "resolved.yaml",
     ]
+
+
+# --- review fixes -----------------------------------------------------------------------------
+
+ADAPTER_LINEAGE = "runs/sft-prev/lineage.json"
+
+
+def test_start_adapter_recorded_everywhere(deps: RunDeps, tracker: Tracker, hub: FakeHub) -> None:
+    code, out = run(deps, OPSD, adapter="runs/sft-prev")
+    assert code == 0
+    t = tags_of(tracker, out["parent_run_id"])
+    sha = hub.branches["main"]
+    assert t["cxv.start_adapter_ref"] == f"runs/sft-prev@{sha}"
+    assert t["cxv.start_adapter_repo"] == "acme/cx-voice-qwen35-4b"
+    assert "cxv.experiment_only" not in t and t["cxv.dataset_approved"] == "true"
+    want = {"repo": "acme/cx-voice-qwen35-4b", "path": "runs/sft-prev", "revision": "main"}
+    state = state_of(deps, out["run_id"])
+    assert state["start_adapter"] == {**want, "sha": sha}
+    run_dir = deps.settings.cxv_runs_dir / out["run_id"]
+    assert json.loads((run_dir / "lineage.json").read_text())["start_adapter"]["sha"] == sha
+
+
+@pytest.mark.parametrize(
+    "lineage",
+    [
+        None,  # missing file: fail closed
+        "not json",
+        {"dataset_approved": False},
+        {"dataset_approved": True, "experiment_only": True},
+        {"dataset_approved": True, "dataset_partial": True},
+        {},
+    ],
+)
+def test_dirty_start_adapter_taints_an_approved_dataset(
+    deps: RunDeps, tracker: Tracker, hub: FakeHub, lineage: Any
+) -> None:
+    if lineage is None:
+        del hub.model_files[ADAPTER_LINEAGE]
+    else:
+        hub.model_files[ADAPTER_LINEAGE] = (
+            lineage if isinstance(lineage, str) else json.dumps(lineage)
+        )
+    code, out = run(deps, OPSD, adapter="runs/sft-prev")
+    assert code == 0 and out["experiment_only"] is True and out["dataset_approved"] is False
+    for rid in (out["parent_run_id"], out["child_run_id"]):
+        t = tags_of(tracker, rid)
+        assert t["cxv.experiment_only"] == "true" and t["cxv.dataset_approved"] == "false"
+        assert t["cxv.experiment_only_reason"] == "start_adapter"
+    if isinstance(lineage, dict) and lineage.get("dataset_partial"):
+        assert tags_of(tracker, out["parent_run_id"])["cxv.dataset_partial"] == "true"
+
+
+def test_unapproved_flag_reason_and_true_state(
+    deps: RunDeps, hub: FakeHub, tracker: Tracker
+) -> None:
+    code, out = run(deps, allow_unapproved=True)  # the dataset IS approved; the flag still taints
+    t = tags_of(tracker, out["parent_run_id"])
+    assert code == 0 and t["cxv.experiment_only"] == "true"
+    assert t["cxv.experiment_only_reason"] == "flag"
+    del hub.tags["v1-approved"]
+    _, out = run(deps, allow_unapproved=True)
+    t = tags_of(tracker, out["parent_run_id"])
+    assert t["cxv.experiment_only_reason"] == "unapproved_dataset"
+    assert t["cxv.dataset_approved"] == "false"
+
+
+def test_dataset_config_hash_tag_and_variant_data_config(
+    deps: RunDeps, hub: FakeHub, tracker: Tracker
+) -> None:
+    hub.dataset_files["manifest.json"] = json.dumps({"config_hash": "abc123def456"})
+    _, plain = run(deps)
+    assert tags_of(tracker, plain["parent_run_id"])["cxv.dataset_config_hash"] == "abc123def456"
+    _, grounded = run(deps, SFT_G, dry_run=True)
+    env = {"HF_ORG": "acme", "CXV_JUDGE_MODEL": "claude-test"}
+    resolved = yaml.safe_load(Path(grounded["resolved"]).read_text())
+    expect = run_config_hash(
+        resolved,
+        load_data_config(REPO / "configs/data/grounded-pilot.yaml", env=env),
+        load_gates(REPO / "configs/gates/thresholds.yaml", env=env),
+    )
+    assert grounded["config_hash"] == expect
+
+
+def test_finish_refuses_without_final_summary(deps: RunDeps, tracker: Tracker) -> None:
+    _, sub = run(deps)
+    run_dir = deps.settings.cxv_runs_dir / sub["run_id"]
+    complete_job(deps, run_dir, sub["job_id"])
+    (run_dir / "output" / "logging.jsonl").write_text('{"loss": 1.0, "global_step": 5}\n')
+    code, out = finish(deps, sub["run_id"])
+    assert code == 3 and "final summary" in out["error"]
+    assert run_status(tracker, sub["parent_run_id"]) == "FAILED"
+
+
+def test_finish_refuses_missing_named_checkpoint(deps: RunDeps) -> None:
+    _, sub = run(deps)
+    run_dir = deps.settings.cxv_runs_dir / sub["run_id"]
+    complete_job(deps, run_dir, sub["job_id"])
+    (run_dir / "output" / "logging.jsonl").write_text(
+        json.dumps({"global_step": 5, "last_model_checkpoint": str(run_dir / "output/nope")})
+    )
+    assert finish(deps, sub["run_id"])[0] == 3
+
+
+def test_gpu_memory_falls_back_to_log_history() -> None:
+    from cx_voice.ops.queue import Job
+
+    rec = {"memory": None, "log_history": [{"memory(GiB)": 10.5}, {"memory(GiB)": 14.0}]}
+    assert tr.train_metrics(rec, Job("j", ["x"]))["train.gpu_mem_peak_gib"] == 14.0
+    assert tr.train_metrics({"memory": 7.25}, Job("j", ["x"]))["train.gpu_mem_peak_gib"] == 7.25
+
+
+def test_failed_job_logs_partial_history_and_timing(deps: RunDeps, tracker: Tracker) -> None:
+    _, sub = run(deps)
+    run_dir = deps.settings.cxv_runs_dir / sub["run_id"]
+    (run_dir / "output").mkdir()
+    (run_dir / "output" / "logging.jsonl").write_text('{"loss": 2.0, "global_step": 1}\n')
+    complete_job(deps, run_dir, sub["job_id"], FAILED)
+    assert finish(deps, sub["run_id"])[0] == 1
+    parent = sub["parent_run_id"]
+    assert tracker.client.get_run(parent).data.metrics["train.wall_time_s"] == 60
+    assert "log_history.json" in {a.path for a in tracker.client.list_artifacts(parent)}
+    assert run_status(tracker, parent) == "FAILED"

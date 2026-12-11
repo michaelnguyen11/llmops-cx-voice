@@ -39,7 +39,7 @@ uv run cxv train run configs/swift/opsd-qwen35-4b-grounded.yaml --data vN --adap
 For these two configs (file stem ending `-grounded`) it injects the `grounded/...` files and leaves
 `val_dataset` out while `grounded/sft/dev.jsonl` is empty (G.3 labels train turns only).
 
-**By hand (fallback)**, by hand through the queue (as in `ms-swift-spike.md`). `swift <cmd> <file.yaml>`
+**By hand (fallback):** through the queue (as in `ms-swift-spike.md`). `swift <cmd> <file.yaml>`
 expands the YAML into flags placed before the ones that follow, so later flags win
 (`swift/cli/main.py:38-71`). Note the flag names: `cxv train run --adapter <Hub ref>` (spec §1)
 but `swift rlhf --adapters <local dir>` (ms-swift).
