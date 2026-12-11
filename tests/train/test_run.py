@@ -502,7 +502,7 @@ def test_stage_push_hub_safe_metadata_keeps_checkpoint(
     assert ("experiment-only" in front["tags"]) is experiment_only
     assert ("never promotable" in card) is experiment_only
     pushed_cfg = json.loads((push / "adapter_config.json").read_text())
-    assert pushed_cfg == {"base_model_name_or_path": "Qwen/Qwen3.5-4B", "r": 64}
+    assert pushed_cfg == {"base_model_name_or_path": "Qwen/Qwen3.5-4B", "r": 64, "revision": "abc"}
     # the checkpoint (hardlinked into push/) is untouched
     assert (ckpt / "README.md").read_text() == peft_readme
     assert json.loads((ckpt / "adapter_config.json").read_text()) == cfg
@@ -532,8 +532,10 @@ def test_stage_push_real_peft_checkpoint_metadata(tmp_path: Path) -> None:
     pushed = json.loads((push / "adapter_config.json").read_text())
     original = json.loads((ckpt / "adapter_config.json").read_text())
     assert pushed["base_model_name_or_path"] == "Qwen/Qwen3.5-4B"
-    assert {k: v for k, v in pushed.items() if k != "base_model_name_or_path"} == {
-        k: v for k, v in original.items() if k != "base_model_name_or_path"
+    assert pushed["revision"] == "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"
+    changed = {"base_model_name_or_path", "revision"}
+    assert {k: v for k, v in pushed.items() if k not in changed} == {
+        k: v for k, v in original.items() if k not in changed
     }
 
 
@@ -963,3 +965,32 @@ def test_sft_runs_carry_no_persona(deps: RunDeps, hub: FakeHub, tracker: Tracker
     assert "cxv.persona_version" not in tags_of(tracker, out["parent_run_id"])
     lineage = json.loads((deps.settings.cxv_runs_dir / out["run_id"] / "lineage.json").read_text())
     assert "persona" not in lineage
+
+
+def test_finish_retry_after_failed_upload_pushes_once(
+    deps: RunDeps, tracker: Tracker, hub: FakeHub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pilot A's path: metrics logged, the upload refused, then `finish` run again."""
+    _, sub = run(deps)
+    run_id, parent = sub["run_id"], sub["parent_run_id"]
+    run_dir = deps.settings.cxv_runs_dir / run_id
+    complete_job(deps, run_dir, sub["job_id"])
+    real = hub.upload_folder
+
+    def refuse(*_a: object, **_k: object) -> str:
+        raise ValueError("Invalid metadata in README.md")
+
+    monkeypatch.setattr(hub, "upload_folder", refuse)
+    code, _ = finish(deps, run_id)
+    assert code != 0 and not hub.uploads
+    assert "cxv.adapter_ref" not in tags_of(tracker, parent)
+    monkeypatch.setattr(hub, "upload_folder", real)
+    code, out = finish(deps, run_id)
+    assert code == 0 and out["pushed"] and len(hub.uploads) == 1
+    hist = tracker.client.get_metric_history(parent, "train.global_step")
+    assert len(hist) == 1  # metrics are not logged twice
+    ckpt = next((run_dir / "output").glob("checkpoint-*"))
+    assert "/hf-cache/" in (ckpt / "README.md").read_text()  # checkpoint untouched by 2 stagings
+    files = hub.uploads[0]["files"]
+    assert "/hf-cache/" not in files["README.md"]  # type: ignore[index]
+    assert not {"args.json", "training_args.bin"} & set(files)  # type: ignore[arg-type]
