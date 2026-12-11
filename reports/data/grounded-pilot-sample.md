@@ -7,7 +7,7 @@ Rows built by the variants stage (ADR-018, spec 2.2-2.4, 2.7). Every target is t
 ## Run notes
 
 - Refreshed 2026-12-11 (G.9) from the full build of record (MLflow run b556c2a05dd643e187cbcfc9a1d28964), replacing the 300-turn G.4 sample, which predated the dedup, the re-split and the link format. Template v2, no citation markers, closing {{link:n}} line on grounded targets.
-- Unscored (--no-score), local, provisional; the grounded files are not Hub-freeze-checked. Dev is validation and eval is test (option C re-split, ADR-018 amendment 4). The full report is grounded-pilot.md.
+- Unscored (--no-score), local, provisional; the grounded files are not Hub-freeze-checked. Option C re-split (ADR-018 amendment 4); planned split names (owner, revised): dev becomes test, train and eval keep their names; files keep the current names for now. The full report is grounded-pilot.md.
 
 ## Settings
 
