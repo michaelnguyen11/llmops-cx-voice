@@ -45,6 +45,7 @@ from cx_voice.eval.reply_checks import has_markdown, load_slop_patterns, percent
 from cx_voice.ops.launcher import capture_job_vars
 from cx_voice.ops.queue import CANCELLED, DONE, FAILED, QUEUED, RUNNING, Job, job_metrics
 from cx_voice.train.run import (
+    _RUN_ID,
     _TERMINAL,
     EXIT_ERROR,
     EXIT_OK,
@@ -104,13 +105,17 @@ def eval_file_of(state: Mapping[str, Any], run_dir: Path) -> tuple[str, Path]:
     return rel, path
 
 
-def find_adapter(run_dir: Path, override: Path | None) -> Path:
-    """``--adapter``, else the final record's ``last_model_checkpoint``, else the highest
-    ``checkpoint-N`` under ``output``."""
+def find_adapter(run_dir: Path, override: Path | None, runs_dir: Path | None = None) -> Path:
+    """``--adapter`` (a directory under ``runs_dir``, the only tree the container mounts), else the
+    final record's ``last_model_checkpoint``, else the highest ``checkpoint-N`` under ``output``.
+    The caller checks the train job is done before using the fallbacks."""
     if override is not None:
         if not override.is_dir():
             raise Refused(f"--adapter {override} is not a directory")
-        return override.resolve()
+        path = override.resolve()
+        if runs_dir is not None and not path.is_relative_to(runs_dir.resolve()):
+            raise Refused(f"--adapter {path} is not under {runs_dir}: the job cannot see it")
+        return path
     output = run_dir / "output"
     with suppress(Refused):
         return find_checkpoint(output, last_record(output / "logging.jsonl"))
@@ -232,11 +237,34 @@ def run_tags(
         "cxv.eval_sha256": sha,
         "cxv.adapter": str(adapter),
     }
+    for tag, key in (
+        ("cxv.data_tag", "data_tag"),
+        ("cxv.data_sha", "data_sha"),
+        ("cxv.config_hash", "config_hash"),
+    ):
+        if state.get(key):
+            tags[tag] = str(state[key])
     if state.get("adapter_ref"):
         tags["cxv.adapter_ref"] = str(state["adapter_ref"])
     if state.get("experiment_only"):
         tags["cxv.experiment_only"] = "true"
     return tags
+
+
+def require_train_done(deps: RunDeps, state: Mapping[str, Any]) -> None:
+    """No ``--adapter``: the train job must be DONE (or the run closed), never a mid-run
+    checkpoint of a running or failed job."""
+    if state.get("finished"):
+        return
+    try:
+        status = deps.queue.status(str(state["job_id"])).status
+    except KeyError:
+        status = "unknown"
+    if status != DONE:
+        raise Refused(
+            f"train job of {state.get('run_id')} is {status}, not done: wait for it, or pass "
+            "--adapter <dir> to choose a checkpoint yourself"
+        )
 
 
 def generate(
@@ -262,6 +290,8 @@ def _guarded(fn: Callable[[], Result]) -> Result:
 def _generate(
     deps: RunDeps, opts: GenOptions, log_: Callable[[str], None], backend: TraceBackend | None
 ) -> Result:
+    if not _RUN_ID.fullmatch(opts.run_id):
+        raise Refused(f"'{opts.run_id}' is not a train run id")
     run_dir = deps.settings.cxv_runs_dir / opts.run_id
     if opts.score_only:
         return _finish(deps, opts, run_dir, log_, backend)
@@ -273,7 +303,9 @@ def _generate(
         )
     resolved = yaml.safe_load((run_dir / "resolved.yaml").read_text())
     rel, eval_path = eval_file_of(state, run_dir)
-    adapter = find_adapter(run_dir, opts.adapter)
+    if opts.adapter is None:
+        require_train_done(deps, state)
+    adapter = find_adapter(run_dir, opts.adapter, deps.settings.cxv_runs_dir)
     deps.tracker.check_server()
     doc = prepare_inputs(eval_path, gen_dir)
     (gen_dir / REPLIES_FILE).unlink(missing_ok=True)  # ms-swift appends to result_path
@@ -400,6 +432,7 @@ def _finish(
     except Refused as exc:
         with suppress(Exception):
             tracker.set_tags(gen_state["eval_run_id"], {"cxv.failure": str(exc)[:500]})
+        with suppress(Exception):
             tracker.fail_run_if_running(gen_state["eval_run_id"])
         raise
     tracker.finish_run_if_running(gen_state["eval_run_id"])
@@ -414,8 +447,8 @@ def _fail(
     run = gen_state["eval_run_id"]
     with suppress(Exception):
         tracker.set_tags(run, {"cxv.failure": f"queue job {job.status}: {job.note}"[:500]})
-        metrics = _job_metrics(job)
-        if metrics:
+    with suppress(Exception):
+        if metrics := _job_metrics(job):
             tracker.log_metrics(run, metrics)
     end = tracker.fail_run_if_running if job.status == FAILED else tracker.kill_run_if_running
     with suppress(Exception):
@@ -427,19 +460,29 @@ def _job_metrics(job: Job) -> dict[str, float]:
     return job_metrics(job)
 
 
-def read_replies(path: Path, n: int) -> list[str]:
-    """The ``response`` of every ``swift infer`` result row, in input order; ``n`` rows exactly."""
+def _pairs(messages: Any) -> list[tuple[Any, Any]]:
+    return [(m.get("role"), m.get("content")) for m in messages if isinstance(m, dict)]
+
+
+def read_replies(path: Path, items: list[dict[str, Any]]) -> list[str]:
+    """The ``response`` of every ``swift infer`` result row, in input order. Refuses unless there
+    are exactly ``len(items)`` rows and each row's messages start with the item's context
+    (role and content), so a dropped or reordered row can never pair a reply with the wrong item."""
     if not path.is_file():
         raise Refused(f"{path} not found: the job left no replies")
     out: list[str] = []
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        if not raw.strip():
-            continue
+    rows = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if len(rows) != len(items):
+        raise Refused(f"{path} has {len(rows)} replies for {len(items)} inputs (rows dropped?)")
+    for index, (raw, item) in enumerate(zip(rows, items, strict=True)):
         row = json.loads(raw)
-        resp = row.get("response") if isinstance(row, dict) else None
+        row = row if isinstance(row, dict) else {}
+        want = _pairs(item["context"])
+        msgs = row.get("messages")
+        if not isinstance(msgs, list) or _pairs(msgs)[: len(want)] != want:
+            raise Refused(f"{path} row {index + 1} does not match input {item['id']}: misaligned")
+        resp = row.get("response")
         out.append(resp if isinstance(resp, str) else "")
-    if len(out) != n:
-        raise Refused(f"{path} has {len(out)} replies for {n} inputs (ms-swift dropped rows?)")
     return out
 
 
@@ -468,7 +511,7 @@ def reply_metrics(replies: list[str], items: list[dict[str, Any]]) -> dict[str, 
 def log_results(
     deps: RunDeps,
     run_dir: Path,
-    gen_state: Mapping[str, Any],
+    gen_state: dict[str, Any],
     job: Job,
     backend: TraceBackend,
     log_: Callable[[str], None],
@@ -476,7 +519,7 @@ def log_results(
     gen_dir = run_dir / GEN_DIR
     doc = json.loads((gen_dir / ITEMS_FILE).read_text())
     items: list[dict[str, Any]] = doc["items"]
-    replies = read_replies(gen_dir / REPLIES_FILE, len(items))
+    replies = read_replies(gen_dir / REPLIES_FILE, items)
     tracker = cast(GenTracker, deps.tracker)
     run = gen_state["eval_run_id"]
     rows = [
@@ -486,7 +529,10 @@ def log_results(
     metrics = {**reply_metrics(replies, items), **_job_metrics(job)}
     if "queue.run_s" in metrics:
         metrics["gen.wall_time_s"] = metrics["queue.run_s"]
-    traced = log_traces(backend, run, items, replies, job, log_)
+    if "traces_logged" not in gen_state:  # a retry after a later failure must not trace twice
+        gen_state["traces_logged"] = log_traces(backend, run, items, replies, job, log_)
+        _save(gen_dir, gen_state)
+    traced = int(gen_state["traces_logged"])
     metrics["traces_logged"] = float(traced)
     tracker.log_text(
         run, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), REPLIES_FILE
@@ -536,6 +582,7 @@ def log_traces(
                         "id": it["id"],
                         "reference": it["reference"],
                         "reply_chars": len(rep),
+                        "latency_note": "span times are the whole generation job's, not per reply",
                     },
                     tags={},
                     start_ns=start_ns,

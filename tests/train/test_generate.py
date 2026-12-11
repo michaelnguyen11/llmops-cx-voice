@@ -16,7 +16,7 @@ from typer.testing import CliRunner
 from cx_voice import cli
 from cx_voice.cli import app
 from cx_voice.common.judge_trace import TraceSink
-from cx_voice.common.tracking import Tracker
+from cx_voice.common.tracking import Tracker, TrackingError
 from cx_voice.ops.queue import FAILED, Job
 from cx_voice.train import generate as gen
 from cx_voice.train.run import RunDeps
@@ -59,6 +59,11 @@ def train_run(deps: RunDeps, tracker: Tracker) -> Path:
         "run_id": RUN_ID,
         "parent_run_id": parent,
         "child_run_id": "c",
+        "job_id": "train-job",
+        "finished": True,
+        "data_tag": "v1",
+        "data_sha": "d" * 40,
+        "config_hash": "h" * 16,
         "val_file": "sft/test.jsonl",
         "experiment_only": True,
         "adapter_ref": f"runs/{RUN_ID}@{'p' * 40}",
@@ -102,7 +107,12 @@ def finish_job(deps: RunDeps, run_dir: Path, job_id: str, status: str = "done") 
 
 def write_replies(run_dir: Path, replies: list[str], key: str = "response") -> None:
     path = run_dir / "generate" / "replies.jsonl"
-    path.write_text("".join(json.dumps({key: r, "messages": []}) + "\n" for r in replies))
+    items = json.loads((run_dir / "generate" / "items.json").read_text())["items"]
+    rows = [
+        {key: r, "messages": [*it["context"], {"role": "assistant", "content": r}]}
+        for r, it in zip(replies, items, strict=False)
+    ]
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
 
 
 # --- inputs -----------------------------------------------------------------------------------
@@ -156,11 +166,47 @@ def test_adapter_choice(train_run: Path, tmp_path: Path) -> None:
     rec = {"global_step": 10, "last_model_checkpoint": str(last)}
     (train_run / "output" / "logging.jsonl").write_text(json.dumps(rec) + "\n")
     assert gen.find_adapter(train_run, None) == last  # the final record wins
-    own = tmp_path / "mine"
+    runs = train_run.parent
+    own = runs / "mine"
     own.mkdir()
-    assert gen.find_adapter(train_run, own) == own.resolve()
+    assert gen.find_adapter(train_run, own, runs) == own.resolve()
     with pytest.raises(gen.Refused):
-        gen.find_adapter(train_run, tmp_path / "missing")
+        gen.find_adapter(train_run, tmp_path / "missing", runs)
+
+
+def test_adapter_outside_runs_dir_is_refused(
+    deps: RunDeps, train_run: Path, tmp_path: Path
+) -> None:
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    code, out = gen.generate(deps, opts(adapter=outside), lambda _m: None)
+    assert code == 3 and "not under" in out["error"]
+    assert not (train_run / "generate" / "state.json").exists()
+    inside = train_run / "output" / "checkpoint-10"
+    assert gen.generate(deps, opts(adapter=inside), lambda _m: None)[0] == 0
+
+
+@pytest.mark.parametrize(("status", "code"), [("running", 3), ("failed", 3), ("done", 0)])
+def test_default_adapter_needs_a_done_train_job(
+    deps: RunDeps, train_run: Path, status: str, code: int
+) -> None:
+    path = train_run / "train_run.json"
+    state = json.loads(path.read_text())
+    state["finished"] = False
+    path.write_text(json.dumps(state))
+    job = deps.queue.submit(["swift", "sft", "x"], "swift", {})
+    state["job_id"] = job.job_id
+    path.write_text(json.dumps(state))
+    if status != "running":
+        complete_job(deps, train_run, job.job_id, status, write_output=False)
+    got, out = gen.generate(deps, opts(), lambda _m: None)
+    assert got == code, out
+    if code == 3:
+        assert "not done" in out["error"] and not (train_run / "generate").exists()
+        # an explicit --adapter is the owner's choice and still works
+        assert (
+            gen.generate(deps, opts(adapter=train_run / "output" / "checkpoint-10"), print)[0] == 0
+        )
 
 
 def test_infer_argv(train_run: Path) -> None:
@@ -198,6 +244,8 @@ def test_submit_creates_nested_run_with_tags_and_queues_job(
     assert len(tags["cxv.eval_sha256"]) == 64
     assert tags["cxv.adapter"].endswith("checkpoint-20")
     assert tags["cxv.adapter_ref"] == state["adapter_ref"]
+    assert tags["cxv.data_tag"] == "v1" and tags["cxv.data_sha"] == "d" * 40
+    assert tags["cxv.config_hash"] == "h" * 16
     assert tags["cxv.experiment_only"] == "true"
     assert (tags["cxv.session"], tags["cxv.task"], tags["cxv.pr"]) == ("sess", "2.2", "9")
     run = deps.tracker.client.get_run(out["eval_run_id"])
@@ -337,9 +385,64 @@ def test_cli_no_wait_and_refusal(
     assert nope.exit_code == 3 and json.loads(nope.stdout)["status"] == "refused"
 
 
-def test_job_metrics_are_a_plain_mapping() -> None:
+def test_reply_metrics_counts_and_reference_length() -> None:
     m: Mapping[str, float] = gen.reply_metrics(["a"], [{"reference": "abc"}])
     assert m["n"] == 1.0 and m["reference_chars_mean"] == 3.0
+
+
+def test_trace_budget_stops_tracing(train_run: Path) -> None:
+    sink = FakeSink()
+    ticks = iter([0.0, 1.0, 2.0, gen.TRACE_BUDGET_S + 1, gen.TRACE_BUDGET_S + 2])
+    items = [{"id": f"r{i}", "context": [], "reference": ""} for i in range(4)]
+    job = Job("j", [], submitted_at=1.0)
+    msgs: list[str] = []
+    n = gen.log_traces(
+        fake_backend(sink), "run", items, ["a"] * 4, job, msgs.append, lambda: next(ticks)
+    )
+    assert n == 2 and len(sink.calls) == 2 and "budget" in msgs[0]
+    assert "whole generation job" in sink.calls[0]["attributes"]["latency_note"]
+
+
+def test_misaligned_rows_are_refused(deps: RunDeps, train_run: Path) -> None:
+    out = submit(deps)
+    finish_job(deps, train_run, out["job_id"])
+    write_replies(train_run, ["a", "b", "c"])
+    path = train_run / "generate" / "replies.jsonl"
+    lines = path.read_text().splitlines()
+    path.write_text("\n".join([lines[1], lines[0], lines[2]]) + "\n")  # swapped rows
+    code, res = gen.generate(deps, opts(score_only=True), lambda _m: None, fake_backend(FakeSink()))
+    assert code == 3 and "misaligned" in res["error"]
+    assert deps.tracker.client.get_run(out["eval_run_id"]).info.status == "FAILED"
+
+
+def test_score_only_checks_the_run_id_pattern(deps: RunDeps) -> None:
+    code, out = gen.generate(deps, gen.GenOptions("../x", score_only=True), lambda _m: None)
+    assert code == 3 and "not a train run id" in out["error"]
+
+
+def test_score_only_retry_after_partial_logging_does_not_trace_twice(
+    deps: RunDeps, train_run: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = submit(deps)
+    finish_job(deps, train_run, out["job_id"])
+    write_replies(train_run, ["a", "b", "c"])
+    sink = FakeSink()
+    real = deps.tracker.log_metrics
+    calls = {"n": 0}
+
+    def flaky(run_id: str, metrics: Mapping[str, float], step: int = 0) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise TrackingError("metrics down")
+        real(run_id, metrics, step)
+
+    monkeypatch.setattr(deps.tracker, "log_metrics", flaky)
+    first = gen.generate(deps, opts(score_only=True), lambda _m: None, fake_backend(sink))
+    assert first[0] == 1 and len(sink.calls) == 3
+    assert deps.tracker.client.get_run(out["eval_run_id"]).info.status == "RUNNING"
+    code, res = gen.generate(deps, opts(score_only=True), lambda _m: None, fake_backend(sink))
+    assert code == 0 and res["traces_logged"] == 3 and len(sink.calls) == 3
+    assert deps.tracker.client.get_run(out["eval_run_id"]).info.status == "FINISHED"
 
 
 def test_real_backend_writes_traces_linked_to_the_run(deps: RunDeps, train_run: Path) -> None:
