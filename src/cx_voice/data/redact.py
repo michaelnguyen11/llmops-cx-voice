@@ -746,16 +746,16 @@ _WORD = re.compile(r"[\w'\u2019-]+")
 
 
 def _trim_brands(text: str, spans: list[Span]) -> list[Span]:
-    """Keep spans off ABCD brand mentions. A span overlapping a brand keeps only the pieces
-    outside it that still hold a capitalized non-label word ("Michael Kors Anna" -> "Anna");
-    "Calvin Klein jacket" or "Michael Kors Jeans" is dropped."""
+    """Keep PERSON/LOCATION spans off ABCD brand mentions. Such a span overlapping a brand keeps
+    only the pieces outside it that still hold a capitalized non-label word ("Michael Kors Anna"
+    -> "Anna"); "Calvin Klein jacket" or "Michael Kors Jeans" is dropped. Other entities stay."""
     brands = [m.span() for m in ABCD_BRANDS.finditer(text)]
     if not brands:
         return spans
     out: list[Span] = []
     for s in spans:
         cuts = [(a, b) for a, b in brands if a < s.end and b > s.start]
-        if not cuts:
+        if not cuts or s.entity not in _LABEL_ENTITIES:
             out.append(s)
             continue
         start = s.start
@@ -1051,7 +1051,7 @@ NAME_LOCALES = (
     "hi_IN",
     "vi_VN",
 )
-"""Faker locales whose ASCII first and last names make up the known-name lexicon."""
+"""Faker locales whose ASCII first names make up the known-name lexicon."""
 
 
 LEXICON_STOPWORDS = frozenset(
