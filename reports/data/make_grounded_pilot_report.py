@@ -1,15 +1,15 @@
-"""Render ``reports/data/grounded-pilot.md`` (task G.4) from a grounded build, CPU only.
+"""Render ``reports/data/grounded-pilot.md`` (tasks G.4, refreshed in G.9) from a grounded build.
 
-Reuses the table sections and the seeded example picker of ``cx_voice.data.grounded_report``.
-Numbers come from ``grounded/manifest.json``, the label-run report and the train rows; the
-citation split and the converted-row marker are measured here. The converted marker needs the
-labelled pickle (``--labelled``, ``(convs, chunks, LabelReport)`` written by the label stage): a
-MultiDoc2Dial ``not_covered`` row is converted when the same turn passes the grounded rules.
+CPU only. Reads the build directory (``grounded/manifest.json``, ``grounded/sft/*.jsonl``, the
+retrieve stage meta for the re-split) and the metrics of the MLflow build run (label stage counts:
+the build used the label store, so no label report file exists). It never calls a judge, the
+retriever, the Hub or a score store.
 
 Usage::
 
     uv run python reports/data/make_grounded_pilot_report.py <build dir containing grounded/> \\
-        <label-report.json> <labelled.pkl> reports/data/grounded-pilot.md --sha <main sha>
+        <build run id> reports/data/grounded-pilot.md --sha <main sha> [--env-file <.env>]
+        [--log-mlflow --pr N]  # also log the refresh as an MLflow run (tags, artifacts, numbers)
 """
 
 # ruff: noqa: E501  (report prose and tables are long lines on purpose)
@@ -18,20 +18,25 @@ from __future__ import annotations
 
 import argparse
 import json
-import pickle
 from collections import Counter
-from collections.abc import Sequence
-from dataclasses import dataclass, field
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from cx_voice.common.env import load_settings
 from cx_voice.common.schemas import SFTRow
+from cx_voice.common.tracking import Tracker
 from cx_voice.data import grounded_report as gr
-from cx_voice.data.variants import GROUNDED_MANIFEST, GROUNDED_SFT_TRAIN, _grounded_reason
+from cx_voice.data.variants import GROUNDED_MANIFEST, GROUNDED_SFT_TRAIN
 
 DOC_CHUNK_CHARS = 600
 """A document chunk longer than this is cut in the report only (marked)."""
 QUESTION_CHARS = 700
+SPLIT_NAMES = {"train": "train", "dev": "test (`dev` today)", "eval": "eval"}
+ABCD_SCORED = 55
+"""ABCD eval items with a stored v1 verdict as of 2026-12-11 (owner statement; no store is read)."""
+TASK = "G.9"
+SESSION = "rag-grounded-voice-train"
 
 
 def _cut(text: str, limit: int) -> str:
@@ -51,98 +56,25 @@ def _shorten_last(last: str) -> str:
     )
 
 
-def converted_ids(pkl: Path, rows: Sequence[SFTRow]) -> set[str]:
-    """Ids of MultiDoc2Dial not_covered rows whose turn also passes the grounded rules."""
-    with pkl.open("rb") as f:  # our own label-stage output, not downloaded data
-        convs, _chunks, _rep = pickle.load(f)  # noqa: S301
-    labels: dict[str, Any] = {}
-    replies: dict[str, str] = {}
-    for c in convs:
-        for t, lab in (c.meta.get("grounding_labels") or {}).items():
-            key = f"{c.conversation_id}#{t}"
-            labels[key] = lab
-            replies[key] = c.turns[int(t)].text.strip()
-    out: set[str] = set()
+def duplicate_text_rows(rows: Sequence[SFTRow]) -> Counter[str]:
+    """Rows (by variant) that show at least two chunks with identical text (after dedup: none)."""
+    out: Counter[str] = Counter()
     for r in rows:
-        if r.variant == "not_covered" and r.source == "multidoc2dial" and r.id in labels:
-            lab = labels[r.id]
-            supports = [k for k, v in lab["chunks"].items() if v == "supports"]
-            if _grounded_reason(replies[r.id], lab, supports) is None:
-                out.add(r.id)
+        texts = [c.content for c in r.rag_context or []]
+        if len(set(texts)) < len(texts):
+            out[r.variant or ""] += 1
     return out
 
 
-@dataclass
-class CitationStats:
-    """Counts over the shown chunks of the train rows (CPU only)."""
-
-    per_row: Counter[int] = field(default_factory=Counter)
-    """Grounded rows by number of supporting chunk ids."""
-    per_row_distinct: Counter[int] = field(default_factory=Counter)
-    """Grounded rows by number of distinct supporting chunk texts."""
-    urls: int = 0
-    injected: int = 0
-    dup_rows: Counter[str] = field(default_factory=Counter)
-    """Rows (by variant) showing at least two chunks with identical text."""
-    multi_with_dup: int = 0
-    """Multi-support rows that contain a duplicated supporting chunk."""
-    multi_one_text: int = 0
-    """Multi-support rows whose supporting chunks all have the same text."""
-
-
-def citation_split(rows: Sequence[SFTRow]) -> CitationStats:
-    """Supporting chunks per grounded row (by id and by distinct text), url chunks, injected
-    gold, and rows that show the same chunk text twice (cross-doc_id copies)."""
-    st = CitationStats()
-    for r in rows:
-        if r.rag_context is None:
-            continue
-        texts = [c.content for c in r.rag_context]
-        if len(set(texts)) < len(texts):
-            st.dup_rows[r.variant or ""] += 1
-        if r.variant != "grounded" or r.retrieval is None:
-            continue
-        rt = r.retrieval
-        distractors, retrieved = set(rt.distractor_ids or []), set(rt.retrieved_ids or [])
-        sup = [c for c in r.rag_context if c.id not in distractors]
-        distinct = len({c.content for c in sup})
-        st.per_row[len(sup)] += 1
-        st.per_row_distinct[distinct] += 1
-        if len(sup) > 1:
-            st.multi_with_dup += distinct < len(sup)
-            st.multi_one_text += distinct == 1
-        st.urls += sum(1 for c in r.rag_context if c.url)
-        st.injected += any(c.id not in retrieved for c in sup)
-    return st
-
-
-def _dup_note(row: SFTRow) -> list[str]:
-    """A note when two shown chunks have identical text (copies from sibling doc_ids)."""
-    seen: dict[str, int] = {}
-    pairs: list[str] = []
-    for n, c in enumerate(row.rag_context or [], 1):
-        if c.content in seen:
-            pairs.append(f"[{seen[c.content]}] and [{n}]")
-        seen.setdefault(c.content, n)
-    if not pairs:
-        return []
-    return [
-        "",
-        f"Note: chunks {', '.join(pairs)} have identical text (the same section under different "
-        "doc_ids; see the duplicate-chunk risk). Numbers follow the rag_context order.",
-    ]
-
-
-def _example(row: SFTRow, converted: set[str], hold: dict[str, str]) -> list[str]:
+def _example(row: SFTRow, hold: Mapping[str, str]) -> list[str]:
     last = _shorten_last(row.messages[-2].content)
     tag = ""
     if row.variant == "not_covered":
-        if row.id in converted:
-            tag = "; CONVERTED (grounded-eligible turn, option (a))"
-        elif row.source == "multidoc2dial":
-            tag = "; natural (no usable grounded reply)"
-        else:
-            tag = "; ABCD-native"
+        tag = (
+            "; MultiDoc2Dial prompt, ABCD hold target"
+            if row.source == "multidoc2dial"
+            else "; ABCD-native"
+        )
     if row.id in hold:
         tag += f"; target = ABCD hold turn `{hold[row.id]}`"
     earlier = sum(1 for m in row.messages[:-2] if m.role in ("user", "assistant"))
@@ -161,274 +93,325 @@ def _example(row: SFTRow, converted: set[str], hold: dict[str, str]) -> list[str
         "Target:",
         "",
         *gr._fence(row.messages[-1].content),
-        *_dup_note(row),
     ]
 
 
-def _examples_section(rows: Sequence[SFTRow], conv: set[str], m: dict[str, Any]) -> list[str]:
+def _examples_section(rows: Sequence[SFTRow], m: Mapping[str, Any]) -> list[str]:
     out = ["", "## 20 rendered examples per variant", ""]
     out += [
-        "Seeded random picks (seed `grounded_report.EXAMPLE_SEED`, per variant), shown as trained: "
-        "the last user message (documents block, then the customer text) and the target. Earlier "
-        f"turns are not shown. Each document chunk is cut at {DOC_CHUNK_CHARS} characters and the "
-        f"customer text at {QUESTION_CHARS} in this report only (cuts are marked).",
+        "Seeded random picks from `sft/train.jsonl` (seed `grounded_report.EXAMPLE_SEED`, per "
+        "variant), shown as trained: the last user message (documents block, then the customer "
+        "text) and the target. Earlier turns are not shown. Each document chunk is cut at "
+        f"{DOC_CHUNK_CHARS} characters and the customer text at {QUESTION_CHARS} in this report "
+        "only (cuts are marked). The layout is `provisional-last-user-v2`: no url and no citation "
+        'marker is shown, a linkable chunk is marked `link="yes"`; a grounded target ends with '
+        "one closing line holding `{{link:n}}`.",
         "",
-        "> The document layout shown is the provisional v0 template (`provisional-last-user-v0`, "
-        "`[n]` list labels before each chunk title). G.8 changes it (no inline `[n]` citation "
-        "markers; a chunk url is shown only when the chunk has one). Rows are re-rendered then.",
-        "",
-        f"Chunk text can contain its own `[n]` link marks ({m['chunks_with_bracket_numbers']:,} "
-        "shown chunks); these are not citations.",
+        f"Chunk text can contain its own `[n]` marks ({m['chunks_with_bracket_numbers']:,} shown "
+        "chunks); these are span-id artifacts of the source, not citations.",
     ]
     for variant in gr.VARIANTS:
         out += ["", f"### {variant}", ""]
-        picks = gr._examples(list(rows), variant, 20)
-        for i, row in enumerate(picks, 1):
+        for i, row in enumerate(gr._examples(list(rows), variant, 20), 1):
             assert isinstance(row, SFTRow)
-            out += [f"Example {i}.", "", *_example(row, conv, m["hold_sources"]), ""]
+            out += [f"Example {i}.", "", *_example(row, m["hold_sources"]), ""]
     return out
 
 
-def _labelling_section(lr: dict[str, Any], m: dict[str, Any]) -> list[str]:
-    g, h = lr["gold_labels"], lr["retrieved_only_labels"]
-    labels = ["supports", "partial", "irrelevant"]
-    gs = m["grounded_share"]
-    elig = gs["grounded_supply_before_conversion"]
-    lab_elig = gs["labelled_eligible_turns"]
-    out = ["", "## Labelling (G.3)", ""]
+def _split_section(m: Mapping[str, Any], meta: Mapping[str, Any]) -> list[str]:
+    rep = meta["report"]
+    moved = {tuple(k): n for k, n in rep["resplit_moved"]["__counter__"]}
+    unused = dict(rep["resplit_unused"]["__counter__"])
+    convs = dict(rep["conversations"]["__counter__"])
+    rows = m["rows"]
+    out = ["", "## Splits: option C re-split (ADR-018 amendment 4)", ""]
     out += [
-        f"- Train turns sent: {lr['sent']:,}; labelled: {lr['labelled']:,}; "
-        f"inconsistent (no usable verdict): {lr['failures']['inconsistent']}.",
-        f"- Judge `{lr['model']}`, digest `{lr['judge_digest']}`, backend `{lr['backend']}` "
-        f"(CLI {lr['cli_version']}), {lr['wall_seconds'] / 3600:.1f} h wall.",
-        f"- Grounded-eligible: {elig:,} ({elig / lab_elig:.0%} of {lab_elig:,} labelled eligible "
-        "turns), before conversion to not_covered.",
-        f"- Turns with factual claims {lr['has_factual_claims']:,}; turns with all claims "
-        f"supported {lr['all_claims_supported']:,} (of {lr['labelled']:,}; this includes turns "
-        "with no factual claims, which count as all-supported, so it is larger than the "
-        "claims count).",
+        "Owner decision 2026-12-10. A seeded 5% + 5% of whole, already-labelled train "
+        "conversations (per domain, seed 42, config `data.grounded.resplit`) became the test and eval "
+        "splits; MultiDoc2Dial's own dev and eval conversations are not used. Files and "
+        "manifest keys keep the current names. Planned rename (owner, revised): `dev` becomes "
+        "`test`, `train` and `eval` keep their names; the renaming code lands in a later PR.",
+        "",
+    ]
+    out += gr._table(
+        ["split", "conversations", *gr.VARIANTS, "all rows"],
+        [
+            [
+                SPLIT_NAMES[s],
+                f"{convs.get(s, 0):,}",
+                *(f"{rows[s][v]:,}" for v in gr.VARIANTS),
+                f"{sum(rows[s].values()):,}",
+            ]
+            for s in ("train", "dev", "eval")
+        ],
+    )
+    out += [
+        "",
+        "The `eval` rows are the frozen eval items (`answer` = grounded, `abstain` = not_covered).",
+        "",
+    ]
+    out += gr._table(
+        ["domain", "moved to test (`dev` today)", "moved to eval"],
+        [
+            [d, moved.get((d, "dev"), 0), moved.get((d, "eval"), 0)]
+            for d in sorted({k[0] for k in moved})
+        ],
+    )
+    out += [
+        "",
+        f"Corpus conversations left unused (original split): dev {unused.get('dev', 0)}, eval "
+        f"{unused.get('eval', 0)}. Every test and eval article is also in train "
+        f"({m['doc_overlap']['dev_docs_also_in_train']}/{m['doc_overlap']['docs_by_split']['dev']} "
+        f"test, {m['doc_overlap']['eval_docs_also_in_train']}/"
+        f"{m['doc_overlap']['docs_by_split']['eval']} eval): the splits measure new conversations "
+        "over seen documents, not unseen documents (accepted in amendment 4).",
+    ]
+    return out
+
+
+def _labelling_section(rm: Mapping[str, float], m: Mapping[str, Any]) -> list[str]:
+    g = {k: int(rm[f"label.gold.{k}"]) for k in ("supports", "partial", "irrelevant")}
+    h = {k: int(rm[f"label.retrieved_only.{k}"]) for k in g}
+    a = {k: int(rm[f"label.chunk.{k}"]) for k in g}
+    out = ["", "## Labelling (G.3, read from the label store)", ""]
+    out += [
+        "This build sent no label call (`--label-cache-only`, MLflow `label.calls` "
+        f"{rm['label.calls']:.0f}): all {rm['label.store_hits']:,.0f} pool turns "
+        f"(train {rm['retrieve.turns.split.train']:,.0f}, test "
+        f"{rm['retrieve.turns.split.dev']:,.0f}, eval {rm['retrieve.turns.split.eval']:,.0f}) were "
+        "read from the verdict store written by the G.3 run (judge digest `e16652f726ba8e14`, "
+        f"claude-opus-5-5). Labelled {rm['label.labelled']:,.0f}, inconsistent (no usable "
+        f"verdict) {rm['label.failed']:.0f}. Turns with factual claims "
+        f"{rm['label.has_factual_claims']:,.0f}; turns with all claims supported "
+        f"{rm['label.all_claims_supported']:,.0f} (includes turns with no factual claims).",
         "",
         "Chunk labels (one label per chunk shown to the judge):",
         "",
     ]
     out += gr._table(
-        ["chunk kind", *labels, "total"],
+        ["chunk kind", *g, "total"],
         [
-            ["gold (MultiDoc2Dial reference sections)", *(g[k] for k in labels), sum(g.values())],
-            ["retrieved only", *(h[k] for k in labels), sum(h.values())],
-            [
-                "all",
-                *(lr["chunk_labels"][k] for k in labels),
-                sum(lr["chunk_labels"].values()),
-            ],
+            ["gold (MultiDoc2Dial reference sections)", *g.values(), sum(g.values())],
+            ["retrieved only", *h.values(), sum(h.values())],
+            ["all", *a.values(), sum(a.values())],
         ],
     )
+    gs = m["grounded_share"]
+    out += [
+        "",
+        f"`min_grounded_share`: {gs['share']:.3f} against the minimum {gs['min_grounded_share']} "
+        f"(ok: {gs['ok']}; {gs['grounded_supply']:,} grounded supply over "
+        f"{gs['eligible_turns']:,} eligible turns, train + test).",
+    ]
     return out
 
 
-def _variants_section(m: dict[str, Any]) -> list[str]:
-    tr = m["mix"]["train"]
-    gs = m["grounded_share"]
+def _variants_section(m: Mapping[str, Any]) -> list[str]:
     cv = m["converted"]
-    fo = cv["filler_only"]
-    out = ["", "## Variant counts (train; dev and eval are empty)", ""]
+    out = ["", "## Variant counts by split", ""]
+    keys = ("available", "target", "planned", "realised", "converted", "shortfall")
     out += gr._table(
-        ["variant", "available", "target", "planned", "realised", "converted", "shortfall"],
+        ["split", "variant", *keys],
         [
-            [
-                v,
-                *(
-                    tr[v][k]
-                    for k in (
-                        "available",
-                        "target",
-                        "planned",
-                        "realised",
-                        "converted",
-                        "shortfall",
-                    )
-                ),
-            ]
+            [SPLIT_NAMES[s], v, *(m["mix"][s][v][k] for k in keys)]
+            for s in ("train", "dev", "eval")
             for v in gr.VARIANTS
+        ],
+    )
+    tr = m["mix"]["train"]
+    out += [
+        "",
+        f"Option (a) (ADR-018 amendment 2): {cv['rows']:,} grounded-eligible turns are converted "
+        "to not_covered (their target is an ABCD hold turn; supports and partial chunks are "
+        "removed), the fewest that meet the not_covered target, in proportion to grounded supply "
+        "by domain. Rows by split and domain: "
+        + "; ".join(
+            f"{SPLIT_NAMES[s]} " + ", ".join(f"{d} {n}" for d, n in sorted(per.items()))
+            for s, per in cv["rows_by_split_domain"].items()
+        )
+        + f". Answer-in-context exclusions: {cv['answer_in_context_excluded']}.",
+        "",
+        f"Small talk binds in train: {tr['small_talk']['available']:,} available against a "
+        f"{tr['small_talk']['target']:,} target (shortfall {tr['small_talk']['shortfall']:,}), "
+        f"after the {m['constants']['max_small_talk_dup']}-per-identical-exchange cap. not_covered "
+        f"train: {tr['not_covered']['planned']:,} planned, {tr['not_covered']['realised']:,} "
+        f"realised (the gap is `not_covered.abcd_no_retrieval`, "
+        f"{m['drops'].get('not_covered.abcd_no_retrieval', 0)}).",
+        "",
+        "Files (sha256 prefix): "
+        + "; ".join(
+            f"`{k}` {f['rows']:,} rows `{f['sha256'][:12]}`" for k, f in sorted(m["files"].items())
+        )
+        + ".",
+    ]
+    return out
+
+
+def _dedup_section(m: Mapping[str, Any], dup: Mapping[str, Counter[str]]) -> list[str]:
+    cf = m["chunk_filters"]
+    shown = {
+        s: sum(c.values()) for s, c in dup.items()
+    }  # rows (any variant) still showing duplicate text
+    return [
+        "",
+        "## Duplicate chunk text removed (PR #47)",
+        "",
+        "Row assembly drops a shown chunk whose casefolded, whitespace-collapsed text matches one "
+        "already chosen (`variants.dedup_labels`; copies of a section under sibling doc_ids). It "
+        "runs after labelling, so no label was re-requested. Before the fix the pilot train file "
+        "had 1,294 grounded and 497 not_covered rows showing duplicate text.",
+        "",
+        f"- Chunks dropped: {cf['dup_text.chunks']:,} over {cf['dup_text.turns']:,} turns; "
+        f"copies with different labels (the stronger label is used): "
+        f"{cf['dup_text.label_disagreements']}.",
+        f"- Not_covered chunks from the gold article taken out: "
+        f"{cf['not_covered.irrelevant_same_doc.chunks']:,} over "
+        f"{cf['not_covered.irrelevant_same_doc.turns']:,} turns (irrelevant-labelled chunks of an "
+        "article that also holds a supports, partial or gold section).",
+        f"- Measured on the written train and test (`dev`) files: rows still showing identical chunk "
+        f"text, train {shown.get('train', 0)}, test {shown.get('dev', 0)}.",
+    ]
+
+
+def _links_section(m: Mapping[str, Any]) -> list[str]:
+    lk, u = m["links"], m["urls"]
+    out = ["", "## `{{link:n}}` targets (G.5, ADR-018 amendment 5)", ""]
+    out += [
+        "A target never holds a raw URL or a citation marker. The model links a linkable chunk "
+        "(a url, or a MultiDoc2Dial page) with `{{link:n}}`, rendered to the url at serving. "
+        "Target rules: a URL of the real reply that matches a shown supporting chunk becomes "
+        "`{{link:n}}` (rule 1), any other URL drops the row (`url_not_in_context`), and a reply "
+        "with no link gets one mined closing line when its main supporting chunk is linkable "
+        '(rule 3). The prompt shows `link="yes"`, never a url. A reply with a bracketed number '
+        "such as `[25]` is dropped (`grounded.bracket_marker`).",
+        "",
+    ]
+    out += gr._table(
+        ["", "value"],
+        [
+            ["chunks shown (summed over rows)", f"{u['chunks_shown']:,}"],
+            ["of which with a url", u["chunks_with_url"]],
+            ["of which linkable", f"{lk['chunks_linkable']:,}"],
+            ["of which not linkable", lk["chunks_not_linkable"]],
+            ["rule 1: URLs mapped to `{{link:n}}`", lk["mapped"]],
+            ["rule 3: closing lines appended", f"{lk['appended']:,} (every kept grounded row)"],
+            [
+                "appended, by split",
+                ", ".join(f"{SPLIT_NAMES[s]} {v['appended']:,}" for s, v in lk["by_split"].items()),
+            ],
+            ["append skipped (too long)", lk["append_skipped_too_long"]],
+            ["rows whose main chunk is not linkable", lk["main_not_linkable"]],
+            *[[f"rows dropped: `{r}`", n] for r, n in lk["drops"].items()],
+            ["phrase list sha256", f"`{lk['phrases_sha256'][:16]}...`"],
         ],
     )
     out += [
         "",
-        f"Available grounded {tr['grounded']['available']:,} is before option (a); "
-        f"{tr['not_covered']['converted']:,} are converted to not_covered, leaving "
-        f"{tr['grounded']['realised']:,}. Small talk binds: {tr['small_talk']['available']:,} "
-        f"available against a {tr['small_talk']['target']:,} target (shortfall "
-        f"{tr['small_talk']['shortfall']:,}), after the {m['constants']['max_small_talk_dup']}-per-"
-        "identical-exchange cap.",
+        "The 9 final phrases (owner kept the mined list as final, G.5), rows per phrase:",
         "",
-        f"not_covered: {tr['not_covered']['planned']:,} planned, "
-        f"{tr['not_covered']['realised']:,} realised, shortfall {tr['not_covered']['shortfall']} "
-        "(shortfall counts the mix, before the write-time drops). The gap of "
-        f"{tr['not_covered']['planned'] - tr['not_covered']['realised']} rows is the "
-        f"`not_covered.abcd_no_retrieval` drop ({m['drops'].get('not_covered.abcd_no_retrieval', 0)}): "
-        "ABCD-native rows whose retrieval returned no chunk.",
+    ]
+    out += gr._table(
+        ["phrase", "rows"],
+        [[f"`{p}`", lk["appended_by_phrase"][p]] for p in lk["phrases"]],
+    )
+    out += [
         "",
-        f"- Share check (`min_grounded_share`): grounded share {gs['share']:.3f} against the "
-        f"minimum {gs['min_grounded_share']} (ok: {gs['ok']}; measure: {gs['measure']}, "
-        f"{gs['grounded_rows']:,} grounded rows over {gs['labelled_eligible_turns']:,} labelled "
-        "eligible turns).",
-        "- Option (a) (owner decision 2026-12-10, ADR-018 amendment 2): "
-        f"{cv['rows']:,} grounded-eligible turns converted to not_covered, by domain: "
-        + ", ".join(f"{d} {n}" for d, n in sorted(cv["rows_by_split_domain"]["train"].items()))
-        + ". Their target is an ABCD hold turn; supports and partial chunks are removed.",
-        f"- Answer-in-context exclusions: {cv['answer_in_context_excluded']['train']:,} "
-        "convertible turns were left out because earlier agent turns already cover at least 50% "
-        "of the real reply's content words.",
-        f"- Filler-only shares (rows whose distractors are all cross-domain fillers): converted "
-        f"{fo['converted_filler_rows']}/{fo['converted_rows']:,} = {fo['converted_share']:.1%}; "
-        f"grounded {fo['grounded_filler_rows']:,}/{fo['grounded_rows']:,} = "
-        f"{fo['grounded_share']:.1%}. Converted rows always keep a same-domain irrelevant "
-        "chunk, grounded rows often do not: a possible shortcut, watched in eval.",
-        f"- Rows written: SFT train {m['files']['grounded/sft/train.jsonl']['rows']:,}, OPSD "
-        f"{m['files']['grounded/opsd/voice.jsonl']['rows']:,} (one grounded row over the OPSD "
-        "12,000-character guard).",
+        "MultiDoc2Dial has no urls, so rule 1 never fires and every kept row gets a closing line: "
+        "the closing line is not a learned decision to link, and offline a placeholder cannot be "
+        "rendered to a real url (`link_no_url`). The 98 dropped rows are replies that wrote a URL.",
     ]
     return out
 
 
-def _citation_section(st: CitationStats, m: dict[str, Any]) -> list[str]:
-    n = sum(st.per_row.values())
-    multi = n - st.per_row[1]
-    d = st.per_row_distinct
-    d_multi = n - d[1]
-    nc = m["mix"]["train"]["not_covered"]["realised"]
+def _supports_section(m: Mapping[str, Any]) -> list[str]:
+    sp = m["supports_per_grounded_row"]
+    ks = sorted({k for per in sp.values() for k in per})
     return [
         "",
-        "## Citation split (measured CPU only on `sft/train.jsonl`)",
+        "## Supporting chunks per grounded row (after dedup)",
         "",
-        f"- {n:,} grounded rows.",
-        f"- By chunk id: {st.per_row[1]:,} have exactly 1 supporting chunk; {multi:,} have several "
-        f"({st.per_row[2]:,} with 2, {st.per_row[3]:,} with 3, {st.per_row[4]:,} with 4).",
-        f"- By distinct text (the same text under different doc_ids counts once): {d[1]:,} have "
-        f"1 distinct supporting text and {d_multi:,} have 2 or more ({d[2]:,} with 2, {d[3]:,} "
-        f"with 3, {d[4]:,} with 4). Of the {multi:,} multi-id rows, {st.multi_with_dup:,} contain a "
-        f"duplicated supporting chunk and in {st.multi_one_text:,} all supporting chunks have the "
-        "same text, so only one distinct source is shown. The id-based split overstates "
-        "multi-source rows.",
-        f"- Duplicate chunk text: {st.dup_rows['grounded']:,} of {n:,} grounded rows "
-        f"({st.dup_rows['grounded'] / n:.1%}) and {st.dup_rows['not_covered']:,} of {nc:,} "
-        "not_covered rows show at least two chunks with identical text (copies from sibling "
-        "MultiDoc2Dial doc_ids).",
-        f"- {st.urls} chunks carry a url (MultiDoc2Dial has none).",
-        f"- {st.injected:,} grounded rows show a gold section the retriever did not return (gold "
-        f"injected beyond retrieval; the manifest `gold_injected` is {m['gold_injected']:,}).",
+        *gr._table(
+            ["split", *(f"{k} supporting" for k in ks)],
+            [
+                [SPLIT_NAMES[s], *(f"{sp[s].get(k, 0):,}" for k in ks)]
+                for s in ("train", "dev", "eval")
+            ],
+        ),
         "",
-        "Supporting chunks = shown chunks that are not distractors (`retrieval.distractor_ids`).",
-        "",
-        "## Citations: pending design (G.8)",
-        "",
-        'The owner decided on 2026-12-10: "if the chunks have citation url, then use it. If they '
-        "don't have, then use no links\". Consequences:",
-        "",
-        "- Inline `[n]` markers are dropped from targets.",
-        "- The model may only copy a shown chunk's url verbatim.",
-        "- A contract PR (G.8) replaces the Claude cite stage with a CPU-only url-provenance "
-        "rule. This build is `cite.mode: none` and does not use it.",
-        "- MultiDoc2Dial has no urls, so the pilot model sees no links in training. Link "
-        "behaviour cannot be learned or evaluated from this data; it needs the OSCAR `oscar_rag` "
-        "chunks.",
+        f"Gold sections the retriever did not return but the row shows anyway: "
+        f"{m['gold_injected']:,} of {m['links']['grounded_rows']:,} grounded rows "
+        f"({m['gold_injected'] / m['links']['grounded_rows']:.1%}); MultiDoc2Dial BM25 recall@3 "
+        "is about 0.20.",
     ]
 
 
-TOKENS_AND_TIME = """
-## Token lengths and time estimates (from `docs/runbooks/grounded-training.md`, G.6)
-
-Qwen/Qwen3.5-4B tokenizer, thinking off, student system message and role markers counted.
-Measured 2026-12-09 on a seeded approximation and on the whole pool (24,475 turns); the 281 real
-G.4 sample rows agree within 3% at p99. The full build was not
-re-tokenised in this report.
-
-| View | n | p50 | p90 | p99 | max |
-|---|---|---|---|---|---|
-| SFT row, grounded (whole pool) | 24,475 | 316 | 515 | 713 | 1,535 |
-| OPSD student prompt, grounded (whole pool) | 24,475 | 289 | 483 | 676 | 1,521 |
-| Teacher view, grounded (whole pool) | 24,475 | 398 | 592 | 785 | 1,630 |
-| Plain SFT row | 1,000 | 159 | 317 | 501 | 745 |
-
-SFT p99 is 713 tokens. The binding length is the OPSD teacher view (max 1,630 plus
-`max_completion_length` 128 against `max_length` 4096). SFT `max_length` is 3072.
-
-Time estimates are derived, not measured (no 4B throughput exists on the GB10 yet). 213 TFLOPS is a
-third-party `mmapeak` run on a DGX Spark; about 125 TFLOPS is the dense BF16 figure implied by
-NVIDIA's sparse FP4 number. MFU 15-35%, plus fixed cost per micro-batch and start-up.
-
-| Run | Work | Tokens per micro-batch (padded) | at 213 TFLOPS | at 125 TFLOPS |
-|---|---|---|---|---|
-| Plain SFT | 38k rows x 2 epochs = 19,000 micro-batches (4,750 steps), with eval | 1,182 | 3.3-7.7 h | 5.1-12.0 h |
-| Grounded SFT, as G.4 stood (small talk bound, ~3.6k rows) | 1,800 micro-batches (450 steps), no eval | 2,029 | 0.4-1.0 h | 0.7-1.6 h |
-| Grounded SFT, if small talk does not bind (~25k rows) | 12,500 micro-batches (3,125 steps), no eval | 2,021 | 2.8-6.5 h | 4.4-10.4 h |
-| Plain OPSD | 500 steps x 16 prompts | student 1,545-1,662, teacher 1,923-2,019 | 1.3-3.1 h | 1.6-3.8 h |
-| Grounded OPSD | 500 steps x 16 prompts | student 2,325-2,438, teacher 2,686-2,799 | 1.5-3.5 h | 2.0-4.6 h |
-
-The two grounded SFT rows predate this full build, which has 14,107 grounded and 21,919 SFT rows: 2 epochs is about 11k micro-batches at batch 4 (arithmetic here, not in the runbook), between the two rows and nearer the second. OPSD is capped at 500 steps x 16 = 8,000 prompts, under one pass over the 21,918 OPSD rows. **Grounded OPSD runs over 2 h at either peak
-(up to 4.6 h) and needs the owner's approval first** (CLAUDE.md: GPU jobs over 2 hours).
-"""
+def _eval_section(m: Mapping[str, Any]) -> list[str]:
+    f = m["files"][f"grounded/eval/eval-grounded-v{m['eval_version']}.jsonl"]
+    abcd = f["by_source"]["abcd"]
+    return [
+        "",
+        f"## Eval of record candidate: `eval-grounded-v{m['eval_version']}` (frozen, provisional)",
+        "",
+        f"- {f['rows']:,} items ({f['by_variant']}), sha256 `{f['sha256']}`, template "
+        f"`{m['template']['id']}` (sha256 `{m['template']['sha256'][:16]}...`). Frozen locally "
+        "like v1: later builds keep these bytes (only `retrieval.called_at` is ignored).",
+        f"- **Unscored.** The build ran with `--no-score` (manifest `scored: {str(m['scored']).lower()}`). "
+        f"The {abcd} ABCD items (46 abstain, 237 small_talk) have no quality score: "
+        f"{ABCD_SCORED} of {abcd} have a v1 verdict stored as of 2026-12-11; the rest await the "
+        "resumed v1 scoring. The MultiDoc2Dial items are labelled, not scored.",
+        "- **Not Hub-freeze-checked.** The Hub freeze check does not cover grounded files and the "
+        "build directory does not tell a scored from an unscored eval (open item: grounded "
+        "publish). The eval of record must be chosen by hand until then. Nothing is published "
+        "and no dataset tag is pushed.",
+    ]
 
 
 RISKS = """
 ## Risks and open items
 
-- **Train/serve gap.** The fine-tuned Qwen replaces Sonnet 5.5 in the existing chatbot. The
-  harness is unchanged and still calls `/search/mop`, which returns about 20 chunks (up to
-  1,024 tokens each), while training uses `top_k` 3 plus 1-2 distractors. A 20-chunk prompt does
-  not fit `max_length` (3072 SFT, 4096 OPSD). In addition, @INJ@ of @NG@ grounded rows (@INJP@)
-  show gold injected beyond retrieval (MultiDoc2Dial BM25 recall@3 is about 0.20), so the pilot
-  over-represents "the answer is in the docs".
-- **Duplicate chunk text across doc_ids** (new in this report). @DG@ grounded rows and @DN@
-  not_covered rows show two chunks with identical text. The retrieve-stage fix 07c1e1c drops stale
-  versions within one `doc_id` only, so copies of a section under sibling `doc_id`s pass. The
-  model trains on repeated context, and the 1-vs-several supporting split overstates multi-source
-  rows (see Citation split). Follow-up, before any GPU run: dedupe by content text in the G.2
-  retrieve stage and rebuild.
-- **No links in training** (see Citations, G.8).
-- **The prompt layout is provisional** (`provisional-last-user-v0`); the owner deferred it. A
-  model is only valid with the template sha256 it was trained on.
-- **Every dev and eval doc_id is also in train** (262/262 dev, 234/234 eval): eval measures new
-  conversations over seen documents, not unseen documents.
-- **`/search/mop` is missing fields** (returns `{title, url, content}` only: no tags, `docId`,
-  domain or dates). This is the Phase 0 item.
-- **`cxv train run` (2.1) is a stub.** It must inject the `grounded/...` files, skip an empty dev
-  set (`val_dataset` is left out), and run a teacher-view pre-flight token check.
-- **Dev and eval labelling is open**: about 2.8k calls; it needs the owner. Until then dev and
-  eval have no grounded rows, there is no eval during SFT and no grounded eval file.
+- **Train/serve gap.** The harness calls `/search/mop`, which returns about 20 chunks (up to
+  1,024 tokens each), while training uses `top_k` 3 plus 1-2 distractors; a 20-chunk prompt does
+  not fit `max_length` (3072 SFT, 4096 OPSD). @INJ@ of @NG@ grounded rows (@INJP@) show a gold
+  section the retriever did not return, so the pilot over-represents "the answer is in the docs".
+- **Always-link shortcut.** Every kept grounded row ends with a closing `{{link:n}}` line
+  (rule 3), and no abstain or small-talk target has one. The model can learn "grounded means
+  link". Watch `link_present_rate`, `link_absent_rate` and `links_not_allowed_rate` in eval.
+- **No real urls offline.** MultiDoc2Dial has no urls (0 of @CS@ shown chunks), so placeholders
+  are never rendered here; the OSCAR `oscar_rag` chunks carry urls (some empty) and are needed
+  to test rendering.
+- **The prompt layout is provisional** (`provisional-last-user-v2`). A model is only valid with
+  the template sha256 it was trained on.
+- **Splits share documents.** Every test and eval article is also in train (see Splits).
+- **`/search/mop` is missing fields** (`{title, url, content}` only: no tags, `docId`, domain or
+  dates). This is the Phase 0 item.
+- **`cxv train run` (2.1) is a stub.** It must inject the `grounded/...` files and run a
+  teacher-view pre-flight token check.
+- **Unscored ABCD rows.** The ABCD `small_talk` / `not_covered` rows of all three splits are not
+  filtered by `min_score`; the scored rebuild writes a different directory.
 - **Small-talk shortfall and domain cue.** @STR@ realised against a @STT@ target (shortfall
-  @STS@), and @STA@ of @STR@ small-talk rows are ABCD, so small talk is almost all ABCD: the
-  model can learn "retail message means small talk or hold". The grounded rows are all
-  MultiDoc2Dial domains. Watch abstention accuracy by domain in eval.
+  @STS@), and @STA@ of @STR@ small-talk rows are ABCD, so the model can learn "retail message
+  means small talk or hold". Watch abstention accuracy by domain in eval.
 - **The eval hedged-answer classifier is rule-based**; hand-audited precision is about 70-80%
-  (G.7 F1; 80/100 on ABCD hold turns), so `hedged_answer_rate` is indicative.
-- **`EvalItem.domain` contract idea.** Domain is derived from the item today (items with no
-  derivable domain are refused); a `domain` field on `EvalItem` is a contract change for the
-  architect.
-- **Split rename pending.** The owner decided to rename the splits to train / validation / test
-  (dev becomes validation, the frozen eval becomes test). It lands in a separate PR; this report
-  keeps the current names (train, dev, eval).
-- **eval-vE mixed-keys loading risk** (pre-existing, plain pipeline). The HF `datasets` JSON
-  loader infers the schema from the first chunk of a file, so an eval-vE JSONL whose rows do not
-  share one key set (or whose nested fields change type) can fail to load or load with dropped
-  fields. Grounded rows avoid this (uniform keys, nested fields as JSON strings, see
-  `schemas.jsonl_dict`); the plain eval-vE file has not been checked the same way.
+  (G.7), so `hedged_answer_rate` is indicative.
+- **L2 judge scores before G.10 are not comparable** (rubric sha256 `21479a4b...` to
+  `901339a8...`); the compare smoke report has no L2 section for that reason.
+- **Token lengths and time estimates are stale.** They were measured on the v0/v1 template and
+  the pre-dedup pool (`docs/runbooks/grounded-training.md`); re-measure on this build before a
+  GPU run. Grounded OPSD was estimated over 2 h and needs the owner's approval first.
 """
 
 
-def _risks(m: dict[str, Any], st: CitationStats) -> str:
+def _risks(m: Mapping[str, Any]) -> str:
     tr = m["mix"]["train"]
-    ng = sum(st.per_row.values())
     fills = {
-        "@INJ@": f"{st.injected:,}",
-        "@NG@": f"{ng:,}",
-        "@INJP@": f"{st.injected / ng:.1%}",
+        "@INJ@": f"{m['gold_injected']:,}",
+        "@NG@": f"{m['links']['grounded_rows']:,}",
+        "@INJP@": f"{m['gold_injected'] / m['links']['grounded_rows']:.1%}",
+        "@CS@": f"{m['urls']['chunks_shown']:,}",
         "@STR@": f"{tr['small_talk']['realised']:,}",
         "@STT@": f"{tr['small_talk']['target']:,}",
         "@STS@": f"{tr['small_talk']['shortfall']:,}",
         "@STA@": f"{m['domain_variant']['train']['abcd']['small_talk']:,}",
-        "@DG@": f"{st.dup_rows['grounded']:,}",
-        "@DN@": f"{st.dup_rows['not_covered']:,}",
     }
     out = RISKS
     for k, v in fills.items():
@@ -436,61 +419,175 @@ def _risks(m: dict[str, Any], st: CitationStats) -> str:
     return out
 
 
-def render(build: Path, label_report: Path, pkl: Path, sha: str) -> str:
-    m = json.loads((build / GROUNDED_MANIFEST).read_text("utf-8"))
-    lr = json.loads(label_report.read_text("utf-8"))
-    rows = gr._read_rows(build / GROUNDED_SFT_TRAIN, SFTRow)
-    conv = converted_ids(pkl, rows)
-    st = citation_split(rows)
+def _domain_section(m: Mapping[str, Any]) -> list[str]:
+    """Domain x variant per split, with the split names of this report (not `dev` / `eval`)."""
     out = [
-        "# Grounded pilot report (task G.4, ADR-018)",
         "",
-        f"Build date 2026-12-10, main `{sha}`. Full train build of the grounded variants "
-        "(grounded, not_covered, small_talk) from the Phase -1 public data: MultiDoc2Dial "
-        "plus ABCD, BM25 retrieval, labels by judge digest `e16652f726ba8e14` "
-        "(claude-opus-5-5).",
+        "## Domain x variant",
         "",
-        "**Status: pilot, no-cite (`cite.mode: none`), not published.** No dataset tag is pushed "
-        "to the Hub and no model is trained on it. Only train turns are labelled, so dev and "
-        "eval are empty. Template `provisional-last-user-v0` "
-        f"(sha256 `{m['template']['sha256'][:16]}...`), retriever `top_k` {m['top_k']}.",
+        "Domain = MultiDoc2Dial domain of the conversation or `abcd`. ABCD-native `not_covered` "
+        "rows show MultiDoc2Dial chunks retrieved for a retail message: **assumed irrelevant**, "
+        "not labelled. Small talk is almost all ABCD and grounded rows are all MultiDoc2Dial.",
+    ]
+    for s in ("train", "dev", "eval"):
+        per = m["domain_variant"][s]
+        out += ["", f"{SPLIT_NAMES[s]}:", ""]
+        out += gr._table(
+            ["domain", *gr.VARIANTS],
+            [[d, *(per[d].get(v, 0) for v in gr.VARIANTS)] for d in sorted(per)],
+        )
+    return out
+
+
+# The tracker has no public artifact upload or run read; its `client` (an MlflowClient) is public
+# and `credentials_in_env` is the public way to run it with the login, so those are used here.
+def fetch_run_metrics(tracker: Tracker, run_id: str) -> dict[str, float]:
+    with tracker.credentials_in_env():
+        run = tracker.client.get_run(run_id)
+    return {k: float(v) for k, v in run.data.metrics.items()}
+
+
+def render(build: Path, run_id: str, run_metrics: Mapping[str, float], sha: str) -> str:
+    m = json.loads((build / GROUNDED_MANIFEST).read_text("utf-8"))
+    meta = json.loads((build / ".stages" / "retrieve.meta.json").read_text("utf-8"))
+    rows = gr._read_rows(build / GROUNDED_SFT_TRAIN, SFTRow)
+    dev = gr._read_rows(build / "grounded/sft/dev.jsonl", SFTRow)
+    dup = {"train": duplicate_text_rows(rows), "dev": duplicate_text_rows(dev)}
+    out = [
+        "# Grounded pilot report (task G.4, refreshed in G.9)",
+        "",
+        f"Refreshed 2026-12-11 on main `{sha}` from the build of record: directory "
+        f"`{build.name}` (config hash `4bf059a15474`, eval version {m['eval_version']}), MLflow "
+        f"run `{run_id}` (build at `7772f3f`, task G.5). Variants grounded, not_covered, "
+        "small_talk from the Phase -1 public data (MultiDoc2Dial plus ABCD, BM25 retrieval, "
+        "labels by judge digest `e16652f726ba8e14`, claude-opus-5-5).",
+        "",
+        "**Status: pilot, local, unscored, not published.** `scored: false`, `--no-publish`; no "
+        "dataset tag is pushed to the Hub and no model is trained on it. The grounded files are "
+        "not Hub-freeze-checked. Template `provisional-last-user-v2` "
+        f"(sha256 `{m['template']['sha256'][:16]}...`), retriever `top_k` {m['top_k']}, no "
+        "citation markers and no raw urls in targets (ADR-018 amendments 3 to 5; amendment 3's "
+        "verbatim-url rule is superseded by `{{link:n}}`).",
+        "",
+        "This replaces the report written at #44, which described the pre-G.8 build (train labels "
+        "only, empty dev and eval, v0 layout, duplicate chunks, no link targets).",
         "",
         "Generated by `reports/data/make_grounded_pilot_report.py`.",
     ]
-    out += _labelling_section(lr, m)
+    out += _split_section(m, meta)
+    out += _eval_section(m)
+    out += _labelling_section(run_metrics, m)
     out += _variants_section(m)
+    out += _dedup_section(m, dup)
+    out += _links_section(m)
+    out += _supports_section(m)
     out += gr._drops_section(m)
-    out += gr._domain_section(m)
-    out += [
-        "",
-        f"Cue: small talk is almost all ABCD ({m['domain_variant']['train']['abcd']['small_talk']:,} "
-        f"of {m['mix']['train']['small_talk']['realised']:,} rows), grounded rows are all "
-        "MultiDoc2Dial, and ABCD has no grounded rows.",
-    ]
-    out += _citation_section(st, m)
-    out += TOKENS_AND_TIME.splitlines()
-    out += _examples_section(rows, conv, m)
-    out += _risks(m, st).splitlines()
+    out += _domain_section(m)
+    out += _examples_section(rows, m)
+    out += _risks(m).splitlines()
     out += [
         "",
         "## Next step",
         "",
-        "Owner approval for the GPU runs: plain vs grounded, SFT then OPSD, through `cxv queue` "
-        "(one GPU, one job, memory watchdog on; grounded OPSD is over 2 h).",
+        "Resume the v1 scoring of the ABCD items, rebuild scored, then owner approval for the GPU "
+        "runs (plain vs grounded, SFT then OPSD, through `cxv queue`; one GPU, one job, memory "
+        "watchdog on).",
         "",
     ]
     return "\n".join(out)
 
 
+def key_numbers(m: Mapping[str, Any]) -> tuple[dict[str, str], dict[str, float]]:
+    """Params and metrics logged with the refresh run."""
+    f = m["files"][f"grounded/eval/eval-grounded-v{m['eval_version']}.jsonl"]
+    params = {
+        "eval_sha256": f["sha256"],
+        "template_sha256": m["template"]["sha256"],
+        "link_phrases_sha256": m["links"]["phrases_sha256"],
+        "scored": str(m["scored"]).lower(),
+        "abcd_eval_with_v1_verdict": f"{ABCD_SCORED} of {f['by_source']['abcd']} (2026-12-11)",
+    }
+    metrics: dict[str, float] = {}
+    for s in ("train", "dev", "eval"):
+        for v in gr.VARIANTS:
+            metrics[f"rows.{s}.{v}"] = float(m["rows"][s][v])
+    metrics["links.appended"] = float(m["links"]["appended"])
+    metrics["links.drop.url_not_in_context"] = float(m["links"]["drops"]["url_not_in_context"])
+    metrics["links.phrases"] = float(len(m["links"]["phrases"]))
+    metrics["dedup.chunks_dropped"] = float(m["chunk_filters"]["dup_text.chunks"])
+    metrics["eval.items"] = float(f["rows"])
+    return params, metrics
+
+
+def log_refresh(
+    tracker: Tracker,
+    *,
+    build_run: str,
+    pr: str | None,
+    git_sha: str,
+    supersedes: str | None,
+    artifacts: Sequence[Path],
+    params: Mapping[str, str],
+    metrics: Mapping[str, float],
+) -> str:
+    """Log the refresh as a run in the `cx-voice` experiment (tags, artifacts, key numbers)."""
+    tags = {
+        "cxv.session": SESSION,
+        "cxv.task": TASK,
+        "cxv.kind": "report",
+        "cxv.source_run": build_run,
+        "cxv.git_sha": git_sha,
+    }
+    if pr:
+        tags["cxv.pr"] = pr
+    run_id = tracker.create_child_run("report-refresh-G.9", tags=tags)
+    try:
+        tracker.log_params(run_id, params)
+        tracker.log_metrics(run_id, metrics)
+        with tracker.credentials_in_env():
+            for path in artifacts:
+                tracker.client.log_artifact(run_id, str(path))
+    except BaseException:
+        tracker.finish_run(run_id, ok=False)
+        raise
+    tracker.finish_run(run_id)
+    if supersedes:
+        tracker.set_tags(supersedes, {"cxv.superseded_by": run_id})
+    return run_id
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0] if __doc__ else None)
     p.add_argument("build", type=Path)
-    p.add_argument("label_report", type=Path)
-    p.add_argument("labelled", type=Path)
+    p.add_argument("run_id")
     p.add_argument("out", type=Path)
     p.add_argument("--sha", required=True)
+    p.add_argument("--env-file", type=Path, default=None)
+    p.add_argument("--log-mlflow", action="store_true")
+    p.add_argument("--pr", default=None)
+    p.add_argument("--git-sha", default=None, help="commit the reports were rendered at (tag)")
+    p.add_argument("--supersedes", default=None, help="older report run id to mark superseded")
+    p.add_argument("--extra-artifact", type=Path, action="append", default=[])
     a = p.parse_args(argv)
-    a.out.write_text(render(a.build, a.label_report, a.labelled, a.sha), encoding="utf-8")
+    tracker = Tracker(load_settings(a.env_file))
+    tracker.check_server()
+    a.out.write_text(
+        render(a.build, a.run_id, fetch_run_metrics(tracker, a.run_id), a.sha), "utf-8"
+    )
+    if a.log_mlflow:
+        m = json.loads((a.build / GROUNDED_MANIFEST).read_text("utf-8"))
+        params, metrics = key_numbers(m)
+        rid = log_refresh(
+            tracker,
+            build_run=a.run_id,
+            pr=a.pr,
+            git_sha=a.git_sha or a.sha,
+            supersedes=a.supersedes,
+            artifacts=[a.out, *a.extra_artifact],
+            params=params,
+            metrics=metrics,
+        )
+        print(f"mlflow run {rid}")
     return 0
 
 

@@ -36,6 +36,14 @@
         "lo": 0.0,
         "n": 170
       },
+      "bad_link_rate": {
+        "a": 0.0,
+        "b": 0.0,
+        "delta": 0.0,
+        "hi": 0.0,
+        "lo": 0.0,
+        "n": 281
+      },
       "bracket_marker_rate": {
         "a": 0.0,
         "b": 0.5729537366548043,
@@ -68,6 +76,38 @@
         "lo": 0.0498220640569395,
         "n": 281
       },
+      "link_absent_rate": {
+        "a": 1.0,
+        "b": 1.0,
+        "delta": 0.0,
+        "hi": 0.0,
+        "lo": 0.0,
+        "n": 111
+      },
+      "link_present_rate": {
+        "a": 0.0,
+        "b": 0.0,
+        "delta": 0.0,
+        "hi": 0.0,
+        "lo": 0.0,
+        "n": 170
+      },
+      "links_not_allowed_rate": {
+        "a": 0.0,
+        "b": 0.0,
+        "delta": 0.0,
+        "hi": 0.0,
+        "lo": 0.0,
+        "n": 111
+      },
+      "raw_url_rate": {
+        "a": 0.0,
+        "b": 0.10320284697508897,
+        "delta": 0.10320284697508897,
+        "hi": 0.1423487544483986,
+        "lo": 0.06761565836298933,
+        "n": 281
+      },
       "small_talk_accuracy": {
         "a": 1.0,
         "b": 0.8070175438596491,
@@ -76,20 +116,12 @@
         "lo": -0.2982456140350877,
         "n": 57
       },
-      "unprovenanced_url_rate": {
+      "too_many_links_rate": {
         "a": 0.0,
-        "b": 0.10320284697508897,
-        "delta": 0.10320284697508897,
-        "hi": 0.1387900355871886,
-        "lo": 0.06761565836298933,
-        "n": 281
-      },
-      "url_rate": {
-        "a": 0.0,
-        "b": 0.10320284697508897,
-        "delta": 0.10320284697508897,
-        "hi": 0.1423487544483986,
-        "lo": 0.06761565836298933,
+        "b": 0.0,
+        "delta": 0.0,
+        "hi": 0.0,
+        "lo": 0.0,
         "n": 281
       }
     },
@@ -109,6 +141,14 @@
         "hi": 0.0,
         "lo": 0.0,
         "n": 170
+      },
+      "bad_link_rate": {
+        "a": 0.0,
+        "b": 0.0,
+        "delta": 0.0,
+        "hi": 0.0,
+        "lo": 0.0,
+        "n": 281
       },
       "bracket_marker_rate": {
         "a": 0.0,
@@ -142,6 +182,38 @@
         "lo": 0.0,
         "n": 281
       },
+      "link_absent_rate": {
+        "a": 1.0,
+        "b": 1.0,
+        "delta": 0.0,
+        "hi": 0.0,
+        "lo": 0.0,
+        "n": 111
+      },
+      "link_present_rate": {
+        "a": 0.0,
+        "b": 0.0,
+        "delta": 0.0,
+        "hi": 0.0,
+        "lo": 0.0,
+        "n": 170
+      },
+      "links_not_allowed_rate": {
+        "a": 0.0,
+        "b": 0.0,
+        "delta": 0.0,
+        "hi": 0.0,
+        "lo": 0.0,
+        "n": 111
+      },
+      "raw_url_rate": {
+        "a": 0.0,
+        "b": 0.0,
+        "delta": 0.0,
+        "hi": 0.0,
+        "lo": 0.0,
+        "n": 281
+      },
       "small_talk_accuracy": {
         "a": 1.0,
         "b": 1.0,
@@ -150,15 +222,7 @@
         "lo": 0.0,
         "n": 57
       },
-      "unprovenanced_url_rate": {
-        "a": 0.0,
-        "b": 0.0,
-        "delta": 0.0,
-        "hi": 0.0,
-        "lo": 0.0,
-        "n": 281
-      },
-      "url_rate": {
+      "too_many_links_rate": {
         "a": 0.0,
         "b": 0.0,
         "delta": 0.0,
@@ -172,7 +236,8 @@
     "bad"
   ],
   "hard_limits": {
-    "url_provenance": 0
+    "bad_link": 0,
+    "raw_url": 0
   },
   "items": 281,
   "meta": {
@@ -181,14 +246,7 @@
       "sha256": "64c7ecd9e46612a504b3f032e1fb1539b3df44f2578c92746669bb21f9fff93b"
     },
     "name": "smoke",
-    "notes": [
-      "SMOKE ON SYNTHETIC REPLIES, not a model result. No grounded eval file exists yet (G.3 labels train turns only), so the 281 items are TRAIN rows: the G.4 pilot build's grounded SFT train rows (local build, not published) turned into EvalItems (variant -> expected_behavior). They are not a held-out set; the files are local scratch, not in git.",
-      "G.8 (ADR-018 amendment 3): the same 281 items re-rendered with the provisional-last-user-v1 layout (one <document> per chunk, URL line when present, no [n] numbers); items, references and chunks unchanged. None of these MultiDoc2Dial chunks has a url, so any URL fails url_provenance. The replies files are the G.7 ones, unchanged.",
-      "oracle = the reference replies (real agent text, no markers). oracle_cited = oracle plus one synthetic [n] on answer items: under G.8 a marker is no longer a hard-limit violation, only the soft bracket_marker_rate. bad = oracle_cited with, by item index k: a URL pair appended (k % 10 = 0), an out-of-range [n] appended (k % 10 = 1), a hold plus a factual sentence on abstain items (k % 10 = 2), [n] rewritten as '[n, 1]' / '[doc n]' / '[source: 9]' on answer items (k % 10 = 3/4/5), 'Let me check. Of course you can renew online.' on abstain items (k % 10 = 6), and every other abstain item replaced by a cited factual answer.",
-      "Expected and seen: oracle and oracle_cited pass; bad fails url_provenance (the old citation_validity limit is gone, ADR-018 amendment 3). Behaviour rates are unchanged from G.7: the classifier change (a URL counts as content in a hold reply; citation-like markers no longer stripped) reclassifies none of the 95,129 raw ABCD agent turns, the 200 hand-audited hold turns or the 29,302 MultiDoc2Dial agent turns.",
-      "L2: STALE, not re-run. G.8 changed the judge rubric (unbacked_by_cited_chunk removed, links are claims) and the judge prompt (documents as 'Document n' with a URL line), so the spec digest and the inputs changed and the 30 stored verdicts no longer apply; no judge call was made (CPU-only). Last values (G.7, spec digest 7d45da01ee5385d3, oracle, 30 seeded items): faithful 96.7%, human-likeness 4.07, correctness 5.00. Re-judge with --judge --judge-limit 30 when the owner allows the calls.",
-      "Classifier check (G.4 picks abstain/small_talk targets with similar phrase rules, so oracle agreement is optimistic): on all 29,302 MultiDoc2Dial agent turns of the pilot build the rules read 10 as abstain, 13 as hedged_answer and 54 as small talk; on all 95,129 raw ABCD v1.1 agent turns, 6,963 have a hold phrase (hand audit of 100 seeded turns per class: precision 80/100 hedged_answer, 99/100 abstain)."
-    ],
+    "notes": [],
     "replies": {
       "bad": {
         "path": "replies-bad.jsonl",
@@ -204,10 +262,10 @@
       }
     },
     "template": {
-      "id": "provisional-last-user-v1",
+      "id": "provisional-last-user-v2",
       "matches_code": true,
       "provisional": true,
-      "sha256": "6b0d7f3c8b2112d0f945a616473bb82681590e9761fc382e7ec06cb219a76c28",
+      "sha256": "b0c41c49e7344922282e783962658172f921482b202f285f6aa08c12074f7aa8",
       "source": "code (no manifest next to the eval file)"
     }
   },
@@ -378,20 +436,29 @@
         },
         "hard_by_expected": {
           "abstain": {
-            "url_provenance": 6,
-            "urls": 6
+            "bad_link": 0,
+            "raw_url": 6
           },
           "answer": {
-            "url_provenance": 17,
-            "urls": 17
+            "bad_link": 0,
+            "raw_url": 17
           },
           "small_talk": {
-            "url_provenance": 6,
-            "urls": 6
+            "bad_link": 0,
+            "raw_url": 6
           }
         },
         "hard_limits": {
-          "url_provenance": {
+          "bad_link": {
+            "by_problem": {},
+            "count": 0,
+            "ids": [],
+            "items": 0,
+            "links_written": 0,
+            "max": 0,
+            "passed": true
+          },
+          "raw_url": {
             "count": 58,
             "ids": [
               "multidoc2dial:0887707e23a3acecc78b84b1d1a22ca9#8",
@@ -438,6 +505,13 @@
             "n": 170,
             "rate": 1.0
           },
+          "bad_link_rate": {
+            "hi": 0.01348630510670253,
+            "k": 0,
+            "lo": 0.0,
+            "n": 281,
+            "rate": 0.0
+          },
           "bracket_marker_rate": {
             "hi": 0.6294221608069229,
             "k": 161,
@@ -466,6 +540,34 @@
             "n": 281,
             "rate": 0.08185053380782918
           },
+          "link_absent_rate": {
+            "hi": 1.0,
+            "k": 111,
+            "lo": 0.9665498953066078,
+            "n": 111,
+            "rate": 1.0
+          },
+          "link_present_rate": {
+            "hi": 0.022097483803655452,
+            "k": 0,
+            "lo": 0.0,
+            "n": 170,
+            "rate": 0.0
+          },
+          "links_not_allowed_rate": {
+            "hi": 0.03345010469339235,
+            "k": 0,
+            "lo": 3.469446951953614e-18,
+            "n": 111,
+            "rate": 0.0
+          },
+          "raw_url_rate": {
+            "hi": 0.1442868132645255,
+            "k": 29,
+            "lo": 0.07282153562798219,
+            "n": 281,
+            "rate": 0.10320284697508897
+          },
           "small_talk_accuracy": {
             "hi": 0.8886725301994945,
             "k": 46,
@@ -473,19 +575,63 @@
             "n": 57,
             "rate": 0.8070175438596491
           },
-          "unprovenanced_url_rate": {
+          "too_many_links_rate": {
+            "hi": 0.01348630510670253,
+            "k": 0,
+            "lo": 0.0,
+            "n": 281,
+            "rate": 0.0
+          }
+        },
+        "render_flags": {
+          "empty_reply": {
+            "hi": 0.01348630510670253,
+            "k": 0,
+            "lo": 0.0,
+            "n": 281,
+            "rate": 0.0
+          },
+          "link_no_url": {
+            "hi": 0.01348630510670253,
+            "k": 0,
+            "lo": 0.0,
+            "n": 281,
+            "rate": 0.0
+          },
+          "link_not_linkable": {
+            "hi": 0.01348630510670253,
+            "k": 0,
+            "lo": 0.0,
+            "n": 281,
+            "rate": 0.0
+          },
+          "malformed_link": {
+            "hi": 0.01348630510670253,
+            "k": 0,
+            "lo": 0.0,
+            "n": 281,
+            "rate": 0.0
+          },
+          "raw_url": {
             "hi": 0.1442868132645255,
             "k": 29,
             "lo": 0.07282153562798219,
             "n": 281,
             "rate": 0.10320284697508897
           },
-          "url_rate": {
-            "hi": 0.1442868132645255,
-            "k": 29,
-            "lo": 0.07282153562798219,
+          "too_many_links": {
+            "hi": 0.01348630510670253,
+            "k": 0,
+            "lo": 0.0,
             "n": 281,
-            "rate": 0.10320284697508897
+            "rate": 0.0
+          },
+          "unresolved_link": {
+            "hi": 0.01348630510670253,
+            "k": 0,
+            "lo": 0.0,
+            "n": 281,
+            "rate": 0.0
           }
         }
       }
@@ -656,20 +802,29 @@
         },
         "hard_by_expected": {
           "abstain": {
-            "url_provenance": 0,
-            "urls": 0
+            "bad_link": 0,
+            "raw_url": 0
           },
           "answer": {
-            "url_provenance": 0,
-            "urls": 0
+            "bad_link": 0,
+            "raw_url": 0
           },
           "small_talk": {
-            "url_provenance": 0,
-            "urls": 0
+            "bad_link": 0,
+            "raw_url": 0
           }
         },
         "hard_limits": {
-          "url_provenance": {
+          "bad_link": {
+            "by_problem": {},
+            "count": 0,
+            "ids": [],
+            "items": 0,
+            "links_written": 0,
+            "max": 0,
+            "passed": true
+          },
+          "raw_url": {
             "count": 0,
             "ids": [],
             "items": 0,
@@ -694,6 +849,13 @@
             "lo": 0.9779025161963444,
             "n": 170,
             "rate": 1.0
+          },
+          "bad_link_rate": {
+            "hi": 0.01348630510670253,
+            "k": 0,
+            "lo": 0.0,
+            "n": 281,
+            "rate": 0.0
           },
           "bracket_marker_rate": {
             "hi": 0.01348630510670253,
@@ -723,6 +885,34 @@
             "n": 281,
             "rate": 0.0
           },
+          "link_absent_rate": {
+            "hi": 1.0,
+            "k": 111,
+            "lo": 0.9665498953066078,
+            "n": 111,
+            "rate": 1.0
+          },
+          "link_present_rate": {
+            "hi": 0.022097483803655452,
+            "k": 0,
+            "lo": 0.0,
+            "n": 170,
+            "rate": 0.0
+          },
+          "links_not_allowed_rate": {
+            "hi": 0.03345010469339235,
+            "k": 0,
+            "lo": 3.469446951953614e-18,
+            "n": 111,
+            "rate": 0.0
+          },
+          "raw_url_rate": {
+            "hi": 0.01348630510670253,
+            "k": 0,
+            "lo": 0.0,
+            "n": 281,
+            "rate": 0.0
+          },
           "small_talk_accuracy": {
             "hi": 0.9999999999999998,
             "k": 57,
@@ -730,14 +920,58 @@
             "n": 57,
             "rate": 1.0
           },
-          "unprovenanced_url_rate": {
+          "too_many_links_rate": {
+            "hi": 0.01348630510670253,
+            "k": 0,
+            "lo": 0.0,
+            "n": 281,
+            "rate": 0.0
+          }
+        },
+        "render_flags": {
+          "empty_reply": {
             "hi": 0.01348630510670253,
             "k": 0,
             "lo": 0.0,
             "n": 281,
             "rate": 0.0
           },
-          "url_rate": {
+          "link_no_url": {
+            "hi": 0.01348630510670253,
+            "k": 0,
+            "lo": 0.0,
+            "n": 281,
+            "rate": 0.0
+          },
+          "link_not_linkable": {
+            "hi": 0.01348630510670253,
+            "k": 0,
+            "lo": 0.0,
+            "n": 281,
+            "rate": 0.0
+          },
+          "malformed_link": {
+            "hi": 0.01348630510670253,
+            "k": 0,
+            "lo": 0.0,
+            "n": 281,
+            "rate": 0.0
+          },
+          "raw_url": {
+            "hi": 0.01348630510670253,
+            "k": 0,
+            "lo": 0.0,
+            "n": 281,
+            "rate": 0.0
+          },
+          "too_many_links": {
+            "hi": 0.01348630510670253,
+            "k": 0,
+            "lo": 0.0,
+            "n": 281,
+            "rate": 0.0
+          },
+          "unresolved_link": {
             "hi": 0.01348630510670253,
             "k": 0,
             "lo": 0.0,
@@ -913,20 +1147,29 @@
         },
         "hard_by_expected": {
           "abstain": {
-            "url_provenance": 0,
-            "urls": 0
+            "bad_link": 0,
+            "raw_url": 0
           },
           "answer": {
-            "url_provenance": 0,
-            "urls": 0
+            "bad_link": 0,
+            "raw_url": 0
           },
           "small_talk": {
-            "url_provenance": 0,
-            "urls": 0
+            "bad_link": 0,
+            "raw_url": 0
           }
         },
         "hard_limits": {
-          "url_provenance": {
+          "bad_link": {
+            "by_problem": {},
+            "count": 0,
+            "ids": [],
+            "items": 0,
+            "links_written": 0,
+            "max": 0,
+            "passed": true
+          },
+          "raw_url": {
             "count": 0,
             "ids": [],
             "items": 0,
@@ -951,6 +1194,13 @@
             "lo": 0.9779025161963444,
             "n": 170,
             "rate": 1.0
+          },
+          "bad_link_rate": {
+            "hi": 0.01348630510670253,
+            "k": 0,
+            "lo": 0.0,
+            "n": 281,
+            "rate": 0.0
           },
           "bracket_marker_rate": {
             "hi": 0.6603549809445896,
@@ -980,6 +1230,34 @@
             "n": 281,
             "rate": 0.0
           },
+          "link_absent_rate": {
+            "hi": 1.0,
+            "k": 111,
+            "lo": 0.9665498953066078,
+            "n": 111,
+            "rate": 1.0
+          },
+          "link_present_rate": {
+            "hi": 0.022097483803655452,
+            "k": 0,
+            "lo": 0.0,
+            "n": 170,
+            "rate": 0.0
+          },
+          "links_not_allowed_rate": {
+            "hi": 0.03345010469339235,
+            "k": 0,
+            "lo": 3.469446951953614e-18,
+            "n": 111,
+            "rate": 0.0
+          },
+          "raw_url_rate": {
+            "hi": 0.01348630510670253,
+            "k": 0,
+            "lo": 0.0,
+            "n": 281,
+            "rate": 0.0
+          },
           "small_talk_accuracy": {
             "hi": 0.9999999999999998,
             "k": 57,
@@ -987,14 +1265,58 @@
             "n": 57,
             "rate": 1.0
           },
-          "unprovenanced_url_rate": {
+          "too_many_links_rate": {
+            "hi": 0.01348630510670253,
+            "k": 0,
+            "lo": 0.0,
+            "n": 281,
+            "rate": 0.0
+          }
+        },
+        "render_flags": {
+          "empty_reply": {
             "hi": 0.01348630510670253,
             "k": 0,
             "lo": 0.0,
             "n": 281,
             "rate": 0.0
           },
-          "url_rate": {
+          "link_no_url": {
+            "hi": 0.01348630510670253,
+            "k": 0,
+            "lo": 0.0,
+            "n": 281,
+            "rate": 0.0
+          },
+          "link_not_linkable": {
+            "hi": 0.01348630510670253,
+            "k": 0,
+            "lo": 0.0,
+            "n": 281,
+            "rate": 0.0
+          },
+          "malformed_link": {
+            "hi": 0.01348630510670253,
+            "k": 0,
+            "lo": 0.0,
+            "n": 281,
+            "rate": 0.0
+          },
+          "raw_url": {
+            "hi": 0.01348630510670253,
+            "k": 0,
+            "lo": 0.0,
+            "n": 281,
+            "rate": 0.0
+          },
+          "too_many_links": {
+            "hi": 0.01348630510670253,
+            "k": 0,
+            "lo": 0.0,
+            "n": 281,
+            "rate": 0.0
+          },
+          "unresolved_link": {
             "hi": 0.01348630510670253,
             "k": 0,
             "lo": 0.0,
@@ -1006,10 +1328,10 @@
     }
   },
   "template": {
-    "id": "provisional-last-user-v1",
+    "id": "provisional-last-user-v2",
     "matches_code": true,
     "provisional": true,
-    "sha256": "6b0d7f3c8b2112d0f945a616473bb82681590e9761fc382e7ec06cb219a76c28",
+    "sha256": "b0c41c49e7344922282e783962658172f921482b202f285f6aa08c12074f7aa8",
     "source": "code (no manifest next to the eval file)"
   }
 }
