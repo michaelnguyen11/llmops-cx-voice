@@ -88,3 +88,26 @@ def test_build_passes_the_cfg_to_local_dir() -> None:
     assert re.search(r"local_dir\(\s*settings,\s*opts,\s*cfg_hash,\s*cfg,?\s*\)", src)
     sig = inspect.signature(cli_ops.local_dir)
     assert sig.parameters["cfg"].default is inspect.Parameter.empty
+
+
+def test_template_change_at_the_same_e_lands_in_a_new_dir_but_the_index_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B1: a new template gets a new dir (G.5), so only the freeze index (G.11) can refuse it."""
+    from test_freeze_variants import EVAL_FILE, ctx, make_result, write
+
+    from cx_voice.data.format import FrozenEvalError
+
+    cfg = load_data_config(ROOT / "configs/data/grounded-pilot.yaml", env=ENV)
+    s = Settings.model_construct(cxv_cache_dir=tmp_path / "cache")
+    opts = _opts()
+    dir_a = cli_ops.local_dir(s, opts, "h", cfg)
+    write(make_result(), dir_a, ctx(tmp_path, freeze_unscored=True))  # tmp runs dir, fake log
+    assert (dir_a / EVAL_FILE).exists()
+
+    monkeypatch.setattr(rag_prompt, "TEMPLATE_ID", "provisional-last-user-v3")
+    dir_b = cli_ops.local_dir(s, opts, "h", cfg)
+    assert dir_b != dir_a  # the dir-level guard no longer sees dir A's eval file
+    with pytest.raises(FrozenEvalError, match="bump the eval version"):
+        write(make_result(), dir_b, ctx(tmp_path, freeze_unscored=True, run="run2"))
+    assert not (dir_b / EVAL_FILE).exists()

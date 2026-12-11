@@ -361,9 +361,10 @@ stores and all config hashes are unchanged, so verdicts are reused.
   shared across template directories of one config.
 - **`--out-dir`.** An explicit `--out-dir` skips the token, so two templates built into the same
   `--out-dir` still collide.
-- **Eval version.** The eval-freeze guard looks only inside the build directory, so the same
-  `--eval-version` with a new template in a new directory is no longer refused. Use a new `E`
-  whenever the template changes until the freeze index (G.11) enforces it.
+- **Eval version.** The eval-freeze guard in the build directory no longer sees another
+  template's directory, but the freeze index (G.11, `$CXV_RUNS_DIR/freeze/grounded-eval`) does:
+  the same `--eval-version` with a new template is refused ("bump the eval version"), whichever
+  directory it builds in. A template change needs a new `E`.
 
 ### Result of the G.5 CPU build (2026-12-11, provisional, unscored, template v2)
 
