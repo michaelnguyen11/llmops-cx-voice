@@ -37,7 +37,7 @@ configs/data/grounded-pilot.yaml` (about 4 minutes; set `HF_ORG` and `CXV_JUDGE_
   forwards, the other speaker is the `agent` (a heuristic, the mirror has no speaker ids). A
   3-turn dialogue is customer, agent, customer.
 - The mirror's rows are sliding windows over the same dialogue. A window split across train and
-  dev would leak, so the loader keeps the longest row per dialogue. The dialogue key is a hash of
+  test would leak, so the loader keeps the longest row per dialogue. The dialogue key is a hash of
   the first two turns (a one-turn key collides on openers like "hi") and is emitted as
   `meta.dialogue_key`. Both passes read one pinned dataset revision (resolved once). This needs two passes over the
   stream (the first keeps only keys and lengths), about two minutes for the full train split, even

@@ -1,7 +1,7 @@
 """Option C re-split of the grounded docs corpus (G.9, ADR-018 amendment 4).
 
 ``data.grounded.resplit`` moves a seeded share of whole conversations (per domain) out of train
-into dev and eval; conversations that were in the corpus's own dev / eval are then unused (never
+into test and eval; conversations that were in the ``data.split`` test / eval are then unused (never
 retrieved, labelled or built). The plan depends only on conversation metadata, so it is the same
 before and after retrieval and labelling. A moved conversation keeps its ``conversation_id`` and
 turn numbers, hence its label ``custom_id`` (``custom_id_for(conversation_id, turn)``) and prompt:
@@ -22,7 +22,7 @@ from cx_voice.common.schemas import Conversation
 from cx_voice.data.format import Split, split_key, split_of
 
 TRAIN: Split = "train"
-DEV: Split = "dev"
+TEST: Split = "test"
 EVAL: Split = "eval"
 """Typed split names (mypy checks them against :data:`~cx_voice.data.format.Split`; no order
 dependence)."""
@@ -35,7 +35,7 @@ class ResplitPlan:
     assign: dict[str, Split] = field(default_factory=dict)
     """``conversation_id`` -> new split, for the moved conversations."""
     unused: set[str] = field(default_factory=set)
-    """Conversations of the corpus's own dev / eval splits (not used with a re-split)."""
+    """Conversations of the ``data.split`` test / eval splits (not used with a re-split)."""
     moved: Counter[tuple[str, str]] = field(default_factory=Counter)
     """Moved conversations by ``(domain, new split)``."""
     unused_by_split: Counter[str] = field(default_factory=Counter)
@@ -78,12 +78,12 @@ def plan_resplit(convs: Sequence[Conversation], cfg: DataConfig) -> ResplitPlan:
             by_domain[min(_domain(c) for c in members)].append(key)
     for domain, domain_keys in sorted(by_domain.items()):
         keys = sorted(domain_keys, key=lambda k: (_order(rs.seed, k), k))
-        n_eval, n_dev = _round_half_up(rs.eval * len(keys)), _round_half_up(rs.dev * len(keys))
+        n_eval, n_test = _round_half_up(rs.eval * len(keys)), _round_half_up(rs.test * len(keys))
         for n, key in enumerate(keys):
             if n < n_eval:
                 new = EVAL
-            elif n < n_eval + n_dev:
-                new = DEV
+            elif n < n_eval + n_test:
+                new = TEST
             else:
                 continue
             for conv in units[key]:

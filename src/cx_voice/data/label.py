@@ -15,7 +15,7 @@ retrieval rank; the ``n -> chunk id`` mapping is kept here. Result per turn in `
 
 A turn whose verdict is missing, malformed, labels a candidate not exactly once or contradicts
 itself is a counted failure and gets no entry (fail closed: not usable). Only turns of the
-``--label-splits`` splits are labelled (default ``train``; ``dev`` and ``eval`` calls are an owner
+``--label-splits`` splits are labelled (default ``train``; ``test`` and ``eval`` calls are an owner
 decision). The sample (:func:`ordered_pool`) is stratified by split, domain and dialogue act with
 ``split.seed``; any prefix of it is proportional, so ``--label-limit N`` labels a stratified
 sample (train-only order is unchanged by the split stratum). The full run needs
@@ -67,6 +67,7 @@ from cx_voice.common.judge_cli import (
 )
 from cx_voice.common.judge_stats import call_stats_of, stats_metrics
 from cx_voice.common.schemas import Conversation, RagChunk
+from cx_voice.data.format import legacy_split
 from cx_voice.data.loaders import multidoc2dial as md2d
 from cx_voice.data.score import (
     DEFAULT_MAX_CONTEXT_CHARS,
@@ -83,7 +84,7 @@ LABEL_MAX_TOKENS: Final = 1024
 MAX_CLAIM_CHARS: Final = 150
 """Also stated in ``resources/grounding_rubric.md`` (a test keeps them equal)."""
 TRAIN_SPLIT: Final = "train"
-LABEL_SPLITS: Final = ("train", "dev", "eval")
+LABEL_SPLITS: Final = ("train", "test", "eval")
 """Values ``--label-splits`` accepts (default: train only)."""
 Label = Literal["supports", "partial", "irrelevant"]
 LABELS: Final[tuple[str, ...]] = ("supports", "partial", "irrelevant")
@@ -281,12 +282,16 @@ def ordered_pool(targets: Sequence[LabelTarget], seed: int) -> list[LabelTarget]
     Each stratum is shuffled with the seed; item ``r`` of a stratum of size ``s`` gets the key
     ``(r + 0.5) / s`` and all items are sorted by key (ties by stratum name). The first ``N``
     therefore hold each stratum in proportion to its size, within one item. Train strata keep
-    the shuffle seed of the train-only order, so adding dev / eval never reorders train turns
+    the shuffle seed of the train-only order, so adding test / eval never reorders train turns
     among themselves (their cached verdicts stay valid).
+
+    Deliberate shim (task 1.6): the stratum name, hence the shuffle-seed prefix and the tie-sort
+    key, uses the legacy split name (``test`` -> ``dev``), so a ``--label-limit N`` pilot draws
+    the same turns in the same order as before the rename.
     """
     strata: dict[tuple[str, str, str], list[LabelTarget]] = {}
     for t in targets:
-        strata.setdefault((t.split, t.domain, t.act), []).append(t)
+        strata.setdefault((legacy_split(t.split), t.domain, t.act), []).append(t)
     keyed: list[tuple[float, tuple[str, str, str], int, LabelTarget]] = []
     for name in sorted(strata):
         items = sorted(strata[name], key=lambda t: (t.conv, t.turn))
@@ -331,6 +336,11 @@ class LabelReport:
     """Verdicts read from the store (cache-only runs)."""
     stats: CallStats = field(default_factory=CallStats)
     """Real ``claude`` calls of this run (latency, retries, per-call tokens); see ``calls``."""
+    pool_by_split: Counter[str] = field(default_factory=Counter)
+    sent_by_split: Counter[str] = field(default_factory=Counter)
+    labelled_by_split: Counter[str] = field(default_factory=Counter)
+    """Per split of :attr:`splits` (names from ``LABEL_SPLITS``): the pool, the turns sent and
+    the turns with a valid verdict; ``label.split.<split>.{pool,sent,labelled}`` in MLflow."""
 
     def as_metrics(self) -> dict[str, float]:
         out: dict[str, float] = {
@@ -353,6 +363,13 @@ class LabelReport:
         calls = replace(self.stats, calls=self.calls)
         out.update(stats_metrics("label", calls, self.sent))
         out["label.failed_items"] = sum(self.failures.values())
+        out["label.skipped"] = 0.0
+        for name, counts in (
+            ("pool", self.pool_by_split),
+            ("sent", self.sent_by_split),
+            ("labelled", self.labelled_by_split),
+        ):
+            out.update({f"label.split.{s}.{name}": float(counts[s]) for s in self.splits})
         out.update({f"label.failure.{k}": v for k, v in sorted(self.failures.items())})
         out.update({f"label.chunk.{k}": v for k, v in sorted(self.chunk_labels.items())})
         out.update({f"label.gold.{k}": v for k, v in sorted(self.gold_labels.items())})
@@ -372,6 +389,14 @@ class LabelReport:
             "pool": self.pool,
             "sent": self.sent,
             "labelled": self.labelled,
+            "by_split": {
+                s: {
+                    "pool": self.pool_by_split[s],
+                    "sent": self.sent_by_split[s],
+                    "labelled": self.labelled_by_split[s],
+                }
+                for s in self.splits
+            },
             "failures": dict(sorted(self.failures.items())),
             "chunk_labels": dict(sorted(self.chunk_labels.items())),
             "gold_labels": dict(sorted(self.gold_labels.items())),
@@ -527,7 +552,7 @@ def label_conversations(
 
     ``limit`` labels the first N turns of the stratified order; without it ``label_all`` must be
     set (the full run is an explicit owner decision). ``splits``: the splits to label (default
-    train; dev / eval are an owner decision). Conversations are returned whole, in order.
+    train; test / eval are an owner decision). Conversations are returned whole, in order.
     ``on_items`` receives the items about to be judged (progress for the build recorder).
     """
     if limit is None and not label_all:
@@ -539,6 +564,7 @@ def label_conversations(
     pool = ordered_pool(eligible_targets(all_convs, rep.splits), seed)
     sent = pool if limit is None else pool[:limit]
     rep.model, rep.label_limit, rep.pool, rep.sent = cfg.judge.model, limit, len(pool), len(sent)
+    rep.pool_by_split, rep.sent_by_split = (Counter(t.split for t in g) for g in (pool, sent))
     rep.backend = str(getattr(judge, "backend", "anthropic"))
     rep.judge_digest = build_label_spec(cfg).digest()
     items: list[_Item] = []
@@ -603,6 +629,7 @@ def _store(
     t = it.target
     _count(rep, convs[t.conv], t, it.cands, by_n)
     rep.labelled += 1
+    rep.labelled_by_split[t.split] += 1
     rep.has_claims += verdict.has_factual_claims
     rep.all_supported += verdict.all_claims_supported
     labels.setdefault(t.conv, {})[str(t.turn)] = {

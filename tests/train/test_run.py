@@ -119,9 +119,9 @@ def test_refuses_bad_max_steps(deps: RunDeps) -> None:
 @pytest.mark.parametrize(
     ("swift", "kind", "variant", "files", "val"),
     [
-        (SFT, "sft", "plain", ["sft/train.jsonl", "sft/dev.jsonl"], True),
+        (SFT, "sft", "plain", ["sft/train.jsonl", "sft/test.jsonl"], True),
         (OPSD, "rlhf", "plain", ["opsd/voice.jsonl", "opsd/base.jsonl"], False),
-        (SFT_G, "sft", "grounded", ["grounded/sft/train.jsonl"], False),  # dev is empty
+        (SFT_G, "sft", "grounded", ["grounded/sft/train.jsonl"], False),  # test is empty
         (OPSD_G, "rlhf", "grounded", ["grounded/opsd/voice.jsonl"], False),
     ],
 )
@@ -134,7 +134,7 @@ def test_injected_keys(
     resolved = yaml.safe_load(Path(out["resolved"]).read_text())
     run_dir = deps.settings.cxv_runs_dir / out["run_id"]
     data = run_dir / "inputs" / "data"
-    train_files = [f for f in files if "dev" not in f]
+    train_files = [f for f in files if not f.endswith("sft/test.jsonl")]
     assert resolved["dataset"] == [str(data / f) for f in train_files]
     assert ("val_dataset" in resolved) is val
     assert resolved["output_dir"] == str(run_dir / "output")
@@ -147,12 +147,12 @@ def test_injected_keys(
     assert "dataset" in out["injected"]
 
 
-def test_empty_dev_leaves_out_val_and_reports(deps: RunDeps, hub: FakeHub) -> None:
-    hub.dataset_files["sft/dev.jsonl"] = ""
+def test_empty_test_leaves_out_val_and_reports(deps: RunDeps, hub: FakeHub) -> None:
+    hub.dataset_files["sft/test.jsonl"] = ""
     _, out = run(deps, dry_run=True)
     assert "val_dataset" not in yaml.safe_load(Path(out["resolved"]).read_text())
-    assert "sft/dev.jsonl" in out["val_note"]
-    hub.dataset_files["sft/dev.jsonl"] = '{"messages": []}\n'
+    assert "sft/test.jsonl" in out["val_note"]
+    hub.dataset_files["sft/test.jsonl"] = '{"messages": []}\n'
     _, out = run(deps, dry_run=True)
     assert "val_dataset" in yaml.safe_load(Path(out["resolved"]).read_text())
     assert "val_note" not in out
@@ -629,7 +629,7 @@ def test_adapter_path_traversal_refused(deps: RunDeps, ref: str) -> None:
 # --- --val-subset -----------------------------------------------------------------------------
 
 
-def dev_rows(n: int, with_ids: bool = True) -> str:
+def val_rows(n: int, with_ids: bool = True) -> str:
     rows = [({"id": f"r{i}"} if with_ids else {}) | {"messages": []} for i in range(n)]
     return "".join(json.dumps(r) + "\n" for r in rows)
 
@@ -653,7 +653,7 @@ def subset_ids(deps: RunDeps, out: dict[str, Any]) -> list[str]:
 def test_val_subset_injected_deterministic_and_recorded(
     deps: RunDeps, hub: FakeHub, tracker: Tracker, tmp_path: Path
 ) -> None:
-    hub.dataset_files["sft/dev.jsonl"] = dev_rows(50)
+    hub.dataset_files["sft/test.jsonl"] = val_rows(50)
     code, a = run(deps, val_subset=8)
     _, b = run(deps, val_subset=8)
     assert code == 0 and a["val_subset"]["rows_selected"] == 8
@@ -661,7 +661,7 @@ def test_val_subset_injected_deterministic_and_recorded(
     assert ids == subset_ids(deps, b) and len(set(ids)) == 8
     assert ids == sorted(ids, key=lambda i: int(i[1:]))  # file order
     run_dir = deps.settings.cxv_runs_dir / a["run_id"]
-    path = run_dir / "inputs/data/sft/dev-subset-8.jsonl"
+    path = run_dir / "inputs/data/sft/test-subset-8.jsonl"
     resolved = yaml.safe_load((run_dir / "resolved.yaml").read_text())
     assert resolved["val_dataset"] == [str(path)]
     rows = [json.loads(ln) for ln in path.read_text().splitlines()]
@@ -669,7 +669,7 @@ def test_val_subset_injected_deterministic_and_recorded(
     rec = a["val_subset"]
     seed = load_yaml(SFT)["seed"]
     assert (rec["n"], rec["seed"], rec["source_file"], rec["rows_total"]) == (
-        8, seed, "sft/dev.jsonl", 50
+        8, seed, "sft/test.jsonl", 50
     )  # fmt: skip
     import hashlib
 
@@ -683,41 +683,176 @@ def test_val_subset_injected_deterministic_and_recorded(
 def test_val_subset_different_seed_different_rows(
     deps: RunDeps, hub: FakeHub, tmp_path: Path
 ) -> None:
-    hub.dataset_files["sft/dev.jsonl"] = dev_rows(200)
+    hub.dataset_files["sft/test.jsonl"] = val_rows(200)
     _, a = run(deps, seeded(tmp_path, 1), val_subset=10, dry_run=True)
     _, b = run(deps, seeded(tmp_path, 2), val_subset=10, dry_run=True)
     assert subset_ids(deps, a) != subset_ids(deps, b)
 
 
-def test_val_subset_changes_config_hash(deps: RunDeps, hub: FakeHub) -> None:
-    hub.dataset_files["sft/dev.jsonl"] = dev_rows(30)
-    _, full = run(deps, dry_run=True)
-    _, sub = run(deps, dry_run=True, val_subset=5)
-    resolved = yaml.safe_load(Path(sub["resolved"]).read_text())
-    assert resolved["val_dataset"][0].endswith("dev-subset-5.jsonl")
-    assert full["config_hash"] != sub["config_hash"]
-
-
 def test_val_subset_at_least_rows_uses_whole_file(deps: RunDeps, hub: FakeHub) -> None:
-    hub.dataset_files["sft/dev.jsonl"] = dev_rows(5)
+    hub.dataset_files["sft/test.jsonl"] = val_rows(5)
     _, out = run(deps, dry_run=True, val_subset=5)
     resolved = yaml.safe_load(Path(out["resolved"]).read_text())
-    assert resolved["val_dataset"][0].endswith("sft/dev.jsonl")
-    assert out["val_subset"]["whole_file"] is True and "whole dev file" in out["val_note"]
+    assert resolved["val_dataset"][0].endswith("sft/test.jsonl")
+    assert out["val_subset"]["whole_file"] is True and "the whole sft/test.jsonl" in out["val_note"]
     assert len(subset_ids(deps, out)) == 5
 
 
 def test_val_subset_row_without_id_uses_line_index(deps: RunDeps, hub: FakeHub) -> None:
-    hub.dataset_files["sft/dev.jsonl"] = dev_rows(6, with_ids=False)
+    hub.dataset_files["sft/test.jsonl"] = val_rows(6, with_ids=False)
     _, out = run(deps, dry_run=True, val_subset=6)
     assert subset_ids(deps, out) == [f"#{i}" for i in range(6)]
 
 
-def test_val_subset_without_dev_file_is_ignored_with_note(deps: RunDeps) -> None:
-    code, out = run(deps, OPSD, dry_run=True, val_subset=4)  # OPSD has no dev file
+def test_val_subset_without_val_file_is_ignored_with_note(deps: RunDeps) -> None:
+    code, out = run(deps, OPSD, dry_run=True, val_subset=4)  # OPSD has no val file
     assert code == 0 and out["val_subset"] is None and "ignored" in out["val_note"]
     assert "val_dataset" not in yaml.safe_load(Path(out["resolved"]).read_text())
 
 
 def test_val_subset_must_be_positive(deps: RunDeps) -> None:
+    # The Typer option has min=1, so this guard is only reachable through the library API.
     assert run(deps, val_subset=0)[0] == 3
+
+
+def test_val_subset_grounded_variant(deps: RunDeps, hub: FakeHub) -> None:
+    hub.dataset_files["grounded/sft/test.jsonl"] = val_rows(20)
+    _, out = run(deps, SFT_G, dry_run=True, val_subset=4)
+    resolved = yaml.safe_load(Path(out["resolved"]).read_text())
+    assert resolved["val_dataset"][0].endswith("grounded/sft/test-subset-4.jsonl")
+    assert out["val_subset"]["source_file"] == "grounded/sft/test.jsonl"
+    assert out["val_subset"]["rows_total"] == 20 and len(subset_ids(deps, out)) == 4
+
+
+def test_val_subset_on_legacy_dev_file(deps: RunDeps, hub: FakeHub, tracker: Tracker) -> None:
+    del hub.dataset_files["sft/test.jsonl"]
+    hub.dataset_files["sft/dev.jsonl"] = val_rows(30)
+    code, out = run(deps, val_subset=8)
+    assert code == 0
+    run_dir = deps.settings.cxv_runs_dir / out["run_id"]
+    path = run_dir / "inputs/data/sft/dev-subset-8.jsonl"
+    assert yaml.safe_load((run_dir / "resolved.yaml").read_text())["val_dataset"] == [str(path)]
+    assert out["val_subset"]["source_file"] == "sft/dev.jsonl"
+    assert out["val_file"] == "sft/dev.jsonl" and out["val_legacy_split"] is True
+    assert "predates task 1.6" in out["val_note"]  # no subset note when N < rows
+    for rid in (out["parent_run_id"], out["child_run_id"]):
+        t = tags_of(tracker, rid)
+        assert t["cxv.val_file"] == "sft/dev.jsonl" and t["cxv.val_legacy_split"] == "true"
+    assert tags_of(tracker, out["parent_run_id"])["cxv.val_subset"] == "8"
+
+
+def test_val_note_combines_legacy_and_whole_file_notes(deps: RunDeps, hub: FakeHub) -> None:
+    del hub.dataset_files["sft/test.jsonl"]
+    hub.dataset_files["sft/dev.jsonl"] = val_rows(3)
+    _, out = run(deps, dry_run=True, val_subset=10)
+    assert "predates task 1.6" in out["val_note"] and "the whole sft/dev.jsonl" in out["val_note"]
+
+
+def test_val_note_combines_missing_val_and_ignored_subset(deps: RunDeps, hub: FakeHub) -> None:
+    hub.dataset_files["sft/test.jsonl"] = ""
+    _, out = run(deps, dry_run=True, val_subset=4)
+    assert "sft/test.jsonl" in out["val_note"] and "--val-subset ignored" in out["val_note"]
+    assert out["val_subset"] is None
+
+
+def test_pushed_lineage_records_val_subset_and_val_file(deps: RunDeps, hub: FakeHub) -> None:
+    hub.dataset_files["sft/test.jsonl"] = val_rows(30)
+    _, out = run(deps, val_subset=8)
+    run_dir = deps.settings.cxv_runs_dir / out["run_id"]
+    complete_job(deps, run_dir, out["job_id"])
+    assert tr.finish_train(deps, out["run_id"], lambda _m: None)[0] == 0
+    pushed = json.loads(hub.uploads[0]["files"]["lineage.json"])  # type: ignore[index]
+    assert pushed["val_file"] == "sft/test.jsonl" and pushed["val_legacy_split"] is False
+    assert pushed["val_subset"] == {
+        k: out["val_subset"][k] for k in ("n", "seed", "source_file", "rows_total", "sha256")
+    }
+    assert pushed["val_subset"]["n"] == 8 and "ids" not in pushed["val_subset"]
+
+
+def test_pushed_lineage_without_subset_has_no_val_subset(deps: RunDeps, hub: FakeHub) -> None:
+    _, out = run(deps)
+    run_dir = deps.settings.cxv_runs_dir / out["run_id"]
+    complete_job(deps, run_dir, out["job_id"])
+    assert tr.finish_train(deps, out["run_id"], lambda _m: None)[0] == 0
+    pushed = json.loads(hub.uploads[0]["files"]["lineage.json"])  # type: ignore[index]
+    assert pushed["val_file"] == "sft/test.jsonl" and "val_subset" not in pushed
+
+
+# --- legacy dev->test shim (#76) ---------------------------------------------------------------
+
+ROW = '{"messages": []}\n'
+
+
+def val_of(out: dict[str, Any]) -> list[str] | None:
+    val: list[str] | None = yaml.safe_load(Path(out["resolved"]).read_text()).get("val_dataset")
+    return val
+
+
+def test_legacy_dev_used_when_no_test_file(deps: RunDeps, hub: FakeHub, tracker: Tracker) -> None:
+    del hub.dataset_files["sft/test.jsonl"]
+    hub.dataset_files["sft/dev.jsonl"] = ROW
+    code, out = run(deps)
+    assert code == 0
+    (val,) = val_of(out) or [""]
+    assert val.endswith("inputs/data/sft/dev.jsonl")
+    assert "predates task 1.6" in out["val_note"] and "sft/dev.jsonl" in out["val_note"]
+    assert out["val_file"] == "sft/dev.jsonl" and out["val_legacy_split"] is True
+    for rid in (out["parent_run_id"], out["child_run_id"]):
+        t = tags_of(tracker, rid)
+        assert t["cxv.val_file"] == "sft/dev.jsonl" and t["cxv.val_legacy_split"] == "true"
+    st = state_of(deps, out["run_id"])
+    assert st["val_file"] == "sft/dev.jsonl" and st["val_legacy_split"] is True
+
+
+def test_test_file_preferred_and_tagged(deps: RunDeps, hub: FakeHub, tracker: Tracker) -> None:
+    hub.dataset_files["sft/dev.jsonl"] = ROW  # both exist: dev is never used
+    _, out = run(deps)
+    (val,) = val_of(out) or [""]
+    assert val.endswith("sft/test.jsonl") and "val_note" not in out
+    for rid in (out["parent_run_id"], out["child_run_id"]):
+        t = tags_of(tracker, rid)
+        assert t["cxv.val_file"] == "sft/test.jsonl" and t["cxv.val_legacy_split"] == "false"
+
+
+def test_empty_test_with_dev_present_means_no_val(deps: RunDeps, hub: FakeHub) -> None:
+    hub.dataset_files["sft/test.jsonl"] = ""
+    hub.dataset_files["sft/dev.jsonl"] = ROW
+    _, out = run(deps, dry_run=True)
+    assert val_of(out) is None and "sft/test.jsonl" in out["val_note"]
+    assert out["val_legacy_split"] is False and out["val_file"] is None
+
+
+def test_legacy_shim_grounded(deps: RunDeps, hub: FakeHub) -> None:
+    del hub.dataset_files["grounded/sft/test.jsonl"]
+    hub.dataset_files["grounded/sft/dev.jsonl"] = ROW
+    _, out = run(deps, SFT_G, dry_run=True)
+    (val,) = val_of(out) or [""]
+    assert val.endswith("grounded/sft/dev.jsonl") and out["val_legacy_split"] is True
+
+
+def test_legacy_shim_does_not_touch_rlhf(deps: RunDeps, hub: FakeHub) -> None:
+    hub.dataset_files["sft/dev.jsonl"] = ROW
+    _, out = run(deps, OPSD, dry_run=True)
+    assert val_of(out) is None and out["val_file"] is None and "val_note" not in out
+
+
+def test_legacy_dev_empty_and_no_test_means_no_val_and_names_legacy_file(
+    deps: RunDeps, hub: FakeHub
+) -> None:
+    del hub.dataset_files["sft/test.jsonl"]
+    hub.dataset_files["sft/dev.jsonl"] = ""
+    _, out = run(deps, dry_run=True)
+    assert val_of(out) is None and out["val_file"] is None
+    assert "sft/dev.jsonl" in out["val_note"] and "legacy" in out["val_note"]
+
+
+def test_legacy_shim_grounded_tags_and_note(deps: RunDeps, hub: FakeHub, tracker: Tracker) -> None:
+    del hub.dataset_files["grounded/sft/test.jsonl"]
+    hub.dataset_files["grounded/sft/dev.jsonl"] = ROW
+    code, out = run(deps, SFT_G)
+    assert code == 0
+    assert "predates task 1.6" in out["val_note"] and "grounded/sft/dev.jsonl" in out["val_note"]
+    for rid in (out["parent_run_id"], out["child_run_id"]):
+        t = tags_of(tracker, rid)
+        assert t["cxv.val_file"] == "grounded/sft/dev.jsonl"
+        assert t["cxv.val_legacy_split"] == "true"

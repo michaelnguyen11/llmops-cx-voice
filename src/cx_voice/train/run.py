@@ -134,7 +134,7 @@ class RunOptions:
     task: str | None = None
     pr: str | None = None
     val_subset: int | None = None
-    """Mid-training evals on a seeded subset of N dev rows instead of the whole dev file."""
+    """Mid-training evals on N seeded rows of the SFT val/test file (monitoring only)."""
 
 
 @dataclass
@@ -177,6 +177,8 @@ def _image_id() -> str:
 class FilePlan:
     dataset: tuple[str, ...]
     val: str | None
+    legacy_val: str | None = None
+    """Pre-1.6 name of the val file (``dev.jsonl``), used only when the revision has no ``val``."""
 
 
 @dataclass(frozen=True)
@@ -224,6 +226,8 @@ class Prepared:
     files: list[str]
     injected: list[str]
     val_note: str | None
+    val_file: str | None
+    val_legacy: bool
     adapter_sha: str | None
     original_yaml: str
     prov: Provenance
@@ -248,7 +252,7 @@ def file_plan(kind: Kind, variant: str) -> FilePlan:
     """Dataset files to inject (spec 3.3); ``variant`` is ``grounded`` or ``plain``."""
     pre = "grounded/" if variant == "grounded" else ""
     if kind == "sft":
-        return FilePlan((f"{pre}sft/train.jsonl",), f"{pre}sft/dev.jsonl")
+        return FilePlan((f"{pre}sft/train.jsonl",), f"{pre}sft/test.jsonl", f"{pre}sft/dev.jsonl")
     if variant == "grounded":
         return FilePlan(("grounded/opsd/voice.jsonl",), None)
     return FilePlan(("opsd/voice.jsonl", "opsd/base.jsonl"), None)
@@ -274,7 +278,7 @@ def _row_id(line: str, index: int) -> str:
 def make_val_subset(
     src: Path, rel: str, n: int, seed: int
 ) -> tuple[Path, dict[str, Any], dict[str, Any]]:
-    """Pick ``n`` rows of the dev file with ``random.Random(seed)``, kept in file order.
+    """Pick ``n`` rows of the SFT val/test file with ``random.Random(seed)``, kept in file order.
 
     Deterministic: the same file, seed and ``n`` give the same rows. ms-swift has no eval-only
     mode and evaluates all of ``val_dataset`` at every eval step
@@ -523,32 +527,49 @@ def _prepare_in(
 ) -> Prepared:
     status, prov = provenance_
     run_id, kind, variant = ids
-    patterns = [*plan.dataset, *([plan.val] if plan.val else [])]
+    patterns = [*plan.dataset, *(f for f in (plan.val, plan.legacy_val) if f)]
     data_dir = _download(deps, status, run_dir, patterns)
     for rel in plan.dataset:
         if not has_rows(data_dir / rel):
             raise Refused(f"dataset {status.version} has no rows in required file {rel}")
     val_note = None
     val: list[str] = []
+    val_rel, legacy = plan.val, False
+    # Narrow legacy shim (#76): a revision with no test file at all, but the pre-1.6 dev file,
+    # uses dev. A test file that exists (even empty) is never replaced by dev.
+    if (
+        plan.val
+        and plan.legacy_val
+        and not (data_dir / plan.val).exists()
+        and (data_dir / plan.legacy_val).exists()
+    ):
+        val_rel, legacy = plan.legacy_val, True
+    val_file: str | None = None
     subset: tuple[dict[str, Any], dict[str, Any]] | None = None
-    if plan.val:
-        if has_rows(data_dir / plan.val):
-            val_path = data_dir / plan.val
+    if val_rel:
+        if has_rows(data_dir / val_rel):
+            val_path = data_dir / val_rel
+            val_file = val_rel
+            if legacy:
+                val_note = f"dataset predates task 1.6 (dev->test rename): using legacy {val_rel}"
             if opts.val_subset is not None:
                 val_path, rec, doc = make_val_subset(
-                    val_path, plan.val, opts.val_subset, int(cfg["seed"])
+                    val_path, val_rel, opts.val_subset, int(cfg["seed"])
                 )
                 subset = (rec, doc)
                 if rec["whole_file"]:
-                    val_note = (
+                    whole = (
                         f"--val-subset {opts.val_subset} >= {rec['rows_total']} rows: "
-                        "the whole dev file is used"
+                        f"the whole {val_rel} is used"
                     )
+                    val_note = f"{val_note}; {whole}" if val_note else whole
             val = [str(val_path)]
         else:
-            val_note = f"{plan.val} is missing or empty: no val_dataset"
+            which = " (legacy pre-1.6 file)" if legacy else ""
+            val_note = f"{val_rel}{which} is missing or empty: no val_dataset"
     if opts.val_subset is not None and subset is None:
-        val_note = f"--val-subset ignored: {val_note or 'this run has no dev file'}"
+        ignored = "--val-subset ignored: this run has no val file"
+        val_note = f"{val_note}; {ignored}" if val_note else ignored
     adapter_local: str | None = None
     adapter_sha: str | None = None
     if adapter:
@@ -581,7 +602,7 @@ def _prepare_in(
         git_sha=git_sha,
         git_dirty=dirty,
     )
-    files = [*plan.dataset, *([plan.val] if plan.val and val else [])]
+    files = [*plan.dataset, *([val_rel] if val_rel and val else [])]
     prep = Prepared(
         run_id=run_id,
         kind=kind,
@@ -594,6 +615,8 @@ def _prepare_in(
         files=files,
         injected=injected,
         val_note=val_note,
+        val_file=val_file,
+        val_legacy=legacy and bool(val),
         adapter_sha=adapter_sha,
         original_yaml=opts.swift_yaml.read_text(),
         prov=prov,
@@ -619,6 +642,12 @@ def lineage_json(prep: Prepared) -> dict[str, Any]:
         out["experiment_only_reason"] = ",".join(prep.prov.reasons)
     if prep.start_adapter:
         out["start_adapter"] = prep.start_adapter
+    out["val_file"] = prep.val_file
+    out["val_legacy_split"] = prep.val_legacy
+    if prep.val_subset:
+        out["val_subset"] = {
+            k: prep.val_subset[k] for k in ("n", "seed", "source_file", "rows_total", "sha256")
+        }
     return out
 
 
@@ -651,6 +680,9 @@ def run_tags(opts: RunOptions, prep: Prepared) -> dict[str, str]:
         tags["cxv.experiment_only_reason"] = ",".join(prov.reasons)
     if prov.partial is not None:
         tags["cxv.dataset_partial"] = "true" if prov.partial else "false"
+    if prep.val_file:
+        tags["cxv.val_file"] = prep.val_file
+        tags["cxv.val_legacy_split"] = "true" if prep.val_legacy else "false"
     return tags
 
 
@@ -711,6 +743,8 @@ def _base_payload(prep: Prepared) -> dict[str, Any]:
         "experiment_only": prep.prov.experiment_only,
         "start_adapter": prep.start_adapter,
         "val_subset": prep.val_subset,
+        "val_file": prep.val_file,
+        "val_legacy_split": prep.val_legacy,
     }
 
 
@@ -825,6 +859,8 @@ def _initial_state(
         "partial_logged": False,
         "max_steps": opts.max_steps,
         "val_subset": prep.val_subset,
+        "val_file": prep.val_file,
+        "val_legacy_split": prep.val_legacy,
         "push": opts.push,
         "model_repo": deps.model_repo,
         "config_hash": prep.config_hash,

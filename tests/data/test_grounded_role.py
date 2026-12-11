@@ -31,7 +31,7 @@ def _cfg() -> DataConfig:
             },
             "score": {"judge": {"backend": "anthropic", "model": "m"}},
             "mix": {"opd_prompts": {"voice": 1.0}},
-            "split": {"dev": 0.0, "eval": 0.0},
+            "split": {"test": 0.0, "eval": 0.0},
             "grounded": {
                 "docs_source": "multidoc2dial",
                 "retriever": {"backend": "multidoc2dial"},

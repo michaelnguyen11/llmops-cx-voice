@@ -131,7 +131,7 @@ def data_build(
     ] = False,
     label_splits: Annotated[
         str,
-        typer.Option(help="Grounded: splits to label, comma-separated of train,dev,eval"),
+        typer.Option(help="Grounded: splits to label, comma-separated of train,test,eval"),
     ] = "train",
     label_cache_only: Annotated[
         bool,
@@ -236,8 +236,8 @@ def train_run(
         int | None,
         typer.Option(
             min=1,
-            help="Evaluate during training on N seeded dev rows (same rows every eval) "
-            "instead of the whole dev file",
+            help="Evaluate during training on N seeded rows of the SFT val/test file "
+            "(monitoring only, never for checkpoint selection) instead of the whole file",
         ),
     ] = None,
 ) -> None:

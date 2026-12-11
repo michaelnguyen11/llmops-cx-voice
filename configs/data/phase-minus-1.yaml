@@ -38,6 +38,6 @@ data:
     opd_prompts: {voice: 0.7, base: 0.3}
   split:
     by: conversation
-    dev: 0.05
+    test: 0.05
     eval: 0.05
     seed: 42

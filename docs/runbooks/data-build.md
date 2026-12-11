@@ -78,7 +78,7 @@ just before redaction (not on a cache hit) and logs the available GB. Workers ru
 | `--score-limit N` | Pilot: score only the first N eligible turns. Needs `--no-publish`; a pilot is never published (`publish` also refuses it) |
 | `--stored-only` | Score from the verdicts already in the judge store only (see "Partial dataset from stored verdicts"). Starts no `claude` and makes no API call; needs no `claude` binary. Refused (exit 3) with `--no-score` or `--score-limit` |
 | `--judge-concurrency N` | Parallel `claude -p` calls (default `CXV_JUDGE_CONCURRENCY` or 4) |
-| `--out-dir` | Local directory (default `$CXV_CACHE_DIR/data/<config hash>-e<E>-<scored\|unscored>[-limit<N>][-score<N>][-label<N>][-ls<splits>]`; a sample never shares a directory with a full build) |
+| `--out-dir` | Local directory (default `$CXV_CACHE_DIR/data/<config hash>-e<E>-<scored\|unscored>[-limit<N>][-score<N>][-label<N>][-ls<splits>]`; a sample never shares a directory with a full build; `<splits>` keeps the legacy name, so `--label-splits train,test,eval` gives `-lstrain+dev+eval`, the same directory as before the `dev` -> `test` rename of task 1.6) |
 | `--label-limit N` / `--label-all` / `--no-label`, `--label-splits`, `--label-cache-only` | Grounded config only: label stage (G.3). See `docs/runbooks/grounded-retrieve.md` |
 
 With `backend: anthropic`, no `--no-score` and no `ANTHROPIC_API_KEY`, the build is refused (exit 3) and names
@@ -218,11 +218,11 @@ CXV_CLAUDE_BIN=/nonexistent uv run cxv data build --config configs/data/phase-mi
   turn, is not a training target. Counts: manifest `build.stored_only`, `build.partial`,
   `build.turns_scored` / `build.turns_total`, metrics `score.stored_only`, `score.partial`, `score.scored`,
   `score.eligible_turns`. It is not a pilot: it can be published.
-- The build is **partial** while any eligible turn is unscored. A partial publish pushes only train/dev
+- The build is **partial** while any eligible turn is unscored. A partial publish pushes only train/test
   SFT and the OPSD files, plus `manifest.json` (eval entries removed) and `README.md`. **No eval file
-  (plain or grounded) is pushed, and `eval-vE` is neither checked nor created**, so no test set is
+  (plain or grounded) is pushed, and `eval-vE` is neither checked nor created**, so no eval set is
   frozen; no `--freeze-unscored-eval` is needed. The tag is the next free `vN`.
-- The card starts with `PARTIAL: X of Y turns scored (stored-only build); test set not included or
+- The card starts with `PARTIAL: X of Y turns scored (stored-only build); eval set not included or
   frozen; not for approval; the complete scored set will be a later version`. MLflow run tags:
   `cxv.partial=true`, `cxv.turns_scored`, `cxv.turns_total`, `eval_state=skipped`.
 - `cxv data approve` refuses a partial version (exit 3, no override flag, also with `--allow-unscored`).

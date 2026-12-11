@@ -3,7 +3,7 @@
 Runs after ``label`` (G.3). Input: the MultiDoc2Dial conversations with ``meta.retrieval`` (G.2) and
 ``meta.grounding_labels`` (G.3), the retrieved chunk store, and the ``filler_source`` (ABCD)
 conversations of the plain build after clean / redact / de-macro (/ score): the same in-memory list
-the plain format reads, never a second load. Output: rows for ``grounded/sft/{train,dev}.jsonl``,
+the plain format reads, never a second load. Output: rows for ``grounded/sft/{train,test}.jsonl``,
 ``grounded/opsd/voice.jsonl`` and ``grounded/eval/eval-grounded-vE.jsonl`` plus a manifest.
 
 Targets are real human agent text. Claude only labelled the chunks (G.3); nothing here writes
@@ -69,12 +69,12 @@ side by side, so a shortfall is visible.
 converted turns (labelled, at least one
 ``supports`` chunk, all claims supported, passing the target rules) / eligible MultiDoc2Dial
 agent turns (spec 3.4: a customer message right before it, the only case that can become a row,
-and not small talk), both over the labelled splits among train and dev (``--label-splits``; the
-default labels train only, so dev is not counted until it is labelled). The manifest also holds
+and not small talk), both over the labelled splits among train and test (``--label-splits``; the
+default labels train only, so test is not counted until it is labelled). The manifest also holds
 the projected share (supply / LABELLED eligible turns: the value a full label run would
 measure). A full build below the threshold raises :class:`GroundedShareError` (a
 :class:`~cx_voice.data.format.MixError`, exit 1); a pilot build records a warning. Rows of a
-conversation stay in its split: train -> SFT train and OPSD prompts, dev -> SFT dev, eval ->
+conversation stay in its split: train -> SFT train and OPSD prompts, test -> SFT test, eval ->
 eval items (``expected_behavior`` answer / abstain / small_talk). Turns of a split that the
 label stage did not cover are skipped (``no_label``). A non-pilot build never writes (or
 freezes) an empty grounded eval file: it is skipped, warned about and counted.
@@ -209,7 +209,7 @@ MD2D: Final = "multidoc2dial"
 ABCD_DOMAIN: Final = "abcd"
 
 GROUNDED_SFT_TRAIN: Final = "grounded/sft/train.jsonl"
-GROUNDED_SFT_DEV: Final = "grounded/sft/dev.jsonl"
+GROUNDED_SFT_TEST: Final = "grounded/sft/test.jsonl"
 GROUNDED_OPSD_VOICE: Final = "grounded/opsd/voice.jsonl"
 GROUNDED_MANIFEST: Final = "grounded/manifest.json"
 EXPECTED: Final[dict[str, ExpectedBehavior]] = {
@@ -530,7 +530,7 @@ class VariantReport:
     """Converted rows (all splits) whose shown chunks are cross-domain fillers only."""
     label_splits: list[str] = field(default_factory=lambda: ["train"])
     share_splits: list[str] = field(default_factory=lambda: ["train"])
-    """Splits counted in ``min_grounded_share`` (the labelled ones among train and dev)."""
+    """Splits counted in ``min_grounded_share`` (the labelled ones among train and test)."""
     grounded_rows: int = 0
     grounded_supply: int = 0
     eligible_turns: int = 0
@@ -740,7 +740,7 @@ class VariantReport:
 @dataclass
 class VariantsResult:
     sft_train: list[SFTRow]
-    sft_dev: list[SFTRow]
+    sft_test: list[SFTRow]
     opsd_voice: list[OPSDRow]
     eval_items: list[EvalItem]
     report: VariantReport
@@ -1537,7 +1537,7 @@ def _doc_overlap(convs: Sequence[Conversation]) -> dict[str, Any]:
                 docs.setdefault(split, set()).add(str(ref["doc_id"]))
     train = docs.get("train", set())
     out: dict[str, Any] = {"docs_by_split": {s: len(v) for s, v in sorted(docs.items())}}
-    for s in ("dev", "eval"):
+    for s in ("test", "eval"):
         v = docs.get(s, set())
         out[f"{s}_docs_also_in_train"] = len(v & train)
         out[f"{s}_docs_share_in_train"] = (len(v & train) / len(v)) if v else None
@@ -1569,7 +1569,7 @@ def build_variants(
 ) -> VariantsResult:
     """Build every grounded row (module docstring). ``sent``: turns the label stage sent to the
     judge, so a missing label is ``label_failed`` rather than ``no_label``. ``label_splits``:
-    the splits the label stage covered (``min_grounded_share`` counts those among train, dev).
+    the splits the label stage covered (``min_grounded_share`` counts those among train, test).
 
     ``chunks`` must hold every candidate id (retrieved and gold); see
     :func:`cx_voice.data.label.with_gold_chunks`.
@@ -1579,8 +1579,8 @@ def build_variants(
         raise ValueError("build_variants needs data.grounded")
     seed = cfg.split.seed
     rep = VariantReport(top_k=g.retriever.top_k, min_share=g.min_grounded_share)
-    rep.label_splits = [s for s in ("train", "dev", "eval") if s in label_splits]
-    rep.share_splits = [s for s in ("train", "dev") if s in label_splits]
+    rep.label_splits = [s for s in ("train", "test", "eval") if s in label_splits]
+    rep.share_splits = [s for s in ("train", "test") if s in label_splits]
     phrases = tuple(link_phrases) if link_phrases is not None else default_link_phrases()
     rep.link_phrases, rep.link_phrases_sha256 = list(phrases), link_phrases_sha256(phrases)
     md2d = sorted(md2d_convs, key=lambda c: c.conversation_id)
@@ -1602,7 +1602,7 @@ def build_variants(
     weights: dict[str, float] = {str(k): float(v) for k, v in g.variants.items()}
 
     out = VariantsResult([], [], [], [], rep)
-    for split in ("train", "dev", "eval"):
+    for split in ("train", "test", "eval"):
         split_cands = [c for c in cands if c.split == split]
         for c in split_cands:
             pool = "grounded_eligible_nc" if c.grounded_eligible else f"{c.origin}.{c.variant}"
@@ -1696,9 +1696,9 @@ def _emit(
             rep.drops[f"{c.variant}.opsd_too_long"] += 1
         else:
             out.opsd_voice.append(opsd)
-    elif split == "dev":
+    elif split == "test":
         row = _sft(c, target)
-        out.sft_dev.append(row)
+        out.sft_test.append(row)
     else:
         row = _eval(c, target)
         out.eval_items.append(row)
@@ -1820,7 +1820,7 @@ def write_variants(
     eval_name = grounded_eval_path(eval_version)
     files: dict[str, Sequence[SFTRow | OPSDRow | EvalItem]] = {
         GROUNDED_SFT_TRAIN: res.sft_train,
-        GROUNDED_SFT_DEV: res.sft_dev,
+        GROUNDED_SFT_TEST: res.sft_test,
         GROUNDED_OPSD_VOICE: res.opsd_voice,
         eval_name: res.eval_items,
     }
@@ -1874,7 +1874,7 @@ __all__ = [
     "EXPECTED",
     "GROUNDED_MANIFEST",
     "GROUNDED_OPSD_VOICE",
-    "GROUNDED_SFT_DEV",
+    "GROUNDED_SFT_TEST",
     "GROUNDED_SFT_TRAIN",
     "MAX_HOLD_REUSE",
     "NC_MD2D_MIN_SHARE",

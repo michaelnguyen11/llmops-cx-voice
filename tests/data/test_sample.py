@@ -23,7 +23,7 @@ from cx_voice.data import cli_ops
 from cx_voice.data import publish as pub
 from cx_voice.data import score as score_mod
 from cx_voice.data.build import STAGES, BuildResult, build_dataset
-from cx_voice.data.format import SFT_DEV, SFT_TRAIN, data_config_hash, split_key
+from cx_voice.data.format import SFT_TEST, SFT_TRAIN, data_config_hash, split_key
 from cx_voice.data.sample import (
     BudgetError,
     SampleReport,
@@ -402,7 +402,7 @@ def build(cfg: DataConfig, out: Path, scorer: Any = None, eval_version: int = 1)
 def _output_conversations(res: BuildResult) -> set[str]:
     """Conversation ids behind every row of every output file."""
     ds = res.dataset
-    rows: list[Any] = [*ds.sft_train, *ds.sft_dev, *ds.opsd_voice, *ds.opsd_base, *ds.eval_items]
+    rows: list[Any] = [*ds.sft_train, *ds.sft_test, *ds.opsd_voice, *ds.opsd_base, *ds.eval_items]
     return {r.id.split("#", 1)[0] for r in rows}
 
 
@@ -458,7 +458,7 @@ def test_no_budget_build_is_unchanged(tmp_path: Path) -> None:
     full = build(everything, tmp_path / "full", StubJudge())
     kept = full.manifest["build"]["sample"]["by_source"]
     assert all(s["conversations_sampled"] == s["conversations_available"] for s in kept.values())
-    files = (SFT_TRAIN, SFT_DEV, "opsd/voice.jsonl", "opsd/base.jsonl", "eval/eval-v1.jsonl")
+    files = (SFT_TRAIN, SFT_TEST, "opsd/voice.jsonl", "opsd/base.jsonl", "eval/eval-v1.jsonl")
     for name in files:
         a = (tmp_path / "plain" / name).read_bytes()
         assert a == (tmp_path / "full" / name).read_bytes(), name
@@ -584,7 +584,7 @@ def test_build_records_pass_rate_in_manifest_and_metrics(tmp_path: Path) -> None
     on_disk = json.loads((tmp_path / "out" / "manifest.json").read_text())
     assert on_disk["build"]["score_pass"] == sp
     # no twitter row survives the filter: the set is what passes, never topped up
-    assert not any(r.source == "twitter" for r in res.dataset.sft_train + res.dataset.sft_dev)
+    assert not any(r.source == "twitter" for r in res.dataset.sft_train + res.dataset.sft_test)
 
 
 def test_unscored_build_has_no_pass_rate(tmp_path: Path) -> None:
