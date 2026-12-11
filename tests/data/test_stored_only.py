@@ -26,6 +26,7 @@ from cx_voice.common.tracking import Tracker
 from cx_voice.data import cli_ops
 from cx_voice.data import publish as pub
 from cx_voice.data.build import BuildResult, build_dataset
+from cx_voice.data.format import FrozenEvalError
 from cx_voice.data.publish import PublishRefused
 from cx_voice.data.score import (
     StoredMiss,
@@ -410,7 +411,6 @@ def test_partial_publish_keeps_local_manifest_and_strips_grounded_eval(
     partial_build.manifest["files"][gname] = entry
     partial_build.manifest["build"]["grounded"] = {"variants": {"files": {gname: entry}}}
     local = partial_build.out_dir / "manifest.json"
-    before = local.read_bytes()
     hub = FakeHub()
     run_publish(hub, tracker, partial_build)
     assert gname not in hub.uploads[0]["files"]
@@ -418,7 +418,15 @@ def test_partial_publish_keeps_local_manifest_and_strips_grounded_eval(
     assert gname not in pushed["files"]
     assert gname not in pushed["build"]["grounded"]["variants"]["files"]
     assert not any(pub.is_eval_file(n) for n in pushed["files"])
-    assert local.read_bytes() == before and b"eval/eval-v1.jsonl" in before  # local copy is whole
+    kept = json.loads(local.read_text())  # local copy is whole, and linked to its MLflow run
+    assert "eval/eval-v1.jsonl" in kept["files"] and gname in kept["files"]
+    assert gname in kept["build"]["grounded"]["variants"]["files"]
+    assert (
+        kept["build"]["mlflow_run_id"]
+        == json.loads(hub.read_file(REPO, "dataset", "manifest.json", "v1"))["build"][
+            "mlflow_run_id"
+        ]
+    )
 
 
 def test_approve_refuses_with_only_the_mlflow_tag_set(
@@ -533,3 +541,69 @@ def test_approve_refuses_a_manifest_without_an_eval_file(
     with pytest.raises(PublishRefused, match="no eval file"):
         pub.approve(hub, tracker, REPO, "v1", allow_unscored=True)  # type: ignore[arg-type]
     assert "v1-approved" not in hub.tags
+
+
+def test_complete_stored_only_run_after_a_partial_one_in_the_same_dir(tmp_path: Path) -> None:
+    run_dir = tmp_path / "store"
+    fill_store(run_dir, tmp_path, keep=0.3)
+    assert stored_build(tmp_path, run_dir, "same").partial
+    eval_file = tmp_path / "same" / "eval" / "eval-v1.jsonl"
+    before = eval_file.read_bytes()
+    fill_store(run_dir, tmp_path, keep=1.0)
+    done = stored_build(tmp_path, run_dir, "same")  # the leftover eval file froze nothing
+    assert not done.partial and eval_file.read_bytes() != before
+    eval_file.write_bytes(b"{}\n")  # a complete build's eval file is checked again
+    with pytest.raises(FrozenEvalError):
+        stored_build(tmp_path, run_dir, "same")
+
+
+def test_grounded_complete_stored_only_run_after_a_partial_one_in_the_same_dir(
+    settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    data_dir: Path,  # noqa: F811
+) -> None:
+    from test_label_cache_only_build import _StoreWriter, grounded_config
+
+    from cx_voice.common.config import load_data_config
+    from cx_voice.data import label as lb
+
+    path = grounded_config(tmp_path)
+    cfg = load_data_config(path, env=cli_ops.config_env(settings, no_score=False))
+    writer = _StoreWriter(settings.cxv_runs_dir / "label" / lb.label_run_name(cfg.score), cfg)
+    rec = Recorder()
+    monkeypatch.setattr(cli_ops, "git_state", lambda _repo: ("abc1234", False))
+    fill = grounded_opts(path, tmp_path, stored_only=False, label_limit=50, out_dir=tmp_path / "f")
+    code, out = cli_ops.run_build(
+        settings, fill, print, scorer=rec, analyzer=lambda t: [], label_judge=writer
+    )
+    assert code == 0 and rec.items, out
+    store = JudgeStore(
+        settings.cxv_runs_dir / "score" / cli_ops.score_run_name(cfg), build_spec(cfg.score)
+    )
+
+    def keep(share: float) -> None:
+        for item in rec.items[: int(len(rec.items) * share)]:
+            store.put(item.content_sha, StubJudge.run(rec, [item])[item.custom_id])
+
+    for cls, name in ((judge_cli.ClaudeCliJudge, "run"), (judge.Judge, "run")):
+        monkeypatch.setattr(cls, name, boom)
+    monkeypatch.setattr(judge_cli.ClaudeCliJudge, "check_ready", boom)
+    monkeypatch.setattr(judge, "make_client", boom)
+    monkeypatch.setattr(cli_ops, "make_client", boom)
+    monkeypatch.setattr(cli_ops, "make_scorer", boom)
+    opts = grounded_opts(
+        path, tmp_path, label_limit=50, label_cache_only=True, out_dir=tmp_path / "same"
+    )
+    gname = tmp_path / "same" / "grounded" / "eval" / "eval-grounded-v1.jsonl"
+    keep(0.3)
+    code, out = cli_ops.run_build(settings, opts, print, analyzer=lambda t: [])
+    assert code == 0 and out["partial"] is True and gname.exists(), out
+    gname.write_bytes(b"{}\n")  # a leftover that differs: it was never frozen
+    keep(1.0)
+    code, out = cli_ops.run_build(settings, opts, print, analyzer=lambda t: [])
+    assert code == 0 and out["partial"] is False, out
+    assert gname.read_bytes() != b"{}\n"
+    gname.write_bytes(b"{}\n")  # after a complete build the grounded eval file is checked again
+    code, out = cli_ops.run_build(settings, opts, print, analyzer=lambda t: [])
+    assert code != 0 and gname.read_bytes() == b"{}\n", out

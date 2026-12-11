@@ -239,10 +239,14 @@ CXV_CLAUDE_BIN=/nonexistent uv run cxv data build --config configs/data/phase-mi
   keyed on input, config and code, so a stale entry is a miss, never a wrong hit; a rewrite replaces
   the file atomically, so the earlier build's copy is never changed), for example
   `mkdir -p <stored dir>/.stages && ln <earlier dir>/.stages/* <stored dir>/.stages/`. Re-running into
-  the same dir after the store grew is fine: a partial build freezes no eval file, so the local `eval/`
-  file is simply rewritten.
-- A partial publish uploads a staged copy: the local `manifest.json` keeps its eval entries; only the
-  Hub and MLflow copies are stripped.
+  the same dir after the store grew is fine, also when that run is complete: a partial build freezes no
+  eval file, so its local `eval/` file is a leftover and is simply rewritten (the local check comes
+  back once the dir's last build was complete; the Hub `eval-vE` check always runs).
+- A partial publish uploads a staged copy: the local `manifest.json` keeps its eval entries (and
+  gets the MLflow run id); only the Hub and MLflow copies are stripped. The Hub upload adds files and
+  deletes none, so if the repo's `main` already holds an eval file from an earlier full version, that
+  file is still in the partial `vN` tree; the partial manifest does not list it and approval is refused
+  anyway.
 - Finish with the normal full build (no flag, the judge resumes from the store): it becomes the next `vN`
   and its `eval-vE` is created then.
 

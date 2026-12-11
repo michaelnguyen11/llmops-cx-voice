@@ -478,8 +478,7 @@ def _link_run(
     build = result.manifest["build"]
     build["mlflow_run_id"] = run_id
     build["attempt_group"] = attempt_group
-    if not result.partial:  # a partial build keeps its full local manifest (Hub copy is cut)
-        _write_manifest(result.out_dir, result.manifest)
+    _write_manifest(result.out_dir, result.manifest)  # local copy stays whole (Hub copy is cut)
     card = render_card(cfg, result, version, git_commit=git[0], git_dirty=git[1])
     (result.out_dir / CARD).write_text(card, encoding="utf-8")
     return card
