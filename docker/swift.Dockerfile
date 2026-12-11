@@ -26,6 +26,14 @@ RUN pip freeze | sort > /opt/freeze-before.txt \
       "ms-swift @ git+https://github.com/modelscope/ms-swift.git@${MS_SWIFT_REF}" \
       "mlflow-skinny==3.18.0" \
       "qwen_vl_utils==0.0.14" \
+      "flash-linear-attention==0.6.1" "fla-core==0.6.1"
+# Qwen3.5 Gated DeltaNet fast path (R.8). Without these, transformers runs its torch fallbacks
+# (modeling_qwen3_5.py, integrations/hub_kernels.py:822): ~1.8x slower SFT steps on the GB10.
+# fla is pure Python + Triton. causal-conv1d has no aarch64 wheel, so it is built for sm_121
+# against the image's torch (no build isolation, so pip cannot pull another torch).
+# Parity and speed: scripts/gb10/kernel_parity.py, docs/runbooks/gb10-notes.md.
+RUN MAX_JOBS=8 TORCH_CUDA_ARCH_LIST="12.1" CAUSAL_CONV1D_FORCE_BUILD=TRUE \
+    pip install --no-cache-dir --no-build-isolation -c /opt/keep-constraints.txt "causal-conv1d==1.7.0" \
  && pip freeze | sort > /opt/freeze-after.txt
 # Fail the build if any protected package changed.
 RUN python - <<'PY'

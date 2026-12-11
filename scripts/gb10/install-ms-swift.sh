@@ -28,7 +28,8 @@ docker run -i --rm --gpus all --ipc=host "$IMAGE" python - <<'PY'
 import importlib.metadata as md, torch
 cap = torch.cuda.get_device_capability()
 print("torch", torch.__version__, "cuda", torch.version.cuda, "device", torch.cuda.get_device_name(0), "cap", cap)
-for pkg in ("ms-swift", "vllm", "transformers", "peft", "trl", "accelerate", "deepspeed", "flash-attn", "triton", "mlflow-skinny"):
+for pkg in ("ms-swift", "vllm", "transformers", "peft", "trl", "accelerate", "deepspeed", "flash-attn", "triton", "mlflow-skinny",
+            "flash-linear-attention", "fla-core", "causal-conv1d"):
     try:
         print(f"{pkg:14s}", md.version(pkg))
     except md.PackageNotFoundError:
@@ -59,4 +60,18 @@ if __name__ == "__main__":
     out = llm.generate(["Say hi to a customer in five words."], SamplingParams(max_tokens=16, temperature=0))
     print("vLLM ok:", out[0].outputs[0].text.strip())
 PY
+# Qwen3.5 Gated DeltaNet fast path (R.8): transformers must resolve fla + causal_conv1d, and the
+# kernels must match the torch fallbacks within bf16 noise on sm_121.
+docker run -i --rm --gpus all --ipc=host -v "$PWD/scripts/gb10:/scripts:ro" "$IMAGE" \
+  python /scripts/kernel_parity.py --ops | tee /dev/stderr | python3 -c '
+import json, sys
+got = {}
+for line in sys.stdin:
+    if line.startswith("PARITY "):
+        rec = json.loads(line[7:]); got[rec.pop("check")] = rec
+fp, ops = got.get("fast_path", {}), got.get("ops", {})
+assert fp and all(fp.values()), f"Gated DeltaNet fast path not resolved: {fp}"
+assert ops and max(ops.values()) < 0.03, f"kernel parity off: {ops}"
+print("Gated DeltaNet fast path: ok", ops)'
+
 echo "OK: record the versions above in docs/runbooks/gb10-notes.md"
