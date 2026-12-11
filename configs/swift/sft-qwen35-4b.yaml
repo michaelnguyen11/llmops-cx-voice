@@ -20,6 +20,9 @@ per_device_train_batch_size: 8              # swift/trainers/arguments.py:130
 gradient_accumulation_steps: 2              # swift/trainers/arguments.py:132
 # Default 1 (trainers/arguments.py:131): the smoke run's dev eval (1,352 rows) took 20 min at batch 1.
 per_device_eval_batch_size: 8               # swift/trainers/arguments.py:131
+# 2.3: batches pad to their longest row (sdpa; packing needs flash_attn, spec 3.2), so group
+# rows of similar length (train only; eval turns it off: swift/trainers/mixin.py:1496-1498, :1546).
+group_by_length: true                       # HF TrainingArguments; swift/trainers/mixin.py:1496
 gradient_checkpointing: true                # swift/trainers/arguments.py:135
 save_steps: 500                             # HF TrainingArguments field, inherited: swift/trainers/arguments.py:335
 # eval_strategy follows save_strategy (swift/trainers/arguments.py:419-427); one dev eval per save.
