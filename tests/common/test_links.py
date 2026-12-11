@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
 import sys
@@ -145,8 +146,10 @@ def test_tidy_keeps_content(reply: str, text: str) -> None:
 
 def test_urlless_and_resolvable_in_one_reply() -> None:
     out = _r("Install it {{link:1}}.\nRenewal article: {{link:2}}")
-    assert out.text == f"Install it {URL1}."
+    assert out.text == f"Install it {URL1}.\nRenewal article"  # G.10: "Renewal" is content
     assert out.linked == (1,) and out.flags == ("link_not_linkable",)
+    out = _r("Install it {{link:1}}.\nSee the article: {{link:2}}")
+    assert out.text == f"Install it {URL1}." and out.flags == ("link_not_linkable",)
 
 
 def test_multidoc2dial_link_resolves_but_cannot_be_rendered_offline() -> None:
@@ -179,7 +182,8 @@ def test_multidoc2dial_link_resolves_but_cannot_be_rendered_offline() -> None:
         ("Renew online. Link: {{link:n}}", "Renew online.", ("malformed_link",)),
         ("Renew online.\nSee https://evil.example.com/x", "Renew online.", ("raw_url",)),
         ("Renew at ssa.gov today.", "Renew at today.", ("raw_url",)),
-        ("Renew online. Short link: bit.ly/abc", "Renew online.", ("raw_url",)),
+        ("Renew online. Short link: bit.ly/abc", "Renew online. Short link", ("raw_url",)),  # G.10
+        ("Renew online. See this link: bit.ly/abc", "Renew online.", ("raw_url",)),
         ("Renew online (https://x.gov/a).", "Renew online.", ("raw_url",)),
     ],
 )
@@ -452,56 +456,24 @@ def test_every_mined_closing_phrase_is_removed_whole() -> None:
 
 # --- G.10: a render never turns a reply that holds content into an empty one ------------------
 
-CONTENT = [
-    "Rates vary by state",
-    "The fee is $25",
-    "Your claim was approved",
-    "Fill it out",
-    "Print the page",
-    "Print this page",
-    "Fill out the form",
-    "Install guide",
-    "Renew online",
-    "Call 555-1234",
-    "It depends on the plan",
-    "Turn it on",
-]
-LEAD_INS = ["See", "Here you go", "Check it out", "Details:", "Here's the link:", "More info here:"]
-SEPS = [" ", ": ", " - ", " \u2013 ", ", ", ". ", "\n", ".\n\n"]
-UNRENDERABLE = [WITH_URL, NO_URL, MD2D]  # 2: not linkable, 3: linkable without url
-LINKS = ["{{link:2}}", "{{link:3}}", "{{link:4}}"]  # no linkable chunk / no url / no chunk
+
+def _load_cases() -> Any:
+    """``reports/eval/render_cases.py``: the generators the render diff script shares."""
+    path = Path(__file__).resolve().parents[2] / "reports" / "eval" / "render_cases.py"
+    spec = importlib.util.spec_from_file_location("render_cases", path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["render_cases"] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 
-def _content_replies() -> list[tuple[str, str]]:
-    """``(reply, content)``: replies whose only text besides lead-ins is ``content``, every link
-    unrenderable."""
-    out: list[tuple[str, str]] = []
-    for content in CONTENT:
-        for link in LINKS:
-            for sep in SEPS:
-                out += [
-                    (f"{content}{sep}{link}", content),
-                    (f"{content}{sep}{link}.", content),
-                    (f"{link}{sep}{content}", content),
-                ]
-                for lead in LEAD_INS:
-                    out += [
-                        (f"{content}{sep}{lead} {link}", content),
-                        (f"{lead} {link}{sep}{content}", content),
-                    ]
-            out.append((f"{content}\n{link}", content))
-            out.append((f"({link}) {content}", content))
-    for phrase in _resource()["phrases"]:
-        template = phrase["template"].replace("{{link:n}}", "{{link:2}}")
-        for content in CONTENT:
-            for sep in SEPS:
-                out.append((f"{content}{sep}{template}", content))
-                out.append((f"{template}{sep}{content}", content))
-    return out
+CASES = _load_cases()
+UNRENDERABLE = CASES.SETUPS["unrenderable"]
 
 
 def test_a_reply_with_content_is_never_rendered_empty() -> None:
-    replies = _content_replies()
+    replies = CASES.content_replies()
     assert len(replies) > 2000
     for reply, content in replies:
         out = render_links(reply, UNRENDERABLE)
@@ -550,3 +522,35 @@ def test_a_reply_of_only_links_and_lead_ins_may_render_empty(reply: str) -> None
 def test_no_empty_render_before_after() -> None:
     assert render_links("Fill it out {{link:2}}", UNRENDERABLE).text == "Fill it out"
     assert render_links("Print the page {{link:2}}", UNRENDERABLE).text == "Print the page"
+
+
+def test_content_is_kept_when_other_text_follows() -> None:
+    """G.10 partial-content rule: every clause removal is strict, not only the rescue of an
+    otherwise empty reply, so ``Fill it out {{link:2}}`` keeps its clause before a follower."""
+    replies = CASES.followed_replies()
+    assert len(replies) > 1000
+    for reply, content in replies:
+        out = render_links(reply, UNRENDERABLE)
+        assert content in out.text, (reply, out.text)
+        assert "{{" not in out.text, (reply, out.text)
+
+
+@pytest.mark.parametrize(
+    ("reply", "text"),
+    [
+        ("Fill it out {{link:2}}\nThanks", "Fill it out\nThanks"),
+        ("Print the page {{link:2}}\nThanks", "Print the page\nThanks"),
+        ("Print the page: {{link:2}}\n\nThanks!", "Print the page\n\nThanks!"),
+        ("Fill it out {{link:2}}. Thanks", "Fill it out. Thanks"),
+        ("Hi!\nFill it out {{link:2}}\nThanks", "Hi!\nFill it out\nThanks"),
+        ("Fill it out - {{link:2}} Thanks", "Fill it out. Thanks"),
+        ("Fill it out: {{link:2}} Thanks", "Fill it out. Thanks"),
+        ("Renew via: {{link:2}} and pay.", "Renew via and pay."),
+        ("Fill it out, see {{link:2}}\nThanks", "Fill it out\nThanks"),
+        # a real lead-in still goes whole, whatever follows
+        ("Here's the link: {{link:2}}\nThanks", "Thanks"),
+        ("Renew online.\nCheck it out {{link:2}}\nThanks", "Renew online.\nThanks"),
+    ],
+)
+def test_partial_content_is_kept(reply: str, text: str) -> None:
+    assert render_links(reply, UNRENDERABLE).text == text

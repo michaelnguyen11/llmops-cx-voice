@@ -47,10 +47,11 @@ customer:
 * when the link ends its sentence (only closing punctuation after it on the line) and the clause
   before it, from the last sentence end on that line, is a *lead-in* (it holds no other
   placeholder, and it is empty, or is one of the :data:`LEAD_IN_PHRASES` (the closing phrases
-  mined from real agents), or ends with ``:`` or a dash and has at most
-  :data:`LEAD_IN_COLON_MAX_WORDS` words ending in a lead-in word ("Details:", "Here's the
-  link:", "here -"), or has at most :data:`LEAD_IN_MAX_WORDS` words, no comma, and ends with a
-  :data:`LEAD_IN_WORDS` word: "See", "Here you go", "Check it out"), the whole clause goes:
+  mined from real agents), or is made only of :data:`LEAD_IN_VOCAB` words and either ends with
+  ``:`` or a dash with at most :data:`LEAD_IN_COLON_MAX_WORDS` words ending in a lead-in word
+  ("Details:", "Here's the link:", "here -"), or has at most :data:`LEAD_IN_MAX_WORDS` words,
+  no comma, ending with a :data:`LEAD_IN_WORDS` word: "See", "Here you go", "Check it out"), the
+  whole clause goes:
   ``"Hope that helps. Here's the article: {{link:9}}"`` becomes ``"Hope that helps."``, and a
   line left empty is removed with its line break;
 * when the clause is not a lead-in but its last comma- or semicolon-separated part is (``"You can
@@ -64,14 +65,19 @@ customer:
   555-1234."`` keeps its ``or``): ``"You can apply on the SSA website {{link:2}}"`` becomes
   ``"You can apply on the SSA website"``.
 
-A render never turns a reply that holds content into an empty one: when the tidy above would
-leave nothing, a clause goes only if it is a :data:`LEAD_IN_PHRASES` phrase or made only of
-:data:`LEAD_IN_VOCAB` words, otherwise it stays and only its link (and the ``:`` or dash after
-it) goes: ``"Fill it out {{link:2}}"`` becomes ``"Fill it out"``. (A token glued to a placeholder,
-``Thanks!{{link:1}}``, goes whole with the placeholder, step 2, and counts as part of it.) The
-reply is empty only when it is made of links, URLs and lead-ins alone, and is then flagged
-``empty_reply``. A reply with nothing to render
-is returned unchanged, byte for byte.
+One rule for every removal: a clause (or the last comma-separated part of one) goes only when it
+is a lead-in in the sense above, a :data:`LEAD_IN_PHRASES` phrase or made only of
+:data:`LEAD_IN_VOCAB` words. Any clause with another word is content: only its link (and the
+``:`` or dash after it) goes, wherever the link sits and whatever follows:
+``"Fill it out {{link:2}}\nThanks"`` becomes ``"Fill it out\nThanks"``. So a render never loses
+content, and never turns a reply that holds content into an empty one. (A token glued to a
+placeholder, ``Thanks!{{link:1}}``, goes whole with the placeholder, step 2, and counts as part
+of it.) A reply made of links, URLs and lead-ins alone renders empty and is flagged
+``empty_reply``.
+
+A reply with nothing to render is returned unchanged, byte for byte. That includes an empty or
+blank generation: it gets no flag (nothing was removed), so serving must check ``not
+rendered.text.strip()`` and not only ``empty_reply``.
 """
 
 from __future__ import annotations
@@ -150,11 +156,10 @@ LEAD_IN_FILLER: Final[frozenset[str]] = frozenset(
      "info", "information", "details", "detail", "click", "open", "follow", "there", "docs",
      "documentation", "resource", "resources", "below", "above", "following", "useful", "helpful"}
 )  # fmt: skip
-"""Words a lead-in may hold besides :data:`LEAD_IN_WORDS`. When a removal would leave the whole
-reply empty, a clause goes only if EVERY word is in :data:`LEAD_IN_VOCAB` or it is a
-:data:`LEAD_IN_PHRASES` phrase ("Check it out", "Here you go", "Here's the link"); "Fill it out"
-and "Print the page" hold a content word (``fill``, ``print``) and stay, minus the link. A
-render never turns a reply that holds content into an empty one."""
+"""Words a lead-in may hold besides :data:`LEAD_IN_WORDS`. A clause goes only if EVERY word is in
+:data:`LEAD_IN_VOCAB` or it is a :data:`LEAD_IN_PHRASES` phrase ("Check it out", "Here you go",
+"Here's the link"); "Fill it out" and "Print the page" hold a content word (``fill``,
+``print``) and stay, minus the link."""
 LEAD_IN_VOCAB: Final[frozenset[str]] = LEAD_IN_WORDS | LEAD_IN_FILLER
 
 LEAD_IN_COLON_WORDS: Final[frozenset[str]] = LEAD_IN_WORDS | {"details", "info", "information"}
@@ -229,9 +234,10 @@ def _all_vocab(words: Sequence[str]) -> bool:
 
 
 def _is_leaf_lead_in(c: str) -> bool:
-    """``c`` (no comma, no placeholder) ends with ``:`` or a dash and has at most
-    :data:`LEAD_IN_COLON_MAX_WORDS` words ending in a :data:`LEAD_IN_COLON_WORDS` word, or has at
-    most :data:`LEAD_IN_MAX_WORDS` words ending in a :data:`LEAD_IN_WORDS` word."""
+    """``c`` (no comma, no placeholder) is made only of :data:`LEAD_IN_VOCAB` words and ends with
+    ``:`` or a dash with at most :data:`LEAD_IN_COLON_MAX_WORDS` words ending in a
+    :data:`LEAD_IN_COLON_WORDS` word, or has at most :data:`LEAD_IN_MAX_WORDS` words ending in a
+    :data:`LEAD_IN_WORDS` word. A clause with any other word is content and stays."""
     if not c:
         return True
     if c.endswith(_LEAD_IN_END):
@@ -239,9 +245,10 @@ def _is_leaf_lead_in(c: str) -> bool:
         return not words or (
             len(words) <= LEAD_IN_COLON_MAX_WORDS
             and words[-1].strip(".!?\"'()").casefold() in LEAD_IN_COLON_WORDS
+            and _all_vocab(words)
         )
     words = [w.strip(".!?\"'()").casefold() for w in c.split()]
-    return len(words) <= LEAD_IN_MAX_WORDS and words[-1] in LEAD_IN_WORDS
+    return len(words) <= LEAD_IN_MAX_WORDS and words[-1] in LEAD_IN_WORDS and _all_vocab(words)
 
 
 def _phrase_head(c: str) -> str | None:
@@ -330,19 +337,12 @@ def _join(head: str, tail: str) -> str:
     return head + (" " if head else "") + tail
 
 
-def _is_strict_lead_in(clause: str) -> bool:
-    """The clause is empty, a :data:`LEAD_IN_PHRASES` phrase, or made only of
-    :data:`LEAD_IN_VOCAB` words, so dropping it drops no content."""
-    c = clause.strip().rstrip("".join(_LEAD_IN_END) + " ")
-    return not c or _phrase_key(c) in LEAD_IN_PHRASES or _all_vocab(c.split())
-
-
 def _ends_lead_in(left: str) -> bool:
     """``left`` ends with ``:`` or a spaced dash (the link followed it)."""
     return bool(_DANGLING.search(left.rstrip()))
 
 
-def _remove(text: str, start: int, end: int, *, strict: bool = False) -> str:
+def _remove(text: str, start: int, end: int) -> str:
     """``text`` without ``text[start:end]`` (a link), its line tidied (module docstring)."""
     line_start = text.rfind("\n", 0, start) + 1
     line_end = text.find("\n", end)
@@ -355,8 +355,6 @@ def _remove(text: str, start: int, end: int, *, strict: bool = False) -> str:
         cut = _sentence_start(left)
         clause = left[cut:]
         kept = _strip_lead_in(clause)
-        if kept == "" and strict and not _is_strict_lead_in(clause):
-            kept = None  # the reply would be empty: only the link goes, the clause is content
         if kept == "":
             line = left[:cut].rstrip()
         elif kept is not None:
@@ -364,16 +362,16 @@ def _remove(text: str, start: int, end: int, *, strict: bool = False) -> str:
             line += right.strip()
         else:
             line = _join(left, right.strip())
+    elif _ends_lead_in(left):  # "Fill it out: {{link:2}} Thanks": the label and its colon go
+        cut = _sentence_start(left)
+        kept = _strip_lead_in(left[cut:])  # None: the clause is content and stays
+        head = _DANGLING.sub("", (left[:cut] + (left[cut:] if kept is None else kept)).rstrip())
+        tail = _ORPHAN_DASH.sub("", right.lstrip())
+        if head and head[-1] not in ".!?" and tail[:1].isupper():
+            head += "."  # keep the sentence boundary the lead-in marked
+        line = _join(head, tail)
     else:
-        kept = _strip_lead_in(left[_sentence_start(left) :]) if _ends_lead_in(left) else None
-        if kept is not None:  # "You can check here: {{link:2}} Thanks": the lead-in goes
-            cut = _sentence_start(left)
-            head, tail = (left[:cut] + kept).rstrip(), _ORPHAN_DASH.sub("", right.lstrip())
-            if head and head[-1] not in ".!?" and tail[:1].isupper():
-                head += "."  # keep the sentence boundary the lead-in marked
-            line = _join(head, tail)
-        else:
-            line = _join(left, right)
+        line = _join(left, right)
     if line.strip():
         return text[:line_start] + line + text[line_end:]
     if line_end < len(text):  # drop the line and its line break
@@ -400,18 +398,6 @@ def _next_removal(text: str, chunks: Sequence[RagChunk]) -> tuple[int, int, Link
     return None
 
 
-def _strip(
-    reply: str, chunks: Sequence[RagChunk], flags: set[LinkFlag], *, strict: bool
-) -> tuple[str, bool]:
-    """``reply`` with every unrenderable link removed, ``(text, changed)``; adds the flags."""
-    text, changed = reply, False
-    while (item := _next_removal(text, chunks)) is not None:
-        start, end, flag = item
-        flags.add(flag)
-        text, changed = _remove(text, start, end, strict=strict), True
-    return text, changed
-
-
 def render_links(reply: str, chunks: Sequence[RagChunk]) -> RenderedReply:
     """The reply the customer sees: placeholders replaced by chunk urls, everything else that
     looks like a link removed and flagged (module docstring). ``chunks`` is the ``rag_context``
@@ -419,9 +405,11 @@ def render_links(reply: str, chunks: Sequence[RagChunk]) -> RenderedReply:
     flags: set[LinkFlag] = set()
     if len(links_in(reply)) > MAX_LINKS:
         flags.add("too_many_links")
-    text, changed = _strip(reply, chunks, flags, strict=False)
-    if changed and not text.strip() and reply.strip():  # never empty a reply that holds content
-        text, changed = _strip(reply, chunks, flags, strict=True)
+    text, changed = reply, False
+    while (item := _next_removal(text, chunks)) is not None:
+        start, end, flag = item
+        flags.add(flag)
+        text, changed = _remove(text, start, end), True
     linked: list[int] = []
 
     def _url(m: re.Match[str]) -> str:
