@@ -62,8 +62,10 @@ if __name__ == "__main__":
 PY
 # Qwen3.5 Gated DeltaNet fast path (R.8): transformers must resolve fla + causal_conv1d, and the
 # kernels must match the torch fallbacks within bf16 noise on sm_121.
-docker run -i --rm --gpus all --ipc=host -v "$PWD/scripts/gb10:/scripts:ro" "$IMAGE" \
-  python /scripts/kernel_parity.py --ops | tee /dev/stderr | python3 -c '
+parity=$(docker run -i --rm --gpus all --ipc=host -v "$PWD/scripts/gb10:/scripts:ro" "$IMAGE" \
+  python /scripts/kernel_parity.py --ops)
+echo "$parity" | grep '^PARITY '
+echo "$parity" | python3 -c '
 import json, sys
 got = {}
 for line in sys.stdin:
