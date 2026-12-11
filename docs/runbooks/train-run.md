@@ -81,7 +81,14 @@ The MLflow run `gen-<run_id>` nests under the training parent (`cxv.kind=eval_ge
 `cxv.parent_run`, `cxv.experiment_only` copied). It holds one trace per reply (inputs: the context
 messages; outputs: the reply; attributes: id, reference, reply_chars), the `replies.jsonl` artifact,
 `sample.json` (first 50 rows) and metrics: `n`, `n_empty`, `reply_chars_mean`, `reply_chars_p95`,
-`l1.markdown_rate`, `l1.slop_rate`, `gen.wall_time_s`, `queue.*`. Failed job: run FAILED, the queue
+`l1.markdown_rate`, `l1.slop_rate`, `l1.think_tag_rate`, `gen.wall_time_s`, `queue.*`.
+Replies are logged without ms-swift's echoed non-thinking prefix `<think>\n\n</think>\n\n`:
+with thinking off the Qwen3.5 template puts it in the prompt and `decode_generate_ids` prepends it
+to the decoded text (`swift/template/base.py:865-867, 1623-1625` at 93e0f54), so it is not model
+output. Any think tag left after that is counted in `l1.think_tag_rate` (thinking must be off).
+`swift deploy` decodes the same way: serving (5.x) must strip it too.
+The local `<run_dir>/generate/replies.jsonl` keeps swift's raw text: later consumers read the
+MLflow artifact or go through `read_replies`. Failed job: run FAILED, the queue
 note in tag `cxv.failure`. A second `generate` for the same run is refused; delete `generate/` to
 start over. Tracing is best effort (stops at the first error or after 300 s); the artifact and
 metrics are logged regardless. `claims_human` is a judge flag with no per-reply text check, so it is

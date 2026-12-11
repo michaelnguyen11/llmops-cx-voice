@@ -464,8 +464,21 @@ def _pairs(messages: Any) -> list[tuple[Any, Any]]:
     return [(m.get("role"), m.get("content")) for m in messages if isinstance(m, dict)]
 
 
+# ms-swift 93e0f54 (Qwen3/3.5 templates, swift/template/templates/qwen.py:766): with thinking off
+# the template appends this prefix to the inference prompt (swift/template/base.py:1623-1625) and
+# `decode_generate_ids` prepends it again to the returned text (base.py:865-867). The model never
+# generated it, so it is not part of the reply.
+NON_THINKING_PREFIX = "<think>\n\n</think>\n\n"
+
+
+def strip_non_thinking_prefix(response: str) -> str:
+    """The reply without ms-swift's echoed non-thinking prefix (exact match only)."""
+    return response.removeprefix(NON_THINKING_PREFIX)
+
+
 def read_replies(path: Path, items: list[dict[str, Any]]) -> list[str]:
-    """The ``response`` of every ``swift infer`` result row, in input order. Refuses unless there
+    """The ``response`` of every ``swift infer`` result row, in input order, without the echoed
+    non-thinking prefix (``NON_THINKING_PREFIX``). Refuses unless there
     are exactly ``len(items)`` rows and each row's messages start with the item's context
     (role and content), so a dropped or reordered row can never pair a reply with the wrong item."""
     if not path.is_file():
@@ -482,7 +495,7 @@ def read_replies(path: Path, items: list[dict[str, Any]]) -> list[str]:
         if not isinstance(msgs, list) or _pairs(msgs)[: len(want)] != want:
             raise Refused(f"{path} row {index + 1} does not match input {item['id']}: misaligned")
         resp = row.get("response")
-        out.append(resp if isinstance(resp, str) else "")
+        out.append(strip_non_thinking_prefix(resp) if isinstance(resp, str) else "")
     return out
 
 
@@ -502,6 +515,10 @@ def reply_metrics(replies: list[str], items: list[dict[str, Any]]) -> dict[str, 
         "reply_chars_p95": percentile(chars, 95) if n else 0.0,
         "l1.markdown_rate": sum(has_markdown(r) for r in replies) / n if n else 0.0,
         "l1.slop_rate": sum(slop_matches(r, patterns) > 0 for r in replies) / n if n else 0.0,
+        # thinking must be off (CLAUDE.md): any think tag left after the prefix is stripped
+        "l1.think_tag_rate": sum("<think>" in r or "</think>" in r for r in replies) / n
+        if n
+        else 0.0,
     }
     refs = [str(i["reference"]) for i in items]
     out["reference_chars_mean"] = sum(len(r) for r in refs) / n if n else 0.0
