@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -353,7 +354,10 @@ def test_finish_done_logs_pushes_and_is_idempotent(
         "trainer_state.json",
         "lineage.json",
         "resolved.yaml",
+        "README.md",
     }
+    assert "/hf-cache/" not in up["files"]["README.md"]  # type: ignore[index]
+    assert "/hf-cache/" not in up["files"]["adapter_config.json"]  # type: ignore[index]
     assert state_of(deps, run_id)["adapter_ref"] == ref
     code2, again = finish(deps, run_id)  # idempotent
     assert code2 == 0 and again["already_finished"] and len(hub.uploads) == 1
@@ -455,7 +459,7 @@ def test_stage_push_copies_when_link_fails(tmp_path: Path, monkeypatch: pytest.M
     (ckpt / "adapter_model.safetensors").write_text("w")
     (ckpt / "optimizer.pt").write_text("o")
     (tmp_path / "lineage.json").write_text("{}")
-    (tmp_path / "resolved.yaml").write_text("a: 1")
+    (tmp_path / "resolved.yaml").write_text("model: Qwen/Qwen3.5-4B")
 
     def no_link(*_a: object, **_k: object) -> None:
         raise OSError("cross-device")
@@ -463,10 +467,74 @@ def test_stage_push_copies_when_link_fails(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setattr(tr.os, "link", no_link)
     push = tr.stage_push(ckpt, tmp_path)
     assert sorted(p.name for p in push.iterdir()) == [
+        "README.md",
         "adapter_model.safetensors",
         "lineage.json",
         "resolved.yaml",
     ]
+
+
+CONTAINER_BASE = (
+    "/hf-cache/hub/models--Qwen--Qwen3.5-4B/snapshots/851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"
+)
+
+
+@pytest.mark.parametrize("experiment_only", [True, False])
+def test_stage_push_hub_safe_metadata_keeps_checkpoint(
+    tmp_path: Path, experiment_only: bool
+) -> None:
+    """PEFT writes the container's cache path as base_model; the Hub refuses that README."""
+    ckpt = tmp_path / "checkpoint-1200"
+    ckpt.mkdir()
+    peft_readme = f"---\nbase_model: {CONTAINER_BASE}\nlibrary_name: peft\n---\n# Model Card\n"
+    (ckpt / "README.md").write_text(peft_readme)
+    cfg = {"base_model_name_or_path": CONTAINER_BASE, "r": 64}
+    (ckpt / "adapter_config.json").write_text(json.dumps(cfg))
+    (ckpt / "adapter_model.safetensors").write_text("w")
+    (tmp_path / "lineage.json").write_text(json.dumps({"experiment_only": experiment_only}))
+    (tmp_path / "resolved.yaml").write_text("model: Qwen/Qwen3.5-4B\nmodel_revision: abc\n")
+    push = tr.stage_push(ckpt, tmp_path)
+
+    card = (push / "README.md").read_text()
+    front = yaml.safe_load(card.split("---")[1])
+    assert front["base_model"] == "Qwen/Qwen3.5-4B"
+    assert "/hf-cache" not in card
+    assert ("experiment-only" in front["tags"]) is experiment_only
+    assert ("never promotable" in card) is experiment_only
+    pushed_cfg = json.loads((push / "adapter_config.json").read_text())
+    assert pushed_cfg == {"base_model_name_or_path": "Qwen/Qwen3.5-4B", "r": 64}
+    # the checkpoint (hardlinked into push/) is untouched
+    assert (ckpt / "README.md").read_text() == peft_readme
+    assert json.loads((ckpt / "adapter_config.json").read_text()) == cfg
+    assert (push / "adapter_model.safetensors").samefile(ckpt / "adapter_model.safetensors")
+
+
+PEFT_FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "peft_checkpoint"
+
+
+def test_stage_push_real_peft_checkpoint_metadata(tmp_path: Path) -> None:
+    """Regression (pilot A, sft-20261211T104452Z-13e36f): the README.md and adapter_config.json
+    PEFT wrote in the swift container name the local HF cache path, which the Hub refused."""
+    ckpt = tmp_path / "checkpoint-1200"
+    shutil.copytree(PEFT_FIXTURE, ckpt)
+    (ckpt / "adapter_model.safetensors").write_text("w")
+    assert "/hf-cache/" in (ckpt / "README.md").read_text()  # the fixture is the failing case
+    (tmp_path / "lineage.json").write_text(json.dumps({"experiment_only": True}))
+    (tmp_path / "resolved.yaml").write_text(
+        "model: Qwen/Qwen3.5-4B\nmodel_revision: 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a\n"
+    )
+    push = tr.stage_push(ckpt, tmp_path)
+    for name in ("README.md", "adapter_config.json"):
+        text = (push / name).read_text()
+        assert "/hf-cache/" not in text and "snapshots/" not in text, name
+    front = yaml.safe_load((push / "README.md").read_text().split("---")[1])
+    assert front["base_model"] == "Qwen/Qwen3.5-4B"  # the Hub validates this as a model id
+    pushed = json.loads((push / "adapter_config.json").read_text())
+    original = json.loads((ckpt / "adapter_config.json").read_text())
+    assert pushed["base_model_name_or_path"] == "Qwen/Qwen3.5-4B"
+    assert {k: v for k, v in pushed.items() if k != "base_model_name_or_path"} == {
+        k: v for k, v in original.items() if k != "base_model_name_or_path"
+    }
 
 
 # --- review fixes -----------------------------------------------------------------------------
