@@ -32,7 +32,7 @@ from cx_voice.data.variants import GROUNDED_MANIFEST, GROUNDED_SFT_TRAIN
 DOC_CHUNK_CHARS = 600
 """A document chunk longer than this is cut in the report only (marked)."""
 QUESTION_CHARS = 700
-SPLIT_NAMES = {"train": "train", "dev": "validation (`dev`)", "eval": "test (`eval`)"}
+SPLIT_NAMES = {"train": "train", "dev": "test (`dev` today)", "eval": "eval"}
 ABCD_SCORED = 55
 """ABCD eval items with a stored v1 verdict as of 2026-12-11 (owner statement; no store is read)."""
 TASK = "G.9"
@@ -127,9 +127,10 @@ def _split_section(m: Mapping[str, Any], meta: Mapping[str, Any]) -> list[str]:
     out = ["", "## Splits: option C re-split (ADR-018 amendment 4)", ""]
     out += [
         "Owner decision 2026-12-10. A seeded 5% + 5% of whole, already-labelled train "
-        "conversations (per domain, seed 42, config `data.grounded.resplit`) became validation "
-        "and test; MultiDoc2Dial's own dev and eval conversations are not used. Files and "
-        "manifest keys keep the old names: `dev` is validation, `eval` is test.",
+        "conversations (per domain, seed 42, config `data.grounded.resplit`) became the test and eval "
+        "splits; MultiDoc2Dial's own dev and eval conversations are not used. Files and "
+        "manifest keys keep the current names. Planned rename (owner, revised): `dev` becomes "
+        "`test`, `train` and `eval` keep their names; the renaming code lands in a later PR.",
         "",
     ]
     out += gr._table(
@@ -146,11 +147,11 @@ def _split_section(m: Mapping[str, Any], meta: Mapping[str, Any]) -> list[str]:
     )
     out += [
         "",
-        "Test rows are the frozen eval items (`answer` = grounded, `abstain` = not_covered).",
+        "The `eval` rows are the frozen eval items (`answer` = grounded, `abstain` = not_covered).",
         "",
     ]
     out += gr._table(
-        ["domain", "moved to validation", "moved to test"],
+        ["domain", "moved to test (`dev` today)", "moved to eval"],
         [
             [d, moved.get((d, "dev"), 0), moved.get((d, "eval"), 0)]
             for d in sorted({k[0] for k in moved})
@@ -159,10 +160,10 @@ def _split_section(m: Mapping[str, Any], meta: Mapping[str, Any]) -> list[str]:
     out += [
         "",
         f"Corpus conversations left unused (original split): dev {unused.get('dev', 0)}, eval "
-        f"{unused.get('eval', 0)}. Every validation and test article is also in train "
+        f"{unused.get('eval', 0)}. Every test and eval article is also in train "
         f"({m['doc_overlap']['dev_docs_also_in_train']}/{m['doc_overlap']['docs_by_split']['dev']} "
-        f"validation, {m['doc_overlap']['eval_docs_also_in_train']}/"
-        f"{m['doc_overlap']['docs_by_split']['eval']} test): the splits measure new conversations "
+        f"test, {m['doc_overlap']['eval_docs_also_in_train']}/"
+        f"{m['doc_overlap']['docs_by_split']['eval']} eval): the splits measure new conversations "
         "over seen documents, not unseen documents (accepted in amendment 4).",
     ]
     return out
@@ -176,8 +177,8 @@ def _labelling_section(rm: Mapping[str, float], m: Mapping[str, Any]) -> list[st
     out += [
         "This build sent no label call (`--label-cache-only`, MLflow `label.calls` "
         f"{rm['label.calls']:.0f}): all {rm['label.store_hits']:,.0f} pool turns "
-        f"(train {rm['retrieve.turns.split.train']:,.0f}, validation "
-        f"{rm['retrieve.turns.split.dev']:,.0f}, test {rm['retrieve.turns.split.eval']:,.0f}) were "
+        f"(train {rm['retrieve.turns.split.train']:,.0f}, test "
+        f"{rm['retrieve.turns.split.dev']:,.0f}, eval {rm['retrieve.turns.split.eval']:,.0f}) were "
         "read from the verdict store written by the G.3 run (judge digest `e16652f726ba8e14`, "
         f"claude-opus-5-5). Labelled {rm['label.labelled']:,.0f}, inconsistent (no usable "
         f"verdict) {rm['label.failed']:.0f}. Turns with factual claims "
@@ -200,7 +201,7 @@ def _labelling_section(rm: Mapping[str, float], m: Mapping[str, Any]) -> list[st
         "",
         f"`min_grounded_share`: {gs['share']:.3f} against the minimum {gs['min_grounded_share']} "
         f"(ok: {gs['ok']}; {gs['grounded_supply']:,} grounded supply over "
-        f"{gs['eligible_turns']:,} eligible turns, train + validation).",
+        f"{gs['eligible_turns']:,} eligible turns, train + test).",
     ]
     return out
 
@@ -267,8 +268,8 @@ def _dedup_section(m: Mapping[str, Any], dup: Mapping[str, Counter[str]]) -> lis
         f"{cf['not_covered.irrelevant_same_doc.chunks']:,} over "
         f"{cf['not_covered.irrelevant_same_doc.turns']:,} turns (irrelevant-labelled chunks of an "
         "article that also holds a supports, partial or gold section).",
-        f"- Measured on the written train and validation files: rows still showing identical chunk "
-        f"text, train {shown.get('train', 0)}, validation {shown.get('dev', 0)}.",
+        f"- Measured on the written train and test (`dev`) files: rows still showing identical chunk "
+        f"text, train {shown.get('train', 0)}, test {shown.get('dev', 0)}.",
     ]
 
 
@@ -380,7 +381,7 @@ RISKS = """
   to test rendering.
 - **The prompt layout is provisional** (`provisional-last-user-v2`). A model is only valid with
   the template sha256 it was trained on.
-- **Splits share documents.** Every validation and test article is also in train (see Splits).
+- **Splits share documents.** Every test and eval article is also in train (see Splits).
 - **`/search/mop` is missing fields** (`{title, url, content}` only: no tags, `docId`, domain or
   dates). This is the Phase 0 item.
 - **`cxv train run` (2.1) is a stub.** It must inject the `grounded/...` files and run a
