@@ -67,9 +67,14 @@ customer:
 
 One rule for every removal: a clause (or the last comma-separated part of one) goes only when it
 is a lead-in in the sense above, a :data:`LEAD_IN_PHRASES` phrase or made only of
-:data:`LEAD_IN_VOCAB` words. Any clause with another word is content: only its link (and the
-``:`` or dash after it) goes, wherever the link sits and whatever follows:
-``"Fill it out {{link:2}}\nThanks"`` becomes ``"Fill it out\nThanks"``. So a render never loses
+:data:`LEAD_IN_VOCAB` words. Any clause with another word is content and stays; only its link
+goes, wherever the link sits and whatever follows: ``"Fill it out {{link:2}}\nThanks"`` becomes
+``"Fill it out\nThanks"``. A content label's ``:`` or dash is kept when the text after the link on
+the same line starts with a capital or a digit (``"Fees: {{link:2}} 25 dollars."`` becomes
+``"Fees: 25 dollars."``: the text belongs to the label) and dropped otherwise: before lowercase
+text (``"Renew via: {{link:2}} and pay."`` becomes ``"Renew via and pay."``) or when the link ends
+the clause (``"Your claim was approved: {{link:3}}"`` becomes ``"Your claim was approved"``). A
+lead-in label goes whole with its colon. So a render never loses
 content, and never turns a reply that holds content into an empty one. (A token glued to a
 placeholder, ``Thanks!{{link:1}}``, goes whole with the placeholder, step 2, and counts as part
 of it.) A reply made of links, URLs and lead-ins alone renders empty and is flagged
