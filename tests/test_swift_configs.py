@@ -115,6 +115,15 @@ def test_sft_loss_on_last_round(path: Path) -> None:
     assert _load(path)["loss_scale"] == "last_round"
 
 
+@pytest.mark.parametrize("path", RUNNABLE_SFT, ids=lambda p: p.name)
+def test_group_by_length_never_with_lazy_tokenize(path: Path) -> None:
+    """group_by_length reads a `lengths` column only eager tokenization adds (2.3;
+    swift/arguments/base_args/base_args.py:166-175, swift/trainers/mixin.py:1498)."""
+    cfg = _load(path)
+    if cfg.get("group_by_length"):
+        assert cfg.get("lazy_tokenize") is not True
+
+
 @pytest.mark.parametrize("path", RUNNABLE_OPSD, ids=lambda p: p.name)
 def test_opsd_dynamic_self_teacher(path: Path) -> None:
     """OPSD (ADR-012): GKD, fully on-policy reverse KL, student weights as the teacher."""

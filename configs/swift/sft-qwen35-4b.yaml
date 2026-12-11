@@ -13,10 +13,26 @@ loss_scale: last_round                      # swift/arguments/base_args/template
 max_length: 4096                            # swift/arguments/base_args/template_args.py:131
 num_train_epochs: 2                         # HF TrainingArguments field, inherited: swift/trainers/arguments.py:335
 learning_rate: 1.0e-4                       # swift/arguments/sft_args.py:167
-per_device_train_batch_size: 4              # swift/trainers/arguments.py:130
-gradient_accumulation_steps: 4              # swift/trainers/arguments.py:132
+# 2.3: 4x4 -> 8x2 (same 16 rows per optimizer step). Probes on v1 (MLflow cx-voice, 30 steps):
+# 4x4 smoke 49643f55... ~15 s/step, 18.5 GiB; 8x2 e2ba2859... 18.6 s/step, 27.1 GiB; 8x2 +
+# group_by_length 11c6d0f0... 9.6 s/step steady, 42.2 GiB; same + fla image (R.8) 9b70d0f4...
+# 5.25 s/step steady, 42.2 GiB. Batch 16 is not tried: GPU peak would reach ~80 GiB.
+per_device_train_batch_size: 8              # swift/trainers/arguments.py:130
+gradient_accumulation_steps: 2              # swift/trainers/arguments.py:132
+# Default 1 (trainers/arguments.py:131): the smoke run's val eval (1,352 rows) took 20 min at
+# batch 1; 6.4 min at batch 8, 4.9 min with the fla image.
+per_device_eval_batch_size: 8               # swift/trainers/arguments.py:131
+# 2.3: batches pad to their longest row (sdpa; packing needs flash_attn, spec 3.2), so group
+# rows of similar length (train only; eval turns it off: swift/trainers/mixin.py:1496-1498, :1546).
+# It turns lazy_tokenize off when unset (swift/arguments/base_args/base_args.py:166-175): both sets
+# are tokenized up front (more host memory at start) and over-length rows are dropped before
+# training, so a --val-subset can end up with fewer rows. Never set lazy_tokenize: true with it.
+group_by_length: true                       # ms-swift field: swift/trainers/arguments.py:161
 gradient_checkpointing: true                # swift/trainers/arguments.py:135
-save_steps: 200                             # HF TrainingArguments field, inherited: swift/trainers/arguments.py:335
+save_steps: 500                             # HF TrainingArguments field, inherited: swift/trainers/arguments.py:335
+# eval_strategy follows save_strategy and eval_steps defaults to save_steps
+# (swift/arguments/sft_args.py:419-428); one val eval per save.
+eval_steps: 500                             # HF TrainingArguments field
 seed: 42                                    # swift/arguments/base_args/base_args.py:139
 report_to: [mlflow]                         # swift/trainers/arguments.py:150
 external_plugins: [plugins/gb10_conv3d_no_cudnn.py]   # swift/arguments/base_args/base_args.py:128; GB10 cuDNN Conv3d gap (gb10-notes.md)
