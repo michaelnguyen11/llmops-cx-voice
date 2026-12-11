@@ -29,10 +29,12 @@ RUN pip freeze | sort > /opt/freeze-before.txt \
       "flash-linear-attention==0.6.1" "fla-core==0.6.1"
 # Qwen3.5 Gated DeltaNet fast path (R.8). Without these, transformers runs its torch fallbacks
 # (modeling_qwen3_5.py, integrations/hub_kernels.py:822): ~1.8x slower SFT steps on the GB10.
-# fla is pure Python + Triton. causal-conv1d has no aarch64 wheel, so it is built for sm_121
-# against the image's torch (no build isolation, so pip cannot pull another torch).
+# fla is pure Python + Triton. causal-conv1d has no aarch64 wheel, so it is built from source
+# against the image's torch (no build isolation, so pip cannot pull another torch). Its setup.py
+# hard-codes the -gencode list (sm_121 included with CUDA >= 13), so TORCH_CUDA_ARCH_LIST is unused.
+# The compile uses ~8 cores and a lot of unified memory for ~7.5 min: build when the queue is idle.
 # Parity and speed: scripts/gb10/kernel_parity.py, docs/runbooks/gb10-notes.md.
-RUN MAX_JOBS=8 TORCH_CUDA_ARCH_LIST="12.1" CAUSAL_CONV1D_FORCE_BUILD=TRUE \
+RUN MAX_JOBS=8 CAUSAL_CONV1D_FORCE_BUILD=TRUE \
     pip install --no-cache-dir --no-build-isolation -c /opt/keep-constraints.txt "causal-conv1d==1.7.0" \
  && pip freeze | sort > /opt/freeze-after.txt
 # Fail the build if any protected package changed.

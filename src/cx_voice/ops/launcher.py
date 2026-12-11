@@ -18,7 +18,6 @@ worker session lacks the docker group, set ``CXV_DOCKER_CMD="sg docker -c"``: a 
 from __future__ import annotations
 
 import os
-import re
 import shlex
 import subprocess
 from collections.abc import Callable, Mapping
@@ -28,11 +27,6 @@ from pathlib import Path
 from cx_voice.common.env import Settings
 
 IMAGES = {"swift": "cx-voice-swift:latest"}
-SWIFT_IMAGE_ENV = "CXV_SWIFT_IMAGE"
-"""Experiment override of the ``swift`` image ref, read by the process that resolves it (the
-queue worker, and ``cxv train run`` for its lineage). Only another tag of ``cx-voice-swift`` is
-accepted; the resolved image id is recorded per job as before."""
-_SWIFT_TAG = re.compile(r"^cx-voice-swift:[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 JOB_ID_ENV = "CXV_JOB_ID"
 JOB_LABEL = "cxv.job"
 DOCKER_CMD_ENV = "CXV_DOCKER_CMD"
@@ -140,14 +134,9 @@ def capture_job_vars(environ: Mapping[str, str]) -> dict[str, str]:
     return {n: environ[n] for n in JOB_PASSTHROUGH if environ.get(n)}
 
 
-def image_ref(image: str, environ: Mapping[str, str] | None = None) -> str:
+def image_ref(image: str) -> str:
     if image not in IMAGES:
         raise LaunchError(f"unknown image {image!r}; choose one of {', '.join(IMAGES)}")
-    override = (os.environ if environ is None else environ).get(SWIFT_IMAGE_ENV, "").strip()
-    if image == "swift" and override:
-        if not _SWIFT_TAG.fullmatch(override):
-            raise LaunchError(f"{SWIFT_IMAGE_ENV}={override!r} is not a cx-voice-swift:<tag> image")
-        return override
     return IMAGES[image]
 
 

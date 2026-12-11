@@ -52,22 +52,32 @@ Get or re-check a digest without pulling: `docker buildx imagetools inspect nvcr
   them transformers silently runs its torch fallbacks (`integrations/hub_kernels.py:822`
   `use_kernel_func_from_hub_with_fallback`: hub kernel if requested, else the local package, else
   torch). [verified]
-  - Build: `MAX_JOBS=8 TORCH_CUDA_ARCH_LIST="12.1" CAUSAL_CONV1D_FORCE_BUILD=TRUE pip install
-    --no-build-isolation -c /opt/keep-constraints.txt causal-conv1d==1.7.0`, about 7.5 min. It
-    compiles native sm_121 with the image's nvcc; no source patches, and no protected package
-    changes (the Dockerfile's check passes). `--no-build-isolation` is required: an isolated build
-    would pull a PyPI torch. [verified]
+  - Build: `MAX_JOBS=8 CAUSAL_CONV1D_FORCE_BUILD=TRUE pip install --no-build-isolation
+    -c /opt/keep-constraints.txt causal-conv1d==1.7.0`, about 7.5 min. causal-conv1d's `setup.py`
+    hard-codes its `-gencode` list (CUDA >= 13 adds sm_121 among ~9 archs), so
+    `TORCH_CUDA_ARCH_LIST` has no effect. No source patches, and no protected package changes
+    (the Dockerfile's check passes). `--no-build-isolation` is required: an isolated build would
+    pull a PyPI torch. The compile loads unified memory outside the queue and watchdog: build the
+    image only when the queue is idle. [verified]
   - Triton prints "Triton 3.9.0 or newer is recommended for Blackwell" (the image ships 3.8.0); the
     fla kernels compile and match anyway. The first training step is about 20 s slower while
     Triton JIT-compiles. [verified]
-  - Parity (`scripts/gb10/kernel_parity.py`, MLflow run `7569a1342e744937a89abb9907acc244`):
-    - Op level, bf16, fwd+bwd, relative error against the torch functions: GDN output 0.56%, GDN
-      grads ≤0.84%, conv 0.17%.
+  - Parity (`scripts/gb10/kernel_parity.py`, MLflow run `7569a1342e744937a89abb9907acc244`;
+    the script prints `PARITY` lines and logs nothing, so they were logged to MLflow by hand):
+    - Op level, fwd+bwd, package against the unwrapped torch bodies in modeling_qwen3_5.py (g in
+      fp32, as the model computes it): GDN output 0.56%, GDN grads ≤0.84%, conv output 0.30%,
+      conv grads ≤0.42%; the transformers wrappers return exactly the package outputs. All four
+      wrapped ops (chunk and recurrent gated delta rule, conv fn and update) resolve to fla /
+      causal_conv1d. `install-ms-swift.sh` runs this with `--require` (NaN or >3% fails). The
+      first logged run (MLflow `7569a1342e744937a89abb9907acc244`) used an earlier version of
+      the script: conv against a hand-written fp32 reference, forward only (0.17%). [verified]
     - Model level, Qwen3.5-4B, 32 dev rows (5,485 tokens), against an fp32 torch-path reference:
       torch-bf16 mean |Δlogprob| 0.0215, p99 0.133, top-1 98.65%; fla-bf16 0.0218, p99 0.133,
       top-1 98.65%. This is the same error level as the current path. [verified]
   - Same-seed SFT, 30 steps, batch 8×2, group_by_length:
     - fla run `9b70d0f48fd04b4096570507ab37968c` against baseline `11c6d0f03c0b40baba332e83ba75d0b3`.
+      The fla run used a test tag selected by a temporary launcher override, set for both
+      `cxv train run` and the worker; the override was not merged (PR #85 review).
     - Logged losses agree within 0.005, eval_loss 1.8315 against 1.8330.
     - Steady state 5.25 s/step against 9.6 s/step (steps 5–30); full-dev eval 295 s against 402 s.
     - GPU peak 42.2 GiB on both. [verified]
@@ -103,7 +113,7 @@ and the smoke run.
 | accelerate | 1.16.0 | |
 | flash-attn | 2.8.3.post1 | |
 | flash-linear-attention / fla-core | 0.6.1 | R.8 Gated DeltaNet fast path |
-| causal-conv1d | 1.7.0 | built from source for sm_121 (R.8) |
+| causal-conv1d | 1.7.0 | built from source (R.8) |
 | triton | 3.8.0 nv26.9 | |
 | flashinfer | 0.6.18.post1 | |
 | deepspeed | not installed | |

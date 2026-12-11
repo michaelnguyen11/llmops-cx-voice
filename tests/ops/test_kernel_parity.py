@@ -59,3 +59,25 @@ def test_rows_needs_out(kp: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr(kp, "fast_path_state", lambda: {})
     with pytest.raises(SystemExit):
         kp.main(["--rows", "x.jsonl"])
+
+
+def test_verdict_fails_nan_inf_large_and_false(kp: ModuleType) -> None:
+    ok = {"a": True}
+    assert kp.verdict(ok, {"x": 0.001, "w": True}, 0.03) == []
+    assert kp.verdict(ok, {"conv": 0.001, "gdn": float("nan")}, 0.03)  # NaN after a finite value
+    assert kp.verdict(ok, {"x": float("inf")}, 0.03)
+    assert kp.verdict(ok, {"x": 0.05}, 0.03)
+    assert kp.verdict(ok, {"wrapper_is_fla": False}, 0.03)
+    assert kp.verdict({"a": False}, None, 0.03)
+
+
+def test_torch_reference_refuses_a_wrapper_it_cannot_unwrap(kp: ModuleType) -> None:
+    def body() -> None: ...
+
+    def impl() -> None: ...
+
+    impl.__module__ = "fla.ops"
+    wrapped = _wrap_like_transformers(body, impl)
+    assert kp.torch_reference(wrapped, "fla") is body
+    with pytest.raises(SystemExit):
+        kp.torch_reference(body, "fla")  # nothing to unwrap: not a transformers wrapper

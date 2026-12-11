@@ -193,15 +193,3 @@ def test_sg_prefix_names_the_docker_binary(
 
     argv = docker_argv(docker_prefix({"CXV_DOCKER_CMD": "sg docker -c"}), ["ps", "-aq"])
     assert argv == ["sg", "docker", "-c", "docker ps -aq"]
-
-
-def test_swift_image_override_accepts_only_cx_voice_swift_tags() -> None:
-    from cx_voice.ops.launcher import LaunchError, image_ref
-
-    assert image_ref("swift", {}) == "cx-voice-swift:latest"
-    assert image_ref("swift", {"CXV_SWIFT_IMAGE": "cx-voice-swift:fla-test"}) == (
-        "cx-voice-swift:fla-test"
-    )
-    for bad in ("ubuntu:latest", "cx-voice-swift", "cx-voice-swift:../x", "evil/cx-voice-swift:1"):
-        with pytest.raises(LaunchError):
-            image_ref("swift", {"CXV_SWIFT_IMAGE": bad})
