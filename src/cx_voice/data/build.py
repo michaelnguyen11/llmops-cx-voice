@@ -39,6 +39,7 @@ from cx_voice.data import stage_cache as sc
 from cx_voice.data import variants as variants_mod
 from cx_voice.data.clean import CleanReport, clean_all, roles_by_source
 from cx_voice.data.demacro import DemacroReport, demacro_all
+from cx_voice.data.eval_freeze import FreezeContext
 from cx_voice.data.format import (
     MANIFEST,
     FormatReport,
@@ -140,6 +141,8 @@ class BuildResult:
     """Stored-only build with eligible turns left unscored: publishable only as a PARTIAL version
     (no eval file, no ``eval-vE`` tag) and never approvable."""
     turns_scored: int = 0
+    freeze_warnings: list[str] = field(default_factory=list)
+    """Warnings of the grounded eval freeze (adopted but provisional, artifact not logged)."""
     turns_total: int = 0
     """Valid verdicts / eligible agent turns of the score stage."""
 
@@ -455,6 +458,7 @@ def build_dataset(
     on_metrics: StageMetrics | None = None,
     on_progress: ProgressMetric | None = None,
     on_items: StageItems | None = None,
+    freeze: FreezeContext | None = None,
 ) -> BuildResult:
     """Run the stages in order and write ``out_dir``. ``scorer=None`` means no scores.
 
@@ -674,8 +678,10 @@ def build_dataset(
                 eval_version=eval_version,
                 pilot=pilot,
                 note=note,
-                scored=scorer is not None,
+                scored=scorer is not None and not is_partial,
                 check_frozen=check_frozen,
+                freeze=freeze,
+                partial=is_partial,
             )
 
     note("write")
@@ -742,8 +748,16 @@ def build_dataset(
                     "files",
                     "skipped_files",
                     "urls",
+                    "provisional",
+                    "eval_freeze",
                 )
             }
+        if freeze is not None:  # G.11: the flags that decided the grounded eval (spec 2.4)
+            manifest["build"].update(
+                freeze_unscored_eval=freeze.freeze_unscored_eval,
+                replace_provisional_eval=freeze.replace_provisional_eval,
+                allow_provisional=freeze.allow_provisional,
+            )
     (out_dir / MANIFEST).write_text(
         json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8"
     )
@@ -770,4 +784,5 @@ def build_dataset(
         partial=is_partial,
         turns_scored=score_rep.scored,
         turns_total=score_rep.eligible_turns,
+        freeze_warnings=list(freeze.warnings) if freeze is not None else [],
     )

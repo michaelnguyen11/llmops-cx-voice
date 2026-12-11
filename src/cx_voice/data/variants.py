@@ -117,6 +117,7 @@ from cx_voice.common.schemas import (
     Variant,
     jsonl_dict,
 )
+from cx_voice.data import eval_freeze as fz
 from cx_voice.data.format import (
     FrozenEvalError,
     MixError,
@@ -1774,6 +1775,8 @@ def _jsonl(rows: Sequence[SFTRow | OPSDRow | EvalItem]) -> bytes:
 
 
 SKIP_EMPTY_EVAL: Final = "empty_eval_full_build"
+SKIP_UNSCORED_EVAL: Final = "unscored_not_frozen"
+SKIP_PARTIAL_EVAL: Final = "partial_not_frozen"
 
 
 def freeze_digest(blob: bytes) -> str:
@@ -1794,6 +1797,97 @@ def freeze_digest(blob: bytes) -> str:
     return h.hexdigest()
 
 
+def _check_build_dir(frozen: Path, data: bytes) -> bytes:
+    """Same-directory check: an existing frozen file keeps its bytes when the content is equal."""
+    kept = frozen.read_bytes()
+    try:
+        same = freeze_digest(kept) == freeze_digest(data)
+    except (ValueError, AttributeError):  # not JSON lines: a damaged frozen file
+        raise FrozenEvalError(f"{frozen} exists but cannot be read as an eval file") from None
+    if not same:
+        raise FrozenEvalError(f"{frozen} exists with different content; bump the eval version")
+    return kept  # same content: keep the frozen bytes (and their sha256)
+
+
+def _freeze_eval(
+    res: VariantsResult,
+    out_dir: Path,
+    eval_name: str,
+    data: bytes,
+    *,
+    scored: bool,
+    check_frozen: bool,
+    ctx: fz.FreezeContext,
+    eval_version: int,
+) -> tuple[bytes, dict[str, Any]]:
+    """Take the freeze decision under the index lock (spec 2.4): blob, index entry, then the
+    build-directory file. Returns the bytes of the file and its ``eval_freeze`` record."""
+    info = template_info()
+    prov = ctx.provenance
+    if not prov.mlflow_run_id:  # an entry without a run would break the lineage the index is for
+        raise fz.FreezeRefused("a build that freezes the grounded eval needs an MLflow run")
+    frozen = out_dir / eval_name
+    try:
+        with ctx.index.transaction() as tx:
+            plan = tx.decide(
+                template_id=str(info["id"]),
+                template_sha256=str(info["sha256"]),
+                eval_version=eval_version,
+                data=data,
+                content_digest=freeze_digest(data),
+                rows=len(res.eval_items),
+                scored=scored,
+                freeze_unscored_eval=ctx.freeze_unscored_eval,
+                replace_provisional_eval=ctx.replace_provisional_eval,
+                provenance=fz.Provenance(
+                    str(out_dir.resolve()), prov.config_hash, prov.mlflow_run_id, prov.git_sha,
+                    prov.git_dirty,
+                ),
+            )  # fmt: skip
+            out = plan.data
+            if plan.state != "replaced" and check_frozen and frozen.exists():
+                out = _check_build_dir(frozen, plan.data)  # before any index write
+            path = tx.commit(plan)
+            frozen.parent.mkdir(parents=True, exist_ok=True)
+            frozen.write_bytes(out)
+    except fz.FreezeConflict as exc:
+        raise FrozenEvalError(str(exc)) from None
+    ctx.warnings.extend(plan.warnings)
+    if path is not None:
+        _log_key(ctx, plan.key)
+    record = fz.freeze_record(
+        ctx.index, plan.key, plan.current, plan.state, tag=plan.key.tag,
+        template_id=plan.key.template_id, eval_version=eval_version, scored=scored,
+    )  # fmt: skip
+    return out, record
+
+
+def _log_key(ctx: fz.FreezeContext, key: fz.FreezeKeyFile) -> None:
+    """MLflow copy of a key-file write; a failure warns (the local file is the truth)."""
+    if ctx.log_artifact is None:
+        return
+    try:
+        ctx.log_artifact(f"{fz.ARTIFACT_DIR}/{key.tag}.json", key.text())
+    except Exception as exc:
+        ctx.warnings.append(
+            f"eval_freeze artifact not logged ({type(exc).__name__}): log {key.tag}.json again "
+            f"on run {ctx.provenance.mlflow_run_id} (docs/runbooks/grounded-training.md, "
+            "Freeze index recovery)"
+        )
+
+
+def _skipped_record(
+    eval_version: int, scored: bool | None, state: fz.FreezeState
+) -> dict[str, Any]:
+    info = template_info()
+    return {
+        "index": None, "tag": fz.grounded_tag(eval_version), "template_id": info["id"],
+        "eval_version": eval_version, "sha256": None, "content_digest": None, "scored": scored,
+        "provisional": True if state == "pilot" else None, "state": state, "frozen_at": None,
+        "mlflow_run_id": None, "supersedes": None,
+    }  # fmt: skip
+
+
 def write_variants(
     res: VariantsResult,
     out_dir: Path,
@@ -1803,12 +1897,15 @@ def write_variants(
     note: Callable[[str], None] | None = None,
     scored: bool | None = None,
     check_frozen: bool = True,
+    freeze: fz.FreezeContext | None = None,
+    partial: bool = False,
 ) -> dict[str, Any]:
     """Write the grounded files and ``grounded/manifest.json``; returns the manifest.
 
     ``scored``: whether the ABCD filler conversations went through v1 scoring (``min_score``);
     recorded as ``scored`` in the manifest (``None``: not known). An unscored build's ABCD
     ``small_talk`` / ``not_covered`` rows and eval items are not filtered by ``min_score``.
+    ``partial``: a PARTIAL build (stored-only, turns unscored): unscored, never freezes.
 
     The grounded eval file is frozen like the plain one: an existing file of this version with
     different content raises :class:`~cx_voice.data.format.FrozenEvalError`; content is compared
@@ -1816,38 +1913,63 @@ def write_variants(
     existing file is kept byte for byte, so a rebuild never changes the frozen sha256. A full
     (non-pilot) build never writes or freezes an EMPTY eval file (eval turns not labelled): it is
     skipped, warned about and counted (``skipped_files``, metric ``variants.skipped_files``).
+
+    With ``freeze`` (G.11, spec 2.4 Grounded eval freeze) a full build also takes its decision
+    from the freeze index (build x index table): an unscored build without
+    ``freeze_unscored_eval`` and a PARTIAL build write no eval file; a pilot never reads or writes
+    the index. Without ``freeze`` only the build-directory check above applies.
     """
     eval_name = grounded_eval_path(eval_version)
+    say = note or (lambda _m: None)
     files: dict[str, Sequence[SFTRow | OPSDRow | EvalItem]] = {
         GROUNDED_SFT_TRAIN: res.sft_train,
         GROUNDED_SFT_TEST: res.sft_test,
         GROUNDED_OPSD_VOICE: res.opsd_voice,
         eval_name: res.eval_items,
     }
+    record: dict[str, Any] | None = None
     if not pilot and not res.eval_items:
         del files[eval_name]
         res.report.skipped_files[eval_name] = SKIP_EMPTY_EVAL
-        if note is not None:
-            note(
-                f"WARNING: {eval_name} would be empty (eval turns are not labelled: "
-                "--label-splits); not written or frozen"
-            )
+        say(
+            f"WARNING: {eval_name} would be empty (eval turns are not labelled: "
+            "--label-splits); not written or frozen"
+        )
+        record = _skipped_record(eval_version, scored, "skipped")
+    elif freeze is not None and not pilot and partial:
+        del files[eval_name]
+        res.report.skipped_files[eval_name] = SKIP_PARTIAL_EVAL
+        say(f"WARNING: PARTIAL build: {eval_name} is not written or frozen")
+        record = _skipped_record(eval_version, False, "skipped")
+    elif freeze is not None and not pilot and not scored and not freeze.freeze_unscored_eval:
+        del files[eval_name]
+        res.report.skipped_files[eval_name] = SKIP_UNSCORED_EVAL
+        say(
+            f"WARNING: unscored build: {eval_name} is not written or frozen "
+            "(--freeze-unscored-eval makes a provisional freeze)"
+        )
+        record = _skipped_record(eval_version, False, "skipped")
+    elif freeze is not None and pilot:
+        record = _skipped_record(eval_version, bool(scored), "pilot")
     blobs = {name: _jsonl(rows) for name, rows in files.items()}
     frozen = out_dir / eval_name
-    if check_frozen and eval_name in blobs and frozen.exists():
-        kept = frozen.read_bytes()
-        try:
-            same = freeze_digest(kept) == freeze_digest(blobs[eval_name])
-        except (ValueError, AttributeError):  # not JSON lines: a damaged frozen file
-            raise FrozenEvalError(f"{frozen} exists but cannot be read as an eval file") from None
-        if not same:
-            raise FrozenEvalError(f"{frozen} exists with different content; bump the eval version")
-        blobs[eval_name] = kept  # same content: keep the frozen bytes (and their sha256)
+    written: set[str] = set()
+    if freeze is not None and eval_name in blobs and not pilot and record is None:
+        blobs[eval_name], record = _freeze_eval(
+            res, out_dir, eval_name, blobs[eval_name], scored=bool(scored),
+            check_frozen=check_frozen, ctx=freeze, eval_version=eval_version,
+        )  # fmt: skip
+        written.add(eval_name)
+        for warning in freeze.warnings:
+            say(f"WARNING: {warning}")
+    elif check_frozen and eval_name in blobs and frozen.exists():
+        blobs[eval_name] = _check_build_dir(frozen, blobs[eval_name])
     entries: dict[str, Any] = {}
     for name, rows in files.items():
         path = out_dir / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(blobs[name])
+        if name not in written:
+            path.write_bytes(blobs[name])
         by_variant = Counter(
             (r.expected_behavior if isinstance(r, EvalItem) else r.variant) or "" for r in rows
         )
@@ -1857,10 +1979,13 @@ def write_variants(
             "by_source": dict(sorted(Counter(r.source for r in rows).items())),
             "sha256": hashlib.sha256(blobs[name]).hexdigest(),
         }
+    wrote_eval = eval_name in files
     manifest = {
         "eval_version": eval_version,
         "student_system_sha256": student_system_sha256(),
         "scored": scored,
+        "provisional": (record["provisional"] if record else None) if wrote_eval else None,
+        "eval_freeze": record,
         "files": entries,
         **res.report.as_dict(),
     }

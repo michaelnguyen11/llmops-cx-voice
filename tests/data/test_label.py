@@ -341,7 +341,13 @@ def test_grounded_build_is_no_longer_refused_for_publish(
     plain = Path(__file__).resolve().parents[2] / "configs" / "data" / "phase-minus-1.yaml"
     runs = [
         cli_ops.BuildOptions(plain, no_score=True),
-        cli_ops.BuildOptions(GROUNDED, no_score=True, no_label=True),
+        cli_ops.BuildOptions(
+            GROUNDED,
+            no_score=True,
+            no_label=True,
+            freeze_unscored_eval=True,
+            allow_provisional=True,
+        ),
         cli_ops.BuildOptions(GROUNDED, label_all=True, label_splits=lb.LABEL_SPLITS),
         cli_ops.BuildOptions(
             GROUNDED, no_publish=True, no_score=True, label_all=True, label_splits=lb.LABEL_SPLITS

@@ -38,6 +38,7 @@ from cx_voice.data import resplit as resplit_mod
 from cx_voice.data import retrieve as retrieve_mod
 from cx_voice.data import stage_cache as sc
 from cx_voice.data import variants as variants_mod
+from cx_voice.data.eval_freeze import FreezeContext
 from cx_voice.data.format import split_of
 from cx_voice.data.label import LabelReport
 from cx_voice.data.loaders import load_source
@@ -427,6 +428,8 @@ def run_variants(
     note: Callable[[str], None] | None = None,
     scored: bool | None = None,
     check_frozen: bool = True,
+    freeze: FreezeContext | None = None,
+    partial: bool = False,
 ) -> dict[str, Any]:
     """Variants stage (G.4): build and write the grounded files; returns their manifest.
 
@@ -472,7 +475,15 @@ def run_variants(
             raise variants_mod.GroundedShareError(msg)
         say(f"WARNING: {msg}")
     return variants_mod.write_variants(
-        res, out_dir, eval_version, pilot=pilot, note=say, scored=scored, check_frozen=check_frozen
+        res,
+        out_dir,
+        eval_version,
+        pilot=pilot,
+        note=say,
+        scored=scored,
+        check_frozen=check_frozen,
+        freeze=freeze,
+        partial=partial,
     )
 
 

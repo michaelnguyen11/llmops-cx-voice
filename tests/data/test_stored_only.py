@@ -407,9 +407,12 @@ def test_partial_publish_keeps_local_manifest_and_strips_grounded_eval(
     gdir = partial_build.out_dir / "grounded" / "eval"
     gdir.mkdir(parents=True)
     (gdir / "eval-grounded-v1.jsonl").write_text("{}\n")
-    entry = {"rows": 1, "sha256": "0" * 64}
+    entry = {"rows": 1, "sha256": hashlib.sha256(b"{}\n").hexdigest()}
     partial_build.manifest["files"][gname] = entry
     partial_build.manifest["build"]["grounded"] = {"variants": {"files": {gname: entry}}}
+    (partial_build.out_dir / "grounded" / "manifest.json").write_text(
+        json.dumps({"files": {gname: entry}, "template": {"id": "t"}, "eval_freeze": None})
+    )
     local = partial_build.out_dir / "manifest.json"
     hub = FakeHub()
     run_publish(hub, tracker, partial_build)

@@ -38,6 +38,8 @@ app = typer.Typer(
     help="CX Voice: data, gates, lineage and GPU ops around ms-swift", no_args_is_help=True
 )
 data_app = typer.Typer(help="Dataset pipeline (M1)", no_args_is_help=True)
+freeze_app = typer.Typer(help="Grounded eval freeze index (G.11)", no_args_is_help=True)
+data_app.add_typer(freeze_app, name="freeze")
 train_app = typer.Typer(help="ms-swift training runs with lineage (M2, M3)", no_args_is_help=True)
 eval_app = typer.Typer(help="L1 checks, L2 judge, calibration (M4)", no_args_is_help=True)
 gate_app = typer.Typer(help="Promotion gate (M4)", no_args_is_help=True)
@@ -148,6 +150,27 @@ def data_build(
             "unscored turns stay unscored and the build is PARTIAL (publishable without eval)",
         ),
     ] = False,
+    replace_provisional_eval: Annotated[
+        bool,
+        typer.Option(
+            "--replace-provisional-eval",
+            help="Grounded: a scored build replaces the provisional freeze of this E",
+        ),
+    ] = False,
+    allow_provisional: Annotated[
+        bool,
+        typer.Option(
+            "--allow-provisional",
+            help="Grounded publish: accept a provisional grounded eval (no eval tag is created)",
+        ),
+    ] = False,
+    card_note: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--card-note",
+            help="Line under the dataset card's banner (repeatable; no other effect)",
+        ),
+    ] = None,
 ) -> None:
     """Load, clean, redact, de-macro, score, format, split, publish (Hub tag vN)."""
     from cx_voice.data import cli_ops
@@ -173,6 +196,9 @@ def data_build(
         tuple(s.strip() for s in label_splits.split(",") if s.strip()),
         label_cache_only,
         stored_only,
+        replace_provisional_eval=replace_provisional_eval,
+        allow_provisional=allow_provisional,
+        card_notes=tuple(card_note or ()),
     )
     code, payload = cli_ops.run_build(settings, opts, _err)
     _emit(payload, code)
@@ -195,6 +221,42 @@ def data_approve(
 
     code, payload = cli_ops.run_approve(
         _settings(), version, allow_unscored, config=config or cli_ops.DEFAULT_CONFIG
+    )
+    _emit(payload, code)
+
+
+@freeze_app.command("list")
+def freeze_list() -> None:
+    """Show the grounded eval freeze index ($CXV_RUNS_DIR/freeze/)."""
+    from cx_voice.common.env import resolve_runs_dir
+    from cx_voice.data import freeze_ops
+
+    code, payload = freeze_ops.run_list(resolve_runs_dir())
+    _emit(payload, code)
+
+
+@freeze_app.command("register")
+def freeze_register(
+    eval_file: Annotated[Path, typer.Option("--eval", help="grounded/eval/eval-grounded-vE.jsonl")],
+    mlflow_run: Annotated[str, typer.Option("--mlflow-run", help="MLflow run of the build")],
+) -> None:
+    """Register an eval frozen before the index existed, as provisional (migration)."""
+    from cx_voice.data import freeze_ops
+
+    code, payload = freeze_ops.run_register(_settings(), eval_file, mlflow_run)
+    _emit(payload, code)
+
+
+@freeze_app.command("mark-published")
+def freeze_mark_published(
+    version: Annotated[str, typer.Argument(help="Dataset tag, e.g. v2")],
+    config: Annotated[Path | None, typer.Option(help="Data config naming the repo")] = None,
+) -> None:
+    """Record a publish whose index write failed (reads the Hub manifest and tags of vN)."""
+    from cx_voice.data import cli_ops, freeze_ops
+
+    code, payload = freeze_ops.run_mark_published(
+        _settings(), version, config or cli_ops.DEFAULT_CONFIG
     )
     _emit(payload, code)
 
@@ -311,6 +373,13 @@ def eval_grounded(
     name: Annotated[str, typer.Option(help="Report name: grounded-compare-<name>.md")] = "latest",
     out_dir: Annotated[Path | None, typer.Option(help="Default reports/eval")] = None,
     note: Annotated[list[str] | None, typer.Option(help="Line for the report's notes")] = None,
+    allow_provisional: Annotated[
+        bool,
+        typer.Option(
+            "--allow-provisional",
+            help="Accept a provisional, superseded or unregistered eval file (report is marked)",
+        ),
+    ] = False,
 ) -> None:
     """Grounded L1 (+ L2) comparison of replies files on one eval set (G.7)."""
     from cx_voice.eval import cli_ops as eval_ops
@@ -326,6 +395,7 @@ def eval_grounded(
         out_dir or eval_ops.DEFAULT_OUT_DIR,
         judge_models=tuple(judge_model or ()),
         notes=tuple(note or ()),
+        allow_provisional=allow_provisional,
     )
     code, payload = eval_ops.run_grounded(opts, _err)
     _emit(payload, code)
