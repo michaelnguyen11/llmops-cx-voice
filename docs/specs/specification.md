@@ -455,6 +455,8 @@ logging_steps: 5                # ms-swift default, pinned: divides the 50-step 
 #     completion per prompt (temperature 1, fixed seed); KL(policy || start weights) is the exact full-vocabulary KL of
 #     the next-token distributions. With --adapter <voice> the start weights are the voice SFT LoRA (a resumed run
 #     turns the probe off). cxv/probe_kl_step0 (expected ~0, MLflow step 0) checks the set-up.
+#   Report: python -m cx_voice.eval.opsd_report --run-id <parent or train.swift child> [--drift <drift json>] fills
+#     reports/train/opsd-metrics.md from reports/train/opsd-metrics.template.md (task 3.8; read-only, no thresholds).
 #   Settings: configs/train/opsd-metrics.yaml (kl_every, probe_n, seed, ...; tag cxv.opsd_metrics_config_sha256);
 #     environment variables do not reach the swift container. kl_every: 0 turns the probe off; removing the
 #     callbacks line turns all of it off.

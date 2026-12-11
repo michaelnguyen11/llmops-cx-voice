@@ -24,7 +24,14 @@ uv run python -m cx_voice.eval.drift plan --input $W --sft-adapter <sft adapter 
 `plan` only prints one `cxv queue submit --image swift -- swift infer ...` per model (`sft`, then
 `opsd-<N>` for every `checkpoint-<N>`): greedy, `max_new_tokens 512`, thinking off, vLLM, the
 run's base model and revision from its `resolved.yaml`. vLLM gets `--vllm_gpu_memory_utilization 0.5` (the default 0.9 is too much on unified memory),
-`max_model_len` 8192 and `max_lora_rank` = the run's `lora_rank` (vLLM's default 16 is below our 64).
+`max_model_len` 8192, `max_lora_rank` = the run's `lora_rank` (vLLM's default 16 is below our 64), and
+`--vllm_limit_mm_per_prompt '{"image": 0, "video": 0}'` so the vision tower is neither built nor
+profiled (as in the OPSD configs; `gb10-notes.md`). `plan` refuses a checkpoint step found twice (a
+resumed run) and writes `drift-plan.json`: each name's adapter path and the run's `resolved.yaml`
+sha256, which `score` copies into the report and the MLflow run (params `<model>.adapter`,
+`<model>.replies_sha256`). For `--sft-adapter`, prefer the OPSD run's own downloaded start
+adapter (under the run dir, `inputs/adapter/...`): it is exactly the LoRA the run resumed, and the
+runs dir is mounted in the container.
 vLLM LoRA on Qwen3.5 on the GB10 is untested: submit the `sft` job alone first; if vLLM rejects
 the LoRA, add `--merge_lora true` (merges on CPU to a sibling directory, about 8 GB per model). **It submits nothing: ask before any GPU
 job.** Run the printed commands with the run context, for example
@@ -38,16 +45,16 @@ CXV_SESSION=post-train-measure CXV_TASK=3.7 CXV_PR=<n> uv run python -m cx_voice
   --replies sft=$W/replies/sft.jsonl --replies opsd-50=$W/replies/opsd-50.jsonl ...
 ```
 
-The first `--replies` is the baseline. Output: `reports/eval/drift-<name>.md` and `.json`.
+The first `--replies` is the baseline; every later name must be `opsd-<N>` (its MLflow step). Output: `reports/eval/drift-<name>.md` and `.json`.
 
 ## Metrics
 
 | Metric | Meaning |
 |---|---|
-| `parsed` | At least one tool call read from the reply (Qwen `<tool_call><function=...>` XML, Hermes JSON in `<tool_call>`, or a bare JSON call / list) |
+| `parsed` | At least one tool call read from the reply (Qwen `<tool_call><function=...>` XML, Hermes JSON in `<tool_call>`, or a bare JSON call / list), after dropping the empty `<think>...</think>` prefix ms-swift puts on every reply with thinking off. A `<tool_call>` block in neither form is skipped, as ms-swift does |
 | `schema_valid` | Parsed, and every call names an offered tool, has every required parameter, no unknown parameter, and JSON types that match |
 | `name_match` | Same multiset of tool names as the expected calls |
-| `exact_match` | Same multiset of `(name, arguments)`; order ignored, `1 == 1.0 == "1"` |
+| `exact_match` | Same multiset of `(name, arguments)`; order ignored, `1 == 1.0`; `"1" == 1` for a parameter typed `integer` or `number`; on a parameter typed only `string` a number compares as its text (gold `7890` equals `"7890"`, as the XML renders it) while `"02134"` stays apart from `2134` |
 
 Each rate has a Wilson 95% interval. Each model after the baseline gets the paired delta with a
 paired bootstrap 95% interval (2,000 seeded resamples) and the counts of items it broke (baseline
@@ -56,7 +63,9 @@ right, model wrong) and fixed. In MLflow, `opsd-<N>` logs `tool.<metric>` and
 
 **Gold is not 100%.** Gold xLAM answers rendered in Qwen XML score 100% parsed, 95.9%
 schema-valid and 99.9% exact on `eval-v1` (3,039 tool items): about 4% of gold answers break their
-own schema (a required parameter left out, a float for an integer). Read the deltas between
+own schema (a required parameter left out, a float for an integer), and three gold answers put
+`null` on a `string` parameter, which renders as the text `null` and reads back as `"null"` (as in
+ms-swift), so they miss `exact_match`. Read the deltas between
 models, not the distance from 100%.
 
 Exit codes: 0 done, 3 refused (missing or mismatched inputs, a result file with the wrong number

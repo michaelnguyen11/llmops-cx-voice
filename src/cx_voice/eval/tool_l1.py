@@ -23,6 +23,13 @@ A reply to a ``kind: tool`` eval item is checked against the item's ``tools`` an
 2. Hermes JSON: ``<tool_call>{"name": ..., "arguments": {...}}</tool_call>``.
 3. A bare JSON object or list of ``{"name", "arguments"}`` (xLAM's own answer format).
 
+A leading ``<think>...</think>`` block is dropped first: with thinking off, ms-swift's decoded
+``response`` starts with the empty ``<think>\n\n</think>\n\n`` prefix
+(``swift/template/base.py:861-867``, ``_get_response_prefix`` at ``:206-220``; Qwen3.5's
+``non_thinking_prefix`` at ``swift/template/templates/qwen.py:760-769``). A ``<tool_call>``
+block that is neither form is skipped (as ms-swift's ``get_toolcall`` does); ``exact_match``
+still fails on the call count.
+
 Per item (all booleans, so rates and paired deltas are plain means):
 
 - ``parsed``: at least one call was read;
@@ -32,8 +39,12 @@ Per item (all booleans, so rates and paired deltas are plain means):
   are not type-checked);
 - ``name_match``: the multiset of called names equals the expected one;
 - ``exact_match``: the multiset of ``(name, arguments)`` equals the expected one (numbers compare
-  by value, so ``1 == 1.0``, and a numeric string equals its number, so ``"2" == 2``; the order
-  of calls is ignored).
+  by value, so ``1 == 1.0``; for a parameter typed ``integer`` or ``number`` a numeric string
+  equals its number, so ``"2" == 2``; for a parameter typed only ``string`` a number compares as
+  its text, so gold ``7890`` equals ``"7890"`` (how the XML renders it) while ``"02134"`` stays
+  apart from ``2134``; the order of calls is ignored). A gold ``null`` on a ``string``
+  parameter renders as the text ``null``, which reads back as the string ``"null"`` (as in
+  ms-swift): three eval-v1 gold answers miss ``exact_match`` for that reason.
 
 About 4% of xLAM gold answers break their own schemas (a ``required`` parameter left out, a
 float for an ``integer`` parameter), so gold replies score below 100% ``schema_valid``: compare
@@ -55,6 +66,7 @@ from typing import Any
 _TOOL_CALL = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
 _FUNCTION = re.compile(r"^<function=([^>]+)>(.*)</function>$", re.DOTALL)
 _PARAM = re.compile(r"<parameter=([^>]+)>\s*(.*?)\s*</parameter>", re.DOTALL)
+_THINK = re.compile(r"\A\s*<think>.*?</think>\s*", re.DOTALL)
 
 _JSON_TYPES: dict[str, tuple[type, ...]] = {
     "string": (str,),
@@ -83,13 +95,21 @@ def _schemas(tools: Sequence[Mapping[str, Any]]) -> dict[str, Mapping[str, Any]]
     return out
 
 
-def _coerce(text: str, schema: Mapping[str, Any] | None) -> Any:
+def _kinds(schema: Any) -> list[str]:
+    """The JSON Schema types of a parameter (``type`` may be a string or a list)."""
     kind = schema.get("type") if isinstance(schema, Mapping) else None
-    if kind == "string":
+    kinds = kind if isinstance(kind, list) else [kind]
+    return [k for k in kinds if isinstance(k, str) and k in _JSON_TYPES]
+
+
+def _coerce(text: str, schema: Mapping[str, Any] | None) -> Any:
+    kinds = _kinds(schema)
+    if kinds and set(kinds) <= {"string"}:
         return text
     if text.lower() == "null":
         return None
-    if kind not in _JSON_TYPES:  # untyped or not JSON Schema (xLAM "Tuple[float, float]", ...)
+    if not [k for k in kinds if k not in ("string", "null")]:
+        # untyped, only string/null, or not JSON Schema (xLAM "Tuple[float, float]", ...)
         if not text.startswith(("[", "{")):
             return text
         with contextlib.suppress(ValueError):
@@ -98,7 +118,7 @@ def _coerce(text: str, schema: Mapping[str, Any] | None) -> Any:
     try:
         return json.loads(text)
     except ValueError:
-        if kind == "boolean" and text.lower() in ("true", "false"):
+        if "boolean" in kinds and text.lower() in ("true", "false"):
             return text.lower() == "true"
         return text
 
@@ -131,6 +151,7 @@ def _json_calls(value: Any) -> list[Call] | None:
 def parse_calls(reply: str, tools: Sequence[Mapping[str, Any]] = ()) -> list[Call]:
     """The tool calls in a reply (empty when none can be read)."""
     schemas = _schemas(tools)
+    reply = _THINK.sub("", reply, count=1)
     blocks = _TOOL_CALL.findall(reply)
     if blocks:
         calls: list[Call] = []
@@ -156,11 +177,7 @@ def parse_calls(reply: str, tools: Sequence[Mapping[str, Any]] = ()) -> list[Cal
 
 
 def _type_ok(value: Any, schema: Any) -> bool:
-    if not isinstance(schema, Mapping):
-        return True
-    kind = schema.get("type")
-    kinds = kind if isinstance(kind, list) else [kind]
-    known = [k for k in kinds if isinstance(k, str) and k in _JSON_TYPES]
+    known = _kinds(schema)
     if not known:
         return True  # not a JSON Schema type (xLAM "Tuple[...]", "set", ...): not checked
     for k in known:
@@ -187,11 +204,21 @@ def call_valid(call: Call, schemas: Mapping[str, Mapping[str, Any]]) -> bool:
     return all(_type_ok(v, props.get(k)) for k, v in call.arguments.items())
 
 
-def _canon(value: Any) -> Any:
+def _canon(value: Any, numeric: bool = False, text: bool = False) -> Any:
+    """Comparable form of an argument.
+
+    ``numeric``: the parameter is typed integer/number, so ``"2"`` is the number 2. ``text``: it
+    is typed only ``string``, so a number is compared as ``str(value)``, the way ms-swift renders
+    it in the XML (``qwen3_coder.py:146-151``) and it reads back: gold ``7890`` equals ``"7890"``.
+    """
     if isinstance(value, bool) or value is None:
         return value
-    if isinstance(value, str):  # "2" and 2 are the same argument
-        try:
+    if text and isinstance(value, int | float):
+        return str(value)
+    if isinstance(value, str):
+        if not numeric:
+            return value
+        try:  # "2" and 2 are the same number argument
             number = float(value)
         except ValueError:
             return value
@@ -205,8 +232,19 @@ def _canon(value: Any) -> Any:
     return str(value)
 
 
-def _key(name: str, arguments: Any) -> str:
-    return json.dumps([name, _canon(arguments)], sort_keys=True, ensure_ascii=False)
+def _key(name: str, arguments: Any, schemas: Mapping[str, Mapping[str, Any]]) -> str:
+    props = schemas.get(name, {}).get("properties", {})
+    props = props if isinstance(props, Mapping) else {}
+    if isinstance(arguments, Mapping):
+        canon: Any = {}
+        for k, v in arguments.items():
+            kinds = set(_kinds(props.get(k)))
+            canon[str(k)] = _canon(
+                v, numeric=bool({"integer", "number"} & kinds), text=kinds == {"string"}
+            )
+    else:
+        canon = _canon(arguments)
+    return json.dumps([name, canon], sort_keys=True, ensure_ascii=False)
 
 
 @dataclass(frozen=True)
@@ -234,8 +272,8 @@ def check_tool_item(item: Mapping[str, Any], reply: str) -> ToolCheck:
         parsed=parsed,
         schema_valid=parsed and all(call_valid(c, schemas) for c in calls),
         name_match=Counter(c.name for c in calls) == Counter(e["name"] for e in expected),
-        exact_match=Counter(_key(c.name, c.arguments) for c in calls)
-        == Counter(_key(e["name"], e["arguments"]) for e in expected),
+        exact_match=Counter(_key(c.name, c.arguments, schemas) for c in calls)
+        == Counter(_key(e["name"], e["arguments"], schemas) for e in expected),
         n_calls=len(calls),
     )
 
