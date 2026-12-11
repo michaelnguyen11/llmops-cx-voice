@@ -1089,7 +1089,51 @@ def stage_push(checkpoint: Path, run_dir: Path) -> Path:
             shutil.copy2(src, dst)
     shutil.copy2(run_dir / "lineage.json", push / "lineage.json")
     shutil.copy2(run_dir / "resolved.yaml", push / "resolved.yaml")
+    _hub_metadata(push, run_dir)
     return push
+
+
+def _replace(path: Path, text: str) -> None:
+    """Write a new file: ``path`` may be a hardlink into the checkpoint, which must not change."""
+    path.unlink(missing_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _hub_metadata(push: Path, run_dir: Path) -> None:
+    """Hub-safe metadata for the staged push.
+
+    In the container PEFT records the base model as the local HF cache path
+    (``/hf-cache/hub/models--.../snapshots/<sha>``), and the Hub rejects a README ``base_model``
+    that is not a model id. The staged ``adapter_config.json`` gets the model id, and PEFT's
+    README is replaced by a card that points at ``lineage.json``. The checkpoint keeps its files.
+    """
+    resolved = yaml.safe_load((run_dir / "resolved.yaml").read_text(encoding="utf-8"))
+    model = str(resolved["model"])
+    revision = str(resolved.get("model_revision", ""))
+    cfg_path = push / "adapter_config.json"
+    if cfg_path.is_file():
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["base_model_name_or_path"] = model
+        _replace(cfg_path, json.dumps(cfg, indent=2, sort_keys=True) + "\n")
+    lineage = json.loads((push / "lineage.json").read_text(encoding="utf-8"))
+    experiment_only = bool(lineage.get("experiment_only"))
+    tags = ["lora", "peft", "cx-voice"] + (["experiment-only"] if experiment_only else [])
+    front = yaml.safe_dump(
+        {"base_model": model, "library_name": "peft", "tags": tags}, sort_keys=False
+    )
+    note = (
+        "**Experiment-only**: trained on an unapproved or partial dataset; never promotable "
+        "(no candidate, uat or champion alias).\n\n"
+        if experiment_only
+        else ""
+    )
+    body = (
+        f"# cx-voice adapter `{run_dir.name}`\n\n{note}"
+        f"LoRA adapter for `{model}` (revision `{revision}`), trained by `cxv train run`. "
+        "Dataset, config hash, ms-swift commit and image digest are in `lineage.json`; the "
+        "resolved ms-swift config is `resolved.yaml`.\n"
+    )
+    _replace(push / "README.md", f"---\n{front}---\n\n{body}")
 
 
 def _finish_done(deps: RunDeps, state: dict[str, Any], run_dir: Path, job: Job, log: Log) -> Result:

@@ -115,6 +115,10 @@ def complete_job(
             "global_step20/zero.pt",
         ):
             (ckpt / name).write_text(name)
+        # what PEFT writes inside the swift container: the local HF cache path as the base model
+        cache = "/hf-cache/hub/models--Qwen--Qwen3.5-4B/snapshots/851bf6e8"
+        (ckpt / "adapter_config.json").write_text(json.dumps({"base_model_name_or_path": cache}))
+        (ckpt / "README.md").write_text(f"---\nbase_model: {cache}\nlibrary_name: peft\n---\n")
         history = [
             {"loss": 2.0, "step": 5},
             {"eval_loss": 1.7, "step": 10},
