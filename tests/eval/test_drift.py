@@ -247,6 +247,8 @@ def test_score_and_mlflow_carry_lineage_and_steps(
     assert drift.log_mlflow(report, "unit", tracker=fake) == "run-1"
     assert fake.name == "drift-unit" and fake.tags["cxv.kind"] == "eval_drift"
     assert fake.params["opsd-100.adapter"].endswith("checkpoint-100")
+    assert fake.tags["cxv.drift.opsd_run_dir"] == str(tmp_path / "run")
+    assert len(fake.tags["cxv.drift.opsd_resolved_sha256"]) == 64
     by_step = dict(fake.metrics)
     assert set(by_step) == {0, 50, 100}
     assert by_step[0]["tool.exact_match"] == 1.0 and "tool.exact_match_delta" not in by_step[0]
@@ -272,3 +274,13 @@ def test_thinking_off_prefix_scores_like_bare(
     assert (
         drift.score(inp, eval_path, [("sft", pre)])["models"]["sft"]["exact_match"]["rate"] == 1.0
     )
+
+
+def test_score_refuses_names_the_plan_does_not_know(
+    setup: tuple[Path, Path, int], tmp_path: Path
+) -> None:
+    eval_path, inp, n = setup
+    drift.plan(inp, tmp_path / "sft-adapter", _run_dir(tmp_path, [50]))
+    good = _write(tmp_path / "g.jsonl", [_call(str(i)) for i in range(n)])
+    with pytest.raises(drift.DriftError, match="no adapter for"):
+        drift.score(inp, eval_path, [("sft", good), ("opsd-75", good)])

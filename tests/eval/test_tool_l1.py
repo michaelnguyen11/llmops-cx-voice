@@ -170,6 +170,7 @@ def _zip_item(args: dict[str, object]) -> dict[str, object]:
         ({"zip": "1e3"}, {"zip": 1000}, False),
         ({"n": "3"}, {"n": 3}, True),  # numeric parameter: "3" == 3
         ({"n": 3}, {"n": 3.0}, True),
+        ({"zip": 7890}, {"zip": "7890"}, True),  # gold number on a string param, as XML reads it
     ],
 )
 def test_numeric_strings_fold_only_for_numeric_parameters(
@@ -184,3 +185,8 @@ def test_union_types_coerce_without_error() -> None:
     assert call.arguments == {"n": None, "zip": "007"}
     (call,) = parse_calls(_xml("lookup", n="4"), ZIP_TOOLS)
     assert call.arguments == {"n": 4}
+
+
+def test_gold_number_on_string_param_matches_its_xml_rendering() -> None:
+    item = _zip_item({"zip": 7890})
+    assert check_tool_item(item, _xml("lookup", zip="7890")).exact_match

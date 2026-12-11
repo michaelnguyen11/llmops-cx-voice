@@ -25,9 +25,10 @@ A reply to a ``kind: tool`` eval item is checked against the item's ``tools`` an
 
 A leading ``<think>...</think>`` block is dropped first: with thinking off, ms-swift's decoded
 ``response`` starts with the empty ``<think>\n\n</think>\n\n`` prefix
-(``swift/template/base.py:864-867``, ``_get_response_prefix`` at ``:206-220``; the Qwen prefix at
-``swift/template/templates/qwen.py:67``). A ``<tool_call>`` block that is neither form is skipped
-(as ms-swift's ``get_toolcall`` does); ``exact_match`` still fails on the call count.
+(``swift/template/base.py:861-867``, ``_get_response_prefix`` at ``:206-220``; Qwen3.5's
+``non_thinking_prefix`` at ``swift/template/templates/qwen.py:760-769``). A ``<tool_call>``
+block that is neither form is skipped (as ms-swift's ``get_toolcall`` does); ``exact_match``
+still fails on the call count.
 
 Per item (all booleans, so rates and paired deltas are plain means):
 
@@ -39,10 +40,11 @@ Per item (all booleans, so rates and paired deltas are plain means):
 - ``name_match``: the multiset of called names equals the expected one;
 - ``exact_match``: the multiset of ``(name, arguments)`` equals the expected one (numbers compare
   by value, so ``1 == 1.0``; for a parameter typed ``integer`` or ``number`` a numeric string
-  equals its number, so ``"2" == 2``, but a ``string`` parameter keeps ``"02134"`` apart from
-  ``2134``; the order of calls is ignored). A gold ``null`` on a ``string`` parameter renders as
-  the text ``null``, which reads back as the string ``"null"`` (as in ms-swift): three eval-v1
-  gold answers miss ``exact_match`` for that reason.
+  equals its number, so ``"2" == 2``; for a parameter typed only ``string`` a number compares as
+  its text, so gold ``7890`` equals ``"7890"`` (how the XML renders it) while ``"02134"`` stays
+  apart from ``2134``; the order of calls is ignored). A gold ``null`` on a ``string``
+  parameter renders as the text ``null``, which reads back as the string ``"null"`` (as in
+  ms-swift): three eval-v1 gold answers miss ``exact_match`` for that reason.
 
 About 4% of xLAM gold answers break their own schemas (a ``required`` parameter left out, a
 float for an ``integer`` parameter), so gold replies score below 100% ``schema_valid``: compare
@@ -202,10 +204,17 @@ def call_valid(call: Call, schemas: Mapping[str, Mapping[str, Any]]) -> bool:
     return all(_type_ok(v, props.get(k)) for k, v in call.arguments.items())
 
 
-def _canon(value: Any, numeric: bool = False) -> Any:
-    """Comparable form of an argument. ``numeric``: the parameter is typed integer/number."""
+def _canon(value: Any, numeric: bool = False, text: bool = False) -> Any:
+    """Comparable form of an argument.
+
+    ``numeric``: the parameter is typed integer/number, so ``"2"`` is the number 2. ``text``: it
+    is typed only ``string``, so a number is compared as ``str(value)``, the way ms-swift renders
+    it in the XML (``qwen3_coder.py:146-151``) and it reads back: gold ``7890`` equals ``"7890"``.
+    """
     if isinstance(value, bool) or value is None:
         return value
+    if text and isinstance(value, int | float):
+        return str(value)
     if isinstance(value, str):
         if not numeric:
             return value
@@ -227,10 +236,12 @@ def _key(name: str, arguments: Any, schemas: Mapping[str, Mapping[str, Any]]) ->
     props = schemas.get(name, {}).get("properties", {})
     props = props if isinstance(props, Mapping) else {}
     if isinstance(arguments, Mapping):
-        canon: Any = {
-            str(k): _canon(v, bool({"integer", "number"} & set(_kinds(props.get(k)))))
-            for k, v in arguments.items()
-        }
+        canon: Any = {}
+        for k, v in arguments.items():
+            kinds = set(_kinds(props.get(k)))
+            canon[str(k)] = _canon(
+                v, numeric=bool({"integer", "number"} & kinds), text=kinds == {"string"}
+            )
     else:
         canon = _canon(arguments)
     return json.dumps([name, canon], sort_keys=True, ensure_ascii=False)

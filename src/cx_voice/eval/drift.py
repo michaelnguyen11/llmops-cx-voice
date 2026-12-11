@@ -238,6 +238,10 @@ def score(input_dir: Path, eval_path: Path, replies: Sequence[tuple[str, Path]])
         raise DriftError(f"after the baseline, every --replies name must be opsd-<N>: {names}")
     plan_path = input_dir / PLAN_FILE
     planned = json.loads(plan_path.read_text()) if plan_path.is_file() else None
+    if planned is None:
+        print(f"warning: {plan_path} missing: no adapter lineage in the report", file=sys.stderr)
+    elif unplanned := [n for n in names if n not in planned["adapters"]]:
+        raise DriftError(f"{plan_path} has no adapter for {unplanned}: re-run `plan` or rename")
     checks: dict[str, list[ToolCheck]] = {}
     for name, path in replies:
         resp = _responses(path, len(items))

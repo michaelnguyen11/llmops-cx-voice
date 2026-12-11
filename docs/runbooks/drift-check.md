@@ -54,7 +54,7 @@ The first `--replies` is the baseline; every later name must be `opsd-<N>` (its 
 | `parsed` | At least one tool call read from the reply (Qwen `<tool_call><function=...>` XML, Hermes JSON in `<tool_call>`, or a bare JSON call / list), after dropping the empty `<think>...</think>` prefix ms-swift puts on every reply with thinking off. A `<tool_call>` block in neither form is skipped, as ms-swift does |
 | `schema_valid` | Parsed, and every call names an offered tool, has every required parameter, no unknown parameter, and JSON types that match |
 | `name_match` | Same multiset of tool names as the expected calls |
-| `exact_match` | Same multiset of `(name, arguments)`; order ignored, `1 == 1.0`, and `"1" == 1` only for a parameter typed `integer` or `number` (a string id keeps `"02134"` apart from `2134`) |
+| `exact_match` | Same multiset of `(name, arguments)`; order ignored, `1 == 1.0`; `"1" == 1` for a parameter typed `integer` or `number`; on a parameter typed only `string` a number compares as its text (gold `7890` equals `"7890"`, as the XML renders it) while `"02134"` stays apart from `2134` |
 
 Each rate has a Wilson 95% interval. Each model after the baseline gets the paired delta with a
 paired bootstrap 95% interval (2,000 seeded resamples) and the counts of items it broke (baseline
