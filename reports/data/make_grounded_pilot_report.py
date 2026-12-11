@@ -225,7 +225,7 @@ def _variants_section(m: Mapping[str, Any]) -> list[str]:
         "removed), the fewest that meet the not_covered target, in proportion to grounded supply "
         "by domain. Rows by split and domain: "
         + "; ".join(
-            f"{s} " + ", ".join(f"{d} {n}" for d, n in sorted(per.items()))
+            f"{SPLIT_NAMES[s]} " + ", ".join(f"{d} {n}" for d, n in sorted(per.items()))
             for s, per in cv["rows_by_split_domain"].items()
         )
         + f". Answer-in-context exclusions: {cv['answer_in_context_excluded']}.",
@@ -294,7 +294,10 @@ def _links_section(m: Mapping[str, Any]) -> list[str]:
             ["of which not linkable", lk["chunks_not_linkable"]],
             ["rule 1: URLs mapped to `{{link:n}}`", lk["mapped"]],
             ["rule 3: closing lines appended", f"{lk['appended']:,} (every kept grounded row)"],
-            ["appended, by split", lk["by_split"]],
+            [
+                "appended, by split",
+                ", ".join(f"{SPLIT_NAMES[s]} {v['appended']:,}" for s, v in lk["by_split"].items()),
+            ],
             ["append skipped (too long)", lk["append_skipped_too_long"]],
             ["rows whose main chunk is not linkable", lk["main_not_linkable"]],
             *[[f"rows dropped: `{r}`", n] for r, n in lk["drops"].items()],
@@ -415,8 +418,30 @@ def _risks(m: Mapping[str, Any]) -> str:
     return out
 
 
+def _domain_section(m: Mapping[str, Any]) -> list[str]:
+    """Domain x variant per split, with the split names of this report (not `dev` / `eval`)."""
+    out = [
+        "",
+        "## Domain x variant",
+        "",
+        "Domain = MultiDoc2Dial domain of the conversation or `abcd`. ABCD-native `not_covered` "
+        "rows show MultiDoc2Dial chunks retrieved for a retail message: **assumed irrelevant**, "
+        "not labelled. Small talk is almost all ABCD and grounded rows are all MultiDoc2Dial.",
+    ]
+    for s in ("train", "dev", "eval"):
+        per = m["domain_variant"][s]
+        out += ["", f"{SPLIT_NAMES[s]}:", ""]
+        out += gr._table(
+            ["domain", *gr.VARIANTS],
+            [[d, *(per[d].get(v, 0) for v in gr.VARIANTS)] for d in sorted(per)],
+        )
+    return out
+
+
+# The tracker has no public artifact upload or run read; its `client` (an MlflowClient) is public
+# and `credentials_in_env` is the public way to run it with the login, so those are used here.
 def fetch_run_metrics(tracker: Tracker, run_id: str) -> dict[str, float]:
-    with tracker._guard("read build run"):
+    with tracker.credentials_in_env():
         run = tracker.client.get_run(run_id)
     return {k: float(v) for k, v in run.data.metrics.items()}
 
@@ -456,7 +481,7 @@ def render(build: Path, run_id: str, run_metrics: Mapping[str, float], sha: str)
     out += _links_section(m)
     out += _supports_section(m)
     out += gr._drops_section(m)
-    out += gr._domain_section(m)
+    out += _domain_section(m)
     out += _examples_section(rows, m)
     out += _risks(m).splitlines()
     out += [
@@ -498,6 +523,8 @@ def log_refresh(
     *,
     build_run: str,
     pr: str | None,
+    git_sha: str,
+    supersedes: str | None,
     artifacts: Sequence[Path],
     params: Mapping[str, str],
     metrics: Mapping[str, float],
@@ -508,16 +535,23 @@ def log_refresh(
         "cxv.task": TASK,
         "cxv.kind": "report",
         "cxv.source_run": build_run,
+        "cxv.git_sha": git_sha,
     }
     if pr:
         tags["cxv.pr"] = pr
     run_id = tracker.create_child_run("report-refresh-G.9", tags=tags)
-    tracker.log_params(run_id, params)
-    tracker.log_metrics(run_id, metrics)
-    with tracker._guard("log_artifact"):
-        for path in artifacts:
-            tracker.client.log_artifact(run_id, str(path))
+    try:
+        tracker.log_params(run_id, params)
+        tracker.log_metrics(run_id, metrics)
+        with tracker.credentials_in_env():
+            for path in artifacts:
+                tracker.client.log_artifact(run_id, str(path))
+    except BaseException:
+        tracker.finish_run(run_id, ok=False)
+        raise
     tracker.finish_run(run_id)
+    if supersedes:
+        tracker.set_tags(supersedes, {"cxv.superseded_by": run_id})
     return run_id
 
 
@@ -530,6 +564,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--env-file", type=Path, default=None)
     p.add_argument("--log-mlflow", action="store_true")
     p.add_argument("--pr", default=None)
+    p.add_argument("--git-sha", default=None, help="commit the reports were rendered at (tag)")
+    p.add_argument("--supersedes", default=None, help="older report run id to mark superseded")
     p.add_argument("--extra-artifact", type=Path, action="append", default=[])
     a = p.parse_args(argv)
     tracker = Tracker(load_settings(a.env_file))
@@ -544,6 +580,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             tracker,
             build_run=a.run_id,
             pr=a.pr,
+            git_sha=a.git_sha or a.sha,
+            supersedes=a.supersedes,
             artifacts=[a.out, *a.extra_artifact],
             params=params,
             metrics=metrics,
