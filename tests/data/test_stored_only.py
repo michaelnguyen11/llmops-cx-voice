@@ -16,6 +16,7 @@ from typing import Any
 import anthropic
 import pytest
 from build_helpers import StubJudge, build_result, make_cfg, patch_loaders, write_config
+from test_grounded import data_dir  # noqa: F401
 from test_publish import REPO, FakeHub, run_publish, seed_eval
 
 from cx_voice.common import judge, judge_cli
@@ -364,3 +365,171 @@ def test_approve_through_cli_ops_is_exit_3(
         config=write_config(tmp_path),  # type: ignore[arg-type]
     )
     assert code == cli_ops.EXIT_REFUSED and "PARTIAL" in out["error"]
+
+
+# --- review follow-ups -----------------------------------------------------------------------
+
+
+def test_second_stored_only_run_into_the_same_dir_after_the_store_grew(tmp_path: Path) -> None:
+    run_dir = tmp_path / "store"
+    fill_store(run_dir, tmp_path, keep=0.3)
+    first = stored_build(tmp_path, run_dir, "same")
+    eval_file = tmp_path / "same" / "eval" / "eval-v1.jsonl"
+    before = eval_file.read_bytes()
+    fill_store(run_dir, tmp_path, keep=0.7)  # the paused scoring run made more progress
+    second = stored_build(tmp_path, run_dir, "same")  # used to raise FrozenEvalError
+    assert second.partial and second.turns_scored > first.turns_scored
+    assert eval_file.read_bytes() != before  # eval membership moved: nothing was frozen
+
+
+def test_partial_then_full_build_publishes_v2_with_eval_and_approves(
+    tracker: Tracker, partial_build: BuildResult, tmp_path: Path
+) -> None:
+    hub = FakeHub()
+    run_publish(hub, tracker, partial_build)
+    full_dir = tmp_path / "full_store"
+    fill_store(full_dir, tmp_path, keep=1.0)
+    full = stored_build(tmp_path, full_dir, "full")
+    done = run_publish(hub, tracker, full, freeze=False)
+    assert done.version == "v2" and not done.partial and done.eval_state == "new"
+    assert hub.events == ["v1", "eval-v1", "v2"]
+    assert "eval/eval-v1.jsonl" in hub.uploads[1]["files"]
+    assert pub.approve(hub, tracker, REPO, "v2").scored  # type: ignore[arg-type]
+    with pytest.raises(PublishRefused, match="PARTIAL"):
+        pub.approve(hub, tracker, REPO, "v1")  # type: ignore[arg-type]
+
+
+def test_partial_publish_keeps_local_manifest_and_strips_grounded_eval(
+    tracker: Tracker, partial_build: BuildResult
+) -> None:
+    gname = "grounded/eval/eval-grounded-v1.jsonl"
+    gdir = partial_build.out_dir / "grounded" / "eval"
+    gdir.mkdir(parents=True)
+    (gdir / "eval-grounded-v1.jsonl").write_text("{}\n")
+    entry = {"rows": 1, "sha256": "0" * 64}
+    partial_build.manifest["files"][gname] = entry
+    partial_build.manifest["build"]["grounded"] = {"variants": {"files": {gname: entry}}}
+    local = partial_build.out_dir / "manifest.json"
+    before = local.read_bytes()
+    hub = FakeHub()
+    run_publish(hub, tracker, partial_build)
+    assert gname not in hub.uploads[0]["files"]
+    pushed = json.loads(hub.read_file(REPO, "dataset", "manifest.json", "v1"))
+    assert gname not in pushed["files"]
+    assert gname not in pushed["build"]["grounded"]["variants"]["files"]
+    assert not any(pub.is_eval_file(n) for n in pushed["files"])
+    assert local.read_bytes() == before and b"eval/eval-v1.jsonl" in before  # local copy is whole
+
+
+def test_approve_refuses_with_only_the_mlflow_tag_set(
+    tracker: Tracker, partial_build: BuildResult
+) -> None:
+    hub = FakeHub()
+    done = run_publish(hub, tracker, partial_build)
+    manifest = json.loads(hub.files[(done.revision, "manifest.json")])
+    manifest["build"]["partial"] = False
+    hub.files[(done.revision, "manifest.json")] = json.dumps(manifest).encode()
+    with pytest.raises(PublishRefused, match="PARTIAL"):
+        pub.approve(hub, tracker, REPO, "v1", allow_unscored=True)  # type: ignore[arg-type]
+
+
+def test_approve_refuses_when_the_manifest_is_unreadable(
+    tracker: Tracker, partial_build: BuildResult
+) -> None:
+    hub = FakeHub()
+    done = run_publish(hub, tracker, partial_build)
+    tracker.set_tags(done.run_id, {"cxv.partial": "false"})
+    hub.files[(done.revision, "manifest.json")] = b"not json"
+    with pytest.raises(PublishRefused, match="cannot read"):
+        pub.approve(hub, tracker, REPO, "v1", allow_unscored=True)  # type: ignore[arg-type]
+    assert "v1-approved" not in hub.tags
+
+
+def test_run_params_do_not_log_a_real_backend_for_stored_only(tmp_path: Path) -> None:
+    cfg = make_cfg()
+    base = tmp_path / "c.yaml"
+    plain = cli_ops.run_params(cfg, cli_ops.BuildOptions(base), None)
+    stored = cli_ops.run_params(cfg, cli_ops.BuildOptions(base, stored_only=True), None)
+    assert plain["build.judge_backend"] == "anthropic"
+    assert stored["build.judge_backend"] == "stored" and stored["build.stored_only"] is True
+
+
+# --- grounded configs: the label stage must not be able to call a judge ----------------------
+
+
+def grounded_opts(path: Path, tmp_path: Path, **kw: Any) -> cli_ops.BuildOptions:
+    base: dict[str, Any] = {
+        "no_publish": True,
+        "stored_only": True,
+        "label_splits": ("train", "dev", "eval"),
+        "out_dir": tmp_path / "g",
+    }
+    return cli_ops.BuildOptions(path, **{**base, **kw})
+
+
+@pytest.mark.parametrize("flags", [{"label_all": True}, {"label_limit": 5}, {}])
+def test_stored_only_on_a_grounded_config_refuses_a_paid_label_stage(
+    settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flags: dict[str, Any],
+) -> None:
+    from test_label_cache_only_build import grounded_config
+
+    monkeypatch.setattr(cli_ops, "make_labeller", boom)
+    monkeypatch.setattr(cli_ops, "make_scorer", boom)
+    code, out = cli_ops.run_build(
+        settings, grounded_opts(grounded_config(tmp_path), tmp_path, **flags), print
+    )
+    assert code == cli_ops.EXIT_REFUSED == 3 and "--no-label" in out["error"]
+
+
+def test_stored_only_with_label_cache_only_makes_no_call(
+    settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    data_dir: Path,  # noqa: F811
+) -> None:
+    from test_label_cache_only_build import _StoreWriter, grounded_config
+    from test_label_cache_only_build import options as label_options
+
+    from cx_voice.common.config import load_data_config
+    from cx_voice.data import label as lb
+
+    path = grounded_config(tmp_path)
+    cfg = load_data_config(path, env=cli_ops.config_env(settings, no_score=True))
+    run_dir = settings.cxv_runs_dir / "label" / lb.label_run_name(cfg.score)
+    writer = _StoreWriter(run_dir, cfg)
+    first = label_options(path, tmp_path, out_dir=tmp_path / "first")
+    code, out = cli_ops.run_build(settings, first, print, analyzer=lambda t: [], label_judge=writer)
+    assert code == 0 and writer.written > 0, out
+    fill_store(settings.cxv_runs_dir / "score" / cli_ops.score_run_name(cfg), tmp_path, keep=0.5)
+    for cls, name in (
+        (judge_cli.ClaudeCliJudge, "run"),
+        (judge_cli.ClaudeCliJudge, "check_ready"),
+        (judge.Judge, "run"),
+    ):
+        monkeypatch.setattr(cls, name, boom)
+    monkeypatch.setattr(judge, "make_client", boom)
+    monkeypatch.setattr(cli_ops, "make_client", boom)
+    monkeypatch.setattr(cli_ops, "make_scorer", boom)
+    monkeypatch.setattr(cli_ops, "git_state", lambda _repo: ("abc1234", False))
+    opts = grounded_opts(
+        path, tmp_path, label_limit=50, label_cache_only=True, out_dir=tmp_path / "second"
+    )
+    code, out = cli_ops.run_build(settings, opts, print, analyzer=lambda t: [])
+    assert code == 0 and out["partial"] is True, out
+
+
+def test_approve_refuses_a_manifest_without_an_eval_file(
+    tracker: Tracker, partial_build: BuildResult
+) -> None:
+    hub = FakeHub()
+    done = run_publish(hub, tracker, partial_build)
+    tracker.set_tags(done.run_id, {"cxv.partial": "false"})
+    manifest = json.loads(hub.files[(done.revision, "manifest.json")])
+    manifest["build"]["partial"] = False
+    hub.files[(done.revision, "manifest.json")] = json.dumps(manifest).encode()
+    with pytest.raises(PublishRefused, match="no eval file"):
+        pub.approve(hub, tracker, REPO, "v1", allow_unscored=True)  # type: ignore[arg-type]
+    assert "v1-approved" not in hub.tags

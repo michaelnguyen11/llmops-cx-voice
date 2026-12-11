@@ -277,6 +277,12 @@ def label_guard(cfg: DataConfig, opts: BuildOptions) -> str | None:
             if wants or opts.label_cache_only or opts.label_splits != ("train",)
             else None
         )
+    if opts.stored_only and not (opts.no_label or opts.label_cache_only):
+        return (
+            "--stored-only starts no judge, but the label stage would (claude or the API): pass "
+            "--no-label, or --label-cache-only with --label-limit N / --label-all to read the "
+            "label store only"
+        )
     if opts.no_label:
         return (
             "--label-splits needs labelling (drop --no-label)"
@@ -385,10 +391,10 @@ def _check_options(opts: BuildOptions) -> str | None:
         return "--label-limit builds a pilot sample: use it with --no-publish"
     if opts.label_limit is not None and opts.label_limit < 1:
         return "--label-limit must be >= 1"
-    if opts.label_cache_only and not opts.no_score:
+    if opts.label_cache_only and not (opts.no_score or opts.stored_only):
         return (
-            "--label-cache-only needs --no-score: without it the score stage starts claude "
-            "(auth check and scoring calls); cached scores cannot cover the sample"
+            "--label-cache-only needs --no-score or --stored-only: without one the score stage "
+            "starts claude (auth check and scoring calls); cached scores cannot cover the sample"
         )
     if opts.label_cache_only and opts.label_limit is None and not opts.label_all:
         return "--label-cache-only needs --label-limit N or --label-all (it reads, never sends)"
@@ -440,7 +446,9 @@ def run_params(cfg: DataConfig, opts: BuildOptions, workers: int | None) -> dict
         "build.no_score": opts.no_score,
         "build.stored_only": opts.stored_only,
         "build.no_publish": opts.no_publish,
-        "build.judge_backend": None if opts.no_score else cfg.score.judge.backend,
+        "build.judge_backend": (
+            None if opts.no_score else "stored" if opts.stored_only else cfg.score.judge.backend
+        ),
         "build.judge_concurrency": opts.judge_concurrency,
         "build.redact_workers": workers if workers is not None else opts.redact_workers,
         "build.stage_cache": not opts.no_stage_cache,

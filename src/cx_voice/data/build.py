@@ -604,6 +604,9 @@ def build_dataset(
     stages.append(
         _count("score" if scorer is not None else "score_skipped", len(to_score), scored_convs)
     )
+    is_partial = stored_only and score_rep.eligible_turns > score_rep.scored
+    # a partial build freezes no eval set, so a leftover local eval file of this dir is overwritten
+    check_frozen = not is_partial
     pass_rep: PassReport | None = score_pass_rates(scored_convs, cfg) if scorer else None
     score_metrics = {**score_rep.as_metrics(), **(pass_rep.as_metrics() if pass_rep else {})}
     stage_done("score", len(to_score), len(scored_convs), score_metrics if scorer else None)
@@ -657,12 +660,12 @@ def build_dataset(
                 pilot=pilot,
                 note=note,
                 scored=scorer is not None,
+                check_frozen=check_frozen,
             )
 
     note("write")
-    manifest = write_dataset(ds, out_dir)
+    manifest = write_dataset(ds, out_dir, check_frozen=check_frozen)
     scored = scorer is not None
-    is_partial = stored_only and score_rep.eligible_turns > score_rep.scored
     revisions = source_revisions(loaded)
     drops = _drop_reasons(loader_drops, clean_rep, demacro_rep, fmt_rep)
     metrics: dict[str, float] = {}

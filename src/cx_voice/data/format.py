@@ -725,15 +725,22 @@ def build_manifest(ds: FormattedDataset, blobs: Mapping[str, bytes]) -> dict[str
     }
 
 
-def write_dataset(ds: FormattedDataset, out_dir: Path) -> dict[str, Any]:
+def write_dataset(
+    ds: FormattedDataset, out_dir: Path, *, check_frozen: bool = True
+) -> dict[str, Any]:
     """Write the layout and ``manifest.json``; returns the manifest.
 
     Rows were validated when built (pydantic). An existing eval file of this version with
-    different content is an error: eval sets are frozen (spec 4).
+    different content is an error: eval sets are frozen (spec 4). ``check_frozen=False`` (a partial
+    build, which freezes nothing) overwrites it.
     """
     blobs = {name: _jsonl(rows) for name, rows in _files(ds).items()}
     frozen = out_dir / eval_path(ds.eval_version)
-    if frozen.exists() and frozen.read_bytes() != blobs[eval_path(ds.eval_version)]:
+    if (
+        check_frozen
+        and frozen.exists()
+        and frozen.read_bytes() != blobs[eval_path(ds.eval_version)]
+    ):
         raise FrozenEvalError(f"{frozen} exists with different content; bump the eval version")
     for name, blob in blobs.items():
         path = out_dir / name

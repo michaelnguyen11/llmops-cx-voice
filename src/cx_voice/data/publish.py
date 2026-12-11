@@ -19,6 +19,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -476,13 +478,17 @@ def _link_run(
     build = result.manifest["build"]
     build["mlflow_run_id"] = run_id
     build["attempt_group"] = attempt_group
-    (result.out_dir / MANIFEST).write_text(
-        json.dumps(published_manifest(result), indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+    if not result.partial:  # a partial build keeps its full local manifest (Hub copy is cut)
+        _write_manifest(result.out_dir, result.manifest)
     card = render_card(cfg, result, version, git_commit=git[0], git_dirty=git[1])
     (result.out_dir / CARD).write_text(card, encoding="utf-8")
     return card
+
+
+def _write_manifest(folder: Path, manifest: dict[str, Any]) -> None:
+    (folder / MANIFEST).write_text(
+        json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
 
 
 def _push(
@@ -502,14 +508,22 @@ def _push(
     """
     files = [n for n in result.manifest["files"] if not (result.partial and is_eval_file(n))]
     allow = [*files, MANIFEST, CARD]
-    revision = hub.upload_folder(
-        repo,
-        "dataset",
-        result.out_dir,
-        f"cx-voice data {version}",
-        allow_patterns=allow,
-        parent_commit=head,
-    )
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = result.out_dir
+        if result.partial:  # upload a staged copy: the eval-stripped manifest is the Hub's only
+            folder = Path(tmp)
+            for name in [*files, CARD]:
+                (folder / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(result.out_dir / name, folder / name)
+            _write_manifest(folder, published_manifest(result))
+        revision = hub.upload_folder(
+            repo,
+            "dataset",
+            folder,
+            f"cx-voice data {version}",
+            allow_patterns=allow,
+            parent_commit=head,
+        )
     if state == "new":  # never for "identical" or a partial build ("skipped")
         hub.create_tag(repo, "dataset", f"eval-v{ev}", revision=revision)
     hub.create_tag(repo, "dataset", version, revision=revision)
@@ -575,9 +589,12 @@ def _hub_scored(hub: HubClient, repo: str, version: str) -> bool:
     return bool((manifest.get("build") or {}).get("scored", False))
 
 
-def _hub_partial(hub: HubClient, repo: str, version: str) -> bool:
+def _hub_partial(hub: HubClient, repo: str, version: str) -> tuple[bool, bool]:
+    """``(partial, has_eval)`` from the Hub manifest of ``version``; raises when unreadable."""
     manifest = json.loads(hub.read_file(repo, "dataset", MANIFEST, version))
-    return bool((manifest.get("build") or {}).get("partial", False))
+    files = manifest["files"]
+    partial = bool((manifest.get("build") or {}).get("partial", False))
+    return partial, any(is_eval_file(name) for name in files)
 
 
 def approve(
@@ -591,7 +608,8 @@ def approve(
     """Hub tag ``vN-approved`` plus MLflow tag ``approved=true`` on the build run.
 
     Refuses (exit 3) when ``vN`` is not on the Hub, when no build run is found, when the version
-    is PARTIAL (MLflow tag ``cxv.partial`` or manifest ``build.partial``; no override), and, unless
+    is PARTIAL (MLflow tag ``cxv.partial`` or manifest ``build.partial``; no override), when the
+    Hub manifest cannot be read or lists no eval file, and, unless
     ``allow_unscored``, when the build has no scores. Missing or unreadable score info counts as
     unscored (fail closed).
     """
@@ -604,15 +622,21 @@ def approve(
     if run_id is None:
         raise PublishRefused(f"no MLflow build run tagged {VERSION_TAG}={version}")
     run_tags = tracker.get_run_tags(run_id)
-    try:  # the MLflow tag or the Hub manifest is enough; an unreadable manifest is not a pass
-        partial = run_tags.get(PARTIAL_TAG) == "true" or _hub_partial(hub, repo, version)
+    try:  # fail closed: the MLflow tag OR the Hub manifest says partial; unreadable = refuse
+        hub_partial, has_eval = _hub_partial(hub, repo, version)
     except Exception:
-        partial = run_tags.get(PARTIAL_TAG) == "true"
-    if partial:  # no override flag: only the complete scored version is approved
+        raise PublishRefused(
+            f"cannot read {MANIFEST} of {version} on the Hub, so it cannot be shown not to be a "
+            "PARTIAL dataset; approval is refused"
+        ) from None
+    # no override flag: only the complete scored version is approved
+    if hub_partial or run_tags.get(PARTIAL_TAG) == "true":
         raise PublishRefused(
             f"{version} is a PARTIAL dataset (stored-only build, not all turns scored, no test "
             "set) and cannot be approved; approve the complete scored version instead"
         )
+    if not has_eval:  # only a version with its frozen test set is approved
+        raise PublishRefused(f"{version} has no eval file in its {MANIFEST}; approval is refused")
     run_scored = run_tags.get("scored") == "true"
     try:
         scored = run_scored and _hub_scored(hub, repo, version)

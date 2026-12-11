@@ -426,6 +426,7 @@ def run_variants(
     retriever: Retriever | None = None,
     note: Callable[[str], None] | None = None,
     scored: bool | None = None,
+    check_frozen: bool = True,
 ) -> dict[str, Any]:
     """Variants stage (G.4): build and write the grounded files; returns their manifest.
 
@@ -471,7 +472,7 @@ def run_variants(
             raise variants_mod.GroundedShareError(msg)
         say(f"WARNING: {msg}")
     return variants_mod.write_variants(
-        res, out_dir, eval_version, pilot=pilot, note=say, scored=scored
+        res, out_dir, eval_version, pilot=pilot, note=say, scored=scored, check_frozen=check_frozen
     )
 
 

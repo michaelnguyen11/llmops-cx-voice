@@ -226,11 +226,23 @@ CXV_CLAUDE_BIN=/nonexistent uv run cxv data build --config configs/data/phase-mi
   frozen; not for approval; the complete scored set will be a later version`. MLflow run tags:
   `cxv.partial=true`, `cxv.turns_scored`, `cxv.turns_total`, `eval_state=skipped`.
 - `cxv data approve` refuses a partial version (exit 3, no override flag, also with `--allow-unscored`).
-  It reads the MLflow tag `cxv.partial` and the Hub manifest `build.partial`; either is enough.
-- If the stored verdicts cover every eligible turn, the build is not partial and publishes normally
-  (with its `eval-vE`).
-- Grounded configs: pass `--no-label` (or the label flags as usual); grounded files are not pushed by
-  `publish`, and grounded eval files are excluded from a partial publish in any case.
+  It reads the MLflow tag `cxv.partial` and the Hub manifest `build.partial`; either is enough. A Hub
+  manifest that cannot be read, or that lists no eval file, is a refusal too.
+- If valid stored verdicts cover every eligible turn (a failed verdict counts as unscored), the build
+  is not partial and publishes normally (with its `eval-vE`).
+- Grounded configs: `--stored-only` needs `--no-label`, or `--label-cache-only` with `--label-limit N` /
+  `--label-all` (reads the label store, never calls a judge). Any other label flag is refused (exit 3)
+  because the label stage would start `claude` or the API. Grounded files are not pushed by `publish`,
+  and grounded eval files are excluded from a partial publish in any case.
+- The local dir is `...-stored` and has its own `.stages`, so the first run re-redacts (~45 min CPU).
+  To skip that, hard-link the stage cache of an earlier build of the same config first (the cache is
+  keyed on input, config and code, so a stale entry is a miss, never a wrong hit; a rewrite replaces
+  the file atomically, so the earlier build's copy is never changed), for example
+  `mkdir -p <stored dir>/.stages && ln <earlier dir>/.stages/* <stored dir>/.stages/`. Re-running into
+  the same dir after the store grew is fine: a partial build freezes no eval file, so the local `eval/`
+  file is simply rewritten.
+- A partial publish uploads a staged copy: the local `manifest.json` keeps its eval entries; only the
+  Hub and MLflow copies are stripped.
 - Finish with the normal full build (no flag, the judge resumes from the store): it becomes the next `vN`
   and its `eval-vE` is created then.
 
