@@ -1129,9 +1129,10 @@ def _literal_part(entity: str, v: str, ci_keys: frozenset[str]) -> str:
     """Pattern for one original.
 
     Case-insensitive for slot-derived values and for values of 4+ characters, except a one-word
-    NER name or place: that matches its own, Capitalized and UPPER forms, and its lowercase form
-    only when it is a PERSON with a known first name (``known_names``); a place never. So "Order"
-    tagged PERSON no longer turns every "order" into a name, while "anna" after "Anna" still goes.
+    NER name or place found with a capital: that matches any casing except all-lowercase, which
+    it matches only when it is a PERSON with a known first name (``known_names``); a place never.
+    So "Order" tagged PERSON no longer turns every "order" into a name, while "anna" after "Anna"
+    and "BhanuShankar" after "Bhanushankar" are still replaced.
     """
     body = re.escape(v).replace("\\ ", r"\s+")
     norm = _norm(v)
@@ -1140,9 +1141,9 @@ def _literal_part(entity: str, v: str, ci_keys: frozenset[str]) -> str:
     if len(v) < 4:
         return body
     one_word = entity in _CASED_ENTITIES and len(v.split()) == 1
-    if one_word and not (entity == PERSON and norm in known_names()):
-        forms = sorted({v, v.capitalize(), v.upper(), v.title()}, key=lambda x: (-len(x), x))
-        return "(?:" + "|".join(re.escape(f) for f in forms) + ")"
+    if one_word and v != v.lower() and not (entity == PERSON and norm in known_names()):
+        # any casing but the all-lowercase one ("BhanuShankar" still matches "Bhanushankar")
+        return f"(?!{re.escape(v.lower())}(?!\\w))(?i:{body})"
     return f"(?i:{body})"
 
 

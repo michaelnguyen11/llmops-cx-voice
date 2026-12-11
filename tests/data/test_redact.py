@@ -732,6 +732,25 @@ def test_one_word_ner_original_does_not_spread_to_lowercase_words() -> None:
     assert "Pending" not in all_text(out) and "PENDING" not in text
 
 
+def test_one_word_ner_original_still_matches_every_cased_variant() -> None:
+    found = {"Bhanushankar": R.PERSON}
+    c = conv(
+        ("agent", "Hi Bhanushankar, thanks."),
+        ("agent", "Hi, BhanuShankar. BHANUSHANKAR, bhanuShankar? bhanushankar"),
+    )
+    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer(found), seed=1)
+    text = out.turns[1].text
+    assert "hanu" not in text.removesuffix("bhanushankar").casefold()
+    assert text.endswith("? bhanushankar")  # unknown name: the all-lowercase form is left
+
+
+def test_lowercase_ner_original_matches_any_case() -> None:
+    found = {"zelphina": R.PERSON}
+    c = conv(("customer", "i am zelphina"), ("customer", "Zelphina again"))
+    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer(found), seed=1)
+    assert "zelphina" not in all_text(out).casefold()
+
+
 def test_known_name_still_spreads_to_lowercase() -> None:
     found = {"Anna": R.PERSON, "Berlin": R.LOCATION}
     c = conv(("customer", "I am Anna from Berlin."), ("customer", "anna again, still in berlin"))
