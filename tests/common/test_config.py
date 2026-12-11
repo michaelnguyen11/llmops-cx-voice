@@ -397,9 +397,9 @@ def test_grounded_pilot_config_loads() -> None:
     assert all(v.revision is None for v in plain.sources.values())
     unpinned = {k: v.model_copy(update={"revision": None}) for k, v in rest.items()}
     assert unpinned == plain.sources
-    # the plain scorer batches 5 per call (ADR-019); the pilot's label judge stays at 1
-    assert (plain.score.judge.batch_size, data.score.judge.batch_size) == (5, 1)
-    exclude = {"sources": True, "grounded": True, "score": {"judge": {"batch_size"}}}
+    # same scorer batch (5) as plain, so both read the same score store (G.11)
+    assert plain.score.judge.batch_size == data.score.judge.batch_size == 5
+    exclude = {"sources": True, "grounded": True}
     assert data.model_dump(exclude=exclude) == plain.model_dump(exclude=exclude)
 
 

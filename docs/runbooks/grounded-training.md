@@ -342,7 +342,7 @@ A grounded build uses prompt template v2, so its eval is a new version: `--eval-
 
 A grounded build directory ends in `-t<8 hex>`, the first 8 hex of the prompt template sha256
 (`cx_voice.common.rag_prompt.template_token()`; the manifest `template.sha256` has the full value),
-for example `f254ebf6d62c-e2-unscored-lstrain+dev+eval-tb0c41c49`. Reason: the template is not in
+for example `704d7355a97b-e2-stored-lstrain+dev+eval-tb0c41c49`. Reason: the template is not in
 `data_config_hash`, so two templates under one config shared a directory, and a build with the
 new template either refused (an eval file already existed there) or mixed its files with the other
 template's. The sha, not the id (`...-v2`), is used because it moves when any format string
@@ -363,8 +363,10 @@ stores and all config hashes are unchanged, so verdicts are reused.
   `--out-dir` still collide.
 - **Eval version.** The eval-freeze guard in the build directory no longer sees another
   template's directory, but the freeze index (G.11, `$CXV_RUNS_DIR/freeze/grounded-eval`) does:
-  the same `--eval-version` with a new template is refused ("bump the eval version"), whichever
-  directory it builds in. A template change needs a new `E`.
+  once that `E` has an index entry, a build that would freeze it with a new template is refused
+  ("bump the eval version"), whichever directory it builds in. Pilots, PARTIAL `--stored-only`
+  builds, builds that do not label `eval`, and unscored builds without `--freeze-unscored-eval`
+  freeze nothing and are not refused. A template change needs a new `E`.
 
 ### Result of the G.5 CPU build (2026-12-11, provisional, unscored, template v2)
 

@@ -33,8 +33,9 @@ ROOT = Path(__file__).resolve().parents[2]
 ENV = {"HF_ORG": "acme", "CXV_JUDGE_MODEL": "claude-judge"}
 
 # data_config_hash of the repository configs, computed on main BEFORE the rename (env above).
+# The pilot hash moved on purpose in G.11 (#91: score.judge.batch_size 1 -> 5, was bbc2ed99a71a).
 PHASE_MINUS_1_HASH = "853cdbf3d6ad"
-GROUNDED_PILOT_HASH = "bbc2ed99a71a"
+GROUNDED_PILOT_HASH = "8c7a8ab94bb8"
 
 # sha256 of repr([(conv, turn, split initial), ...]) of ordered_pool(targets(), 42), computed
 # with the pre-rename code (the middle split was called "dev", shown as "d").
