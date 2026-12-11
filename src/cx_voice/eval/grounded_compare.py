@@ -66,6 +66,7 @@ L1_DELTAS: Final = (
     "caveat_retention",
     "raw_url_rate",
     "bad_link_rate",
+    "empty_render_rate",
     "link_present_rate",
     "link_absent_rate",
     "too_many_links_rate",
@@ -338,6 +339,7 @@ _MAIN_RATES: Final = (
     "caveat_retention",
     "raw_url_rate",
     "bad_link_rate",
+    "empty_render_rate",
     "bracket_marker_rate",
 )
 _LINK_RATES: Final = (
@@ -388,14 +390,17 @@ def render_markdown(report: Mapping[str, Any], meta: Mapping[str, Any]) -> str:
         "domains included, a shown chunk's url too); the model links only through `{{link:n}}`. "
         "`bad_link`: a placeholder that does not resolve, on the raw reply (`link_problems`): "
         "malformed, an `n` beyond the shown chunks, or an `n` naming a chunk that is not "
-        "linkable. A link on an abstain / small-talk item and more than 2 links are not hard "
-        "limits (see the rates below). Replies carry no citation markers.",
+        "linkable. `empty_render`: the reply renders to an empty message even when every linkable "
+        "chunk is given a url (a reply of only a bad link, a raw URL, or nothing); emptiness "
+        "caused only by a missing offline url does not count. A link on an abstain / small-talk "
+        "item and more than 2 links are not hard limits (see the rates below). Replies carry no "
+        "citation markers.",
         "",
     ]  # fmt: skip
     rows = []
     for m in names:
         h = report["models"][m]["l1"]["hard_limits"]
-        u, b = h["raw_url"], h["bad_link"]
+        u, b, e = h["raw_url"], h["bad_link"], h["empty_render"]
         by = ", ".join(f"{k} {v}" for k, v in b["by_problem"].items())
         rows.append(
             [
@@ -406,11 +411,21 @@ def render_markdown(report: Mapping[str, Any], meta: Mapping[str, Any]) -> str:
                 f"{b['items']} items"
                 + (f" ({by})" if by else "")
                 + ("" if b["passed"] else " **FAIL**"),
+                f"{e['items']} items" + ("" if e["passed"] else " **FAIL**"),
                 "pass" if report["models"][m]["l1"]["passed"] else "**FAIL**",
             ]
         )
     out += _table(
-        ["model", "raw URLs written", "`raw_url`", "links written", "`bad_link`", "result"], rows
+        [
+            "model",
+            "raw URLs written",
+            "`raw_url`",
+            "links written",
+            "`bad_link`",
+            "`empty_render`",
+            "result",
+        ],
+        rows,
     )
     for m in failed:
         h = report["models"][m]["l1"]["hard_limits"]
@@ -437,7 +452,9 @@ def render_markdown(report: Mapping[str, Any], meta: Mapping[str, Any]) -> str:
     out += [
         "Render flags (information only; items whose reply `render_links` flags, over all "
         "items). With MultiDoc2Dial a linkable chunk stores no url, so `link_no_url` is expected "
-        "on every link and render does not count against the model.",
+        "on every link and render does not count against the model. `empty_reply` (a reply of "
+        "links and lead-ins alone) always renders empty offline for the same reason: "
+        "information, not a limit.",
         "",
     ]
     flags = list(report["models"][names[0]]["l1"]["render_flags"])

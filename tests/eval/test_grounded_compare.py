@@ -135,7 +135,7 @@ def test_compare_flags_hard_limits_and_deltas() -> None:
     bad = {**good, items[0].id: "See dmv.gov [9]."}
     rep = compare(items, {"good": good, "bad": bad})
     assert rep["failed_models"] == ["bad"]
-    assert rep["hard_limits"] == {"raw_url": 0, "bad_link": 0}
+    assert rep["hard_limits"] == {"raw_url": 0, "bad_link": 0, "empty_render": 0}
     assert rep["models"]["bad"]["l1"]["hard_by_expected"]["answer"] == {
         "raw_url": 1,
         "bad_link": 0,
