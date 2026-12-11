@@ -1,6 +1,6 @@
 """Reply generators and chunk setups for the render tests and ``render_diff.py`` (task G.10).
 
-One place for the adversarial replies, so ``tests/common/test_links.py`` (property test) and
+One place for the adversarial replies, so ``tests/common/test_links.py`` (property tests) and
 ``reports/eval/render_diff.py`` (main versus PR comparison) run the same set. CPU only, no I/O
 except :func:`literals_of_test_file`.
 """
@@ -110,6 +110,37 @@ def followed_replies() -> list[tuple[str, str]]:
     return out
 
 
+CONTINUATIONS = [
+    "ID and proof of address.",
+    "SSA in Baltimore.",
+    "Treasury Dept for processing.",
+    "Form I-9.",
+    "Mon-Fri 9-5.",
+    "SS-5.",
+    "John at ext 5.",
+    "I can help too.",
+    "25 dollars.",
+]
+"""Text that continues the sentence a content label started ("Bring this: {link} ID and proof of
+address."): a capitalised proper noun, acronym, ``I``, a form name or a number."""
+LABELS = ["Bring this", "Send it to", "Payments go to", "The form is called", "Office hours",
+          "Form name", "Call", "Reach us at", "Fees"]  # fmt: skip
+
+
+def continuation_replies() -> list[tuple[str, str, str]]:
+    """``(reply, label, continuation)``: a content label ending in ``:`` or a dash, an
+    unrenderable link, then text that continues the same sentence. Both the label and the
+    continuation must survive (J1 of the #70 review)."""
+    out: list[tuple[str, str, str]] = []
+    for label in LABELS:
+        for sep in (": ", " - ", " \u2013 "):
+            for link in LINKS:
+                for cont in CONTINUATIONS:
+                    out.append((f"{label}{sep}{link} {cont}", label, cont))
+                    out.append((f"Hi! {label}{sep}{link} {cont}", label, cont))
+    return out
+
+
 def literals_of_test_file(path: Path | None = None) -> list[str]:
     """Every string literal of ``tests/common/test_links.py`` that holds a placeholder, a URL
     or a look-alike: the replies the unit tests already use."""
@@ -139,6 +170,7 @@ REVIEW_REPLIES = [
     "Turn it on {{link:2}}.",
     "Switch auto-pay on: {{link:2}}",
     "Where is this coming from {{link:2}}?",
+    "Call us, or visit {{link:2}}",
     "It depends on {{link:2}}.",
     "Calls from {{link:2}}",
     "Fill it out {{link:2}}",
@@ -168,6 +200,8 @@ def all_replies() -> list[str]:
     for r in REVIEW_REPLIES + literals_of_test_file():
         seen.setdefault(r)
     for r, _ in content_replies() + followed_replies():
+        seen.setdefault(r)
+    for r, _, _ in continuation_replies():
         seen.setdefault(r)
     for t in phrases():
         for prefix in ("", "Renew online. ", "Renew online.\n"):

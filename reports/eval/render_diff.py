@@ -35,7 +35,7 @@ from typing import Any
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(ROOT / "tests" / "common"))
 
 import render_cases as cases  # noqa: E402
 
@@ -72,7 +72,9 @@ def has_content(reply: str) -> bool:
     """The reply holds a word besides placeholders, URLs, mined phrases and lead-in vocabulary."""
     text = reply
     for template in cases.phrases():
-        text = re.sub(re.escape(template.replace("{{link:2}}", "").strip().rstrip(":")), " ", text, flags=re.I)
+        text = re.sub(
+            re.escape(template.replace("{{link:2}}", "").strip().rstrip(":")), " ", text, flags=re.I
+        )
     text = _URLISH.sub(" ", _PLACEHOLDER.sub(" ", text))
     words = [w.strip("'’").casefold().replace("’", "'") for w in _WORD.findall(text)]
     return any(w and w not in pr_links.LEAD_IN_VOCAB for w in words)
@@ -117,7 +119,11 @@ def run(base: ModuleType, replies: Sequence[str]) -> dict[str, Any]:
             elif not old.text.strip() and new.text.strip():
                 counts["empty_to_non_empty"] += 1
             elif old.text.strip() and not new.text.strip():
-                counts["anything_to_empty_with_content" if content else "anything_to_empty_lead_in_only"] += 1
+                counts[
+                    "anything_to_empty_with_content"
+                    if content
+                    else "anything_to_empty_lead_in_only"
+                ] += 1
             else:
                 counts["non_empty_to_changed"] += 1
             if old.text != new.text and old.text.strip() and new.text.strip():
@@ -152,7 +158,13 @@ def run(base: ModuleType, replies: Sequence[str]) -> dict[str, Any]:
 
 
 def _cell(text: str) -> str:
-    return "`" + text.replace("\\", "\\\\").replace("\n", "\\n").replace("|", "\\|").replace("`", "'") + "`" if text else "``(empty)``"
+    return (
+        "`"
+        + text.replace("\\", "\\\\").replace("\n", "\\n").replace("|", "\\|").replace("`", "'")
+        + "`"
+        if text
+        else "``(empty)``"
+    )
 
 
 def render_md(result: dict[str, Any], meta: dict[str, Any]) -> str:
@@ -195,7 +207,9 @@ def render_md(result: dict[str, Any], meta: dict[str, Any]) -> str:
     return "\n".join(out) + "\n"
 
 
-def log_mlflow(env_file: Path | None, meta: dict[str, Any], counts: dict[str, int], files: Sequence[Path]) -> str:
+def log_mlflow(
+    env_file: Path | None, meta: dict[str, Any], counts: dict[str, int], files: Sequence[Path]
+) -> str:
     from cx_voice.common.env import load_settings
     from cx_voice.common.tracking import Tracker
 
@@ -213,8 +227,12 @@ def log_mlflow(env_file: Path | None, meta: dict[str, Any], counts: dict[str, in
     try:
         tracker.log_params(
             run_id,
-            {"base_ref": meta["base_ref"], "base_sha": meta["base_sha"], "replies": str(meta["replies"]),
-             "setups": ",".join(cases.SETUPS)},
+            {
+                "base_ref": meta["base_ref"],
+                "base_sha": meta["base_sha"],
+                "replies": str(meta["replies"]),
+                "setups": ",".join(cases.SETUPS),
+            },
         )
         tracker.log_metrics(run_id, {f"render_diff.{k}": float(v) for k, v in counts.items()})
         with tracker.credentials_in_env():
@@ -244,7 +262,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         base = load_base(a.base, Path(tmp))
         result = run(base, replies)
     OUT_MD.write_text(render_md(result, meta), encoding="utf-8")
-    OUT_JSON.write_text(json.dumps({"meta": meta, **result}, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    OUT_JSON.write_text(
+        json.dumps({"meta": meta, **result}, indent=1, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
     print(json.dumps(result["counts"]))
     if a.log_mlflow:
         print("mlflow run", log_mlflow(a.env_file, meta, result["counts"], [OUT_MD, OUT_JSON]))

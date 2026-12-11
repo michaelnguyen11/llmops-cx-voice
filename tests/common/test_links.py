@@ -458,8 +458,8 @@ def test_every_mined_closing_phrase_is_removed_whole() -> None:
 
 
 def _load_cases() -> Any:
-    """``reports/eval/render_cases.py``: the generators the render diff script shares."""
-    path = Path(__file__).resolve().parents[2] / "reports" / "eval" / "render_cases.py"
+    """``render_cases.py`` next to this file: the generators ``render_diff.py`` shares."""
+    path = Path(__file__).resolve().parent / "render_cases.py"
     spec = importlib.util.spec_from_file_location("render_cases", path)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
@@ -543,8 +543,8 @@ def test_content_is_kept_when_other_text_follows() -> None:
         ("Print the page: {{link:2}}\n\nThanks!", "Print the page\n\nThanks!"),
         ("Fill it out {{link:2}}. Thanks", "Fill it out. Thanks"),
         ("Hi!\nFill it out {{link:2}}\nThanks", "Hi!\nFill it out\nThanks"),
-        ("Fill it out - {{link:2}} Thanks", "Fill it out. Thanks"),
-        ("Fill it out: {{link:2}} Thanks", "Fill it out. Thanks"),
+        ("Fill it out - {{link:2}} Thanks", "Fill it out - Thanks"),
+        ("Fill it out: {{link:2}} Thanks", "Fill it out: Thanks"),
         ("Renew via: {{link:2}} and pay.", "Renew via and pay."),
         ("Fill it out, see {{link:2}}\nThanks", "Fill it out\nThanks"),
         # a real lead-in still goes whole, whatever follows
@@ -554,3 +554,40 @@ def test_content_is_kept_when_other_text_follows() -> None:
 )
 def test_partial_content_is_kept(reply: str, text: str) -> None:
     assert render_links(reply, UNRENDERABLE).text == text
+
+
+@pytest.mark.parametrize(
+    ("reply", "text"),
+    [
+        ("Bring this: {{link:2}} ID and proof of address.", "Bring this: ID and proof of address."),
+        ("Send it to: {{link:2}} SSA in Baltimore.", "Send it to: SSA in Baltimore."),
+        (
+            "Payments go to: {{link:2}} Treasury Dept for processing.",
+            "Payments go to: Treasury Dept for processing.",
+        ),
+        ("The form is called - {{link:2}} Form I-9.", "The form is called - Form I-9."),
+        ("Office hours: {{link:2}} Mon-Fri 9-5.", "Office hours: Mon-Fri 9-5."),
+        ("Form name: {{link:2}} SS-5.", "Form name: SS-5."),
+        ("Call: {{link:2}} John at ext 5.", "Call: John at ext 5."),
+        ("Reach us at: {{link:2}} I can help too.", "Reach us at: I can help too."),
+        ("Fees: {{link:2}} 25 dollars.", "Fees: 25 dollars."),
+        # a lowercase continuation is the same sentence: the colon goes, as on main
+        ("Renew via: {{link:2}} and pay.", "Renew via and pay."),
+        # a lead-in still goes with its colon and keeps the sentence boundary
+        ("Here's the link: {{link:2}} You need your ID.", "You need your ID."),
+        ("Sure, here's the link: {{link:2}} You need your ID.", "Sure. You need your ID."),
+        # review nit: "or" joins a lead-in like "and"
+        ("Call us, or visit {{link:2}}", "Call us"),
+    ],
+)
+def test_label_before_a_link_keeps_its_continuation(reply: str, text: str) -> None:
+    assert render_links(reply, UNRENDERABLE).text == text
+
+
+def test_a_label_and_its_continuation_both_survive() -> None:
+    replies = CASES.continuation_replies()
+    assert len(replies) > 300
+    for reply, label, cont in replies:
+        out = render_links(reply, UNRENDERABLE).text
+        assert label in out and cont in out, (reply, out)
+        assert out.count(".") <= reply.count("."), (reply, out)  # no sentence break invented

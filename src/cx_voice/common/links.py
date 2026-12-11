@@ -152,7 +152,8 @@ for benefits on the SSA website {{link:2}}" keeps everything but the link)."""
 LEAD_IN_FILLER: Final[frozenset[str]] = frozenset(
     {"it", "you", "this", "that", "these", "the", "a", "an", "your", "our", "is", "are", "here's",
      "there's", "please", "now", "for", "to", "can", "we", "i", "just", "also", "at", "on", "in",
-     "of", "and", "about", "with", "some", "all", "look", "take", "find", "get", "further", "full",
+     "of", "and", "or", "about", "with", "some", "all", "look", "take", "find", "get", "further",
+     "full",
      "info", "information", "details", "detail", "click", "open", "follow", "there", "docs",
      "documentation", "resource", "resources", "below", "above", "following", "useful", "helpful"}
 )  # fmt: skip
@@ -362,14 +363,22 @@ def _remove(text: str, start: int, end: int) -> str:
             line += right.strip()
         else:
             line = _join(left, right.strip())
-    elif _ends_lead_in(left):  # "Fill it out: {{link:2}} Thanks": the label and its colon go
+    elif _ends_lead_in(left):
         cut = _sentence_start(left)
-        kept = _strip_lead_in(left[cut:])  # None: the clause is content and stays
-        head = _DANGLING.sub("", (left[:cut] + (left[cut:] if kept is None else kept)).rstrip())
-        tail = _ORPHAN_DASH.sub("", right.lstrip())
-        if head and head[-1] not in ".!?" and tail[:1].isupper():
-            head += "."  # keep the sentence boundary the lead-in marked
-        line = _join(head, tail)
+        kept = _strip_lead_in(left[cut:])
+        tail = right.lstrip()
+        if kept is None and (tail[:1].isupper() or tail[:1].isdigit()):
+            # content label, text follows ("Fees: {{link:2}} 25 dollars."): only the link goes,
+            # the ``:`` or dash stays because the text after it belongs to the label
+            line = left.rstrip() + " " + tail
+        elif kept is None:
+            line = _join(left, right)
+        else:  # "You can check here: {{link:2}} Thanks": the lead-in and its colon go
+            head = _DANGLING.sub("", (left[:cut] + kept).rstrip())
+            tail = _ORPHAN_DASH.sub("", tail)
+            if head and head[-1] not in ".!?" and tail[:1].isupper():
+                head += "."  # keep the sentence boundary the lead-in marked
+            line = _join(head, tail)
     else:
         line = _join(left, right)
     if line.strip():
