@@ -46,7 +46,12 @@ GpuProbe = Callable[[], float | None]  # None: a transient miss; raises GpuUnava
 class JobTracker(Protocol):
     """What the queue needs from ``Tracker`` (fakeable in tests)."""
 
-    def create_gpu_job_run(self, job_id: str, parent_run_id: str | None = None) -> str: ...
+    def create_gpu_job_run(
+        self,
+        job_id: str,
+        parent_run_id: str | None = None,
+        context: Mapping[str, str] | None = None,
+    ) -> str: ...
 
     def log_job_record(
         self,

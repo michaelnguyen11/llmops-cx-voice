@@ -47,7 +47,12 @@ class FakeTracker:
         if self.fail:
             raise RuntimeError("down")
 
-    def create_gpu_job_run(self, job_id: str, parent_run_id: str | None = None) -> str:
+    def create_gpu_job_run(
+        self,
+        job_id: str,
+        parent_run_id: str | None = None,
+        context: Mapping[str, str] | None = None,
+    ) -> str:
         self._enter()
         self.created.append((job_id, parent_run_id))
         return f"run-of-{job_id}"

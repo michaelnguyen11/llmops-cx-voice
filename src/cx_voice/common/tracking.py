@@ -78,6 +78,13 @@ class TrackingError(RuntimeError):
     """Any tracking failure. Never contains credentials."""
 
 
+def _not_default(exp_id: str) -> str:
+    """``exp_id`` unless it is MLflow's Default experiment (id ``0``), which raises."""
+    if str(exp_id) == DEFAULT_EXPERIMENT[1]:
+        raise TrackingError("refusing to use MLflow's Default experiment (id 0)")
+    return exp_id
+
+
 class TrackingServerError(TrackingError):
     """Server unreachable or login rejected. CLI callers exit with code 3."""
 
@@ -262,10 +269,8 @@ class Tracker:
                     if exp
                     else self.client.create_experiment(name, self._artifact_location)
                 )
-            if str(exp_id) == DEFAULT_EXPERIMENT[1]:
-                raise TrackingError("refusing to log into MLflow's Default experiment (id 0)")
-            self._experiment_id = exp_id
-        return self._experiment_id
+            self._experiment_id = _not_default(exp_id)
+        return _not_default(self._experiment_id)
 
     def _checked_experiment_name(self) -> str:
         """``MLFLOW_EXPERIMENT_NAME``: ``Default`` raises, a name other than ``cx-voice`` warns."""
@@ -283,17 +288,24 @@ class Tracker:
             )
         return name
 
-    def _create_run(self, tags: Mapping[str, str]) -> Any:
-        """Every run starts here: the run context tags (``context_tags``) under ``tags``."""
-        return self.client.create_run(self.experiment_id(), tags={**context_tags(), **tags})
+    def _create_run(self, tags: Mapping[str, str], context: Mapping[str, str] | None = None) -> Any:
+        """Every run starts here: the run context tags under ``tags``. ``context``: the tags to
+        use instead of this process's ``context_tags()`` (a queue job's own context)."""
+        ctx = context_tags() if context is None else context
+        return self.client.create_run(self.experiment_id(), tags={**ctx, **tags})
 
     def lookup_experiment_id(self) -> str | None:
-        """The experiment's id, or ``None`` if it does not exist. Never creates it."""
+        """The experiment's id, or ``None`` if it does not exist. Never creates it.
+
+        Guarded like :meth:`experiment_id` (``Default`` raises), so no read, metadata write or
+        prompt link reaches the Default experiment either.
+        """
         if self._experiment_id is None:
+            name = self._checked_experiment_name()
             with self._guard("experiment lookup"):
-                exp = self.client.get_experiment_by_name(self.settings.mlflow_experiment_name)
-            self._experiment_id = exp.experiment_id if exp else None
-        return self._experiment_id
+                exp = self.client.get_experiment_by_name(name)
+            self._experiment_id = _not_default(exp.experiment_id) if exp else None
+        return None if self._experiment_id is None else _not_default(self._experiment_id)
 
     def create_child_run(
         self, name: str, parent_run_id: str | None = None, tags: Mapping[str, str] | None = None
@@ -357,13 +369,22 @@ class Tracker:
             for i in range(0, len(items), _BATCH):
                 self.client.log_batch(run_id, metrics=items[i : i + _BATCH])
 
-    def create_gpu_job_run(self, job_id: str, parent_run_id: str | None = None) -> str:
-        """Lightweight run ``queue-<job_id>`` for a queue job that has no MLflow run of its own."""
+    def create_gpu_job_run(
+        self,
+        job_id: str,
+        parent_run_id: str | None = None,
+        context: Mapping[str, str] | None = None,
+    ) -> str:
+        """Lightweight run ``queue-<job_id>`` for a queue job that has no MLflow run of its own.
+
+        ``context``: the job's run context tags (``context_tags(job.env)``), so the long-lived
+        worker's own ``CXV_*`` variables never label another session's job.
+        """
         tags = {RUN_NAME_TAG: f"queue-{job_id}", "cxv.kind": "gpu_job", "cxv.queue.job_id": job_id}
         if parent_run_id:
             tags[PARENT_TAG] = parent_run_id
         with self._guard("create_run"):
-            run = self._create_run(tags)
+            run = self._create_run(tags, context)
         return str(run.info.run_id)
 
     def log_job_record(

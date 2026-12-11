@@ -81,3 +81,56 @@ def test_queue_jobs_carry_the_submitting_context() -> None:
     tags = job_tags(job)
     assert {k: tags[k] for k in TAGS} == TAGS
     assert tags["cxv.queue.job_id"] == "j1"
+
+
+def test_lookup_then_create_never_reaches_default(tmp_path: object) -> None:
+    t = Tracker(_settings(tmp_path, "Default"))
+    with pytest.raises(TrackingError, match="Default"):
+        t.lookup_experiment_id()
+    with pytest.raises(TrackingError, match="Default"):
+        t.create_child_run("x")
+    assert t.client.search_runs(["0"]) == []
+
+
+def test_a_cached_default_id_is_refused(tracker: Tracker) -> None:
+    """The id branch: even a resolved id ``0`` (a renamed Default) is never used."""
+    tracker._experiment_id = "0"
+    with pytest.raises(TrackingError, match="id 0"):
+        tracker.create_child_run("x")
+    with pytest.raises(TrackingError, match="id 0"):
+        tracker.lookup_experiment_id()
+
+
+def test_a_job_run_takes_the_job_context_not_the_worker_env(
+    tracker: Tracker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CXV_SESSION", "worker-session")
+    monkeypatch.setenv("CXV_PR", "99")
+    job_env = {"CXV_SESSION": "submitter", "CXV_TASK": "1.5"}
+    rid = tracker.create_gpu_job_run("j1", None, context_tags(job_env))
+    tags = tracker.client.get_run(rid).data.tags
+    assert tags["cxv.session"] == "submitter" and tags["cxv.task"] == "1.5"
+    assert "cxv.pr" not in tags
+
+
+def test_traces_carry_the_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cx_voice.common import judge_trace
+
+    seen: dict[str, object] = {}
+
+    class Client:
+        def start_trace(self, name: str, **kw: object) -> object:
+            seen.update(kw)
+            return type("S", (), {"trace_id": "t1"})()
+
+        def end_trace(self, *a: object, **kw: object) -> None:
+            pass
+
+    monkeypatch.setenv("CXV_TASK", "1.5")
+    sink = judge_trace.MlflowTraceSink("1", "r")
+    sink._client = Client()  # type: ignore[assignment]
+    sink.emit(
+        "judge.score_turn", inputs={}, outputs={}, attributes={}, tags={"k": "v"},
+        start_ns=0, end_ns=1, ok=True,
+    )  # fmt: skip
+    assert seen["tags"] == {"cxv.task": "1.5", "k": "v"}

@@ -403,7 +403,8 @@ class JobQueue:
         parent = job.env.get("CXV_PARENT_RUN_ID") or None
         try:
             job.track_run_id = run_bounded(
-                lambda: tracker.create_gpu_job_run(job.job_id, parent), deps.track_deadline_s
+                lambda: tracker.create_gpu_job_run(job.job_id, parent, context_tags(job.env)),
+                deps.track_deadline_s,
             )
         except Exception as exc:  # noqa: BLE001 - tracking must not touch the job
             log.warning("mlflow run for %s not created (%s)", job.job_id, type(exc).__name__)
@@ -435,7 +436,7 @@ class JobQueue:
         own_run = run_id is None
         if run_id is None:
             run_id = job.track_run_id or tracker.create_gpu_job_run(
-                job.job_id, job.env.get("CXV_PARENT_RUN_ID") or None
+                job.job_id, job.env.get("CXV_PARENT_RUN_ID") or None, context_tags(job.env)
             )
         try:
             tracker.log_job_record(
