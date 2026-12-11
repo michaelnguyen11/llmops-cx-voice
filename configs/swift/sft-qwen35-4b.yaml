@@ -13,10 +13,17 @@ loss_scale: last_round                      # swift/arguments/base_args/template
 max_length: 4096                            # swift/arguments/base_args/template_args.py:131
 num_train_epochs: 2                         # HF TrainingArguments field, inherited: swift/trainers/arguments.py:335
 learning_rate: 1.0e-4                       # swift/arguments/sft_args.py:167
-per_device_train_batch_size: 4              # swift/trainers/arguments.py:130
-gradient_accumulation_steps: 4              # swift/trainers/arguments.py:132
+# 2.3: 4x4 -> 8x2 (same 16 rows per optimizer step). Smoke (MLflow 49643f55...) ran ~15 s/step
+# with 18.5 GiB GPU peak; rows are short (p99 ~1.5k chars), so a bigger micro-batch should cut the
+# per-forward overhead. Throughput probe pending; values not final.
+per_device_train_batch_size: 8              # swift/trainers/arguments.py:130
+gradient_accumulation_steps: 2              # swift/trainers/arguments.py:132
+# Default 1 (trainers/arguments.py:131): the smoke run's dev eval (1,352 rows) took 20 min at batch 1.
+per_device_eval_batch_size: 8               # swift/trainers/arguments.py:131
 gradient_checkpointing: true                # swift/trainers/arguments.py:135
-save_steps: 200                             # HF TrainingArguments field, inherited: swift/trainers/arguments.py:335
+save_steps: 500                             # HF TrainingArguments field, inherited: swift/trainers/arguments.py:335
+# eval_strategy follows save_strategy (swift/trainers/arguments.py:419-427); one dev eval per save.
+eval_steps: 500                             # HF TrainingArguments field
 seed: 42                                    # swift/arguments/base_args/base_args.py:139
 report_to: [mlflow]                         # swift/trainers/arguments.py:150
 external_plugins: [plugins/gb10_conv3d_no_cudnn.py]   # swift/arguments/base_args/base_args.py:128; GB10 cuDNN Conv3d gap (gb10-notes.md)
