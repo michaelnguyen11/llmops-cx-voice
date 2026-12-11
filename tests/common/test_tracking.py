@@ -112,8 +112,13 @@ def test_credential_env_scoped_not_global(
     assert t.credential_env()["MLFLOW_TRACKING_PASSWORD"] == "pw-secret"
 
 
+APPROVED = {"cxv.dataset_approved": "true"}
+
+
 def test_register_idempotent_per_sha(tracker: Tracker, lineage: LineageRecord) -> None:
-    v1 = tracker.register_version("qwen35-4b", "acme/cx-voice-qwen35-4b", "sha1", lineage, "card")
+    v1 = tracker.register_version(
+        "qwen35-4b", "acme/cx-voice-qwen35-4b", "sha1", lineage, "card", train_tags=APPROVED
+    )
     again = tracker.register_version(
         "qwen35-4b", "acme/cx-voice-qwen35-4b", "sha1", lineage, "card"
     )
@@ -130,7 +135,7 @@ def test_register_hub_tag_validated(tracker: Tracker, lineage: LineageRecord) ->
         tracker.register_version("b", "o/r", "sha", lineage, "c", hub_tag="latest")
     with pytest.raises(ValueError):
         tracker.register_version("b", "o/r", "", lineage, "c")
-    v = tracker.register_version("b", "o/r", "sha", lineage, "c", hub_tag="v1")
+    v = tracker.register_version("b", "o/r", "sha", lineage, "c", hub_tag="v1", train_tags=APPROVED)
     tracker.set_alias("b", "uat", v, caller="serve")
     assert tracker.resolve_alias("b", "uat").hub_tag == "v1"
 
@@ -153,7 +158,7 @@ def test_alias_exists_false_never_raises_when_absent(
     tracker: Tracker, lineage: LineageRecord
 ) -> None:
     assert tracker.alias_exists("nomodel", "uat") is False  # model missing
-    v = tracker.register_version("m", "o/r", "sha", lineage, "c")
+    v = tracker.register_version("m", "o/r", "sha", lineage, "c", train_tags=APPROVED)
     assert tracker.alias_exists("m", "uat") is False  # alias missing
     assert tracker.get_alias("m", "uat") is None
     tracker.set_alias("m", "uat", v, caller="serve")
@@ -168,3 +173,115 @@ def test_alias_exists_raises_typed_when_unreachable(monkeypatch: pytest.MonkeyPa
     )
     with pytest.raises(TrackingServerError):
         Tracker(s).alias_exists("m", "uat")
+
+
+@pytest.mark.parametrize(
+    "tag", ["cxv.experiment_only=true", "cxv.dataset_approved=false", "cxv.dataset_partial=true"]
+)
+def test_set_alias_refuses_experiment_parent(
+    tracker: Tracker, lineage: LineageRecord, monkeypatch: pytest.MonkeyPatch, tag: str
+) -> None:
+    """The register run is a child of the training parent (CXV_PARENT_RUN_ID): refused."""
+    from cx_voice.common.tracking import PromotionRefused
+
+    key, value = tag.split("=")
+    parent = tracker.start_cycle("train-parent")
+    tracker.set_tags(parent, {key: value})
+    monkeypatch.setenv("CXV_PARENT_RUN_ID", parent)
+    v = tracker.register_version("exp", "o/r", "shaX", lineage, "c")
+    with pytest.raises(PromotionRefused):
+        tracker.set_alias("exp", "candidate", v, caller="gate")
+    assert tracker.get_alias("exp", "candidate") is None
+
+
+def test_set_alias_refuses_experiment_source_run_and_allows_clean(
+    tracker: Tracker, lineage: LineageRecord, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cx_voice.common.tracking import PromotionRefused
+
+    v = tracker.register_version("exp2", "o/r", "shaY", lineage, "c")
+    run_id = tracker.client.get_model_version("cx-voice-exp2", v).run_id
+    tracker.set_tags(run_id, {"cxv.experiment_only": "true"})
+    with pytest.raises(PromotionRefused):
+        tracker.set_alias("exp2", "uat", v, caller="serve")
+    # approval on the parent alone never counts: it must be on the register run itself
+    parent = tracker.start_cycle("ok-parent")
+    tracker.set_tags(parent, {"cxv.dataset_approved": "true", "cxv.dataset_partial": "false"})
+    monkeypatch.setenv("CXV_PARENT_RUN_ID", parent)
+    v2 = tracker.register_version("exp2", "o/r", "shaZ", lineage, "c")
+    with pytest.raises(PromotionRefused, match="register run"):
+        tracker.set_alias("exp2", "uat", v2, caller="serve")
+    v3 = tracker.register_version("exp2", "o/r", "shaW", lineage, "c", train_tags=APPROVED)
+    tracker.set_alias("exp2", "uat", v3, caller="serve")
+    assert tracker.get_alias("exp2", "uat") == v3
+
+
+def test_set_alias_fails_closed_without_parent_or_approval(
+    tracker: Tracker, lineage: LineageRecord
+) -> None:
+    from cx_voice.common.tracking import PromotionRefused
+
+    v = tracker.register_version("fc", "o/r", "shaA", lineage, "c")  # no parent, no train_tags
+    with pytest.raises(PromotionRefused, match="dataset_approved=true"):
+        tracker.set_alias("fc", "candidate", v, caller="gate")
+    with pytest.raises(PromotionRefused):
+        tracker.set_alias("fc", "uat", "99", caller="serve")  # unknown version: unreadable
+    assert tracker.get_alias("fc", "candidate") is None
+
+
+def test_register_train_tags_make_version_promotable(
+    tracker: Tracker, lineage: LineageRecord
+) -> None:
+    from cx_voice.common.tracking import PromotionRefused
+
+    ok = tracker.register_version("tt", "o/r", "shaB", lineage, "c", train_tags=APPROVED)
+    tracker.set_alias("tt", "candidate", ok, caller="gate")
+    assert tracker.get_alias("tt", "candidate") == ok
+    bad = tracker.register_version(
+        "tt",
+        "o/r",
+        "shaC",
+        lineage,
+        "c",
+        train_tags={"cxv.dataset_approved": "true", "cxv.dataset_partial": "true"},
+    )
+    with pytest.raises(PromotionRefused):
+        tracker.set_alias("tt", "uat", bad, caller="serve")
+
+
+def test_train_tags_restricted_to_known_keys(tracker: Tracker, lineage: LineageRecord) -> None:
+    with pytest.raises(ValueError, match="mlflow.parentRunId"):
+        tracker.register_version(
+            "k", "o/r", "shaK", lineage, "c", train_tags={"mlflow.parentRunId": "x"}
+        )
+    ok = {**APPROVED, "cxv.train.run_id": "sft-20261211T000000Z-abcdef"}
+    assert tracker.register_version("k", "o/r", "shaK", lineage, "c", train_tags=ok)
+
+
+def test_register_failure_ends_register_run_failed(
+    tracker: Tracker, lineage: LineageRecord, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(*_a: object, **_k: object) -> None:
+        raise RuntimeError("registry down")
+
+    monkeypatch.setattr(tracker.client, "create_model_version", boom)
+    with pytest.raises(TrackingError):
+        tracker.register_version("rf", "o/r", "shaF1234", lineage, "c", train_tags=APPROVED)
+    runs = tracker.client.search_runs(
+        [tracker.experiment_id()], filter_string="tags.`mlflow.runName` = 'register-shaF1234'"
+    )
+    assert len(runs) == 1 and runs[0].info.status == "FAILED"
+
+
+def test_promotion_check_reraises_server_errors(
+    tracker: Tracker, lineage: LineageRecord, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    v = tracker.register_version("se", "o/r", "shaS", lineage, "c", train_tags=APPROVED)
+
+    def down(*_a: object, **_k: object) -> None:
+        raise ConnectionError("connection refused")  # what a real outage raises
+
+    monkeypatch.setattr(tracker.client, "search_experiments", down)
+    monkeypatch.setattr(tracker.client, "get_model_version", down)
+    with pytest.raises(TrackingServerError):
+        tracker.set_alias("se", "uat", v, caller="serve")

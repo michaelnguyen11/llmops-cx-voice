@@ -1,0 +1,1020 @@
+"""``cxv train run`` and ``cxv train finish`` (task 2.1; spec 1 and 3.3; FR-T1, FR-T2, FR-T5).
+
+The logic lives here with injectable dependencies (Hub, tracker, queue, clock, git and image
+lookups); ``cx_voice.cli`` only wires the real ones. Nothing here imports ``swift``: training is
+``swift sft|rlhf <resolved.yaml>`` queued in the ``swift`` image.
+
+ms-swift facts at the pinned commit ``93e0f54`` this module relies on:
+
+* ``swift sft|rlhf <file.yaml>`` takes the YAML positionally (``swift/cli/main.py:38-71``).
+* The HF ``MLflowCallback`` resumes the run named by env ``MLFLOW_RUN_ID`` and logs every
+  ``TrainingArguments`` field as a param into it (transformers ``integration_utils.py:1342``,
+  ``:1367-1400``). MLflow params are immutable, so our own config params go on the PARENT run and
+  the child run is left to ms-swift.
+* ms-swift always saves the last step (``swift/trainers/patcher.py:66-71``) and, on finish, appends
+  to ``<output_dir>/logging.jsonl`` a record with ``last_model_checkpoint``,
+  ``best_model_checkpoint``, ``best_metric``, ``global_step``, ``log_history`` and ``memory``
+  (``swift/pipelines/train/sft.py:212-235``). Checkpoint dirs are ``checkpoint-<step>``
+  (``swift/trainers/mixin.py:626``).
+* A non-empty ``val_dataset`` forces ``split_dataset_ratio=0``
+  (``swift/arguments/base_args/data_args.py:129-135``); ``add_version`` defaults to true
+  (``swift/arguments/sft_args.py:162``); ``logging_dir`` defaults to ``<output_dir>/runs``
+  (``sft_args.py:398-401``).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import secrets
+import shutil
+import time
+from collections.abc import Callable, Mapping
+from contextlib import suppress
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal, Protocol
+
+import yaml
+
+from cx_voice.common.config import load_data_config, load_gates, load_yaml, run_config_hash
+from cx_voice.common.env import CONTEXT_ENV, Settings, context_tags
+from cx_voice.common.hub import RepoType
+from cx_voice.common.lineage import LineageRecord
+from cx_voice.common.swift_config import check_swift_config
+from cx_voice.common.tracking import TrackingError, TrackingServerError
+from cx_voice.data.cli_ops import config_env
+from cx_voice.ops.launcher import docker_prefix, git_state, resolve_image_id
+from cx_voice.ops.queue import CANCELLED, DONE, FAILED, QUEUED, RUNNING, Job, JobQueue
+
+EXIT_OK, EXIT_ERROR, EXIT_REFUSED = 0, 1, 3
+DATASET_VERSION_TAG = "cxv.dataset_version"  # not `dataset_version`: `cxv data approve` searches it
+POLL_S = 10.0
+DEFAULT_TASK = {"sft": "2.3", "rlhf": "3.1"}
+Kind = Literal["sft", "rlhf"]
+Result = tuple[int, dict[str, Any]]
+Log = Callable[[str], None]
+_VERSION = re.compile(r"^v\d+$")
+_RUN_ID = re.compile(r"^(sft|rlhf)-\d{8}T\d{6}Z-[0-9a-f]{6}$")
+_MS_SWIFT_REF = re.compile(r"^ARG MS_SWIFT_REF=(\S+)\s*$", re.MULTILINE)
+_NUMBER = re.compile(r"^\s*([0-9]*\.?[0-9]+)\s*(GiB|GB|MiB|MB)?\s*$", re.IGNORECASE)
+_PUSH_DROP_FILES = ("optimizer.pt", "scheduler.pt")
+_TERMINAL = frozenset({DONE, FAILED, CANCELLED})
+
+
+class Refused(Exception):  # noqa: N818 - a precondition result (exit 3), not an error
+    """A precondition is not met (exit 3)."""
+
+    def __init__(self, message: str, errors: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.errors = errors
+
+
+class HubLike(Protocol):
+    def list_tags(self, repo_id: str, repo_type: RepoType) -> list[str]: ...
+    def resolve_revision(self, repo_id: str, repo_type: RepoType, revision: str) -> str: ...
+    def repo_exists(self, repo_id: str, repo_type: RepoType) -> bool: ...
+    def read_file(self, repo_id: str, repo_type: RepoType, path: str, revision: str) -> bytes: ...
+    def download_snapshot(
+        self,
+        repo_id: str,
+        repo_type: RepoType,
+        revision: str,
+        local_dir: Path,
+        allow_patterns: list[str] | None = None,
+    ) -> Path: ...
+    def upload_folder(
+        self,
+        repo_id: str,
+        repo_type: RepoType,
+        folder: Path,
+        message: str,
+        path_in_repo: str | None = None,
+    ) -> str: ...
+
+
+class TrackerLike(Protocol):
+    def check_server(self, timeout_s: int = 10) -> None: ...
+    def experiment_id(self) -> str: ...
+    def create_child_run(
+        self, name: str, parent_run_id: str | None = None, tags: Mapping[str, str] | None = None
+    ) -> str: ...
+    def log_config(self, run_id: str, config: Mapping[str, Any], config_hash: str) -> None: ...
+    def log_lineage(self, run_id: str, lineage: LineageRecord) -> None: ...
+    def log_dataset_input(
+        self, run_id: str, name: str, digest: str, source_uri: str, *, context: str = "training"
+    ) -> None: ...
+    def set_tags(self, run_id: str, tags: Mapping[str, str]) -> None: ...
+    def log_metrics(self, run_id: str, metrics: Mapping[str, float], step: int = 0) -> None: ...
+    def log_text(self, run_id: str, text: str, artifact_file: str) -> None: ...
+    def log_dict(self, run_id: str, data: Mapping[str, Any], artifact_file: str) -> None: ...
+    def find_run_by_tag(self, key: str, value: str) -> str | None: ...
+    def get_run_tags(self, run_id: str) -> dict[str, str]: ...
+    def fail_run_if_running(self, run_id: str) -> bool: ...
+    def kill_run_if_running(self, run_id: str) -> bool: ...
+    def finish_run_if_running(self, run_id: str) -> bool: ...
+
+
+@dataclass(frozen=True)
+class RunOptions:
+    swift_yaml: Path
+    data: str
+    adapter: str | None = None
+    dry_run: bool = False
+    max_steps: int | None = None
+    push: bool = True
+    wait: bool = True
+    allow_unapproved: bool = False
+    session: str | None = None
+    task: str | None = None
+    pr: str | None = None
+
+
+@dataclass
+class RunDeps:
+    settings: Settings
+    hub: HubLike
+    tracker: TrackerLike
+    queue: JobQueue
+    repo: Path
+    data_config: Path
+    base_name: str
+    grounded_data_config: Path | None = None
+    now: Callable[[], datetime] = lambda: datetime.now(UTC)
+    sleep: Callable[[float], None] = time.sleep
+    token: Callable[[], str] = lambda: secrets.token_hex(3)
+    git: Callable[[Path], tuple[str, bool]] = git_state
+    image_id: Callable[[], str] = lambda: _image_id()
+    poll_s: float = POLL_S
+
+    def data_config_for(self, variant: str) -> Path:
+        """Data config whose hash goes into ``config_hash``: by variant (grounded or plain)."""
+        if variant == "grounded" and self.grounded_data_config is not None:
+            return self.grounded_data_config
+        return self.data_config
+
+    @property
+    def model_repo(self) -> str:
+        return f"{self.settings.hf_org}/cx-voice-{self.base_name}"
+
+
+def _image_id() -> str:
+    """Image id of the swift image, ``unknown`` if docker cannot be asked."""
+    try:
+        return resolve_image_id(docker_prefix(os.environ), "swift")
+    except Exception:
+        return "unknown"
+
+
+@dataclass(frozen=True)
+class FilePlan:
+    dataset: tuple[str, ...]
+    val: str | None
+
+
+@dataclass(frozen=True)
+class DatasetStatus:
+    repo: str
+    version: str
+    sha: str
+    approved: bool  # the true approval state (Hub tags + MLflow tag), whatever the flag says
+    partial: bool | None  # None: the manifest does not say
+    config_hash: str | None = None  # data config hash recorded in the dataset manifest
+
+
+@dataclass(frozen=True)
+class AdapterRef:
+    path: str
+    revision: str
+    sha: str
+    clean: bool = True  # its lineage.json says approved, not partial, not experiment-only
+    partial: bool | None = None
+
+    def as_json(self, repo: str) -> dict[str, Any]:
+        return {"repo": repo, "path": self.path, "revision": self.revision, "sha": self.sha}
+
+
+@dataclass(frozen=True)
+class Provenance:
+    """What the run's tags say about its data: drives the promotion guard."""
+
+    experiment_only: bool
+    dataset_approved: bool
+    partial: bool | None
+    reasons: tuple[str, ...] = ()
+
+
+@dataclass
+class Prepared:
+    run_id: str
+    kind: Kind
+    variant: str
+    run_dir: Path
+    resolved: dict[str, Any]
+    config_hash: str
+    lineage: LineageRecord
+    status: DatasetStatus
+    files: list[str]
+    injected: list[str]
+    val_note: str | None
+    adapter_sha: str | None
+    original_yaml: str
+    prov: Provenance
+    start_adapter: dict[str, Any] | None
+    tags: dict[str, str] = field(default_factory=dict)
+
+
+# --- planning ---------------------------------------------------------------------------------
+
+
+def kind_of(cfg: Mapping[str, Any]) -> Kind:
+    return "rlhf" if cfg.get("rlhf_type") else "sft"
+
+
+def variant_of(swift_yaml: Path) -> str:
+    return "grounded" if swift_yaml.stem.endswith("-grounded") else "plain"
+
+
+def file_plan(kind: Kind, variant: str) -> FilePlan:
+    """Dataset files to inject (spec 3.3); ``variant`` is ``grounded`` or ``plain``."""
+    pre = "grounded/" if variant == "grounded" else ""
+    if kind == "sft":
+        return FilePlan((f"{pre}sft/train.jsonl",), f"{pre}sft/dev.jsonl")
+    if variant == "grounded":
+        return FilePlan(("grounded/opsd/voice.jsonl",), None)
+    return FilePlan(("opsd/voice.jsonl", "opsd/base.jsonl"), None)
+
+
+def has_rows(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    with path.open("rb") as fh:
+        return any(line.strip() for line in fh)
+
+
+def load_swift(deps: RunDeps, path: Path) -> dict[str, Any]:
+    try:
+        cfg = load_yaml(path, env=config_env(deps.settings, no_score=True))
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        raise Refused(f"cannot load {path}: {exc}", [str(exc)]) from None
+    errors = check_swift_config(cfg)
+    if errors:
+        raise Refused(f"{path} is not a valid ms-swift config", errors)
+    return cfg
+
+
+def _manifest(deps: RunDeps, repo: str, sha: str) -> dict[str, Any]:
+    """``manifest.json`` at the dataset sha; empty when absent or unreadable."""
+    try:
+        data = json.loads(deps.hub.read_file(repo, "dataset", "manifest.json", sha))
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def check_dataset(deps: RunDeps, repo: str, version: str, allow_unapproved: bool) -> DatasetStatus:
+    """``vN`` must exist. ``vN-approved`` must point at the same commit and the MLflow build run
+    must carry ``approved=true`` (what ``approve()`` sets): refused when not, unless
+    ``allow_unapproved``, which still records the true state."""
+    if not _VERSION.fullmatch(version):
+        raise Refused(f"'{version}' is not a dataset version (expected vN)")
+    tags = deps.hub.list_tags(repo, "dataset")
+    if version not in tags:
+        raise Refused(f"{repo} has no tag {version}")
+    sha = deps.hub.resolve_revision(repo, "dataset", version)
+    try:
+        problem = _approval_problem(deps, repo, version, tags, sha)
+    except Exception as exc:  # non-fatal with the flag, fatal without it
+        problem = f"cannot check approval ({type(exc).__name__})"
+    if problem and not allow_unapproved:
+        raise Refused(problem)
+    manifest = _manifest(deps, repo, sha)
+    partial, chash = manifest.get("partial"), manifest.get("config_hash")
+    return DatasetStatus(
+        repo,
+        version,
+        sha,
+        problem is None,
+        partial if isinstance(partial, bool) else None,
+        chash if isinstance(chash, str) else None,
+    )
+
+
+def _approval_problem(
+    deps: RunDeps, repo: str, version: str, tags: list[str], sha: str
+) -> str | None:
+    approved = f"{version}-approved"
+    if approved not in tags:
+        return (
+            f"{repo} has no tag {approved}: run `cxv data approve {version}` "
+            "(or --allow-unapproved-dataset for an experiment-only run)"
+        )
+    if deps.hub.resolve_revision(repo, "dataset", approved) != sha:
+        return f"{approved} and {version} point at different commits"
+    build = deps.tracker.find_run_by_tag("dataset_version", version)
+    if build is None or deps.tracker.get_run_tags(build).get("approved") != "true":
+        return f"the MLflow build run of {version} is not tagged approved=true"
+    return None
+
+
+def check_model_repo(deps: RunDeps) -> None:
+    """Never creates the repo: that needs owner approval."""
+    if not deps.hub.repo_exists(deps.model_repo, "model"):
+        raise Refused(
+            f"model repo {deps.model_repo} does not exist and cxv never creates it "
+            "(owner approval needed); ask the owner or use --no-push"
+        )
+
+
+def _adapter_lineage_clean(deps: RunDeps, path: str, sha: str) -> tuple[bool, bool | None]:
+    """``(clean, partial)`` from ``<path>/lineage.json`` at the adapter commit. Fails closed:
+    a missing or unreadable file, or one without ``dataset_approved: true``, is not clean."""
+    try:
+        data = json.loads(deps.hub.read_file(deps.model_repo, "model", f"{path}/lineage.json", sha))
+    except Exception:
+        return False, None
+    if not isinstance(data, dict):
+        return False, None
+    partial = data.get("dataset_partial")
+    clean = (
+        data.get("dataset_approved") is True
+        and data.get("experiment_only") is not True
+        and partial is not True
+    )
+    return clean, partial if isinstance(partial, bool) else None
+
+
+def resolve_adapter(deps: RunDeps, ref: str) -> AdapterRef:
+    """``<path>[@<revision>]`` in the model repo, resolved to a commit sha, with the provenance
+    its pushed ``lineage.json`` records."""
+    path, _, rev = ref.partition("@")
+    rev = rev or "main"
+    segments = path.split("/")
+    if not path or ref.startswith("/") or any(seg in ("", ".", "..") for seg in segments):
+        raise Refused(
+            f"adapter ref '{ref}': the path must be relative, without empty, '.' or '..' segments"
+        )
+    if not deps.hub.repo_exists(deps.model_repo, "model"):
+        raise Refused(f"adapter {ref}: model repo {deps.model_repo} does not exist")
+    try:
+        sha = deps.hub.resolve_revision(deps.model_repo, "model", rev)
+    except Exception:
+        raise Refused(f"adapter {ref}: revision {rev} not found in {deps.model_repo}") from None
+    clean, partial = _adapter_lineage_clean(deps, path, sha)
+    return AdapterRef(path, rev, sha, clean, partial)
+
+
+def provenance(status: DatasetStatus, flag: bool, adapter: AdapterRef | None) -> Provenance:
+    """Experiment-only when the flag is given or the start adapter is not clean; the run then
+    counts as unapproved even if its own dataset is approved (no laundering via ``--adapter``)."""
+    reasons: list[str] = []
+    if flag:
+        reasons.append("unapproved_dataset" if not status.approved else "flag")
+    if adapter is not None and not adapter.clean:
+        reasons.append("start_adapter")
+    dirty_adapter = adapter is not None and not adapter.clean
+    partial = status.partial
+    if adapter is not None and adapter.partial is True:
+        partial = True
+    return Provenance(
+        experiment_only=bool(reasons),
+        dataset_approved=status.approved and not dirty_adapter,
+        partial=partial,
+        reasons=tuple(reasons),
+    )
+
+
+def ms_swift_commit(repo: Path) -> str:
+    try:
+        text = (repo / "docker" / "swift.Dockerfile").read_text()
+    except OSError:
+        return "unknown"
+    found = _MS_SWIFT_REF.search(text)
+    return found.group(1) if found else "unknown"
+
+
+def new_run_id(deps: RunDeps, kind: Kind) -> str:
+    return f"{kind}-{deps.now().astimezone(UTC):%Y%m%dT%H%M%SZ}-{deps.token()}"
+
+
+def inject_keys(
+    cfg: Mapping[str, Any],
+    run_dir: Path,
+    run_id: str,
+    kind: Kind,
+    dataset: list[str],
+    val: list[str],
+    adapter: str | None,
+    max_steps: int | None,
+) -> dict[str, Any]:
+    """The checked-in config plus the keys of spec 3.3."""
+    out = dict(cfg)
+    out["dataset"] = dataset
+    if val:
+        out["val_dataset"] = val
+    if adapter:
+        out["adapters"] = [adapter]
+    out["output_dir"] = str(run_dir / "output")
+    out["run_name"] = f"swift-{kind}-{run_id}"
+    out["logging_dir"] = str(run_dir / "logs")
+    out["add_version"] = False
+    if max_steps is not None:
+        out["max_steps"] = max_steps
+    return out
+
+
+def _download(deps: RunDeps, status: DatasetStatus, run_dir: Path, patterns: list[str]) -> Path:
+    local = run_dir / "inputs" / "data"
+    deps.hub.download_snapshot(status.repo, "dataset", status.sha, local, allow_patterns=patterns)
+    return local
+
+
+def prepare(
+    deps: RunDeps, opts: RunOptions, cfg: dict[str, Any], status: DatasetStatus
+) -> Prepared:
+    """Download inputs, inject keys, write ``resolved.yaml`` and ``lineage.json``.
+
+    Removes the run directory again if anything refuses or fails.
+    """
+    kind, variant = kind_of(cfg), variant_of(opts.swift_yaml)
+    plan = file_plan(kind, variant)
+    adapter = resolve_adapter(deps, opts.adapter) if opts.adapter else None
+    prov = provenance(status, opts.allow_unapproved, adapter)
+    run_id = new_run_id(deps, kind)
+    run_dir = deps.settings.cxv_runs_dir / run_id
+    run_dir.mkdir(parents=True, exist_ok=False)
+    try:
+        return _prepare_in(
+            deps, opts, cfg, (status, prov), plan, adapter, (run_id, kind, variant), run_dir
+        )
+    except BaseException:
+        shutil.rmtree(run_dir, ignore_errors=True)
+        raise
+
+
+def _prepare_in(
+    deps: RunDeps,
+    opts: RunOptions,
+    cfg: dict[str, Any],
+    provenance_: tuple[DatasetStatus, Provenance],
+    plan: FilePlan,
+    adapter: AdapterRef | None,
+    ids: tuple[str, Kind, str],
+    run_dir: Path,
+) -> Prepared:
+    status, prov = provenance_
+    run_id, kind, variant = ids
+    patterns = [*plan.dataset, *([plan.val] if plan.val else [])]
+    data_dir = _download(deps, status, run_dir, patterns)
+    for rel in plan.dataset:
+        if not has_rows(data_dir / rel):
+            raise Refused(f"dataset {status.version} has no rows in required file {rel}")
+    val_note = None
+    val: list[str] = []
+    if plan.val:
+        if has_rows(data_dir / plan.val):
+            val = [str(data_dir / plan.val)]
+        else:
+            val_note = f"{plan.val} is missing or empty: no val_dataset"
+    adapter_local: str | None = None
+    adapter_sha: str | None = None
+    if adapter:
+        path, adapter_sha = adapter.path, adapter.sha
+        adir = run_dir / "inputs" / "adapter"
+        deps.hub.download_snapshot(
+            deps.model_repo, "model", adapter_sha, adir, allow_patterns=[f"{path}/*"]
+        )
+        if not (adir / path).is_dir():
+            raise Refused(f"adapter {opts.adapter}: no folder {path} in {deps.model_repo}")
+        adapter_local = str(adir / path)
+    dataset = [str(data_dir / rel) for rel in plan.dataset]
+    resolved = inject_keys(cfg, run_dir, run_id, kind, dataset, val, adapter_local, opts.max_steps)
+    injected = [k for k in resolved if k not in cfg or resolved[k] != cfg[k]]
+    (run_dir / "resolved.yaml").write_text(yaml.safe_dump(resolved, sort_keys=False))
+    env = config_env(deps.settings, no_score=True)
+    data_cfg = load_data_config(deps.data_config_for(variant), env=env)
+    gates = load_gates(deps.repo / "configs" / "gates" / "thresholds.yaml", env=env)
+    chash = run_config_hash(resolved, data_cfg, gates)
+    git_sha, dirty = deps.git(deps.repo)
+    lineage = LineageRecord(
+        dataset_repo=status.repo,
+        dataset_revision=status.sha,
+        base_model=str(cfg["model"]),
+        base_revision=str(cfg["model_revision"]),
+        config_hash=chash,
+        ms_swift_commit=ms_swift_commit(deps.repo),
+        image_digest=deps.image_id(),
+        seed=int(cfg["seed"]),
+        git_sha=git_sha,
+        git_dirty=dirty,
+    )
+    files = [*plan.dataset, *([plan.val] if plan.val and val else [])]
+    prep = Prepared(
+        run_id=run_id,
+        kind=kind,
+        variant=variant,
+        run_dir=run_dir,
+        resolved=resolved,
+        config_hash=chash,
+        lineage=lineage,
+        status=status,
+        files=files,
+        injected=injected,
+        val_note=val_note,
+        adapter_sha=adapter_sha,
+        original_yaml=opts.swift_yaml.read_text(),
+        prov=prov,
+        start_adapter=adapter.as_json(deps.model_repo) if adapter else None,
+    )
+    prep.tags = run_tags(opts, prep)
+    (run_dir / "lineage.json").write_text(json.dumps(lineage_json(prep), indent=2))
+    return prep
+
+
+def lineage_json(prep: Prepared) -> dict[str, Any]:
+    """Lineage record plus the data-status flags that block promotion and the start adapter."""
+    out: dict[str, Any] = prep.lineage.model_dump(mode="json")
+    out["experiment_only"] = prep.prov.experiment_only
+    out["dataset_approved"] = prep.prov.dataset_approved
+    if prep.prov.partial is not None:
+        out["dataset_partial"] = prep.prov.partial
+    if prep.prov.reasons:
+        out["experiment_only_reason"] = ",".join(prep.prov.reasons)
+    if prep.start_adapter:
+        out["start_adapter"] = prep.start_adapter
+    return out
+
+
+def run_context(opts: RunOptions, kind: Kind) -> dict[str, str]:
+    """``cxv.session`` / ``cxv.task`` / ``cxv.pr``: ``context_tags()`` (env ``CXV_SESSION`` /
+    ``CXV_TASK`` / ``CXV_PR``, which the Tracker also puts on every run) overridden by the
+    explicit options; the task falls back to the default of the run kind."""
+    ctx = context_tags()
+    for tag, value in (("cxv.session", opts.session), ("cxv.task", opts.task), ("cxv.pr", opts.pr)):
+        if value:
+            ctx[tag] = value
+    ctx.setdefault("cxv.task", DEFAULT_TASK[kind])
+    return ctx
+
+
+def job_context_env(tags: Mapping[str, str]) -> dict[str, str]:
+    """The context as ``CXV_SESSION`` / ``CXV_TASK`` / ``CXV_PR`` for the queue job's env."""
+    return {name: tags[tag] for name, tag in CONTEXT_ENV.items() if tag in tags}
+
+
+def run_tags(opts: RunOptions, prep: Prepared) -> dict[str, str]:
+    """Tags shared by the parent and the child run (owner rule: session, task, PR, data status)."""
+    prov = prep.prov
+    tags = {
+        **run_context(opts, prep.kind),
+        "cxv.dataset_approved": "true" if prov.dataset_approved else "false",
+    }
+    if prov.experiment_only:
+        tags["cxv.experiment_only"] = "true"
+        tags["cxv.experiment_only_reason"] = ",".join(prov.reasons)
+    if prov.partial is not None:
+        tags["cxv.dataset_partial"] = "true" if prov.partial else "false"
+    return tags
+
+
+# --- run --------------------------------------------------------------------------------------
+
+
+def run_train(deps: RunDeps, opts: RunOptions, log: Log) -> Result:
+    try:
+        return _run(deps, opts, log)
+    except Refused as exc:
+        payload: dict[str, Any] = {"status": "refused", "error": str(exc)}
+        if exc.errors:
+            payload["errors"] = exc.errors
+        return EXIT_REFUSED, payload
+    except TrackingServerError as exc:
+        return EXIT_REFUSED, {"status": "refused", "error": str(exc)}
+    except (TrackingError, OSError, ValueError, LookupError, RuntimeError) as exc:
+        return EXIT_ERROR, {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _run(deps: RunDeps, opts: RunOptions, log: Log) -> Result:
+    if opts.max_steps is not None and opts.max_steps < 1:
+        raise Refused("--max-steps must be at least 1")
+    cfg = load_swift(deps, opts.swift_yaml)
+    deps.tracker.check_server()
+    variant = variant_of(opts.swift_yaml)
+    env = config_env(deps.settings, no_score=True)
+    data_cfg = load_data_config(deps.data_config_for(variant), env=env)
+    status = check_dataset(deps, data_cfg.output_repo, opts.data, opts.allow_unapproved)
+    if opts.push:
+        check_model_repo(deps)
+    prep = prepare(deps, opts, cfg, status)
+    if prep.prov.experiment_only:
+        log(f"warning: experiment-only run ({','.join(prep.prov.reasons)}); never promotable")
+    if opts.dry_run:
+        return EXIT_OK, _dry_payload(prep)
+    ids = _start(deps, opts, prep)
+    if not opts.wait:
+        return EXIT_OK, {**_base_payload(prep), **ids, "status": "submitted"}
+    return _wait_then_finish(deps, prep.run_id, log)
+
+
+def _base_payload(prep: Prepared) -> dict[str, Any]:
+    return {
+        "run_id": prep.run_id,
+        "kind": prep.kind,
+        "variant": prep.variant,
+        "run_dir": str(prep.run_dir),
+        "resolved": str(prep.run_dir / "resolved.yaml"),
+        "config_hash": prep.config_hash,
+        "dataset_repo": prep.status.repo,
+        "dataset_sha": prep.status.sha,
+        "dataset_approved": prep.prov.dataset_approved,
+        "experiment_only": prep.prov.experiment_only,
+        "start_adapter": prep.start_adapter,
+    }
+
+
+def _dry_payload(prep: Prepared) -> dict[str, Any]:
+    out = {**_base_payload(prep), "status": "dry_run", "injected": prep.injected}
+    out["files"] = prep.files
+    if prep.val_note:
+        out["val_note"] = prep.val_note
+    return out
+
+
+def _state_path(run_dir: Path) -> Path:
+    return run_dir / "train_run.json"
+
+
+def _save_state(run_dir: Path, state: Mapping[str, Any]) -> None:
+    tmp = _state_path(run_dir).with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2))
+    tmp.replace(_state_path(run_dir))
+
+
+def _create_runs(deps: RunDeps, opts: RunOptions, prep: Prepared) -> tuple[str, str]:
+    """Parent and child run, both in the configured experiment (``create_child_run`` uses
+    ``tracker.experiment_id()``). A failure after the parent exists ends it FAILED."""
+    t, st = deps.tracker, prep.status
+    t.experiment_id()  # the configured experiment, never Default
+    ptags = {
+        **prep.tags,
+        "cxv.kind": "train",
+        "cxv.train.kind": prep.kind,
+        "cxv.train.run_id": prep.run_id,
+        "cxv.train.variant": prep.variant,
+        DATASET_VERSION_TAG: st.version,
+        "cxv.dataset_repo": st.repo,
+        "cxv.base_model": prep.lineage.base_model,
+        "cxv.base_revision": prep.lineage.base_revision,
+    }
+    if st.config_hash:
+        ptags["cxv.dataset_config_hash"] = st.config_hash
+    if prep.start_adapter:
+        sa = prep.start_adapter
+        ptags["cxv.start_adapter_ref"] = f"{sa['path']}@{sa['sha']}"
+        ptags["cxv.start_adapter_repo"] = str(sa["repo"])
+    if opts.max_steps is not None:
+        ptags["cxv.max_steps"] = str(opts.max_steps)
+    parent = t.create_child_run(f"train-{prep.kind}-{prep.run_id}", tags=ptags)
+    child: str | None = None
+    try:
+        t.log_config(parent, prep.resolved, prep.config_hash)
+        t.log_lineage(parent, prep.lineage)
+        t.log_text(parent, prep.original_yaml, "swift_config.yaml")
+        t.log_dataset_input(
+            parent,
+            name=f"cx-voice-data:{st.version}",
+            digest=st.sha[:12],
+            source_uri=f"hf://datasets/{st.repo}@{st.sha}",
+        )
+        ctags = {**prep.tags, "cxv.kind": "train.swift", "cxv.train.run_id": prep.run_id}
+        child = t.create_child_run(f"swift-{prep.kind}-{prep.run_id}", parent, ctags)
+    except BaseException:
+        t.fail_run_if_running(parent)
+        raise
+    return parent, child
+
+
+def _start(deps: RunDeps, opts: RunOptions, prep: Prepared) -> dict[str, str]:
+    parent, child = _create_runs(deps, opts, prep)
+    job_id: str | None = None
+    try:
+        job = deps.queue.submit(
+            ["swift", prep.kind, str(prep.run_dir / "resolved.yaml")],
+            "swift",
+            {
+                "MLFLOW_RUN_ID": child,
+                "CXV_PARENT_RUN_ID": parent,
+                **job_context_env(prep.tags),
+            },
+        )
+        job_id = job.job_id
+        _save_state(prep.run_dir, _initial_state(deps, opts, prep, parent, child, job_id))
+    except BaseException:
+        if job_id:
+            with suppress(Exception):
+                deps.queue.cancel(job_id)
+        for run in (parent, child):
+            with suppress(Exception):
+                deps.tracker.fail_run_if_running(run)
+        raise
+    return {"parent_run_id": parent, "child_run_id": child, "job_id": job_id}
+
+
+def _initial_state(
+    deps: RunDeps, opts: RunOptions, prep: Prepared, parent: str, child: str, job_id: str
+) -> dict[str, Any]:
+    return {
+        "run_id": prep.run_id,
+        "kind": prep.kind,
+        "variant": prep.variant,
+        "parent_run_id": parent,
+        "child_run_id": child,
+        "job_id": job_id,
+        "data_tag": prep.status.version,
+        "data_sha": prep.status.sha,
+        "dataset_repo": prep.status.repo,
+        "experiment_only": prep.prov.experiment_only,
+        "experiment_only_reason": ",".join(prep.prov.reasons) or None,
+        "dataset_approved": prep.prov.dataset_approved,
+        "dataset_partial": prep.prov.partial,
+        "start_adapter": prep.start_adapter,
+        "partial_logged": False,
+        "max_steps": opts.max_steps,
+        "push": opts.push,
+        "model_repo": deps.model_repo,
+        "config_hash": prep.config_hash,
+        "created_at": deps.now().astimezone(UTC).isoformat(),
+        "metrics_logged": False,
+        "adapter_ref": None,
+        "finished": False,
+        "result": None,
+    }
+
+
+def _wait_then_finish(deps: RunDeps, run_id: str, log: Log) -> Result:
+    last = ""
+    try:
+        job_id = _load_state(deps, run_id)["job_id"]
+        while True:
+            job = deps.queue.status(job_id)
+            if job.status != last:
+                log(f"job {job_id}: {job.status}")
+                last = job.status
+            if job.status in _TERMINAL:
+                break
+            deps.sleep(deps.poll_s)
+    except KeyboardInterrupt:
+        return EXIT_ERROR, {
+            "status": "interrupted",
+            "run_id": run_id,
+            "hint": f"the job keeps running; resume with `cxv train finish {run_id}`",
+        }
+    return finish_train(deps, run_id, log)
+
+
+# --- finish -----------------------------------------------------------------------------------
+
+
+def _load_state(deps: RunDeps, run_id: str) -> dict[str, Any]:
+    if not _RUN_ID.fullmatch(run_id):
+        raise Refused(f"'{run_id}' is not a train run id")
+    path = _state_path(deps.settings.cxv_runs_dir / run_id)
+    if not path.is_file():
+        raise Refused(f"no train_run.json for {run_id} under {deps.settings.cxv_runs_dir}")
+    state: dict[str, Any] = json.loads(path.read_text())
+    return state
+
+
+def finish_train(deps: RunDeps, run_id: str, log: Log) -> Result:
+    try:
+        return _finish(deps, run_id, log)
+    except Refused as exc:
+        return EXIT_REFUSED, {"status": "refused", "error": str(exc)}
+    except KeyError as exc:
+        return EXIT_ERROR, {"status": "error", "error": str(exc.args[0])}
+    except (TrackingError, OSError, ValueError, LookupError, RuntimeError) as exc:
+        return EXIT_ERROR, {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _ids(state: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "run_id": state["run_id"],
+        "job_id": state["job_id"],
+        "parent_run_id": state["parent_run_id"],
+        "child_run_id": state["child_run_id"],
+    }
+
+
+def _finish(deps: RunDeps, run_id: str, log: Log) -> Result:
+    state = _load_state(deps, run_id)
+    run_dir = deps.settings.cxv_runs_dir / run_id
+    if state.get("finished"):
+        return EXIT_OK, {**state["result"], "already_finished": True}
+    job = deps.queue.status(state["job_id"])
+    ids = _ids(state)
+    if job.status in (QUEUED, RUNNING):
+        return EXIT_ERROR, {"status": "not_finished", "job_status": job.status, **ids}
+    if job.status in (FAILED, CANCELLED):
+        end = (
+            deps.tracker.fail_run_if_running
+            if job.status == FAILED
+            else (deps.tracker.kill_run_if_running)
+        )
+        _log_partial(deps, state, run_dir, job)
+        end(state["parent_run_id"])
+        return EXIT_ERROR, {"status": job.status, "note": job.note, **ids}
+    try:
+        return _finish_done(deps, state, run_dir, job, log)
+    except Refused:
+        deps.tracker.fail_run_if_running(state["parent_run_id"])
+        raise
+
+
+def _log_partial(deps: RunDeps, state: dict[str, Any], run_dir: Path, job: Job) -> None:
+    """Best effort, once: queue timing and host memory metrics plus the partial per-step log of a
+    failed or cancelled job. Never raises."""
+    if state.get("partial_logged"):
+        return
+    with suppress(Exception):
+        parent = state["parent_run_id"]
+        metrics = train_metrics({}, job)
+        if metrics:
+            deps.tracker.log_metrics(parent, metrics)
+        path = run_dir / "output" / "logging.jsonl"
+        if path.is_file():
+            rows: list[Any] = []
+            for line in path.read_text().splitlines():
+                with suppress(ValueError):
+                    rec = json.loads(line)
+                    if isinstance(rec, dict):
+                        rows.append(rec)
+            if rows:
+                deps.tracker.log_dict(parent, {"log_history": rows[-5000:]}, "log_history.json")
+        state["partial_logged"] = True
+        _save_state(run_dir, state)
+
+
+def last_record(path: Path) -> dict[str, Any]:
+    """The ms-swift final summary: the last record of ``logging.jsonl``, which must carry
+    ``global_step`` and ``last_model_checkpoint`` (``swift/pipelines/train/sft.py:212-235``).
+    Any other last record means the run did not end cleanly: refused, no fallback."""
+    if not path.is_file():
+        raise Refused(f"{path} not found: the job left no training result")
+    for line in reversed(path.read_text().splitlines()):
+        with suppress(ValueError):
+            rec = json.loads(line)
+            if isinstance(rec, dict):
+                if "global_step" in rec and "last_model_checkpoint" in rec:
+                    return rec
+                break
+    raise Refused(f"{path} has no final summary record (global_step, last_model_checkpoint)")
+
+
+def _num(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int | float) and math.isfinite(value):
+        return float(value)
+    return None
+
+
+def _max_in_history(history: Any, key: str) -> float | None:
+    vals = [
+        v
+        for e in (history if isinstance(history, list) else [])
+        if isinstance(e, dict) and (v := _num(e.get(key))) is not None
+    ]
+    return max(vals) if vals else None
+
+
+def _last_in_history(history: Any, key: str) -> float | None:
+    found: float | None = None
+    for entry in history if isinstance(history, list) else []:
+        if isinstance(entry, dict) and (v := _num(entry.get(key))) is not None:
+            found = v
+    return found
+
+
+def parse_gib(value: Any) -> float | None:
+    """GiB from a number, a string such as ``12.3GiB`` or the max over a dict of those."""
+    if isinstance(value, Mapping):
+        vals = [g for v in value.values() if (g := parse_gib(v)) is not None]
+        return max(vals) if vals else None
+    if (n := _num(value)) is not None:
+        return n
+    if isinstance(value, str) and (m := _NUMBER.match(value)):
+        n = float(m.group(1))
+        unit = (m.group(2) or "GiB").lower()
+        return n / 1024 if unit in ("mib", "mb") else n
+    return None
+
+
+def train_metrics(rec: Mapping[str, Any], job: Job) -> dict[str, float]:
+    out: dict[str, float] = {}
+    pairs = {
+        "train.global_step": _num(rec.get("global_step")),
+        "train.best_metric": _num(rec.get("best_metric")),
+        "train.final_loss": _last_in_history(rec.get("log_history"), "loss"),
+        "train.final_eval_loss": _last_in_history(rec.get("log_history"), "eval_loss"),
+        "train.gpu_mem_peak_gib": parse_gib(rec.get("memory"))
+        or _max_in_history(rec.get("log_history"), "memory(GiB)"),
+        "host.mem_peak_used_gb": job.peak_used_gb,
+        "host.mem_min_available_gb": job.min_available_gb,
+    }
+    if job.started_at is not None:
+        pairs["train.queue_wait_s"] = round(job.started_at - job.submitted_at, 3)
+        if job.finished_at is not None:
+            pairs["train.wall_time_s"] = round(job.finished_at - job.started_at, 3)
+    out.update({k: v for k, v in pairs.items() if v is not None})
+    return out
+
+
+def find_checkpoint(output_dir: Path, rec: Mapping[str, Any]) -> Path:
+    """The checkpoint named by the final record (same absolute path in the container and on the
+    host, else looked up by name in ``output_dir``). No guessing."""
+    named = rec.get("last_model_checkpoint")
+    if isinstance(named, str):
+        for cand in (Path(named), output_dir / Path(named).name):
+            if cand.is_dir() and cand.is_relative_to(output_dir):
+                return cand
+    raise Refused(f"last_model_checkpoint {named!r} not found under {output_dir}")
+
+
+def _skip_push(rel: Path) -> bool:
+    name = rel.name
+    return (
+        name in _PUSH_DROP_FILES
+        or re.fullmatch(r"rng_state.*\.pth", name) is not None
+        or any(part.startswith("global_step") for part in rel.parts)
+    )
+
+
+def stage_push(checkpoint: Path, run_dir: Path) -> Path:
+    """``run_dir/push``: hardlinks (copy as fallback) of the checkpoint minus optimizer,
+    scheduler, RNG and DeepSpeed ``global_step*`` state, plus ``lineage.json`` and
+    ``resolved.yaml``."""
+    push = run_dir / "push"
+    shutil.rmtree(push, ignore_errors=True)
+    push.mkdir(parents=True)
+    for src in sorted(checkpoint.rglob("*")):
+        rel = src.relative_to(checkpoint)
+        if not src.is_file() or _skip_push(rel):
+            continue
+        dst = push / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copy2(src, dst)
+    shutil.copy2(run_dir / "lineage.json", push / "lineage.json")
+    shutil.copy2(run_dir / "resolved.yaml", push / "resolved.yaml")
+    return push
+
+
+def _finish_done(deps: RunDeps, state: dict[str, Any], run_dir: Path, job: Job, log: Log) -> Result:
+    parent = state["parent_run_id"]
+    rec = last_record(run_dir / "output" / "logging.jsonl")
+    if not state["metrics_logged"]:
+        _log_results(deps, parent, rec, job)
+        state["metrics_logged"] = True
+        _save_state(run_dir, state)
+    if state["push"] and not state["adapter_ref"]:
+        checkpoint = find_checkpoint(run_dir / "output", rec)
+        push_dir = stage_push(checkpoint, run_dir)
+        log(f"pushing {checkpoint.name} to {state['model_repo']}/runs/{state['run_id']}")
+        sha = deps.hub.upload_folder(
+            state["model_repo"],
+            "model",
+            push_dir,
+            f"{state['run_id']}: {state['kind']} adapter [cxv train run]",
+            path_in_repo=f"runs/{state['run_id']}",
+        )
+        state["adapter_ref"] = f"runs/{state['run_id']}@{sha}"
+        _save_state(run_dir, state)
+        deps.tracker.set_tags(parent, {"cxv.adapter_ref": state["adapter_ref"]})
+    deps.tracker.finish_run_if_running(parent)
+    result = {
+        "status": "finished",
+        **_ids(state),
+        "adapter_ref": state["adapter_ref"],
+        "pushed": state["adapter_ref"] is not None,
+        "experiment_only": state["experiment_only"],
+        "metrics": train_metrics(rec, job),
+    }
+    state["result"], state["finished"] = result, True
+    _save_state(run_dir, state)
+    return EXIT_OK, result
+
+
+def _log_results(deps: RunDeps, parent: str, rec: dict[str, Any], job: Job) -> None:
+    metrics = train_metrics(rec, job)
+    if metrics:
+        deps.tracker.log_metrics(parent, metrics)
+    small = {k: v for k, v in rec.items() if k != "log_history"}
+    deps.tracker.log_dict(parent, small, "train_result.json")
+    history = rec.get("log_history")
+    if isinstance(history, list):
+        deps.tracker.log_dict(parent, {"log_history": history}, "log_history.json")

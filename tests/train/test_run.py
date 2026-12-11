@@ -1,0 +1,605 @@
+"""``cxv train run`` / ``finish`` with a fake Hub, a real Tracker (sqlite) and a real queue."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from train_fakes import DATA_SHA, PUSH_SHA, REPO, SECRET, FakeHub, complete_job
+
+from cx_voice.common.config import load_data_config, load_gates, load_yaml, run_config_hash
+from cx_voice.common.tracking import Tracker
+from cx_voice.data.cli_ops import DEFAULT_CONFIG
+from cx_voice.ops.queue import CANCELLED, FAILED
+from cx_voice.train import run as tr
+from cx_voice.train.run import RunDeps, RunOptions
+
+SFT = REPO / "configs/swift/sft-qwen35-4b.yaml"
+SFT_G = REPO / "configs/swift/sft-qwen35-4b-grounded.yaml"
+OPSD = REPO / "configs/swift/opsd-qwen35-4b.yaml"
+OPSD_G = REPO / "configs/swift/opsd-qwen35-4b-grounded.yaml"
+
+
+def run(deps: RunDeps, swift: Path = SFT, **kw: Any) -> tuple[int, dict[str, Any]]:
+    kw.setdefault("wait", False)
+    opts = RunOptions(swift, "v1", **kw)
+    code, out = tr.run_train(deps, opts, lambda _m: None)
+    assert SECRET not in json.dumps(out)
+    return code, out
+
+
+def state_of(deps: RunDeps, run_id: str) -> dict[str, Any]:
+    path = deps.settings.cxv_runs_dir / run_id / "train_run.json"
+    data: dict[str, Any] = json.loads(path.read_text())
+    return data
+
+
+def tags_of(tracker: Tracker, run_id: str) -> dict[str, str]:
+    return tracker.get_run_tags(run_id)
+
+
+def run_status(tracker: Tracker, run_id: str) -> str:
+    return str(tracker.client.get_run(run_id).info.status)
+
+
+def n_runs(tracker: Tracker) -> int:
+    return len(tracker.client.search_runs([tracker.experiment_id()], max_results=1000))
+
+
+# --- refusals ---------------------------------------------------------------------------------
+
+
+def test_bad_swift_yaml_lists_errors(deps: RunDeps, tmp_path: Path) -> None:
+    bad = tmp_path / "bad.yaml"
+    bad.write_text(yaml.safe_dump({"model": "x", "dataset": ["a"]}))
+    code, out = run(deps, bad)
+    assert code == 3 and out["status"] == "refused"
+    assert any("missing required key" in e for e in out["errors"])
+    assert any("dataset" in e for e in out["errors"])
+
+
+def test_refuses_without_vn_tag(deps: RunDeps, hub: FakeHub) -> None:
+    del hub.tags["v1"], hub.tags["v1-approved"]
+    assert run(deps)[0] == 3
+
+
+def test_refuses_missing_approved_tag(deps: RunDeps, hub: FakeHub) -> None:
+    del hub.tags["v1-approved"]
+    code, out = run(deps)
+    assert code == 3 and "v1-approved" in out["error"]
+
+
+def test_refuses_sha_mismatch(deps: RunDeps, hub: FakeHub) -> None:
+    hub.tags["v1-approved"] = "e" * 40
+    code, out = run(deps)
+    assert code == 3 and "different commits" in out["error"]
+
+
+def test_refuses_mlflow_tag_missing(deps: RunDeps, tracker: Tracker) -> None:
+    build = tracker.find_run_by_tag("dataset_version", "v1")
+    assert build
+    tracker.set_tags(build, {"approved": "false"})
+    code, out = run(deps)
+    assert code == 3 and "approved=true" in out["error"]
+    assert not list(deps.settings.cxv_runs_dir.glob("*"))
+
+
+def test_refuses_missing_model_repo_when_pushing(deps: RunDeps, hub: FakeHub) -> None:
+    hub.model_exists = False
+    code, out = run(deps, push=True, dry_run=True)
+    assert code == 3 and "never creates" in out["error"] and "--no-push" in out["error"]
+    assert run(deps, push=False, dry_run=True)[1]["status"] == "dry_run"
+
+
+def test_refuses_missing_adapter(deps: RunDeps, hub: FakeHub) -> None:
+    code, _ = run(deps, OPSD, adapter="runs/none@nope", dry_run=True)
+    assert code == 3
+    code, out = run(deps, OPSD, adapter="runs/not-there", dry_run=True)
+    assert code == 3 and "no folder" in out["error"]
+    assert not list(deps.settings.cxv_runs_dir.glob("*"))  # the run dir was removed
+
+
+def test_refuses_empty_dataset_file(deps: RunDeps, hub: FakeHub) -> None:
+    hub.dataset_files["sft/train.jsonl"] = "\n"
+    code, out = run(deps, dry_run=True)
+    assert code == 3 and "sft/train.jsonl" in out["error"]
+    assert not list(deps.settings.cxv_runs_dir.glob("*"))
+
+
+def test_refuses_bad_max_steps(deps: RunDeps) -> None:
+    assert run(deps, max_steps=0)[0] == 3
+
+
+# --- injection --------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("swift", "kind", "variant", "files", "val"),
+    [
+        (SFT, "sft", "plain", ["sft/train.jsonl", "sft/dev.jsonl"], True),
+        (OPSD, "rlhf", "plain", ["opsd/voice.jsonl", "opsd/base.jsonl"], False),
+        (SFT_G, "sft", "grounded", ["grounded/sft/train.jsonl"], False),  # dev is empty
+        (OPSD_G, "rlhf", "grounded", ["grounded/opsd/voice.jsonl"], False),
+    ],
+)
+def test_injected_keys(
+    deps: RunDeps, swift: Path, kind: str, variant: str, files: list[str], val: bool
+) -> None:
+    code, out = run(deps, swift, dry_run=True)
+    assert code == 0 and out["status"] == "dry_run"
+    assert out["kind"] == kind and out["variant"] == variant and out["files"] == files
+    resolved = yaml.safe_load(Path(out["resolved"]).read_text())
+    run_dir = deps.settings.cxv_runs_dir / out["run_id"]
+    data = run_dir / "inputs" / "data"
+    train_files = [f for f in files if "dev" not in f]
+    assert resolved["dataset"] == [str(data / f) for f in train_files]
+    assert ("val_dataset" in resolved) is val
+    assert resolved["output_dir"] == str(run_dir / "output")
+    assert resolved["run_name"] == f"swift-{kind}-{out['run_id']}"
+    assert resolved["logging_dir"] == str(run_dir / "logs")
+    assert resolved["add_version"] is False and "adapters" not in resolved
+    assert "max_steps" not in resolved or resolved["max_steps"] == load_yaml(swift)["max_steps"]
+    assert out["dataset_sha"] == DATA_SHA
+    assert out["run_id"].startswith(f"{kind}-20261211T093000Z-")
+    assert "dataset" in out["injected"]
+
+
+def test_empty_dev_leaves_out_val_and_reports(deps: RunDeps, hub: FakeHub) -> None:
+    hub.dataset_files["sft/dev.jsonl"] = ""
+    _, out = run(deps, dry_run=True)
+    assert "val_dataset" not in yaml.safe_load(Path(out["resolved"]).read_text())
+    assert "sft/dev.jsonl" in out["val_note"]
+    hub.dataset_files["sft/dev.jsonl"] = '{"messages": []}\n'
+    _, out = run(deps, dry_run=True)
+    assert "val_dataset" in yaml.safe_load(Path(out["resolved"]).read_text())
+    assert "val_note" not in out
+
+
+def test_max_steps_and_adapter_injected(deps: RunDeps) -> None:
+    _, out = run(deps, OPSD, dry_run=True, max_steps=20, adapter="runs/sft-prev")
+    resolved = yaml.safe_load(Path(out["resolved"]).read_text())
+    assert resolved["max_steps"] == 20
+    adir = deps.settings.cxv_runs_dir / out["run_id"] / "inputs" / "adapter" / "runs/sft-prev"
+    assert resolved["adapters"] == [str(adir)]
+    assert (adir / "adapter_model.safetensors").is_file()
+
+
+def test_config_hash_matches_run_config_hash(deps: RunDeps) -> None:
+    _, out = run(deps, dry_run=True)
+    resolved = yaml.safe_load(Path(out["resolved"]).read_text())
+    env = {"HF_ORG": "acme", "CXV_JUDGE_MODEL": "claude-test"}
+    expect = run_config_hash(
+        resolved,
+        load_data_config(DEFAULT_CONFIG, env=env),
+        load_gates(REPO / "configs/gates/thresholds.yaml", env=env),
+    )
+    assert out["config_hash"] == expect
+
+
+def test_dry_run_makes_no_run_and_no_job(deps: RunDeps, tracker: Tracker) -> None:
+    before = n_runs(tracker)
+    code, out = run(deps, dry_run=True)
+    assert code == 0 and deps.queue.list() == [] and n_runs(tracker) == before
+    run_dir = deps.settings.cxv_runs_dir / out["run_id"]
+    lineage = json.loads((run_dir / "lineage.json").read_text())
+    assert lineage["dataset_revision"] == DATA_SHA and lineage["image_digest"] == "sha256:img"
+    assert lineage["ms_swift_commit"] == "93e0f54f4866bc09569d69e2901989f675ffce25"
+    assert lineage["git_sha"] == "g" * 40 and lineage["experiment_only"] is False
+
+
+# --- submit -----------------------------------------------------------------------------------
+
+
+def test_submit_job_runs_and_tags(deps: RunDeps, tracker: Tracker) -> None:
+    code, out = run(deps, session="s1", pr="12", max_steps=20)
+    assert code == 0 and out["status"] == "submitted"
+    parent, child = out["parent_run_id"], out["child_run_id"]
+    job = deps.queue.status(out["job_id"])
+    run_dir = deps.settings.cxv_runs_dir / out["run_id"]
+    assert job.command == ["swift", "sft", str(run_dir / "resolved.yaml")]
+    assert job.image == "swift"
+    assert job.env == {
+        "MLFLOW_RUN_ID": child,
+        "CXV_PARENT_RUN_ID": parent,
+        "CXV_SESSION": "s1",
+        "CXV_TASK": "2.3",
+        "CXV_PR": "12",
+    }
+    exp = tracker.experiment_id()
+    for rid in (parent, child):  # configured experiment, never Default
+        assert tracker.client.get_run(rid).info.experiment_id == exp != "0"
+        tags = tags_of(tracker, rid)
+        assert tags["cxv.session"] == "s1" and tags["cxv.pr"] == "12"
+        assert tags["cxv.task"] == "2.3" and tags["cxv.dataset_approved"] == "true"
+        assert "cxv.experiment_only" not in tags
+    ptags = tags_of(tracker, parent)
+    assert ptags["cxv.kind"] == "train" and ptags["cxv.train.kind"] == "sft"
+    assert ptags["cxv.train.variant"] == "plain" and ptags["cxv.train.run_id"] == out["run_id"]
+    assert ptags["cxv.dataset_version"] == "v1" and ptags["cxv.max_steps"] == "20"
+    assert ptags["cxv.dataset_repo"] == "acme/cx-voice-data"
+    assert ptags["cxv.base_model"] == "Qwen/Qwen3.5-4B" and ptags["cxv.base_revision"]
+    assert "dataset_version" not in ptags  # `cxv data approve` searches that key
+    assert ptags["config_hash"] == out["config_hash"]
+    assert tags_of(tracker, child)["mlflow.parentRunId"] == parent
+    names = {a.path for a in tracker.client.list_artifacts(parent)}
+    assert {"swift_config.yaml", "resolved.yaml", "lineage.json"} <= names
+    assert state_of(deps, out["run_id"])["job_id"] == out["job_id"]
+
+
+def test_task_default_for_rlhf_and_explicit(deps: RunDeps, tracker: Tracker) -> None:
+    _, out = run(deps, OPSD)
+    assert tags_of(tracker, out["parent_run_id"])["cxv.task"] == "3.1"
+    _, out = run(deps, task="2.9")
+    assert tags_of(tracker, out["child_run_id"])["cxv.task"] == "2.9"
+    assert "cxv.session" not in tags_of(tracker, out["parent_run_id"])
+
+
+def test_submit_failure_ends_runs_failed(deps: RunDeps, tracker: Tracker) -> None:
+    def boom(*_a: object, **_k: object) -> None:
+        raise OSError("spool full")
+
+    deps.queue.submit = boom  # type: ignore[method-assign]
+    code, out = run(deps)
+    assert code == 1 and "spool full" in out["error"]
+    runs = tracker.client.search_runs([tracker.experiment_id()], max_results=100)
+    train = [r for r in runs if r.data.tags.get("cxv.kind", "").startswith("train")]
+    assert len(train) == 2 and all(r.info.status == "FAILED" for r in train)
+
+
+# --- unapproved (experiment-only) -------------------------------------------------------------
+
+
+def test_allow_unapproved_tags_runs_and_records(
+    deps: RunDeps, hub: FakeHub, tracker: Tracker
+) -> None:
+    del hub.tags["v1-approved"]
+    hub.dataset_files["manifest.json"] = json.dumps({"partial": True})
+    assert run(deps)[0] == 3
+    code, out = run(deps, allow_unapproved=True)
+    assert code == 0 and out["experiment_only"] is True
+    for rid in (out["parent_run_id"], out["child_run_id"]):
+        t = tags_of(tracker, rid)
+        assert t["cxv.experiment_only"] == "true" and t["cxv.dataset_approved"] == "false"
+        assert t["cxv.dataset_partial"] == "true"
+    assert state_of(deps, out["run_id"])["experiment_only"] is True
+
+
+def test_unapproved_partial_unknown_has_no_partial_tag(
+    deps: RunDeps, hub: FakeHub, tracker: Tracker
+) -> None:
+    del hub.tags["v1-approved"]
+    _, out = run(deps, allow_unapproved=True)
+    t = tags_of(tracker, out["parent_run_id"])
+    assert t["cxv.experiment_only"] == "true" and "cxv.dataset_partial" not in t
+
+
+def test_allow_unapproved_still_needs_vn(deps: RunDeps, hub: FakeHub) -> None:
+    hub.tags.clear()
+    assert run(deps, allow_unapproved=True)[0] == 3
+
+
+def test_pushed_lineage_records_experiment_only(deps: RunDeps, hub: FakeHub) -> None:
+    del hub.tags["v1-approved"]
+    _, out = run(deps, allow_unapproved=True)
+    run_dir = deps.settings.cxv_runs_dir / out["run_id"]
+    complete_job(deps, run_dir, out["job_id"])
+    assert tr.finish_train(deps, out["run_id"], lambda _m: None)[0] == 0
+    pushed = json.loads(hub.uploads[0]["files"]["lineage.json"])  # type: ignore[index]
+    assert pushed["experiment_only"] is True and pushed["dataset_approved"] is False
+
+
+# --- finish -----------------------------------------------------------------------------------
+
+
+def finish(deps: RunDeps, run_id: str) -> tuple[int, dict[str, Any]]:
+    code, out = tr.finish_train(deps, run_id, lambda _m: None)
+    assert SECRET not in json.dumps(out)
+    return code, out
+
+
+def test_finish_done_logs_pushes_and_is_idempotent(
+    deps: RunDeps, tracker: Tracker, hub: FakeHub
+) -> None:
+    _, sub = run(deps, session="s1")
+    run_id, parent = sub["run_id"], sub["parent_run_id"]
+    assert finish(deps, run_id)[0] == 1  # still queued
+    assert run_status(tracker, parent) == "RUNNING"
+    run_dir = deps.settings.cxv_runs_dir / run_id
+    complete_job(deps, run_dir, sub["job_id"])
+    code, out = finish(deps, run_id)
+    assert code == 0 and out["status"] == "finished"
+    assert out["parent_run_id"] == parent and out["child_run_id"] == sub["child_run_id"]
+    ref = f"runs/{run_id}@{PUSH_SHA}"
+    assert out["adapter_ref"] == ref and tags_of(tracker, parent)["cxv.adapter_ref"] == ref
+    metrics = tracker.client.get_run(parent).data.metrics
+    assert metrics["train.global_step"] == 20
+    assert metrics["train.final_loss"] == 1.5 and metrics["train.final_eval_loss"] == 1.4
+    assert metrics["train.gpu_mem_peak_gib"] == pytest.approx(12.3)
+    assert metrics["train.wall_time_s"] == 60 and metrics["train.queue_wait_s"] == 10
+    assert metrics["host.mem_peak_used_gb"] == 50 and metrics["host.mem_min_available_gb"] == 20
+    assert "train.best_metric" not in metrics
+    arts = {a.path for a in tracker.client.list_artifacts(parent)}
+    assert {"train_result.json", "log_history.json"} <= arts
+    assert run_status(tracker, parent) == "FINISHED"
+    (up,) = hub.uploads
+    assert up["repo"] == "acme/cx-voice-qwen35-4b" and up["path"] == f"runs/{run_id}"
+    assert set(up["files"]) == {  # type: ignore[arg-type]
+        "adapter_model.safetensors",
+        "adapter_config.json",
+        "trainer_state.json",
+        "lineage.json",
+        "resolved.yaml",
+    }
+    assert state_of(deps, run_id)["adapter_ref"] == ref
+    code2, again = finish(deps, run_id)  # idempotent
+    assert code2 == 0 and again["already_finished"] and len(hub.uploads) == 1
+    assert again["adapter_ref"] == ref
+
+
+def test_finish_no_push(deps: RunDeps, tracker: Tracker, hub: FakeHub) -> None:
+    _, sub = run(deps, push=False, max_steps=20)
+    complete_job(deps, deps.settings.cxv_runs_dir / sub["run_id"], sub["job_id"])
+    code, out = finish(deps, sub["run_id"])
+    assert code == 0 and out["adapter_ref"] is None and hub.uploads == []
+    assert run_status(tracker, sub["parent_run_id"]) == "FINISHED"
+
+
+@pytest.mark.parametrize(("status", "mlflow"), [(FAILED, "FAILED"), (CANCELLED, "KILLED")])
+def test_finish_failed_or_cancelled(
+    deps: RunDeps, tracker: Tracker, hub: FakeHub, status: str, mlflow: str
+) -> None:
+    _, sub = run(deps)
+    complete_job(deps, deps.settings.cxv_runs_dir / sub["run_id"], sub["job_id"], status)
+    code, out = finish(deps, sub["run_id"])
+    assert (
+        code == 1
+        and out["status"] == status
+        and run_status(tracker, sub["parent_run_id"]) == mlflow
+    )
+    assert hub.uploads == [] and finish(deps, sub["run_id"])[0] == 1
+
+
+def test_finish_done_without_output_fails_parent(deps: RunDeps, tracker: Tracker) -> None:
+    _, sub = run(deps)
+    complete_job(
+        deps, deps.settings.cxv_runs_dir / sub["run_id"], sub["job_id"], write_output=False
+    )
+    code, _ = finish(deps, sub["run_id"])
+    assert code == 3 and run_status(tracker, sub["parent_run_id"]) == "FAILED"
+
+
+def test_finish_unknown_run(deps: RunDeps) -> None:
+    assert finish(deps, "sft-20260101T000000Z-abcdef")[0] == 3
+    assert finish(deps, "../x")[0] == 3
+
+
+# --- wait -------------------------------------------------------------------------------------
+
+
+def test_wait_polls_then_finishes(deps: RunDeps, tracker: Tracker) -> None:
+    calls: list[float] = []
+    messages: list[str] = []
+
+    def sleep(s: float) -> None:
+        calls.append(s)
+        if len(calls) == 2:
+            (job,) = deps.queue.list()
+            complete_job(deps, Path(job.command[2]).parent, job.job_id)
+
+    deps.sleep = sleep
+    code, out = tr.run_train(deps, RunOptions(SFT, "v1"), messages.append)
+    assert code == 0 and out["status"] == "finished" and len(calls) == 2
+    assert out["adapter_ref"].endswith(PUSH_SHA)
+    assert "queued" in " ".join(messages)
+
+
+def test_wait_ctrl_c_leaves_job_alone(deps: RunDeps, tracker: Tracker) -> None:
+    def sleep(_s: float) -> None:
+        raise KeyboardInterrupt
+
+    deps.sleep = sleep
+    code, out = tr.run_train(deps, RunOptions(SFT, "v1"), lambda _m: None)
+    assert code == 1 and out["status"] == "interrupted"
+    assert f"cxv train finish {out['run_id']}" in out["hint"]
+    (job,) = deps.queue.list()
+    assert job.status == "queued"
+
+
+# --- helpers ----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("value", "expect"),
+    [
+        ("12.3GiB", 12.3),
+        (4, 4.0),
+        ({"device:0": "1.00GiB", "device:1": "3.5GiB"}, 3.5),
+        ("512MiB", 0.5),
+        ("lots", None),
+        (None, None),
+        (True, None),
+    ],
+)
+def test_parse_gib(value: object, expect: float | None) -> None:
+    got = tr.parse_gib(value)
+    assert got == pytest.approx(expect) if expect is not None else got is None
+
+
+def test_stage_push_copies_when_link_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ckpt = tmp_path / "checkpoint-1"
+    ckpt.mkdir()
+    (ckpt / "adapter_model.safetensors").write_text("w")
+    (ckpt / "optimizer.pt").write_text("o")
+    (tmp_path / "lineage.json").write_text("{}")
+    (tmp_path / "resolved.yaml").write_text("a: 1")
+
+    def no_link(*_a: object, **_k: object) -> None:
+        raise OSError("cross-device")
+
+    monkeypatch.setattr(tr.os, "link", no_link)
+    push = tr.stage_push(ckpt, tmp_path)
+    assert sorted(p.name for p in push.iterdir()) == [
+        "adapter_model.safetensors",
+        "lineage.json",
+        "resolved.yaml",
+    ]
+
+
+# --- review fixes -----------------------------------------------------------------------------
+
+ADAPTER_LINEAGE = "runs/sft-prev/lineage.json"
+
+
+def test_start_adapter_recorded_everywhere(deps: RunDeps, tracker: Tracker, hub: FakeHub) -> None:
+    code, out = run(deps, OPSD, adapter="runs/sft-prev")
+    assert code == 0
+    t = tags_of(tracker, out["parent_run_id"])
+    sha = hub.branches["main"]
+    assert t["cxv.start_adapter_ref"] == f"runs/sft-prev@{sha}"
+    assert t["cxv.start_adapter_repo"] == "acme/cx-voice-qwen35-4b"
+    assert "cxv.experiment_only" not in t and t["cxv.dataset_approved"] == "true"
+    want = {"repo": "acme/cx-voice-qwen35-4b", "path": "runs/sft-prev", "revision": "main"}
+    state = state_of(deps, out["run_id"])
+    assert state["start_adapter"] == {**want, "sha": sha}
+    run_dir = deps.settings.cxv_runs_dir / out["run_id"]
+    assert json.loads((run_dir / "lineage.json").read_text())["start_adapter"]["sha"] == sha
+
+
+@pytest.mark.parametrize(
+    "lineage",
+    [
+        None,  # missing file: fail closed
+        "not json",
+        {"dataset_approved": False},
+        {"dataset_approved": True, "experiment_only": True},
+        {"dataset_approved": True, "dataset_partial": True},
+        {},
+    ],
+)
+def test_dirty_start_adapter_taints_an_approved_dataset(
+    deps: RunDeps, tracker: Tracker, hub: FakeHub, lineage: Any
+) -> None:
+    if lineage is None:
+        del hub.model_files[ADAPTER_LINEAGE]
+    else:
+        hub.model_files[ADAPTER_LINEAGE] = (
+            lineage if isinstance(lineage, str) else json.dumps(lineage)
+        )
+    code, out = run(deps, OPSD, adapter="runs/sft-prev")
+    assert code == 0 and out["experiment_only"] is True and out["dataset_approved"] is False
+    for rid in (out["parent_run_id"], out["child_run_id"]):
+        t = tags_of(tracker, rid)
+        assert t["cxv.experiment_only"] == "true" and t["cxv.dataset_approved"] == "false"
+        assert t["cxv.experiment_only_reason"] == "start_adapter"
+    if isinstance(lineage, dict) and lineage.get("dataset_partial"):
+        assert tags_of(tracker, out["parent_run_id"])["cxv.dataset_partial"] == "true"
+
+
+def test_unapproved_flag_reason_and_true_state(
+    deps: RunDeps, hub: FakeHub, tracker: Tracker
+) -> None:
+    code, out = run(deps, allow_unapproved=True)  # the dataset IS approved; the flag still taints
+    t = tags_of(tracker, out["parent_run_id"])
+    assert code == 0 and t["cxv.experiment_only"] == "true"
+    assert t["cxv.experiment_only_reason"] == "flag"
+    del hub.tags["v1-approved"]
+    _, out = run(deps, allow_unapproved=True)
+    t = tags_of(tracker, out["parent_run_id"])
+    assert t["cxv.experiment_only_reason"] == "unapproved_dataset"
+    assert t["cxv.dataset_approved"] == "false"
+
+
+def test_dataset_config_hash_tag_and_variant_data_config(
+    deps: RunDeps, hub: FakeHub, tracker: Tracker
+) -> None:
+    hub.dataset_files["manifest.json"] = json.dumps({"config_hash": "abc123def456"})
+    _, plain = run(deps)
+    assert tags_of(tracker, plain["parent_run_id"])["cxv.dataset_config_hash"] == "abc123def456"
+    _, grounded = run(deps, SFT_G, dry_run=True)
+    env = {"HF_ORG": "acme", "CXV_JUDGE_MODEL": "claude-test"}
+    resolved = yaml.safe_load(Path(grounded["resolved"]).read_text())
+    expect = run_config_hash(
+        resolved,
+        load_data_config(REPO / "configs/data/grounded-pilot.yaml", env=env),
+        load_gates(REPO / "configs/gates/thresholds.yaml", env=env),
+    )
+    assert grounded["config_hash"] == expect
+
+
+def test_finish_refuses_without_final_summary(deps: RunDeps, tracker: Tracker) -> None:
+    _, sub = run(deps)
+    run_dir = deps.settings.cxv_runs_dir / sub["run_id"]
+    complete_job(deps, run_dir, sub["job_id"])
+    (run_dir / "output" / "logging.jsonl").write_text('{"loss": 1.0, "global_step": 5}\n')
+    code, out = finish(deps, sub["run_id"])
+    assert code == 3 and "final summary" in out["error"]
+    assert run_status(tracker, sub["parent_run_id"]) == "FAILED"
+
+
+def test_finish_refuses_missing_named_checkpoint(deps: RunDeps) -> None:
+    _, sub = run(deps)
+    run_dir = deps.settings.cxv_runs_dir / sub["run_id"]
+    complete_job(deps, run_dir, sub["job_id"])
+    (run_dir / "output" / "logging.jsonl").write_text(
+        json.dumps({"global_step": 5, "last_model_checkpoint": str(run_dir / "output/nope")})
+    )
+    assert finish(deps, sub["run_id"])[0] == 3
+
+
+def test_gpu_memory_falls_back_to_log_history() -> None:
+    from cx_voice.ops.queue import Job
+
+    rec = {"memory": None, "log_history": [{"memory(GiB)": 10.5}, {"memory(GiB)": 14.0}]}
+    assert tr.train_metrics(rec, Job("j", ["x"]))["train.gpu_mem_peak_gib"] == 14.0
+    assert tr.train_metrics({"memory": 7.25}, Job("j", ["x"]))["train.gpu_mem_peak_gib"] == 7.25
+
+
+def test_failed_job_logs_partial_history_and_timing(deps: RunDeps, tracker: Tracker) -> None:
+    _, sub = run(deps)
+    run_dir = deps.settings.cxv_runs_dir / sub["run_id"]
+    (run_dir / "output").mkdir()
+    (run_dir / "output" / "logging.jsonl").write_text('{"loss": 2.0, "global_step": 1}\n')
+    complete_job(deps, run_dir, sub["job_id"], FAILED)
+    assert finish(deps, sub["run_id"])[0] == 1
+    parent = sub["parent_run_id"]
+    assert tracker.client.get_run(parent).data.metrics["train.wall_time_s"] == 60
+    assert "log_history.json" in {a.path for a in tracker.client.list_artifacts(parent)}
+    assert run_status(tracker, parent) == "FAILED"
+
+
+def test_context_env_default_and_explicit_override(
+    deps: RunDeps, tracker: Tracker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CXV_SESSION", "env-session")
+    monkeypatch.setenv("CXV_TASK", "9.9")
+    monkeypatch.setenv("CXV_PR", "1")
+    _, out = run(deps)  # defaults come from the environment
+    job = deps.queue.status(out["job_id"])
+    for rid in (out["parent_run_id"], out["child_run_id"]):
+        t = tags_of(tracker, rid)
+        assert (t["cxv.session"], t["cxv.task"], t["cxv.pr"]) == ("env-session", "9.9", "1")
+    assert (job.env["CXV_SESSION"], job.env["CXV_TASK"], job.env["CXV_PR"]) == (
+        "env-session",
+        "9.9",
+        "1",
+    )
+    _, out = run(deps, session="mine", task="2.1", pr="66")  # explicit values win
+    job = deps.queue.status(out["job_id"])
+    for rid in (out["parent_run_id"], out["child_run_id"]):
+        t = tags_of(tracker, rid)
+        assert (t["cxv.session"], t["cxv.task"], t["cxv.pr"]) == ("mine", "2.1", "66")
+    assert (job.env["CXV_SESSION"], job.env["CXV_TASK"], job.env["CXV_PR"]) == ("mine", "2.1", "66")
+    assert job.env["MLFLOW_RUN_ID"] == out["child_run_id"]
+    assert job.env["CXV_PARENT_RUN_ID"] == out["parent_run_id"]
+
+
+@pytest.mark.parametrize(
+    "ref", ["../x", "runs/../x", "/runs/x", "runs//x", "runs/./x", "runs/x/", "@main", "."]
+)
+def test_adapter_path_traversal_refused(deps: RunDeps, ref: str) -> None:
+    code, out = run(deps, OPSD, adapter=ref, dry_run=True)
+    assert code == 3 and "relative" in out["error"]
+    assert not list(deps.settings.cxv_runs_dir.glob("*"))

@@ -27,7 +27,7 @@ import re
 import threading
 import time
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from typing import Any
 
@@ -68,6 +68,17 @@ CALLER_ALIASES: Mapping[str, frozenset[str]] = {
     "serve": frozenset({"uat", "champion"}),
 }
 ALIASES = frozenset().union(*CALLER_ALIASES.values())
+APPROVED_TAG = "cxv.dataset_approved"
+TRAIN_TAG_KEYS = frozenset(
+    {APPROVED_TAG, "cxv.experiment_only", "cxv.dataset_partial", "cxv.train.run_id"}
+)
+EXPERIMENT_BLOCKERS: Mapping[str, str] = {
+    "cxv.experiment_only": "true",
+    "cxv.dataset_approved": "false",
+    "cxv.dataset_partial": "true",
+}
+"""Run tags that block promotion: an alias is never set on a version whose source run (or its
+parent) carries one of them, and needs ``cxv.dataset_approved=true`` on the register run."""
 _HUB_TAG = re.compile(r"^v\d+$")
 _MAX_PARAM = 5000
 _BATCH = 100
@@ -76,6 +87,10 @@ _METRIC_BATCH = 1000  # MLflow log_batch limit per request
 
 class TrackingError(RuntimeError):
     """Any tracking failure. Never contains credentials."""
+
+
+class PromotionRefused(TrackingError):
+    """An alias would point at a model trained as an experiment-only, unapproved or partial run."""
 
 
 def _not_default(exp_id: str) -> str:
@@ -668,12 +683,22 @@ class Tracker:
         model_card_md: str,
         *,
         hub_tag: str | None = None,
+        train_tags: Mapping[str, str] | None = None,
     ) -> str:
         """Register ``hub_repo@revision`` as a version of ``cx-voice-<base>``.
 
         Idempotent per Hub commit SHA: an existing version with that ``hub_revision`` is
         returned and nothing is created. Returns the version number as a string.
+
+        ``train_tags`` (the ``cxv.dataset_approved`` / ``cxv.experiment_only`` /
+        ``cxv.dataset_partial`` tags and ``cxv.train.run_id`` of the training run) are set on the
+        register run; any other key raises ``ValueError``. Without ``cxv.dataset_approved=true``
+        on the register run itself, ``set_alias`` refuses the version. If anything after the run
+        is created fails, the run is ended FAILED and the error re-raised.
         """
+        bad_keys = sorted(set(train_tags or {}) - TRAIN_TAG_KEYS)
+        if bad_keys:
+            raise ValueError(f"train_tags may only set {sorted(TRAIN_TAG_KEYS)}, got {bad_keys}")
         if not revision:
             raise ValueError("revision (the checkpoint commit sha) is required")
         if hub_tag is not None and not _HUB_TAG.fullmatch(hub_tag):
@@ -683,26 +708,37 @@ class Tracker:
         if existing:
             return str(min(existing))
         run_id = self.create_child_run(f"register-{revision[:8]}")
-        manifest = {
-            "hub_repo": hub_repo,
-            "hub_revision": revision,
-            "hub_tag": hub_tag,
-            "lineage": lineage.model_dump(mode="json"),
-        }
-        tags = {"hub_repo": hub_repo, "hub_revision": revision, "config_hash": lineage.config_hash}
-        if hub_tag:
-            tags["hub_tag"] = hub_tag
-        with self._guard("register_version"):
-            self.client.log_dict(run_id, manifest, f"{MANIFEST_DIR}/lineage.json")
-            self.client.log_text(run_id, model_card_md, f"{MANIFEST_DIR}/MODEL_CARD.md")
-            try:
-                self.client.create_registered_model(name)
-            except MlflowException as exc:
-                if "RESOURCE_ALREADY_EXISTS" not in str(exc.error_code):
-                    raise
-            mv = self.client.create_model_version(
-                name, source=f"runs:/{run_id}/{MANIFEST_DIR}", run_id=run_id, tags=tags
-            )
+        try:
+            manifest = {
+                "hub_repo": hub_repo,
+                "hub_revision": revision,
+                "hub_tag": hub_tag,
+                "lineage": lineage.model_dump(mode="json"),
+            }
+            tags = {
+                "hub_repo": hub_repo,
+                "hub_revision": revision,
+                "config_hash": lineage.config_hash,
+            }
+            if hub_tag:
+                tags["hub_tag"] = hub_tag
+            if train_tags:
+                self.set_tags(run_id, train_tags)
+            with self._guard("register_version"):
+                self.client.log_dict(run_id, manifest, f"{MANIFEST_DIR}/lineage.json")
+                self.client.log_text(run_id, model_card_md, f"{MANIFEST_DIR}/MODEL_CARD.md")
+                try:
+                    self.client.create_registered_model(name)
+                except MlflowException as exc:
+                    if "RESOURCE_ALREADY_EXISTS" not in str(exc.error_code):
+                        raise
+                mv = self.client.create_model_version(
+                    name, source=f"runs:/{run_id}/{MANIFEST_DIR}", run_id=run_id, tags=tags
+                )
+        except BaseException:
+            with suppress(Exception):
+                self.fail_run_if_running(run_id)
+            raise
         self.finish_run(run_id)
         return str(mv.version)
 
@@ -715,8 +751,46 @@ class Tracker:
     def set_alias(self, base: str, alias: str, version: str, *, caller: str) -> None:
         """Only ``gate`` (``candidate``) and ``serve`` (``uat``, ``champion``) may call this."""
         check_alias_caller(alias, caller)
+        # A plain client call turns a connection error into TrackingError (``_guard_errors``),
+        # which the promotion check reads as a refusal; probe first so an outage is reported
+        # as ``TrackingServerError`` (exit 3), not as a refused promotion.
+        self.check_server()
+        self._check_promotable(base, version, alias)
         with self._guard("set_alias"):
             self.client.set_registered_model_alias(model_name(base), alias, str(version))
+
+    def _check_promotable(self, base: str, version: str, alias: str) -> None:
+        """Fail closed. Approval (``cxv.dataset_approved=true``) must be on the version's own
+        register run (only ``register_version(train_tags=...)`` sets it); the parent run can add
+        blockers but never approval. ``EXPERIMENT_BLOCKERS`` on either run refuse. A version
+        without a run, or with unreadable run tags, is refused; an unreachable server raises
+        ``TrackingServerError`` unchanged."""
+        name = model_name(base)
+        what = f"alias '{alias}' refused for {name} version {version}"
+        try:
+            with self._guard("promotion check"):
+                run_id = self.client.get_model_version(name, str(version)).run_id
+                if not run_id:
+                    raise PromotionRefused(f"{what}: the version has no source run")
+                tags = dict(self.client.get_run(run_id).data.tags)
+                parent = tags.get(PARENT_TAG)
+                parent_tags = dict(self.client.get_run(parent).data.tags) if parent else {}
+        except (PromotionRefused, TrackingServerError):
+            raise
+        except TrackingError as exc:
+            raise PromotionRefused(f"{what}: cannot read its run tags ({exc})") from None
+        for where, found in (("run", tags), ("parent run", parent_tags)):
+            bad = [f"{k}={v}" for k, v in EXPERIMENT_BLOCKERS.items() if found.get(k) == v]
+            if bad:
+                raise PromotionRefused(
+                    f"{what}: its {where} is {', '.join(bad)} (experiment-only data must not be "
+                    "promoted)"
+                )
+        if tags.get(APPROVED_TAG) != "true":
+            raise PromotionRefused(
+                f"{what}: its register run does not carry {APPROVED_TAG}=true "
+                "(register the version with train_tags from the training run)"
+            )
 
     def alias_exists(self, base: str, alias: str) -> bool:
         """False if the alias (or the model) is absent; ``TrackingServerError`` if unreachable."""

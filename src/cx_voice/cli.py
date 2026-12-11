@@ -203,11 +203,79 @@ def data_approve(
 def train_run(
     swift_yaml: Annotated[Path, typer.Argument(help="configs/swift/*.yaml")],
     data: Annotated[str, typer.Option(help="Approved dataset tag vN")],
-    adapter: Annotated[str | None, typer.Option(help="Adapter to start from")] = None,
-    dry_run: Annotated[bool, typer.Option(help="Resolve and check only")] = False,
+    adapter: Annotated[
+        str | None, typer.Option(help="Adapter to start from: <path in model repo>[@<revision>]")
+    ] = None,
+    dry_run: Annotated[
+        bool, typer.Option(help="Download inputs, write resolved.yaml; no MLflow run, no job")
+    ] = False,
+    max_steps: Annotated[
+        int | None, typer.Option(min=1, help="Inject max_steps (smoke or pilot run)")
+    ] = None,
+    push: Annotated[
+        bool, typer.Option("--push/--no-push", help="Push the adapter to the model repo")
+    ] = True,
+    wait: Annotated[bool, typer.Option("--wait/--no-wait", help="Wait for the job")] = True,
+    allow_unapproved_dataset: Annotated[
+        bool,
+        typer.Option(
+            "--allow-unapproved-dataset",
+            help="Experiment only: train on vN without approval; runs are tagged "
+            "cxv.experiment_only=true and can never be promoted",
+        ),
+    ] = False,
+    session: Annotated[
+        str | None, typer.Option(help="Tag cxv.session (default: env CXV_SESSION)")
+    ] = None,
+    task: Annotated[
+        str | None,
+        typer.Option(help="Tag cxv.task (default: env CXV_TASK, else 2.3 for sft, 3.1 for rlhf)"),
+    ] = None,
+    pr: Annotated[str | None, typer.Option(help="Tag cxv.pr (default: env CXV_PR)")] = None,
 ) -> None:
-    """Inject run keys, open the MLflow parent run, queue `swift sft|rlhf`, push the adapter."""
-    _todo("train run", "2.1")
+    """Inject run keys, open the MLflow parent run, queue `swift sft|rlhf`, push the adapter.
+
+    A queue worker (the cxv-queue user service or `cxv queue worker`) must be running, or the job
+    stays queued. Ctrl-C while waiting leaves the job alone; resume with `cxv train finish`.
+    """
+    from cx_voice.train import run as train
+
+    opts = train.RunOptions(
+        swift_yaml, data, adapter, dry_run, max_steps, push, wait,
+        allow_unapproved_dataset, session, task, pr,
+    )  # fmt: skip
+    code, payload = train.run_train(_train_deps(_settings()), opts, _err)
+    _emit(payload, code)
+
+
+@train_app.command("finish")
+def train_finish(
+    run_id: Annotated[str, typer.Argument(help="Train run id, e.g. sft-2026...")],
+) -> None:
+    """Close a train run: log metrics, push the adapter, end the MLflow parent run (idempotent)."""
+    from cx_voice.train import run as train
+
+    code, payload = train.finish_train(_train_deps(_settings()), run_id, _err)
+    _emit(payload, code)
+
+
+def _train_deps(settings: Settings) -> Any:
+    from cx_voice.common.hub import HubClient
+    from cx_voice.common.tracking import Tracker
+    from cx_voice.data import cli_ops
+    from cx_voice.train.run import RunDeps
+
+    repo = Path(__file__).resolve().parents[2]
+    return RunDeps(
+        settings=settings,
+        hub=HubClient(settings.hf_token.get_secret_value()),
+        tracker=Tracker(settings),
+        queue=_queue(settings),
+        repo=repo,
+        data_config=cli_ops.DEFAULT_CONFIG,
+        grounded_data_config=repo / "configs" / "data" / "grounded-pilot.yaml",
+        base_name=os.environ.get("CXV_BASE_NAME", DEFAULT_BASE_NAME),
+    )
 
 
 @eval_app.command("l1")
