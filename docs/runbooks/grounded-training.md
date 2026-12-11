@@ -364,8 +364,9 @@ stores and all config hashes are unchanged, so verdicts are reused.
 - **Eval version.** The eval-freeze guard in the build directory no longer sees another
   template's directory, but the freeze index (G.11, `$CXV_RUNS_DIR/freeze/grounded-eval`) does:
   once that `E` has an index entry, a build that would freeze it with a new template is refused
-  ("bump the eval version"), whichever directory it builds in. Pilots and unscored builds without
-  `--freeze-unscored-eval` freeze nothing and are not refused. A template change needs a new `E`.
+  ("bump the eval version"), whichever directory it builds in. Pilots, PARTIAL `--stored-only`
+  builds, builds that do not label `eval`, and unscored builds without `--freeze-unscored-eval`
+  freeze nothing and are not refused. A template change needs a new `E`.
 
 ### Result of the G.5 CPU build (2026-12-11, provisional, unscored, template v2)
 

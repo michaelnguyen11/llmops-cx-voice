@@ -36,7 +36,8 @@ data:
     # The model is the same as l2.judge; the L2 gate keeps backend: anthropic.
     # batch_size 5 as in phase-minus-1.yaml: the scorer's JudgeSpec digest includes it, so the
     # grounded build reads the same score store (judge-b6aac62a598b7319) and its stored verdicts.
-    # The label and cite judges build their own specs at batch 1, so their stores do not move.
+    # The label judge (and the grounded L2 eval judge) build their own specs at batch 1, so their
+    # stores do not move.
     judge: {backend: claude_cli, model: "${CXV_JUDGE_MODEL}", batch_size: 5}
     min_score: 0.6      # fixed; not lowered to grow the set
     # Owner decision 2026-12-09: 75k = agent turns SENT to scoring (subscription budget), across
