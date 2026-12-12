@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -107,6 +108,64 @@ def test_sft_rejects(patch: dict[str, Any]) -> None:
 def test_sft_requires_lineage() -> None:
     with pytest.raises(ValidationError):
         SFTRow.model_validate({"messages": [USER, AGENT]})
+
+
+# --- SFT tool rows (task 3.2) ------------------------------------------------------------------
+
+SYS = {"role": "system", "content": "You are a customer support agent chatting with a customer."}
+TOOLS = [{"type": "function", "function": {"name": "get_order", "parameters": {"type": "object"}}}]
+
+
+def _call(name: str = "get_order", **args: Any) -> dict[str, str]:
+    return {"role": "tool_call", "content": json.dumps({"name": name, "arguments": args})}
+
+
+def _tool_row(**kw: Any) -> dict[str, Any]:
+    row = {**LINEAGE, "messages": [SYS, USER, _call(order_id="A1"), _call(order_id="B2")]}
+    return {**row, "tools": TOOLS, **kw}
+
+
+def test_sft_tool_row_ok() -> None:
+    row = SFTRow.model_validate(_tool_row())
+    dumped = row.model_dump(mode="json", exclude_none=True)
+    assert set(dumped) == {"id", "source", "license", "messages", "tools"}
+    assert [m["role"] for m in dumped["messages"]][-2:] == ["tool_call", "tool_call"]
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"messages": [SYS, USER, AGENT]},  # tools set but no tool_call target
+        {"messages": [SYS, USER, _call(order_id="A1"), AGENT]},  # calls must be last
+        {"messages": [SYS, _call(order_id="A1")]},  # no user turn before the call
+        {"messages": [SYS, USER, AGENT, _call(order_id="A1")]},  # calls follow a user turn
+        {"messages": [SYS, USER, _call("cancel_order")]},  # tool not offered
+        {"messages": [SYS, USER, {"role": "tool_call", "content": "get_order(A1)"}]},  # not JSON
+        {"messages": [SYS, USER, {"role": "tool_call", "content": '{"name": "get_order"}'}]},
+        {"tools": [{"type": "function", "function": {}}]},  # tool without a name
+        {"tools": []},
+        {"score": 0.9},
+        {"variant": "grounded"},
+    ],
+)
+def test_sft_tool_row_rejects(patch: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        SFTRow.model_validate(_tool_row(**patch))
+
+
+def test_tool_call_role_only_in_sft_tool_rows() -> None:
+    with pytest.raises(ValidationError, match="SFT tool rows only"):
+        SFTRow.model_validate(_sft(messages=[USER, _call(order_id="A1"), AGENT]))
+    with pytest.raises(ValidationError, match="SFT tool rows only"):
+        OPSDRow.model_validate(_opsd(messages=[SYS, _call(order_id="A1"), USER]))
+    item = {
+        **LINEAGE,
+        "context": [USER, _call(order_id="A1"), USER],
+        "reference": "ok",
+        "kind": "voice",
+    }
+    with pytest.raises(ValidationError, match="SFT tool rows only"):
+        EvalItem.model_validate(item)
 
 
 # --- OPSD -----------------------------------------------------------------------------------
