@@ -402,7 +402,10 @@ def test_grounded_pilot_config_loads() -> None:
     assert unpinned == plain.sources
     # same scorer batch (5) as plain, so both read the same score store (G.11)
     assert plain.score.judge.batch_size == data.score.judge.batch_size == 5
-    exclude = {"sources": True, "grounded": True}
+    # ... and the SFT tool share (task 3.2): the v3 build is a grounded-pilot build; the plain
+    # config stays at 0 so the paused v1 scoring keeps its pinned build dir
+    assert data.mix.sft.base == 0.10 and plain.mix.sft.base == 0.0
+    exclude = {"sources": True, "grounded": True, "mix": {"sft": True}}
     assert data.model_dump(exclude=exclude) == plain.model_dump(exclude=exclude)
 
 
