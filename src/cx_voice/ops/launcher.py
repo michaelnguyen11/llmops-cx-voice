@@ -223,8 +223,37 @@ ENV_EXAMPLE = ".env.example"
 
 
 def is_env_file_name(name: str) -> bool:
-    """``.env``, ``.env.*`` (``.env.local``, ``.env.bak``) or ``*.env``; never ``.env.example``."""
-    return name != ENV_EXAMPLE and (name.startswith(".env") or name.endswith(".env"))
+    """``.env*`` (``.env.local``, ``.envrc``), ``*.env`` or ``*.env.*`` (``prod.env.gpg``).
+
+    Also ``foo.env.bak``. Case-insensitive (``.ENV``); never ``.env.example``.
+    """
+    low = name.lower()
+    if low == ENV_EXAMPLE:
+        return False
+    return low.startswith(".env") or low.endswith(".env") or ".env." in low
+
+
+def mask_mount(target: str) -> list[str]:
+    """``--mount`` that puts ``/dev/null`` read-only over ``target``.
+
+    ``--mount`` rather than ``-v``: a ``:`` in a file name made ``-v /dev/null:a:b.env:ro`` an
+    invalid volume spec, so the job never started. ``--mount`` is a CSV line, so a field with a
+    ``,`` or ``"`` is quoted, inner quotes doubled.
+
+    Refused with :class:`LaunchError` (the job does not start): a control character (docker's CSV
+    reader ends the line at ``\n`` and folds ``\r\n``, so the mask would silently hit another
+    path, leak the file and create a root-owned one on the host) or trailing whitespace (docker
+    rejects the field). Rename such a file.
+    """
+    if any(ord(c) < 32 or ord(c) == 127 for c in target) or target != target.rstrip():
+        raise LaunchError(
+            f"cannot mask env file {target!r}: control character or trailing whitespace in "
+            "its name; rename it"
+        )
+    field = f"target={target}"
+    if "," in field or '"' in field:
+        field = '"' + field.replace('"', '""') + '"'
+    return ["--mount", f"type=bind,source=/dev/null,{field},readonly"]
 
 
 def hidden_env_files(repo: Path, base: Mapping[str, str]) -> list[Path]:
@@ -256,9 +285,7 @@ def hidden_env_files(repo: Path, base: Mapping[str, str]) -> list[Path]:
 
 def _mounts(repo: Path, cache: Path, hf: Path, runs: Path, hidden: list[Path]) -> list[str]:
     root = repo.resolve()
-    masks = [
-        a for p in hidden for a in ("-v", f"/dev/null:{CONTAINER_REPO}/{p.relative_to(root)}:ro")
-    ]
+    masks = [a for p in hidden for a in mask_mount(f"{CONTAINER_REPO}/{p.relative_to(root)}")]
     return [
         "-v", f"{repo}:{CONTAINER_REPO}",
         "-v", f"{repo / 'configs'}:{CONTAINER_REPO}/configs:ro",

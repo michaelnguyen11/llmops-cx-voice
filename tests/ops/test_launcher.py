@@ -182,9 +182,9 @@ def test_env_files_are_masked_in_the_container(
     argv = spec_for(
         settings=settings, base=base, image="swift", command=["x"], job_id="j", repo=repo
     ).argv
-    mounts = values(argv, "-v")
-    assert "/dev/null:/workspace/.env:ro" in mounts
-    assert "/dev/null:/workspace/secrets/my.env:ro" in mounts
+    masks = values(argv, "--mount")
+    assert "type=bind,source=/dev/null,target=/workspace/.env,readonly" in masks
+    assert "type=bind,source=/dev/null,target=/workspace/secrets/my.env,readonly" in masks
 
 
 def test_absent_env_file_is_not_masked(
@@ -199,7 +199,7 @@ def test_absent_env_file_is_not_masked(
     argv = spec_for(
         settings=settings, base=base, image="swift", command=["x"], job_id="j", repo=repo
     ).argv
-    assert not [m for m in values(argv, "-v") if m.startswith("/dev/null:")]
+    assert not values(argv, "--mount")
 
 
 def test_env_symlinks_live_masked_dangling_not(tmp_path: Path) -> None:
@@ -256,10 +256,63 @@ def test_env_masks_reach_docker_after_the_configs_mount(
     argv = spec_for(
         settings=settings, base=base, image="swift", command=["x"], job_id="j", repo=repo
     ).argv
-    mounts = values(argv, "-v")
-    assert "/dev/null:/workspace/.env.local:ro" in mounts
-    cfg = next(i for i, m in enumerate(mounts) if m.endswith(":/workspace/configs:ro"))
-    assert mounts.index("/dev/null:/workspace/configs/x.env:ro") > cfg
+    assert "type=bind,source=/dev/null,target=/workspace/.env.local,readonly" in values(
+        argv, "--mount"
+    )
+    cfg = argv.index(f"{repo / 'configs'}:/workspace/configs:ro")
+    assert argv.index("type=bind,source=/dev/null,target=/workspace/configs/x.env,readonly") > cfg
+
+
+def test_env_names_case_insensitive_and_extra_patterns() -> None:
+    from cx_voice.ops.launcher import is_env_file_name
+
+    for name in [".env", ".ENV", "a.ENV", ".env.local", ".envrc", "foo.env.bak", "prod.env.gpg"]:
+        assert is_env_file_name(name), name
+    for name in [".env.example", ".ENV.EXAMPLE", "envoy.yaml", "env.py", "notes.txt", "dotenv"]:
+        assert not is_env_file_name(name), name
+
+
+def test_mask_mount_quotes_csv_fields() -> None:
+    from cx_voice.ops.launcher import mask_mount
+
+    assert mask_mount("/workspace/a:b.env") == [
+        "--mount", "type=bind,source=/dev/null,target=/workspace/a:b.env,readonly"
+    ]  # fmt: skip
+    assert mask_mount('/workspace/a,"b".env')[1] == (
+        'type=bind,source=/dev/null,"target=/workspace/a,""b"".env",readonly'
+    )
+
+
+@pytest.mark.parametrize("name", ["nl\nx.env", "crlf\r\nx.env", "tab\tx.env", "trail.env "])
+def test_mask_mount_refuses_names_docker_would_misread(name: str) -> None:
+    from cx_voice.ops.launcher import LaunchError, mask_mount
+
+    with pytest.raises(LaunchError, match="rename it"):
+        mask_mount(f"/workspace/{name}")
+
+
+def test_launch_spec_refuses_a_newline_env_name(
+    settings: Settings, docker_bin: Path, tmp_path: Path
+) -> None:
+    from cx_voice.ops.launcher import LaunchError
+    from cx_voice.ops.launcher import launch_spec as spec_for
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "nl\nx.env").write_text("x")
+    base = {**BASE, "CXV_DOCKER_CMD": str(docker_bin)}
+    with pytest.raises(LaunchError, match="rename it"):
+        spec_for(settings=settings, base=base, image="swift", command=["x"], job_id="j", repo=repo)
+
+
+def test_in_repo_env_file_with_any_name_is_masked(tmp_path: Path) -> None:
+    from cx_voice.ops.launcher import hidden_env_files
+
+    repo = tmp_path / "repo"
+    (repo / "secrets").mkdir(parents=True)
+    (repo / "secrets" / "hf_token").write_text("x")
+    got = hidden_env_files(repo, {"CXV_ENV_FILE": str(repo / "secrets" / "hf_token")})
+    assert got == [repo.resolve() / "secrets" / "hf_token"]
 
 
 def test_sg_prefix_names_the_docker_binary(
