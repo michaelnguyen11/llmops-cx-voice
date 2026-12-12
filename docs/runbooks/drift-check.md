@@ -18,7 +18,7 @@ there.
 ```bash
 W=~/.local/share/cx-voice/runs/drift/<opsd-run-name>
 uv run python -m cx_voice.eval.drift prepare --eval <eval-v1.jsonl> --out $W
-uv run python -m cx_voice.eval.drift plan --input $W --sft-adapter <sft adapter dir> --run-dir <opsd run dir>
+uv run python -m cx_voice.eval.drift plan --input $W --sft-adapter <sft adapter dir> --run-dir <opsd run dir> --base
 ```
 
 `plan` only prints one `cxv queue submit --image swift -- swift infer ...` per model (`sft`, then
@@ -42,11 +42,16 @@ Then score (logs MLflow run `drift-<name>` in experiment `cx-voice`):
 ```bash
 CXV_SESSION=post-train-measure CXV_TASK=3.7 CXV_PR=<n> uv run python -m cx_voice.eval.drift score \
   --input $W --eval <eval-v1.jsonl> --name <opsd-run-name> \
-  --replies sft=$W/replies/sft.jsonl --replies opsd-50=$W/replies/opsd-50.jsonl ...
+  --replies base=$W/replies/base.jsonl --replies sft=$W/replies/sft.jsonl \
+  --replies opsd-50=$W/replies/opsd-50.jsonl ...
 ```
 
 The first `--replies` is the baseline; every later name must be `opsd-<N>` (its MLflow step),
 except `sft` right after a `base` baseline.
+
+`tool.<metric>_delta` is measured against that run's baseline (param `baseline`). Don't compare
+deltas across runs with different baselines: older runs used `sft`, new runs use `base`. To get
+OPSD-vs-SFT deltas too, score the same replies again with `sft` first, under another `--name`.
 
 **Use the base model as the baseline** (`plan --base`, then `--replies base=... --replies sft=...
 --replies opsd-50=...`). Voice-only SFT can erase tool calling: SFT pilot A

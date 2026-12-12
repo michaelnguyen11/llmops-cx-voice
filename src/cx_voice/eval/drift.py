@@ -1,4 +1,5 @@
-"""Tool and policy drift check: L1 on the SFT checkpoint vs every OPSD checkpoint (task 3.7).
+"""Tool and policy drift check: L1 on the base model, the SFT checkpoint and every OPSD
+checkpoint, with deltas against the first ``--replies`` (by policy ``base``) (task 3.7).
 
 Roadmap step 1, item 3. Three steps, ``python -m cx_voice.eval.drift <step>``:
 
@@ -29,9 +30,9 @@ Roadmap step 1, item 3. Three steps, ``python -m cx_voice.eval.drift <step>``:
     :func:`cx_voice.eval.tool_l1.check_tool_item` on the tool items, and writes
     ``reports/eval/drift-<report>.md`` / ``.json``: per model the rates of ``parsed``,
     ``schema_valid``, ``name_match`` and ``exact_match`` with Wilson 95% intervals, and per model
-    after the first (the baseline, ``sft``) the paired delta with a paired bootstrap 95% interval
-    (2,000 resamples, seeded) plus the items that broke (baseline right, model wrong) and the ones
-    fixed. It also logs an MLflow run ``drift-<report>`` in the configured experiment (tags
+    after the first (the baseline: normally ``base``) the paired delta with a paired bootstrap 95%
+    interval (2,000 resamples, seeded) plus the items that broke (baseline right, model wrong) and
+    the ones fixed. It also logs an MLflow run ``drift-<report>`` in the configured experiment (tags
     ``cxv.kind=eval_drift`` and the ``CXV_SESSION`` / ``CXV_TASK`` / ``CXV_PR`` context): for a
     model named ``opsd-<N>``, metrics ``tool.<metric>`` and ``tool.<metric>_delta`` at step ``N``;
     the baseline's at step 0. ``--no-mlflow`` skips it (tests, dry runs).
@@ -190,7 +191,7 @@ def plan(input_dir: Path, sft_adapter: Path, run_dir: Path, base: bool = False) 
         "model_revision": revision,
         "opsd_run_dir": str(run_dir),
         "opsd_resolved_sha256": hashlib.sha256(resolved_bytes).hexdigest(),
-        "adapters": {name: str(path) if path else None for name, path in models},
+        "adapters": {name: None if path is None else str(path) for name, path in models},
     }
     (input_dir / PLAN_FILE).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     return [
@@ -312,6 +313,13 @@ def _pp(x: float | None) -> str:
     return "n/a" if x is None else f"{100 * x:+.1f} pp"
 
 
+def _planned_base(report: Mapping[str, Any]) -> bool:
+    """Baseline is ``base`` and the plan records it with no adapter (not just the name)."""
+    plan_rec = report.get("plan") or {}
+    adapters = plan_rec.get("adapters") or {}
+    return report["baseline"] == "base" and "base" in adapters and adapters["base"] is None
+
+
 def render(report: Mapping[str, Any], name: str) -> str:
     counts = report["counts"]
     lines = [
@@ -320,7 +328,7 @@ def render(report: Mapping[str, Any], name: str) -> str:
         f"L1 tool-call validity on `{report['eval_file']}` "
         f"(sha256 `{report['eval_sha256'][:16]}…`): "
         f"{counts['tool']} xLAM held-out tool items. Baseline: `{report['baseline']}`"
-        + (" (the base model, no adapter)." if report["baseline"] == "base" else "."),
+        + (" (the base model, no adapter)." if _planned_base(report) else "."),
         "",
     ]
     if counts.get("policy", 0) == 0:
