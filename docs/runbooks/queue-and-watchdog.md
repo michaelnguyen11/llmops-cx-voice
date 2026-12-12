@@ -123,8 +123,21 @@ root-owned, mode-644 `.env` there (docker creates a missing bind-mount target), 
 command in that worktree then refused it as "accessible by others". Delete that file
 (`rm .env`, the worktree directory is yours) and use `CXV_ENV_FILE`.
 
-The launcher now masks only env files that exist when the job starts. A `.env` created in the repo
-while a job runs is visible inside its container, so don't copy secrets into a worktree.
+## What a job container can see of your secrets
+
+The launcher masks (`-v /dev/null:<path>:ro`) every env file that exists in the repo when the job
+starts: `.env`, `.env.*` (`.env.local`, `.env.bak`, ...) and `*.env` at any depth, plus an
+in-repo `CXV_ENV_FILE`. `.env.example` is not masked; `.git`, `.venv`, `node_modules` and tool
+caches are not searched. Missing files are never masked (that created root-owned files on the host).
+
+Gaps:
+- Secrets under other names (`secrets.yaml`, `token.txt`, a key in a notebook) are visible.
+- An env file created in the repo while a job runs is visible (the repo is mounted read-write).
+
+Keep secrets only in the repo-root `.env`, never in a worktree. If a job ever needs a stronger
+guarantee, the alternative is an allow-list: bind-mount only what jobs read (`src`, `plugins`,
+`configs`, `scripts`, `pyproject.toml`, `uv.lock`) read-only, plus the runs and cache mounts. It hides
+everything else, but each new job input needs a launcher change and a GPU smoke test.
 
 ## Stale job files
 

@@ -202,23 +202,64 @@ def test_absent_env_file_is_not_masked(
     assert not [m for m in values(argv, "-v") if m.startswith("/dev/null:")]
 
 
-def test_env_symlinks_live_masked_dangling_not(
-    settings: Settings, docker_bin: Path, tmp_path: Path
-) -> None:
+def test_env_symlinks_live_masked_dangling_not(tmp_path: Path) -> None:
     from cx_voice.ops.launcher import hidden_env_files
 
     repo = tmp_path / "repo"
     (repo / "secrets").mkdir(parents=True)
-    (repo / "secrets" / "x.env").write_text("x")
-    (repo / ".env").symlink_to("secrets/x.env")
+    (repo / "secrets" / "x.txt").write_text("x")
+    (repo / ".env").symlink_to("secrets/x.txt")
     (repo / "gone.env").symlink_to("nowhere.env")
-    assert hidden_env_files(repo, {}) == [repo.resolve() / ".env"]
-    assert hidden_env_files(repo, {"CXV_ENV_FILE": str(repo / "gone.env")}) == [
-        repo.resolve() / ".env"
-    ]
+    root = repo.resolve()
+    assert hidden_env_files(repo, {}) == [root / ".env"]
+    assert hidden_env_files(repo, {"CXV_ENV_FILE": str(repo / "gone.env")}) == [root / ".env"]
     (repo / ".env").unlink()
-    in_repo = {"CXV_ENV_FILE": str(repo / "secrets" / "x.env")}
-    assert hidden_env_files(repo, in_repo) == [repo.resolve() / "secrets" / "x.env"]
+    (repo / ".env").symlink_to("nowhere.env")  # dangling repo-root .env: the incident's path
+    assert hidden_env_files(repo, {}) == []
+
+
+def test_env_glob_masks_variants_and_keeps_example(tmp_path: Path) -> None:
+    from cx_voice.ops.launcher import hidden_env_files
+
+    repo = tmp_path / "repo"
+    for rel in [
+        ".env", ".env.local", ".env.bak", ".env.example", "deploy/serve/prod.env",
+        "notes.txt", "envoy.yaml", ".git/x.env", ".venv/lib/y.env", "a/.mypy_cache/z.env",
+    ]:  # fmt: skip
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text("x")
+    root = repo.resolve()
+    got = {p.relative_to(root).as_posix() for p in hidden_env_files(repo, {})}
+    assert got == {".env", ".env.local", ".env.bak", "deploy/serve/prod.env"}
+
+
+def test_env_glob_missing_files_are_not_masked(tmp_path: Path) -> None:
+    from cx_voice.ops.launcher import hidden_env_files
+
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / ".env.example").write_text("x")
+    assert hidden_env_files(repo, {"CXV_ENV_FILE": str(repo / "missing.env")}) == []
+    assert not (repo / ".env").exists()
+
+
+def test_env_masks_reach_docker_after_the_configs_mount(
+    settings: Settings, docker_bin: Path, tmp_path: Path
+) -> None:
+    from cx_voice.ops.launcher import launch_spec as spec_for
+
+    repo = tmp_path / "repo"
+    (repo / "configs").mkdir(parents=True)
+    (repo / "configs" / "x.env").write_text("x")
+    (repo / ".env.local").write_text("x")
+    base = {**BASE, "CXV_DOCKER_CMD": str(docker_bin)}
+    argv = spec_for(
+        settings=settings, base=base, image="swift", command=["x"], job_id="j", repo=repo
+    ).argv
+    mounts = values(argv, "-v")
+    assert "/dev/null:/workspace/.env.local:ro" in mounts
+    cfg = next(i for i, m in enumerate(mounts) if m.endswith(":/workspace/configs:ro"))
+    assert mounts.index("/dev/null:/workspace/configs/x.env:ro") > cfg
 
 
 def test_sg_prefix_names_the_docker_binary(
