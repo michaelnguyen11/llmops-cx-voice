@@ -283,6 +283,28 @@ def test_mask_mount_quotes_csv_fields() -> None:
     )
 
 
+@pytest.mark.parametrize("name", ["nl\nx.env", "crlf\r\nx.env", "tab\tx.env", "trail.env "])
+def test_mask_mount_refuses_names_docker_would_misread(name: str) -> None:
+    from cx_voice.ops.launcher import LaunchError, mask_mount
+
+    with pytest.raises(LaunchError, match="rename it"):
+        mask_mount(f"/workspace/{name}")
+
+
+def test_launch_spec_refuses_a_newline_env_name(
+    settings: Settings, docker_bin: Path, tmp_path: Path
+) -> None:
+    from cx_voice.ops.launcher import LaunchError
+    from cx_voice.ops.launcher import launch_spec as spec_for
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "nl\nx.env").write_text("x")
+    base = {**BASE, "CXV_DOCKER_CMD": str(docker_bin)}
+    with pytest.raises(LaunchError, match="rename it"):
+        spec_for(settings=settings, base=base, image="swift", command=["x"], job_id="j", repo=repo)
+
+
 def test_in_repo_env_file_with_any_name_is_masked(tmp_path: Path) -> None:
     from cx_voice.ops.launcher import hidden_env_files
 

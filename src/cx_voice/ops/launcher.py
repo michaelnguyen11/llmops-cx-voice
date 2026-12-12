@@ -239,7 +239,17 @@ def mask_mount(target: str) -> list[str]:
     ``--mount`` rather than ``-v``: a ``:`` in a file name made ``-v /dev/null:a:b.env:ro`` an
     invalid volume spec, so the job never started. ``--mount`` is a CSV line, so a field with a
     ``,`` or ``"`` is quoted, inner quotes doubled.
+
+    Refused with :class:`LaunchError` (the job does not start): a control character (docker's CSV
+    reader ends the line at ``\n`` and folds ``\r\n``, so the mask would silently hit another
+    path, leak the file and create a root-owned one on the host) or trailing whitespace (docker
+    rejects the field). Rename such a file.
     """
+    if any(ord(c) < 32 or ord(c) == 127 for c in target) or target != target.rstrip():
+        raise LaunchError(
+            f"cannot mask env file {target!r}: control character or trailing whitespace in "
+            "its name; rename it"
+        )
     field = f"target={target}"
     if "," in field or '"' in field:
         field = '"' + field.replace('"', '""') + '"'

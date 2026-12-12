@@ -137,6 +137,9 @@ Gaps:
 - An env file deleted between the scan and `docker run` (milliseconds) is recreated by docker,
   empty and root-owned, as in the old bug.
 
+A job is refused (`cannot mask env file ...: rename it`) when an env file's name has a control
+character (newline, tab, CR) or ends in whitespace: docker's `--mount` parser would misread it.
+
 Keep secrets only in the repo-root `.env`, never in a worktree. If a job ever needs a stronger
 guarantee, the alternative is an allow-list: bind-mount only what jobs read (`src`, `plugins`,
 `configs`, `scripts`, `pyproject.toml`, `uv.lock`) read-only, plus the runs and cache mounts. It hides
