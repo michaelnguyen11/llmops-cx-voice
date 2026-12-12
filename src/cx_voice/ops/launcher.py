@@ -214,18 +214,38 @@ def prepare_mount_dirs(settings: Settings, base: Mapping[str, str]) -> tuple[Pat
     return cache, hf, runs
 
 
+# Directories never walked for env files: VCS data, virtualenvs and tool caches (large, no secrets).
+_ENV_SCAN_SKIP = frozenset(
+    {".git", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache", ".ruff_cache",
+     ".pytest_cache"}
+)  # fmt: skip
+ENV_EXAMPLE = ".env.example"
+
+
+def is_env_file_name(name: str) -> bool:
+    """``.env``, ``.env.*`` (``.env.local``, ``.env.bak``) or ``*.env``; never ``.env.example``."""
+    return name != ENV_EXAMPLE and (name.startswith(".env") or name.endswith(".env"))
+
+
 def hidden_env_files(repo: Path, base: Mapping[str, str]) -> list[Path]:
-    """Repo ``.env`` and a ``CXV_ENV_FILE`` target inside the repo: masked in the container.
+    """Every existing env file in the repo, plus an in-repo ``CXV_ENV_FILE``: masked in the job.
+
+    Env files are matched by name (:func:`is_env_file_name`) anywhere under the repo, except in
+    ``_ENV_SCAN_SKIP`` directories; directory symlinks are not followed.
 
     Only files that exist: docker creates a missing bind-mount target on the host, as root, so
     masking an absent ``.env`` (e.g. in a git worktree) left an empty root-owned, mode-644
-    ``.env`` there, which ``cxv``'s chmod-600 check then refused. Nothing absent needs hiding;
-    a dangling symlink is skipped too (docker would create its target the same way). Trade-off:
-    an env file created on the host while a job runs is visible in the container (the repo is
-    mounted read-write); keep secrets in the repo-root ``.env`` and use ``CXV_ENV_FILE``.
+    ``.env`` there, which ``cxv``'s chmod-600 check then refused. A dangling symlink is skipped
+    too (docker would create its target the same way).
+
+    Gaps (docs/runbooks/queue-and-watchdog.md): secrets under other names, and env files created
+    on the host while a job runs (the repo is mounted read-write), stay visible in the container.
     """
     root = repo.resolve()
-    found = [root / ".env"]
+    found: list[Path] = []
+    for here, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in _ENV_SCAN_SKIP)
+        found += [Path(here) / f for f in sorted(files) if is_env_file_name(f)]
     explicit = base.get("CXV_ENV_FILE")
     if explicit:
         target = Path(explicit).expanduser().resolve()
