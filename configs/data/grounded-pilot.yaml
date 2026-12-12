@@ -47,6 +47,9 @@ data:
     max_turns: 75000
   mix:
     opd_prompts: {voice: 0.7, base: 0.3}
+    # task 3.2 (owner-approved): 10% of SFT train rows are xLAM tool rows (sft/base.jsonl), so the
+    # voice LoRA keeps tool calling; leak-guarded against the eval tool queries (spec 2.2)
+    sft: {base: 0.10}
   split:
     by: conversation
     test: 0.05

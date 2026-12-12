@@ -16,7 +16,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from cx_voice.common.config import DataConfig, SplitConfig, load_data_config
+from cx_voice.common.config import DataConfig, SFTMixConfig, SplitConfig, load_data_config
 from cx_voice.common.env import Settings
 from cx_voice.data import cli_ops
 from cx_voice.data import label as lb
@@ -104,7 +104,16 @@ def test_repo_config_hashes_are_unchanged_by_the_rename() -> None:
         ("grounded-pilot", GROUNDED_PILOT_HASH),
     ):
         cfg = load_data_config(ROOT / f"configs/data/{name}.yaml", env=ENV)
-        assert data_config_hash(cfg) == want, name
+        # task 3.2 set mix.sft.base in grounded-pilot (a new build on purpose); without it the
+        # hash is still the pre-rename one
+        base = cfg.model_copy(update={"mix": cfg.mix.model_copy(update={"sft": SFTMixConfig()})})
+        assert data_config_hash(base) == want, name
+
+
+def test_grounded_pilot_hash_with_the_sft_tool_share() -> None:
+    cfg = load_data_config(ROOT / "configs/data/grounded-pilot.yaml", env=ENV)
+    assert cfg.mix.sft.base == 0.10
+    assert data_config_hash(cfg) == "eb4825a58c9f" != GROUNDED_PILOT_HASH
 
 
 def test_hash_dumps_the_legacy_keys() -> None:
