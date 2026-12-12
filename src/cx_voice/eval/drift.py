@@ -190,7 +190,7 @@ def plan(input_dir: Path, sft_adapter: Path, run_dir: Path, base: bool = False) 
         "model_revision": revision,
         "opsd_run_dir": str(run_dir),
         "opsd_resolved_sha256": hashlib.sha256(resolved_bytes).hexdigest(),
-        "adapters": {name: str(path) if path else None for name, path in models},
+        "adapters": {name: None if path is None else str(path) for name, path in models},
     }
     (input_dir / PLAN_FILE).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     return [
@@ -312,6 +312,13 @@ def _pp(x: float | None) -> str:
     return "n/a" if x is None else f"{100 * x:+.1f} pp"
 
 
+def _planned_base(report: Mapping[str, Any]) -> bool:
+    """Baseline is ``base`` and the plan records it with no adapter (not just the name)."""
+    plan_rec = report.get("plan") or {}
+    adapters = plan_rec.get("adapters") or {}
+    return report["baseline"] == "base" and "base" in adapters and adapters["base"] is None
+
+
 def render(report: Mapping[str, Any], name: str) -> str:
     counts = report["counts"]
     lines = [
@@ -320,7 +327,7 @@ def render(report: Mapping[str, Any], name: str) -> str:
         f"L1 tool-call validity on `{report['eval_file']}` "
         f"(sha256 `{report['eval_sha256'][:16]}…`): "
         f"{counts['tool']} xLAM held-out tool items. Baseline: `{report['baseline']}`"
-        + (" (the base model, no adapter)." if report["baseline"] == "base" else "."),
+        + (" (the base model, no adapter)." if _planned_base(report) else "."),
         "",
     ]
     if counts.get("policy", 0) == 0:

@@ -48,6 +48,10 @@ CXV_SESSION=post-train-measure CXV_TASK=3.7 CXV_PR=<n> uv run python -m cx_voice
 The first `--replies` is the baseline; every later name must be `opsd-<N>` (its MLflow step),
 except `sft` right after a `base` baseline.
 
+`tool.<metric>_delta` is measured against that run's baseline (param `baseline`). Don't compare
+deltas across runs with different baselines: older runs used `sft`, new runs use `base`. To get
+OPSD-vs-SFT deltas too, score the same replies again with `sft` first, under another `--name`.
+
 **Use the base model as the baseline** (`plan --base`, then `--replies base=... --replies sft=...
 --replies opsd-50=...`). Voice-only SFT can erase tool calling: SFT pilot A
 (`sft-20261211T104452Z-13e36f`, checkpoint-1200, no tool rows in its train set) parsed 0.1% of

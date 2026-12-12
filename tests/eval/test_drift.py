@@ -326,3 +326,10 @@ def test_score_base_baseline_logs_separately(setup: tuple[Path, Path, int], tmp_
     assert fake.params["model_revision"] == "r" and "base.adapter" not in fake.params
     with pytest.raises(drift.DriftError, match="opsd-<N>"):
         drift.score(inp, eval_path, [("sft", good), ("base", good)])
+
+
+def test_base_label_needs_the_plan(setup: tuple[Path, Path, int], tmp_path: Path) -> None:
+    eval_path, inp, n = setup
+    good = _write(tmp_path / "b.jsonl", [_call(str(i)) for i in range(n)])
+    report = drift.score(inp, eval_path, [("base", good)])  # no drift-plan.json
+    assert "(the base model, no adapter)" not in drift.render(report, "unit")
