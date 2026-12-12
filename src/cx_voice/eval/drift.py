@@ -30,9 +30,9 @@ Roadmap step 1, item 3. Three steps, ``python -m cx_voice.eval.drift <step>``:
     :func:`cx_voice.eval.tool_l1.check_tool_item` on the tool items, and writes
     ``reports/eval/drift-<report>.md`` / ``.json``: per model the rates of ``parsed``,
     ``schema_valid``, ``name_match`` and ``exact_match`` with Wilson 95% intervals, and per model
-    after the first (the baseline: normally ``base``) the paired delta with a paired bootstrap 95% interval
-    (2,000 resamples, seeded) plus the items that broke (baseline right, model wrong) and the ones
-    fixed. It also logs an MLflow run ``drift-<report>`` in the configured experiment (tags
+    after the first (the baseline: normally ``base``) the paired delta with a paired bootstrap 95%
+    interval (2,000 resamples, seeded) plus the items that broke (baseline right, model wrong) and
+    the ones fixed. It also logs an MLflow run ``drift-<report>`` in the configured experiment (tags
     ``cxv.kind=eval_drift`` and the ``CXV_SESSION`` / ``CXV_TASK`` / ``CXV_PR`` context): for a
     model named ``opsd-<N>``, metrics ``tool.<metric>`` and ``tool.<metric>_delta`` at step ``N``;
     the baseline's at step 0. ``--no-mlflow`` skips it (tests, dry runs).
