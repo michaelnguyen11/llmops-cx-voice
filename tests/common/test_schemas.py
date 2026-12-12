@@ -146,6 +146,22 @@ def test_sft_tool_row_ok() -> None:
         {"tools": []},
         {"score": 0.9},
         {"variant": "grounded"},
+        {"rag_context": [{"id": "c1", "title": "t", "content": "c"}]},
+        {"retrieval": {"backend": "x"}},
+        {  # arguments as a JSON string: ms-swift would take it, the contract wants an object
+            "messages": [
+                SYS,
+                USER,
+                {"role": "tool_call", "content": '{"name": "get_order", "arguments": "{}"}'},
+            ]
+        },
+        {  # an extra key in the call
+            "messages": [
+                SYS,
+                USER,
+                {"role": "tool_call", "content": '{"name": "get_order", "arguments": {}, "id": 1}'},
+            ]
+        },
     ],
 )
 def test_sft_tool_row_rejects(patch: dict[str, Any]) -> None:

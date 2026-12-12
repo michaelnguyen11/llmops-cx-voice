@@ -4,6 +4,8 @@ Pipeline position: load -> clean -> redact -> de-macro -> score -> **format + sp
 (1.7). Input is ``Conversation`` rows; output is a directory::
 
     sft/train.jsonl  sft/test.jsonl       voice SFT rows (SFTRow)
+    sft/base.jsonl                        xLAM tool SFT rows (SFTRow with tools), train split
+                                          only, when ``mix.sft.base > 0`` (task 3.2, spec 2.2)
     opsd/voice.jsonl opsd/base.jsonl      OPSD prompt rows (OPSDRow), train split only
     eval/eval-v<N>.jsonl                  frozen eval items (EvalItem)
     manifest.json                         counts, seed, config hash, file hashes,
@@ -83,6 +85,7 @@ from __future__ import annotations
 import hashlib
 import json
 import random
+import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -144,6 +147,10 @@ SFT_TRAIN = "sft/train.jsonl"
 SFT_TEST = "sft/test.jsonl"
 OPSD_VOICE = "opsd/voice.jsonl"
 OPSD_BASE = "opsd/base.jsonl"
+SFT_BASE = "sft/base.jsonl"
+NEAR_DUP_JACCARD = 0.7
+"""Word-3-shingle Jaccard at or above which a train query is a near-duplicate of an eval query
+(task 3.2): below it the xLAM matches are template-level only."""
 MANIFEST = "manifest.json"
 
 
@@ -307,6 +314,9 @@ class FormattedDataset:
     sft_test: list[SFTRow] = field(default_factory=list)
     opsd_voice: list[OPSDRow] = field(default_factory=list)
     opsd_base: list[OPSDRow] = field(default_factory=list)
+    sft_base: list[SFTRow] = field(default_factory=list)
+    """xLAM tool SFT rows (task 3.2); written only when ``mix.sft.base > 0``."""
+    sft_base_on: bool = False
     eval_items: list[EvalItem] = field(default_factory=list)
     mix: dict[str, Any] = field(default_factory=dict)
     split_counts: dict[str, dict[str, int]] = field(default_factory=dict)
@@ -518,6 +528,72 @@ def tool_eval_item(conv: Conversation, report: FormatReport) -> EvalItem | None:
         return None
 
 
+def sft_tool_row(conv: Conversation, report: FormatReport) -> SFTRow | None:
+    """An SFT tool row (task 3.2, spec 2.2): student system message + the xLAM query, then one
+    ``tool_call`` message per gold call. Same prompt as the ``tool`` eval items, so training and
+    eval prompts have one shape. Bad gold answers are counted ``sft_base_bad_answers``."""
+    parts = _xlam_parts(conv)
+    if parts is None or not parts[2] or not isinstance(parts[2], list):
+        report.skipped["sft_base_bad_tools"] += 1
+        return None
+    query, tools, answers = parts
+    try:
+        calls = [
+            Message(role="tool_call", content=json.dumps(a, sort_keys=True, ensure_ascii=False))
+            for a in answers
+        ]
+        return SFTRow(
+            id=conv.conversation_id,
+            source=conv.source,
+            license=conv.license,
+            messages=[
+                Message(role="system", content=student_system()),
+                Message(role="user", content=query),
+                *calls,
+            ],
+            tools=tools,
+        )
+    except (ValidationError, TypeError):
+        report.skipped["sft_base_bad_answers"] += 1
+        return None
+
+
+def _norm_query(q: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", q.lower())).strip()
+
+
+def _digit_key(q: str) -> str:
+    """Lower case, punctuation removed, digit runs as ``0``: equal keys are near-duplicates."""
+    return re.sub(r"\d+", "0", _norm_query(q))
+
+
+def _shingles(q: str) -> frozenset[str]:
+    w = _norm_query(q).split()
+    return frozenset(" ".join(w[i : i + 3]) for i in range(max(1, len(w) - 2)))
+
+
+class _EvalQueries:
+    """Eval tool queries, for the near-duplicate guard of the SFT tool rows (task 3.2)."""
+
+    def __init__(self, queries: Sequence[str]) -> None:
+        self.keys = {_digit_key(q) for q in queries}
+        self.shingles = [_shingles(q) for q in queries]
+        self.index: dict[str, set[int]] = {}
+        for i, sh in enumerate(self.shingles):
+            for g in sh:
+                self.index.setdefault(g, set()).add(i)
+
+    def near(self, query: str) -> bool:
+        if _digit_key(query) in self.keys:
+            return True
+        sh = _shingles(query)
+        hits: Counter[int] = Counter()
+        for g in sh:
+            for i in self.index.get(g, ()):
+                hits[i] += 1
+        return any(n / len(sh | self.shingles[i]) >= NEAR_DUP_JACCARD for i, n in hits.items())
+
+
 # --- bitext (negative) -----------------------------------------------------------------------
 
 
@@ -624,6 +700,9 @@ def format_dataset(
     licenses: dict[str, set[str]] = {}
     voice_prompts: list[OPSDRow] = []
     base_prompts: list[OPSDRow] = []
+    sft_share = cfg.mix.sft.base
+    tool_rows: list[SFTRow] = []
+    eval_queries: list[str] = []
     for conv in ordered:
         rep.seen += 1
         split = split_of(conv, cfg.split)
@@ -644,9 +723,14 @@ def format_dataset(
             if split == "train":
                 row = opsd_base_row(conv, rep)
                 base_prompts += [row] if row else []
+                if sft_share > 0:
+                    tool = sft_tool_row(conv, rep)
+                    tool_rows += [tool] if tool else []
             elif split == "eval":
                 item = tool_eval_item(conv, rep)
                 ds.eval_items += [item] if item else []
+                if sft_share > 0 and (parts := _xlam_parts(conv)) is not None:
+                    eval_queries.append(parts[0])  # every eval query, even a skipped item
             else:
                 rep.excluded["base_test"] += 1
         elif role == "grounded":  # only the grounded build reads these (ADR-018)
@@ -656,6 +740,8 @@ def format_dataset(
         else:
             rep.excluded[f"negative_{split}"] += 1
     _apply_mix(ds, cfg, voice_prompts, base_prompts, strict=strict_mix)
+    if sft_share > 0:
+        _apply_sft_mix(ds, cfg, tool_rows, eval_queries, strict=strict_mix)
     ds.licenses = {k: sorted(v) for k, v in sorted(licenses.items())}
     _count_rows(ds, rep)
     return ds
@@ -701,6 +787,52 @@ def _apply_mix(
         ds.mix["empty_sources"] = empty
 
 
+def _apply_sft_mix(
+    ds: FormattedDataset,
+    cfg: DataConfig,
+    rows: list[SFTRow],
+    eval_queries: Sequence[str],
+    *,
+    strict: bool = True,
+) -> None:
+    """Pick ``round(share / (1 - share) * len(sft_train))`` tool rows (task 3.2, spec 2.2).
+
+    Rows whose query is a near-duplicate of an eval tool query are dropped; rows not in
+    ``opsd/base`` are preferred, so an OPSD base-row anchor still sees prompts SFT never trained
+    on. Seeded, kept in id order. Ids are train-split by construction; asserted anyway.
+    """
+    share = cfg.mix.sft.base
+    guard = _EvalQueries(eval_queries)
+    near = {r.id for r in rows if guard.near(r.messages[1].content)}
+    pool = [r for r in rows if r.id not in near]
+    in_opsd = {r.id for r in ds.opsd_base}
+    fresh = [r for r in pool if r.id not in in_opsd]
+    reused = [r for r in pool if r.id in in_opsd]
+    target = min(len(pool), round(share / (1 - share) * len(ds.sft_train)))
+    rng = random.Random(f"{cfg.split.seed}:sft:base")
+    picked = rng.sample(fresh, min(target, len(fresh)))
+    if len(picked) < target:
+        picked += rng.sample(reused, target - len(picked))
+    if target == 0 and ds.sft_train and strict:
+        raise MixError(
+            f"sft mix: mix.sft.base={share} but no tool rows are left ({len(rows)} built, "
+            f"{len(near)} near-duplicates of eval queries); set the share to 0 or fix the source"
+        )
+    eval_ids = {i.id for i in ds.eval_items if i.kind == "tool"}
+    if eval_ids & {r.id for r in picked}:  # split_of keeps them apart; never trust that blindly
+        raise MixError("sft/base: tool rows overlap the eval tool items")
+    ds.sft_base = sorted(picked, key=lambda r: r.id)
+    ds.sft_base_on = True
+    ds.mix["sft"] = {
+        "base_share": share,
+        "available": len(rows),
+        "excluded_near_dup_eval": len(near),
+        "not_in_opsd_base": len(fresh),
+        "target": target,
+        "actual": len(ds.sft_base),
+    }
+
+
 def _count_rows(ds: FormattedDataset, rep: FormatReport) -> None:
     files = _files(ds)
     for name, rows in files.items():
@@ -711,13 +843,16 @@ def _count_rows(ds: FormattedDataset, rep: FormatReport) -> None:
 
 
 def _files(ds: FormattedDataset) -> dict[str, Sequence[Row]]:
-    return {
+    files: dict[str, Sequence[Row]] = {
         SFT_TRAIN: ds.sft_train,
         SFT_TEST: ds.sft_test,
         OPSD_VOICE: ds.opsd_voice,
         OPSD_BASE: ds.opsd_base,
         eval_path(ds.eval_version): ds.eval_items,
     }
+    if ds.sft_base_on:  # task 3.2: only when mix.sft.base > 0, so other builds keep their bytes
+        files[SFT_BASE] = ds.sft_base
+    return files
 
 
 def _jsonl(rows: Sequence[Row]) -> bytes:

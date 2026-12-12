@@ -629,3 +629,168 @@ def test_slop_negative_items_keep_short_replies(monkeypatch: pytest.MonkeyPatch)
     assert not rep.skipped
     assert sft_rows(c.model_copy(update={"source": "abcd"}), rep) == []
     assert rep.skipped["short_target"] == 1
+
+
+# --- SFT tool rows (task 3.2) -----------------------------------------------------------------
+
+from cx_voice.data import format as fmt  # noqa: E402
+
+WEATHER = {"name": "weather", "description": "d", "parameters": {"city": {"type": "str"}}}
+
+
+def _xlam(cid: str, query: str, city: str = "Paris") -> Conversation:
+    conv = mk(cid, ("customer", query), source="xlam")
+    answers = [{"name": "weather", "arguments": {"city": city}}]
+    return conv.model_copy(update={"meta": {"tools": [WEATHER], "answers": answers}})
+
+
+def _with_share(share: float) -> DataConfig:
+    dump = make_cfg().model_dump(mode="json")
+    dump["mix"]["sft"] = {"base": share}
+    return DataConfig.model_validate(dump)
+
+
+def test_default_share_writes_no_sft_base_and_no_mix_key() -> None:
+    ds, rep = run()
+    assert fmt.SFT_BASE not in fmt._files(ds) and "sft" not in ds.mix
+    assert not any(k.startswith("sft_base") for k in rep.skipped)
+
+
+def test_sft_tool_row_shape() -> None:
+    row = fmt.sft_tool_row(_xlam("t1", "Weather in Paris?"), FormatReport())
+    assert row is not None and row.tools and row.tools[0]["function"]["name"] == "weather"
+    assert [m.role for m in row.messages] == ["system", "user", "tool_call"]
+    assert row.messages[0].content == student_system()
+    assert json.loads(row.messages[-1].content) == {
+        "arguments": {"city": "Paris"},
+        "name": "weather",
+    }
+    bad = _xlam("t2", "Weather?").model_copy(
+        update={"meta": {"tools": [WEATHER], "answers": [{"name": "nope", "arguments": {}}]}}
+    )
+    rep = FormatReport()
+    assert fmt.sft_tool_row(bad, rep) is None and rep.skipped["sft_base_bad_answers"] == 1
+
+
+WORDS = ["apple", "river", "garden", "violet", "copper", "lantern", "meadow", "harbor"]
+
+
+def _distinct_xlam_queries() -> list[Conversation]:
+    """The fixture's xLAM queries differ only in a number, so every train one is a near-duplicate
+    of an eval one; give each a distinct query so the guard keeps them."""
+    out = []
+    for c in load_convs():
+        if c.source == "xlam":
+            n = int(c.conversation_id.split("q")[-1])
+            text = f"Forecast for the {WORDS[n % 8]} {WORDS[(n // 8) % 8]} district {n}?"
+            c = c.model_copy(update={"turns": [c.turns[0].model_copy(update={"text": text})]})
+        out.append(c)
+    return out
+
+
+def test_fixture_queries_are_all_near_duplicates_so_a_full_build_fails() -> None:
+    with pytest.raises(MixError, match="no tool rows are left"):
+        run(cfg=_with_share(0.5))
+    rep = FormatReport()  # a pilot build (strict_mix=False) records it instead
+    ds = format_dataset(
+        load_convs(),
+        _with_share(0.5),
+        eval_version=1,
+        persona=PERSONA,
+        report=rep,
+        strict_mix=False,
+    )
+    assert ds.sft_base == [] and ds.mix["sft"]["excluded_near_dup_eval"] > 0
+    assert ds.mix["sft"]["excluded_near_dup_eval"] == ds.mix["sft"]["available"]
+
+
+def test_share_builds_train_split_tool_rows_and_records_the_mix() -> None:
+    convs = _distinct_xlam_queries()
+    ds, _ = run(convs, cfg=_with_share(0.5))
+    cfg = make_cfg()
+    by_id = {c.conversation_id: c for c in convs}
+    assert ds.sft_base and fmt.SFT_BASE in fmt._files(ds)
+    for r in ds.sft_base:
+        assert split_of(by_id[r.id], cfg.split) == "train" and r.source == "xlam"
+        SFTRow.model_validate(r.model_dump(mode="json"))
+    tool_eval = {i.id for i in ds.eval_items if i.kind == "tool"}
+    assert not tool_eval & {r.id for r in ds.sft_base}
+    m = ds.mix["sft"]
+    assert m["base_share"] == 0.5 and m["actual"] == len(ds.sft_base)
+    assert m["target"] == min(m["available"] - m["excluded_near_dup_eval"], len(ds.sft_train))
+    assert [r.id for r in ds.sft_base] == sorted(r.id for r in ds.sft_base)
+    again, _ = run(_distinct_xlam_queries(), cfg=_with_share(0.5))
+    assert [r.id for r in again.sft_base] == [r.id for r in ds.sft_base]  # seeded
+
+
+def test_near_duplicate_eval_queries_are_excluded() -> None:
+    guard = fmt._EvalQueries(["Generate the first 10 Fibonacci numbers.", "Weather in Paris?"])
+    assert guard.near("weather in paris")  # punctuation and case
+    assert guard.near("Generate the first 12 Fibonacci numbers!")  # digits normalised
+    assert guard.near("Please generate the first 10 Fibonacci numbers.")  # shingle Jaccard
+    assert not guard.near("Convert 10 USD to EUR at today's rate.")
+
+
+def _ds_with(n_train: int, opsd_ids: set[str], eval_ids: set[str] = frozenset()) -> Any:
+    ds = fmt.FormattedDataset(1, 42, "h")
+    ds.sft_train = [object()] * n_train  # type: ignore[list-item]
+    ds.opsd_base = [
+        OPSDRow.model_validate(
+            {
+                "id": i,
+                "source": "xlam",
+                "license": "x",
+                "messages": [{"role": "user", "content": "q"}],
+                "teacher_id": "base",
+                "tools": [{"type": "function", "function": {"name": "weather"}}],
+            }
+        )
+        for i in opsd_ids
+    ]
+    ds.eval_items = [
+        EvalItem.model_validate(
+            {
+                "id": i,
+                "source": "xlam",
+                "license": "x",
+                "context": [{"role": "user", "content": "q"}],
+                "reference": "[]",
+                "kind": "tool",
+                "tools": [{"type": "function", "function": {"name": "weather"}}],
+                "expected_tool_call": {"calls": [{"name": "weather", "arguments": {}}]},
+            }
+        )
+        for i in eval_ids
+    ]
+    return ds
+
+
+def _rows(n: int) -> list[SFTRow]:
+    out = []
+    for i in range(n):
+        row = fmt.sft_tool_row(
+            _xlam(f"r{i:02d}", f"Weather in city number {i} please"), FormatReport()
+        )
+        assert row is not None
+        out.append(row)
+    return out
+
+
+def test_sft_mix_count_prefers_rows_not_in_opsd_base() -> None:
+    rows = _rows(20)
+    in_opsd = {r.id for r in rows[:15]}
+    ds = _ds_with(45, in_opsd)
+    fmt._apply_sft_mix(ds, _with_share(0.1), rows, [])
+    assert len(ds.sft_base) == 5  # round(0.1 / 0.9 * 45)
+    assert not {r.id for r in ds.sft_base} & in_opsd  # the 5 fresh rows
+    ds = _ds_with(90, in_opsd)
+    fmt._apply_sft_mix(ds, _with_share(0.1), rows, [])
+    assert len(ds.sft_base) == 10 and len({r.id for r in ds.sft_base} - in_opsd) == 5
+    assert ds.mix["sft"]["not_in_opsd_base"] == 5
+
+
+def test_sft_mix_refuses_an_eval_overlap() -> None:
+    rows = _rows(3)
+    ds = _ds_with(100, set(), eval_ids={rows[0].id})
+    with pytest.raises(fmt.MixError, match="overlap"):
+        fmt._apply_sft_mix(ds, _with_share(0.5), rows, [])
