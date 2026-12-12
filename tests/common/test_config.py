@@ -123,6 +123,9 @@ def _data(**patch: Any) -> dict[str, Any]:
         {"mix": {"opd_prompts": {"voice": 0.7, "base": 0.2}}},
         {"mix": {"opd_prompts": {"voice": 1.2, "base": -0.2}}},
         {"mix": {"opd_prompts": {"voice": 0.5, "judge": 0.5}}},
+        {"mix": {"sft": {"base": 1.0}}},  # task 3.2: a share below 1
+        {"mix": {"sft": {"base": -0.1}}},
+        {"mix": {"sft": {"voice": 0.1}}},  # unknown key
         {"split": {"test": 0.5, "eval": 0.5}},
         {"clean": {"strip": ["emojis"]}},
         {"redact": {"engine": "regex"}},
@@ -600,10 +603,31 @@ def test_plain_v1_config_hashes_and_store_keys_are_unchanged() -> None:
     # config_hash (training-run lineage, spec 3.3) dumps field names: 1.6 moved it from
     # 178277d0926f when split.dev became split.test; data_config_hash above has the legacy shim
     assert config_hash(cfg) == "a758d4026c78"
-    # the sample key also hashes the score.py source (task 1.7 added StoredOnlyJudge there); the
-    # sample stage is never cached (the key is only recorded), so a new value reuses nothing
+    # the sample key also hashes the score.py and schemas.py sources (task 1.7 added StoredOnlyJudge,
+    # task 3.2 the SFT tool rows); the sample stage is never cached (the key is only recorded), so
+    # a new value reuses nothing
     assert _sample_key("a" * 64, cfg) == (
-        "d4c206533d2506c188687999d6602a017f4205abeb1e30c511314fe741ae231f"
+        "b50327daa969ed8efe2e39d4c8e3006e851d25872ea90e9c7157345ef8ce6ac6"
     )
     assert score_run_name(cfg) == "judge-d4828ac42a866e8a"
     assert legacy_score_run_name(cfg) == "aff1052e54b2"
+
+
+def test_mix_sft_base_defaults_to_zero_and_reads_a_share() -> None:
+    from cx_voice.common.config import DataConfig
+
+    assert DataConfig.model_validate(_data()).mix.sft.base == 0.0
+    cfg = DataConfig.model_validate(_data(mix={"sft": {"base": 0.1}}))
+    assert cfg.mix.sft.base == 0.1 and cfg.mix.opd_prompts == {"voice": 0.7, "base": 0.3}
+
+
+def test_default_mix_sft_keeps_the_config_hash() -> None:
+    """Configs from before task 3.2 hash as before; a set share changes the hash."""
+    from cx_voice.common.config import DataConfig, config_hash
+
+    plain = DataConfig.model_validate(_data())
+    zero = DataConfig.model_validate(_data(mix={"sft": {"base": 0.0}}))
+    tenth = DataConfig.model_validate(_data(mix={"sft": {"base": 0.1}}))
+    assert "sft" not in plain.model_dump(mode="json")["mix"]
+    assert config_hash(plain) == config_hash(zero) != config_hash(tenth)
+    assert tenth.model_dump(mode="json")["mix"]["sft"] == {"base": 0.1}

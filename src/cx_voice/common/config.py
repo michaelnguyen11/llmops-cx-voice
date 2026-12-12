@@ -193,9 +193,27 @@ class ScoreConfig(ConfigModel):
     ``weight``. Whole sources alone over the budget fail the build. ``None``: no budget."""
 
 
+class SFTMixConfig(ConfigModel):
+    base: float = Field(default=0.0, ge=0.0, lt=1.0)
+    """Share of the SFT train rows that are ``base``-role tool rows in ``sft/base.jsonl``
+    (task 3.2, spec 2.2): ``round(base / (1 - base) * len(sft/train.jsonl))`` rows. ``0`` writes
+    no ``sft/base.jsonl``."""
+
+
 class MixConfig(ConfigModel):
     opd_prompts: dict[TeacherId, float] = Field(default_factory=_default_opd_prompt_mix)
     """Share of OPSD prompt rows per ``teacher_id`` (spec 2.3)."""
+    sft: SFTMixConfig = Field(default_factory=SFTMixConfig)
+    """SFT tool-row share (task 3.2)."""
+
+    @model_serializer(mode="wrap")
+    def _omit_default_sft(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """``sft`` at its default (``base: 0``) is left out of the dump, so every config written
+        before task 3.2 keeps its ``config_hash`` (plain ``v1``: ``b1dd078fc9f2``)."""
+        out: dict[str, Any] = handler(self)
+        if self.sft.base == 0.0:
+            out.pop("sft", None)
+        return out
 
     @field_validator("opd_prompts")
     @classmethod

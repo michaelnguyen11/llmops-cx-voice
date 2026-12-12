@@ -37,7 +37,10 @@ Source = Literal["abcd", "twitter", "ubuntu", "xlam", "bitext", "multidoc2dial",
 grounded (docs + dialogues) pilot corpus (ADR-018)."""
 
 TurnRole = Literal["customer", "agent", "tool"]
-MessageRole = Literal["system", "user", "assistant", "tool"]
+MessageRole = Literal["system", "user", "assistant", "tool", "tool_call"]
+"""``tool_call`` (task 3.2) is a target tool call of an SFT tool row only: content is the JSON
+``{"name": str, "arguments": object}``; ms-swift merges consecutive ``tool_call`` messages into one
+assistant turn and renders them with the model's agent template."""
 
 TeacherId = Literal["voice", "base"]
 """OPSD row routing (spec 2.3); also the ``mix.opd_prompts`` keys in the data config."""
@@ -385,7 +388,10 @@ class Message(RowModel):
 
 
 def _check_messages(messages: list[Message], *, last: MessageRole, what: str) -> None:
-    """Shared shape rules: system only first, at least one user turn, given last role."""
+    """Shared shape rules: system only first, at least one user turn, given last role, and no
+    ``tool_call`` message (SFT tool rows only, checked by :func:`_check_tool_call_row`)."""
+    if any(m.role == "tool_call" for m in messages):
+        raise ValueError(f"{what}: 'tool_call' messages are for SFT tool rows only")
     for i, m in enumerate(messages):
         if m.role == "system" and i != 0:
             raise ValueError(f"{what}: a system message may only be the first message")
@@ -736,10 +742,35 @@ def _check_grounded_target(
 # --- 2.2 SFT row ----------------------------------------------------------------------------
 
 
-class SFTRow(LineageRow):
-    """``sft/{train,dev}.jsonl`` (spec 2.2). The last message is the target agent turn.
+def _check_tool_call_row(messages: list[Message], tools: list[dict[str, Any]]) -> None:
+    """An SFT tool row (task 3.2): optional system first, then turns up to the last ``user``
+    message, then one or more ``tool_call`` messages and nothing else. Each call is
+    ``{"name", "arguments"}`` JSON naming a tool in ``tools`` (the ``expected_tool_call`` rules)."""
+    _check_tool_specs(tools)
+    calls_at = [i for i, m in enumerate(messages) if m.role == "tool_call"]
+    if not calls_at:
+        raise ValueError("SFT tool row: needs at least one 'tool_call' message")
+    head, tail = messages[: calls_at[0]], messages[calls_at[0] :]
+    if any(m.role != "tool_call" for m in tail):
+        raise ValueError("SFT tool row: 'tool_call' messages must be the last messages")
+    if not head or head[-1].role != "user":
+        raise ValueError("SFT tool row: the tool calls must follow a 'user' message")
+    _check_messages(head, last="user", what="SFT tool row messages")
+    calls: list[Any] = []
+    for i, m in enumerate(tail):
+        try:
+            calls.append(json.loads(m.content))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"SFT tool row: tool_call {i} is not JSON: {exc.msg}") from None
+    _check_expected_tool_call({"calls": calls}, {t["function"]["name"] for t in tools})
 
-    The SFT config trains on that turn only (``loss_scale: last_round``).
+
+class SFTRow(LineageRow):
+    """``sft/{train,test}.jsonl`` and ``sft/base.jsonl`` (spec 2.2).
+
+    A voice row ends with the target agent turn (``assistant``). A tool row (``sft/base.jsonl``,
+    task 3.2) carries ``tools`` and ends with its target ``tool_call`` messages. The SFT config
+    trains on the last round only (``loss_scale: last_round``).
     """
 
     messages: list[Message] = Field(min_length=2)
@@ -747,9 +778,17 @@ class SFTRow(LineageRow):
     rag_context: RagContext = None
     variant: Variant | None = None
     retrieval: Retrieval = None
+    tools: list[dict[str, Any]] | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def _shape(self) -> SFTRow:
+        if self.tools is not None:
+            if self.variant is not None or self.rag_context is not None:
+                raise ValueError("SFT tool rows (tools set) carry no variant or rag_context")
+            if self.retrieval is not None or self.score is not None:
+                raise ValueError("SFT tool rows (tools set) carry no retrieval or score")
+            _check_tool_call_row(self.messages, self.tools)
+            return self
         _check_messages(self.messages, last="assistant", what="SFT row messages")
         _check_rag(
             self.variant, self.rag_context, self.retrieval, self.messages[:-1], what="SFT row"
@@ -885,6 +924,8 @@ class EvalItem(LineageRow):
             _check_distractors(self.rag_context, self.retrieval, what="eval item")
         if self.context[-1].role == "assistant":
             raise ValueError("eval context must end before the agent turn (not with 'assistant')")
+        if any(m.role == "tool_call" for m in self.context):
+            raise ValueError("eval context: 'tool_call' messages are for SFT tool rows only")
         if not self.id.startswith(f"{self.source}:"):
             raise ValueError(f"eval id must start with '{self.source}:', got '{self.id}'")
         is_tool = self.kind == "tool"
