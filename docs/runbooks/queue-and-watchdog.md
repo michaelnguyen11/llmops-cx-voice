@@ -125,14 +125,17 @@ command in that worktree then refused it as "accessible by others". Delete that 
 
 ## What a job container can see of your secrets
 
-The launcher masks (`-v /dev/null:<path>:ro`) every env file that exists in the repo when the job
-starts: `.env`, `.env.*` (`.env.local`, `.env.bak`, ...) and `*.env` at any depth, plus an
-in-repo `CXV_ENV_FILE`. `.env.example` is not masked; `.git`, `.venv`, `node_modules` and tool
+The launcher masks (`--mount type=bind,source=/dev/null,target=<path>,readonly`) every env file
+that exists in the repo when the job starts: `.env*` (`.env.local`, `.envrc`, ...), `*.env` and
+`*.env.*` (`prod.env.gpg`, `foo.env.bak`), case-insensitive, at any depth, plus an in-repo
+`CXV_ENV_FILE` whatever its name. `.env.example` is not masked; `.git`, `.venv`, `node_modules` and tool
 caches are not searched. Missing files are never masked (that created root-owned files on the host).
 
 Gaps:
 - Secrets under other names (`secrets.yaml`, `token.txt`, a key in a notebook) are visible.
 - An env file created in the repo while a job runs is visible (the repo is mounted read-write).
+- An env file deleted between the scan and `docker run` (milliseconds) is recreated by docker,
+  empty and root-owned, as in the old bug.
 
 Keep secrets only in the repo-root `.env`, never in a worktree. If a job ever needs a stronger
 guarantee, the alternative is an allow-list: bind-mount only what jobs read (`src`, `plugins`,

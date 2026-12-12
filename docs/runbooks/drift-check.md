@@ -21,8 +21,8 @@ uv run python -m cx_voice.eval.drift prepare --eval <eval-v1.jsonl> --out $W
 uv run python -m cx_voice.eval.drift plan --input $W --sft-adapter <sft adapter dir> --run-dir <opsd run dir> --base
 ```
 
-`plan` only prints one `cxv queue submit --image swift -- swift infer ...` per model (`sft`, then
-`opsd-<N>` for every `checkpoint-<N>`): greedy, `max_new_tokens 512`, thinking off, vLLM, the
+`plan` only prints one `cxv queue submit --image swift -- swift infer ...` per model (`base` with `--base`,
+then `sft`, then `opsd-<N>` for every `checkpoint-<N>`): greedy, `max_new_tokens 512`, thinking off, vLLM, the
 run's base model and revision from its `resolved.yaml`. vLLM gets `--vllm_gpu_memory_utilization 0.5` (the default 0.9 is too much on unified memory),
 `max_model_len` 8192, `max_lora_rank` = the run's `lora_rank` (vLLM's default 16 is below our 64), and
 `--vllm_limit_mm_per_prompt '{"image": 0, "video": 0}'` so the vision tower is neither built nor
