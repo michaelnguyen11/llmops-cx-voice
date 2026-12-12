@@ -107,7 +107,7 @@ Owner decision (2026-12-08): remove everything from the previous setup and rebui
 | 3.3 | Per-token divergence histogram; KL clip via `--external_plugins` only if style tokens dominate | 1 | Not started |
 | 3.4 | Checkpoint L1 quick checks with early stop (callback or between-run check) | 0.5 | Not started |
 | 3.5 | Post-training measurement (roadmap step 1), OPSD step metrics: completion length mean/p90, markdown and slop share, KL vs the voice SFT start weights on a fixed 200-prompt probe every 50 steps, to MLflow through an ms-swift callback (`plugins/cxv_opsd_metrics.py`) | 1 | Done (#82) |
-| 3.6 | Roadmap step 1, persona versioning: version id and sha256 of `resources/persona.md` in the dataset manifest and on every OPSD run; two alternative personas for an ablation (not run without the owner's go-ahead) | 0.5 | Done (#84) |
+| 3.6 | Roadmap step 1, persona versioning: version id and sha256 of `resources/persona.md` in the dataset manifest and on every OPSD run; two alternative personas for an ablation (not run without the owner's go-ahead) | 0.5 | Done (#84); the ablation awaits the owner's go-ahead |
 | 3.7 | Roadmap step 1, drift check: L1 tool-call validity (xLAM held-out) and policy items on the base model (the baseline, owner decision 2026-12-11), the SFT checkpoint and every OPSD checkpoint, with the delta. Policy items are not in eval-v1 yet (policy is measured by L2) | 1 | Done (#86, #88, #96); runs on each OPSD checkpoint as it appears |
 | 3.8 | Roadmap step 1, `reports/train/opsd-metrics.md` filled from an OPSD run's MLflow metrics (`python -m cx_voice.eval.opsd_report`; template and script in review, the real fill after the first OPSD run) | 0.5 | In review |
 
