@@ -122,9 +122,11 @@ def stale_paths(repo_files: Sequence[str], uploaded: Sequence[str]) -> list[str]
 
     A version's tree must equal what its manifests list plus the card and manifests, so a path an
     earlier version had (``sft/dev.jsonl`` before the dev to test rename) or an eval file a
-    partial or provisional publish leaves out is deleted by the new commit. Nothing is lost:
-    older versions keep those files under their own ``vN`` tags, and ``eval-vE`` /
-    ``eval-grounded-vE`` are tags on the commit that created them, not the branch.
+    partial publish (or a build with no grounded eval file) leaves out is deleted by the new
+    commit. A plain-only build over a grounded parent deletes every ``grounded/*`` path,
+    including ``grounded/manifest.json``: the tree equals the manifests. Nothing is lost: older
+    versions keep those files under their own ``vN`` tags, nothing reads data from ``main``, and
+    ``eval-vE`` / ``eval-grounded-vE`` are tags on the commit that created them, not the branch.
     """
     keep = {*uploaded, MANIFEST, CARD}
     return sorted(

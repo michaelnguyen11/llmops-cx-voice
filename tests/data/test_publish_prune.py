@@ -11,8 +11,10 @@ from pathlib import Path
 import pytest
 from build_helpers import StubJudge, build_result, patch_loaders
 from test_publish import REPO, FakeHub, run_publish
+from test_publish_grounded import EVAL_G, GROUNDED_FILES, make_grounded, run_pub
 
 from cx_voice.common.tracking import Tracker
+from cx_voice.data import eval_freeze as fz
 from cx_voice.data import publish as pub
 from cx_voice.data.build import BuildResult
 
@@ -111,3 +113,36 @@ def test_stale_paths_never_touch_root_files_or_other_dirs() -> None:
     files = ["README.md", ".gitattributes", "manifest.json", "notes.txt", "docs/x", "sft/a", "sft"]
     assert pub.stale_paths(files, ["sft/b"]) == ["sft/a"]
     assert pub.stale_paths(["sft/manifest.json"], []) == ["sft/manifest.json"]
+
+
+def test_grounded_build_over_a_grounded_parent_keeps_the_grounded_files(
+    tmp_path: Path, tracker: Tracker, built: BuildResult
+) -> None:
+    make_grounded(built, tmp_path)
+    hub = seeded_hub()
+    hub.files.update({(PARENT, p): b"old grounded" for p in GROUNDED_FILES})
+    done = run_pub(hub, tracker, built, fz.FreezeIndex(tmp_path / "runs"))
+    assert not [p for p in done.deleted if p.startswith("grounded/")]
+    tree = set(hub.uploads[0]["tree"])
+    assert tree >= GROUNDED_FILES and "grounded/manifest.json" in tree
+    assert hub.files[(done.revision, "grounded/manifest.json")] != b"old grounded"
+
+
+def test_plain_build_over_a_grounded_parent_deletes_every_grounded_path(
+    tracker: Tracker, built: BuildResult
+) -> None:
+    hub = seeded_hub()
+    hub.files.update({(PARENT, p): b"old grounded" for p in GROUNDED_FILES})
+    done = run_publish(hub, tracker, built, freeze=True)
+    gone = {p for p in done.deleted if p.startswith("grounded/")}
+    assert gone == GROUNDED_FILES | {EVAL_G} and "grounded/manifest.json" in gone
+    assert not [p for p in hub.uploads[0]["tree"] if p.startswith("grounded/")]
+    assert hub.list_files(REPO, "dataset", PARENT) == sorted({*OLD, *GROUNDED_FILES})
+
+
+def test_fake_hub_refuses_a_delete_of_a_path_not_in_the_parent(
+    tracker: Tracker, built: BuildResult, tmp_path: Path
+) -> None:
+    hub = seeded_hub()
+    with pytest.raises(OSError, match="missing"):
+        hub.commit_files(REPO, "dataset", tmp_path, [], ["sft/nope.jsonl"], "m", PARENT)

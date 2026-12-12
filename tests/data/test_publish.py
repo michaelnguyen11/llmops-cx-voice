@@ -67,7 +67,11 @@ class FakeHub:
             raise OSError("412: parent commit is not the head of main")
         self._n += 1
         sha = f"{self._n:040x}"
-        tree = {p: v for (r, p), v in self.files.items() if r == self.head and p not in delete}
+        parent = {p: v for (r, p), v in self.files.items() if r == self.head}
+        missing = sorted(set(delete) - set(parent))
+        if missing:  # the real Hub rejects a delete of a path that is not in the parent tree
+            raise OSError(f"404: cannot delete missing paths {missing}")
+        tree = {p: v for p, v in parent.items() if p not in delete}
         pushed = {n: (folder / n).read_bytes() for n in add}
         tree.update(pushed)
         self.files.update({(sha, p): v for p, v in tree.items()})
