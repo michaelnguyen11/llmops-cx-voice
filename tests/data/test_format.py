@@ -794,3 +794,13 @@ def test_sft_mix_refuses_an_eval_overlap() -> None:
     ds = _ds_with(100, set(), eval_ids={rows[0].id})
     with pytest.raises(fmt.MixError, match="overlap"):
         fmt._apply_sft_mix(ds, _with_share(0.5), rows, [])
+
+
+def test_sft_mix_error_names_a_zero_formula() -> None:
+    rows = _rows(3)
+    ds = _ds_with(4, set())  # round(0.1 / 0.9 * 4) == 0
+    with pytest.raises(fmt.MixError, match="too few sft/train rows"):
+        fmt._apply_sft_mix(ds, _with_share(0.1), rows, [])
+    ds = _ds_with(90, set())
+    fmt._apply_sft_mix(ds, _with_share(0.1), rows, [])
+    assert ds.mix["sft"]["requested"] == 10 and ds.mix["sft"]["actual"] == 3  # shortfall shows

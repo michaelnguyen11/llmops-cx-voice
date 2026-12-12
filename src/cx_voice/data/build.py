@@ -49,6 +49,7 @@ from cx_voice.data.format import (
     format_dataset,
     load_persona,
     mix_error_message,
+    sft_mix_error_message,
     write_dataset,
 )
 from cx_voice.data.grounded import GroundedResult, run_retrieve, run_variants
@@ -644,6 +645,17 @@ def build_dataset(
     ds.persona = persona_rec  # task 3.6: the persona in the teacher_prompt rows
     if ds.mix.get("empty_sources"):
         emit("WARNING: " + mix_error_message(ds.mix["empty_sources"], ds.mix["available"]))
+    sft_mix = ds.mix.get("sft")
+    if sft_mix and sft_mix["actual"] == 0 and sft_mix["base_share"] > 0:  # pilot builds only
+        emit(
+            "WARNING: "
+            + sft_mix_error_message(
+                sft_mix["base_share"],
+                sft_mix["requested"],
+                sft_mix["available"],
+                sft_mix["excluded_near_dup_eval"],
+            )
+        )
     by_source = _format_by_source(ds)
     stages.append(StageCount("format", len(scored_convs), sum(by_source.values()), by_source))
     stage_done("format", len(scored_convs), sum(by_source.values()), fmt_rep.as_metrics())

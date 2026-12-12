@@ -559,6 +559,8 @@ def sft_tool_row(conv: Conversation, report: FormatReport) -> SFTRow | None:
 
 
 def _norm_query(q: str) -> str:
+    # ASCII only: every xLAM query has Latin letters; an all non-Latin query would normalise to ""
+    # and match any other such query (conservatively, as a near-duplicate)
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", q.lower())).strip()
 
 
@@ -808,16 +810,14 @@ def _apply_sft_mix(
     in_opsd = {r.id for r in ds.opsd_base}
     fresh = [r for r in pool if r.id not in in_opsd]
     reused = [r for r in pool if r.id in in_opsd]
-    target = min(len(pool), round(share / (1 - share) * len(ds.sft_train)))
+    requested = round(share / (1 - share) * len(ds.sft_train))
+    target = min(len(pool), requested)
     rng = random.Random(f"{cfg.split.seed}:sft:base")
     picked = rng.sample(fresh, min(target, len(fresh)))
     if len(picked) < target:
         picked += rng.sample(reused, target - len(picked))
     if target == 0 and ds.sft_train and strict:
-        raise MixError(
-            f"sft mix: mix.sft.base={share} but no tool rows are left ({len(rows)} built, "
-            f"{len(near)} near-duplicates of eval queries); set the share to 0 or fix the source"
-        )
+        raise MixError(sft_mix_error_message(share, requested, len(rows), len(near)))
     eval_ids = {i.id for i in ds.eval_items if i.kind == "tool"}
     if eval_ids & {r.id for r in picked}:  # split_of keeps them apart; never trust that blindly
         raise MixError("sft/base: tool rows overlap the eval tool items")
@@ -828,9 +828,19 @@ def _apply_sft_mix(
         "available": len(rows),
         "excluded_near_dup_eval": len(near),
         "not_in_opsd_base": len(fresh),
+        "requested": requested,
         "target": target,
         "actual": len(ds.sft_base),
     }
+
+
+def sft_mix_error_message(share: float, requested: int, built: int, near: int) -> str:
+    """Why ``mix.sft.base > 0`` gave no tool rows: the formula rounded to 0, or none were left."""
+    if requested == 0:
+        why = "round(share / (1 - share) * len(sft/train)) is 0 (too few sft/train rows)"
+    else:
+        why = f"no tool rows are left ({built} built, {near} near-duplicates of eval queries)"
+    return f"sft mix: mix.sft.base={share} but {why}; set the share to 0 or fix the source"
 
 
 def _count_rows(ds: FormattedDataset, rep: FormatReport) -> None:

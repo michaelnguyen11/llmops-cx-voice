@@ -182,6 +182,9 @@ class FilePlan:
     val: str | None
     legacy_val: str | None = None
     """Pre-1.6 name of the val file (``dev.jsonl``), used only when the revision has no ``val``."""
+    optional: tuple[str, ...] = ()
+    """Train files added to ``dataset`` when the revision has rows in them (task 3.2:
+    ``sft/base.jsonl``, the xLAM tool rows); missing or empty: left out, with a note."""
 
 
 @dataclass(frozen=True)
@@ -230,6 +233,9 @@ class Prepared:
     files: list[str]
     injected: list[str]
     val_note: str | None
+    train_files: list[str]
+    """Dataset-relative files in ``dataset`` (task 3.2: ``sft/base.jsonl`` when it has rows)."""
+    data_note: str | None
     val_file: str | None
     val_legacy: bool
     adapter_sha: str | None
@@ -256,7 +262,11 @@ def file_plan(kind: Kind, variant: str) -> FilePlan:
     """Dataset files to inject (spec 3.3); ``variant`` is ``grounded`` or ``plain``."""
     pre = "grounded/" if variant == "grounded" else ""
     if kind == "sft":
-        return FilePlan((f"{pre}sft/train.jsonl",), f"{pre}sft/test.jsonl", f"{pre}sft/dev.jsonl")
+        # grounded SFT has no tool file (the grounded build writes none under grounded/)
+        optional = () if variant == "grounded" else ("sft/base.jsonl",)
+        return FilePlan(
+            (f"{pre}sft/train.jsonl",), f"{pre}sft/test.jsonl", f"{pre}sft/dev.jsonl", optional
+        )
     if variant == "grounded":
         return FilePlan(("grounded/opsd/voice.jsonl",), None)
     return FilePlan(("opsd/voice.jsonl", "opsd/base.jsonl"), None)
@@ -542,7 +552,7 @@ def _prepare_in(
 ) -> Prepared:
     status, prov = provenance_
     run_id, kind, variant = ids
-    patterns = [*plan.dataset, *(f for f in (plan.val, plan.legacy_val) if f)]
+    patterns = [*plan.dataset, *plan.optional, *(f for f in (plan.val, plan.legacy_val) if f)]
     data_dir = _download(deps, status, run_dir, patterns)
     for rel in plan.dataset:
         if not has_rows(data_dir / rel):
@@ -596,7 +606,10 @@ def _prepare_in(
         if not (adir / path).is_dir():
             raise Refused(f"adapter {opts.adapter}: no folder {path} in {deps.model_repo}")
         adapter_local = str(adir / path)
-    dataset = [str(data_dir / rel) for rel in plan.dataset]
+    extra = [rel for rel in plan.optional if has_rows(data_dir / rel)]
+    absent = [rel for rel in plan.optional if rel not in extra]
+    data_note = f"no rows in {', '.join(absent)}: not part of the training data" if absent else None
+    dataset = [str(data_dir / rel) for rel in (*plan.dataset, *extra)]
     resolved = inject_keys(cfg, run_dir, run_id, kind, dataset, val, adapter_local, opts.max_steps)
     injected = [k for k in resolved if k not in cfg or resolved[k] != cfg[k]]
     (run_dir / "resolved.yaml").write_text(yaml.safe_dump(resolved, sort_keys=False))
@@ -617,7 +630,7 @@ def _prepare_in(
         git_sha=git_sha,
         git_dirty=dirty,
     )
-    files = [*plan.dataset, *([val_rel] if val_rel and val else [])]
+    files = [*plan.dataset, *extra, *([val_rel] if val_rel and val else [])]
     prep = Prepared(
         run_id=run_id,
         kind=kind,
@@ -630,6 +643,8 @@ def _prepare_in(
         files=files,
         injected=injected,
         val_note=val_note,
+        train_files=[*plan.dataset, *extra],
+        data_note=data_note,
         val_file=val_file,
         val_legacy=legacy and bool(val),
         adapter_sha=adapter_sha,
@@ -697,6 +712,7 @@ def run_tags(opts: RunOptions, prep: Prepared) -> dict[str, str]:
         tags["cxv.experiment_only_reason"] = ",".join(prov.reasons)
     if prov.partial is not None:
         tags["cxv.dataset_partial"] = "true" if prov.partial else "false"
+    tags["cxv.train_files"] = ",".join(prep.train_files)
     if prep.val_file:
         tags["cxv.val_file"] = prep.val_file
         tags["cxv.val_legacy_split"] = "true" if prep.val_legacy else "false"
@@ -750,8 +766,11 @@ def _run(deps: RunDeps, opts: RunOptions, log: Log) -> Result:
 
 def _base_payload(prep: Prepared) -> dict[str, Any]:
     note = {"val_note": prep.val_note} if prep.val_note else {}
+    if prep.data_note:
+        note["data_note"] = prep.data_note
     return {
         **note,
+        "train_files": prep.train_files,
         "run_id": prep.run_id,
         "kind": prep.kind,
         "variant": prep.variant,
