@@ -994,3 +994,46 @@ def test_finish_retry_after_failed_upload_pushes_once(
     files = hub.uploads[0]["files"]
     assert "/hf-cache/" not in files["README.md"]  # type: ignore[index]
     assert not {"args.json", "training_args.bin"} & set(files)  # type: ignore[arg-type]
+
+
+# --- sft/base.jsonl (task 3.2) ----------------------------------------------------------------
+
+
+def test_sft_tool_file_joins_the_training_data(deps: RunDeps, hub: FakeHub) -> None:
+    hub.dataset_files["sft/base.jsonl"] = '{"messages": [], "tools": []}\n'
+    code, out = run(deps, SFT, dry_run=True)
+    assert code == 0 and "data_note" not in out
+    assert out["train_files"] == ["sft/train.jsonl", "sft/base.jsonl"]
+    assert out["files"] == ["sft/train.jsonl", "sft/base.jsonl", "sft/test.jsonl"]
+    resolved = yaml.safe_load(Path(out["resolved"]).read_text())
+    data = deps.settings.cxv_runs_dir / out["run_id"] / "inputs" / "data"
+    assert resolved["dataset"] == [str(data / "sft/train.jsonl"), str(data / "sft/base.jsonl")]
+    assert resolved["val_dataset"] == [str(data / "sft/test.jsonl")]  # val stays voice-only
+
+
+@pytest.mark.parametrize("content", [None, ""])
+def test_missing_or_empty_sft_tool_file_is_noted(
+    deps: RunDeps, hub: FakeHub, content: str | None
+) -> None:
+    if content is not None:
+        hub.dataset_files["sft/base.jsonl"] = content
+    code, out = run(deps, SFT, dry_run=True)
+    assert code == 0 and out["train_files"] == ["sft/train.jsonl"]
+    assert out["data_note"] == "no rows in sft/base.jsonl: not part of the training data"
+
+
+def test_grounded_and_opsd_runs_never_take_the_sft_tool_file(deps: RunDeps, hub: FakeHub) -> None:
+    hub.dataset_files["sft/base.jsonl"] = '{"messages": [], "tools": []}\n'
+    for swift, want in (
+        (SFT_G, ["grounded/sft/train.jsonl"]),
+        (OPSD, ["opsd/voice.jsonl", "opsd/base.jsonl"]),
+    ):
+        code, out = run(deps, swift, dry_run=True)
+        assert code == 0 and out["train_files"] == want and "data_note" not in out
+
+
+def test_train_files_tag_on_both_runs(deps: RunDeps, tracker: Tracker, hub: FakeHub) -> None:
+    hub.dataset_files["sft/base.jsonl"] = '{"messages": [], "tools": []}\n'
+    _, out = run(deps)
+    for rid in (out["parent_run_id"], out["child_run_id"]):
+        assert tags_of(tracker, rid)["cxv.train_files"] == "sft/train.jsonl,sft/base.jsonl"
