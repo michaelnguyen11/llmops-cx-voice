@@ -133,6 +133,7 @@ def test_a_rebuild_reports_one_call_count_and_names_the_scoring_cycle(
         return SimpleNamespace(
             version="v1", repo="r", revision="x", run_id=kw["run_id"], eval_state="new",
             partial=False, plain_eval_state="new", grounded_eval_state=None, warnings=(),
+            deleted=(),
         )  # fmt: skip
 
     monkeypatch.setattr(cli_ops, "_preflight", lambda *a, **k: None)

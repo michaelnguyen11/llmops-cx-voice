@@ -30,7 +30,7 @@ import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Final, Literal
 
 from cx_voice.common.config import DataConfig
 from cx_voice.common.hub import HubClient, check_tag
@@ -45,6 +45,11 @@ from cx_voice.data.publish_errors import PublishRefused as PublishRefused
 from cx_voice.data.variants import GROUNDED_MANIFEST
 
 CARD = "README.md"
+DATA_DIRS: Final = ("sft", "opsd", "eval", "grounded")
+"""Top-level repo dirs the build writes (``format.py``: ``sft/``, ``opsd/``, ``eval/``;
+``variants.py``: ``grounded/{sft,opsd,eval}/`` and ``grounded/manifest.json``). Only files under
+these are ever pruned by a publish; ``README.md``, ``.gitattributes``, ``manifest.json`` and
+anything else at the root are never deleted."""
 RUN_NAME_PREFIX = "data-build"
 VERSION_TAG = "dataset_version"
 _VERSION = re.compile(r"^v(\d+)$")
@@ -54,6 +59,7 @@ EvalState = Literal["new", "identical", "skipped", "untagged_provisional"]
 PARTIAL_TAG = "cxv.partial"
 PROVISIONAL_TAG = gp.PROVISIONAL_TAG
 CARD_NOTES_PARAM = "card_notes"
+DELETED_PARAM = "publish.deleted"
 
 
 @dataclass(frozen=True)
@@ -73,6 +79,8 @@ class Published:
     or ``None`` (no grounded eval file)."""
     grounded_provisional: bool | None = None
     warnings: tuple[str, ...] = field(default_factory=tuple)
+    deleted: tuple[str, ...] = field(default_factory=tuple)
+    """Paths the commit deleted (stale files of the parent revision, see :func:`stale_paths`)."""
 
 
 # --- version and eval checks -----------------------------------------------------------------
@@ -107,6 +115,21 @@ def check_eval_frozen(
 def is_eval_file(name: str) -> bool:
     """``eval/eval-vE.jsonl`` and anything under an ``eval`` directory (grounded eval included)."""
     return "eval" in Path(name).parts[:-1]
+
+
+def stale_paths(repo_files: Sequence[str], uploaded: Sequence[str]) -> list[str]:
+    """Files of the parent tree under :data:`DATA_DIRS` that the new version does not upload.
+
+    A version's tree must equal what its manifests list plus the card and manifests, so a path an
+    earlier version had (``sft/dev.jsonl`` before the dev to test rename) or an eval file a
+    partial or provisional publish leaves out is deleted by the new commit. Nothing is lost:
+    older versions keep those files under their own ``vN`` tags, and ``eval-vE`` /
+    ``eval-grounded-vE`` are tags on the commit that created them, not the branch.
+    """
+    keep = {*uploaded, MANIFEST, CARD}
+    return sorted(
+        f for f in repo_files if "/" in f and f.split("/", 1)[0] in DATA_DIRS and f not in keep
+    )
 
 
 def partial_banner(result: BuildResult) -> str:
@@ -613,10 +636,22 @@ def publish(
     warnings: list[str] = []
     try:
         card = _link_run(cfg, result, version, git, run_id, attempt_group, plan, card_notes)
-        revision = _push(hub, repo, result, version, ev, plan, head)
+        revision, deleted = _push(hub, repo, result, version, ev, plan, head)
         key = _record_published(freeze_index, plan, repo, version, revision, warnings)
         with default_http_retries():
-            _log_run(tracker, run_id, cfg, result, version, revision, git, plan, card, card_notes)
+            _log_run(
+                tracker,
+                run_id,
+                cfg,
+                result,
+                version,
+                revision,
+                git,
+                plan,
+                card,
+                card_notes,
+                deleted,
+            )
             _log_key(tracker, run_id, key, warnings)
     except BaseException:
         if own_run:
@@ -636,6 +671,7 @@ def publish(
         grounded_eval_state="untagged_provisional" if plan.provisional else plan.grounded_state,
         grounded_provisional=None if plan.grounded is None else plan.provisional,
         warnings=tuple(warnings),
+        deleted=tuple(deleted),
     )
 
 
@@ -748,12 +784,17 @@ def _push(
     ev: int,
     plan: _EvalPlan,
     head: str,
-) -> str:
+) -> tuple[str, list[str]]:
     """One commit on top of ``head`` (a racing build fails instead of leaving an untagged commit).
 
     Only the manifests' files plus ``manifest.json``, ``grounded/manifest.json`` and
-    ``README.md`` are uploaded. The eval files are always part of the commit (identical bytes
-    change nothing). Tags, only for a final grounded eval or a plain build: ``eval-grounded-vE``
+    ``README.md`` are uploaded. A complete build's eval files are part of the commit (identical
+    bytes change nothing); a partial build leaves them out. Files of ``head`` under
+    :data:`DATA_DIRS` that are not uploaded are deleted in the SAME commit (``create_commit``
+    with add and delete operations, see ``HubClient.commit_files``), so the tree at ``vN`` is
+    what the manifests list. Returns ``(commit sha, deleted paths)``.
+
+    Tags, only for a final grounded eval or a plain build: ``eval-grounded-vE``
     (when new), ``eval-vE`` (when new), then ``vN``, so a failure between the tags never leaves a
     ``vN`` without its eval tags. A provisional grounded eval creates only ``vN``.
     """
@@ -763,6 +804,7 @@ def _push(
         gfiles = [n for n in plan.gm["files"] if not (result.partial and is_eval_file(n))]
         gfiles.append(GROUNDED_MANIFEST)
     allow = [*files, *gfiles, MANIFEST, CARD]
+    deleted = stale_paths(hub.list_files(repo, "dataset", head), allow)
     with tempfile.TemporaryDirectory() as tmp:
         folder = result.out_dir
         if result.partial:  # upload a staged copy: the eval-stripped manifest is the Hub's only
@@ -780,20 +822,21 @@ def _push(
                     + "\n",
                     encoding="utf-8",
                 )
-        revision = hub.upload_folder(
-            repo,
-            "dataset",
-            folder,
-            f"cx-voice data {version}",
-            allow_patterns=allow,
-            parent_commit=head,
+        revision = hub.commit_files(
+            repo, "dataset", folder, allow, deleted, f"cx-voice data {version}", head
         )
     if plan.grounded_tag_new and plan.grounded is not None:
         hub.create_tag(repo, "dataset", plan.grounded.key.tag, revision=revision)
     if plan.plain_tag_new:  # never for "identical" or a partial build ("skipped")
         hub.create_tag(repo, "dataset", f"eval-v{ev}", revision=revision)
     hub.create_tag(repo, "dataset", version, revision=revision)
-    return revision
+    return revision, deleted
+
+
+def _deleted_param(deleted: Sequence[str], limit: int = 400) -> str:
+    """Comma-joined deleted paths for the MLflow param, cut to ``limit`` characters."""
+    text = ",".join(deleted) or "none"
+    return text if len(text) <= limit else f"{text[: limit - 24]}...({len(deleted)} paths)"
 
 
 def _log_run(
@@ -807,6 +850,7 @@ def _log_run(
     plan: _EvalPlan,
     card: str,
     card_notes: Sequence[str] = (),
+    deleted: Sequence[str] = (),
 ) -> None:
     repo = cfg.output_repo
     tracker.log_config(run_id, cfg.model_dump(mode="json"), data_config_hash(cfg))
@@ -831,6 +875,7 @@ def _log_run(
             "git_dirty": str(git[1]).lower(),
             "student_system_sha256": str(result.manifest["student_system_sha256"]),
             **_persona_params(result.manifest.get("persona")),
+            DELETED_PARAM: _deleted_param(deleted),
             "scored": str(result.scored).lower(),
             "score_backend": result.score_backend or "none",
             "score_cli_version": result.score_cli_version or "none",
