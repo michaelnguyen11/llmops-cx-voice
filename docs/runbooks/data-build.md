@@ -183,6 +183,8 @@ the run before any call.
 The repo `data.output_repo` must already exist (it is never created). One commit is pushed, then
 tag `eval-vE` (when new) and then `vN`. The commit is pinned to the `main` sha read during the checks (`parent_commit`), so a racing build fails instead of leaving an untagged commit; only the manifest's files plus `manifest.json` and `README.md` are uploaded. Hub tags: `vN`, `eval-vE`, `vN-approved`.
 
+**Clean tree.** The same commit also deletes every file of the parent `main` under `sft/`, `opsd/`, `eval/` and `grounded/` that this version does not upload (a renamed `sft/dev.jsonl`, or the eval files a partial or provisional publish leaves out), so the tree at `vN` equals its manifests. `README.md`, `.gitattributes`, `manifest.json` and anything outside those dirs are kept. Older versions keep their files under their own tags, and `eval-vE` tags point at commits, not the branch. The deleted paths are in the build output (`deleted`) and the MLflow param `publish.deleted`; check them after a publish following a rename.
+
 - **Grounded builds** are no longer refused for publishing (the N6 guard is gone, G.5). Their targets carry
   `{{link:n}}` (spec §2.2); check `links` in `grounded/manifest.json` first. Template v2 changes every
   grounded row, so build with a new eval version (`--eval-version E+1`).

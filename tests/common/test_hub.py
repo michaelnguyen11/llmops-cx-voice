@@ -90,3 +90,27 @@ def test_upload_folder_passes_ignore_patterns(tmp_path: Path) -> None:
     api.upload_folder.return_value = SimpleNamespace(oid="c0ffee")
     HubClient("tok", api).upload_folder("a/b", "dataset", tmp_path, "m", ignore_patterns=["eval/*"])
     assert api.upload_folder.call_args.kwargs["ignore_patterns"] == ["eval/*"]
+
+
+def test_commit_files_is_one_create_commit_with_deletes_and_adds(tmp_path: Path) -> None:
+    (tmp_path / "sft").mkdir()
+    (tmp_path / "sft" / "test.jsonl").write_text("x")
+    api = MagicMock()
+    api.create_commit.return_value = SimpleNamespace(oid="c0ffee")
+    sha = HubClient("tok", api).commit_files(
+        "a/b", "dataset", tmp_path, ["sft/test.jsonl"], ["sft/dev.jsonl"], "m", "p" * 40
+    )
+    assert sha == "c0ffee" and api.create_commit.call_count == 1
+    kw = api.create_commit.call_args.kwargs
+    assert kw["parent_commit"] == "p" * 40 and kw["repo_type"] == "dataset"
+    assert [(type(o).__name__, o.path_in_repo) for o in kw["operations"]] == [
+        ("CommitOperationDelete", "sft/dev.jsonl"),
+        ("CommitOperationAdd", "sft/test.jsonl"),
+    ]
+
+
+def test_list_files_pins_the_revision() -> None:
+    api = MagicMock()
+    api.list_repo_files.return_value = ["a", "sft/b"]
+    assert HubClient("tok", api).list_files("a/b", "dataset", "abc") == ["a", "sft/b"]
+    assert api.list_repo_files.call_args.kwargs["revision"] == "abc"

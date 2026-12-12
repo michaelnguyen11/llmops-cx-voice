@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import Literal
 
-from huggingface_hub import HfApi, snapshot_download
+from huggingface_hub import CommitOperationAdd, CommitOperationDelete, HfApi, snapshot_download
 
 RepoType = Literal["dataset", "model"]
 _TAG = re.compile(r"^(v\d+|v\d+-approved|eval-v\d+|eval-grounded-v\d+)$")
@@ -59,6 +59,41 @@ class HubClient:
             parent_commit=parent_commit,
         )
         return str(info.oid)
+
+    def commit_files(
+        self,
+        repo_id: str,
+        repo_type: RepoType,
+        folder: Path,
+        add: list[str],
+        delete: list[str],
+        message: str,
+        parent_commit: str | None = None,
+    ) -> str:
+        """Add the ``add`` files of ``folder`` and delete the ``delete`` repo paths in ONE commit.
+
+        ``HfApi.create_commit`` makes exactly one commit for all operations (huggingface_hub
+        ``hf_api.py`` ``create_commit``); ``upload_folder`` may split a large folder into several
+        commits (``_upload_pipeline.py``), so it cannot give a version a clean tree atomically.
+        With ``parent_commit`` the commit fails when ``main`` has moved. Returns the commit sha.
+        """
+        ops: list[CommitOperationAdd | CommitOperationDelete] = [
+            CommitOperationDelete(path_in_repo=p, is_folder=False) for p in delete
+        ]
+        ops += [CommitOperationAdd(path_in_repo=n, path_or_fileobj=str(folder / n)) for n in add]
+        info = self.api.create_commit(
+            repo_id=repo_id,
+            repo_type=repo_type,
+            operations=ops,
+            commit_message=message,
+            parent_commit=parent_commit,
+        )
+        return str(info.oid)
+
+    def list_files(self, repo_id: str, repo_type: RepoType, revision: str) -> list[str]:
+        """Paths of all files of the repo at ``revision`` (sha, tag or branch)."""
+        files = self.api.list_repo_files(repo_id, repo_type=repo_type, revision=revision)
+        return [str(f) for f in files]
 
     def repo_exists(self, repo_id: str, repo_type: RepoType) -> bool:
         return bool(self.api.repo_exists(repo_id, repo_type=repo_type))

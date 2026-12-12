@@ -670,6 +670,8 @@ def _execute(
         payload["plain_eval_state"] = pub.plain_eval_state
     if pub.grounded_eval_state is not None:
         payload["grounded_eval_state"] = pub.grounded_eval_state
+    if pub.deleted:
+        payload["deleted"] = list(pub.deleted)
     if pub.warnings:
         payload["warnings"] = [*payload.get("warnings", []), *pub.warnings]
     return 0, payload

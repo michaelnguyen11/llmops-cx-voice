@@ -48,30 +48,38 @@ class FakeHub:
     def read_file(self, repo_id: str, repo_type: str, path: str, revision: str) -> bytes:
         return self.files[(self.tags.get(revision, revision), path)]
 
-    def upload_folder(
+    def list_files(self, repo_id: str, repo_type: str, revision: str) -> list[str]:
+        rev = self.tags.get(revision, revision)
+        return sorted(p for r, p in self.files if r == rev)
+
+    def commit_files(
         self,
         repo_id: str,
         repo_type: str,
         folder: Path,
+        add: list[str],
+        delete: list[str],
         message: str,
-        path_in_repo: str | None = None,
-        ignore_patterns: list[str] | None = None,
-        allow_patterns: list[str] | None = None,
         parent_commit: str | None = None,
     ) -> str:
+        """One commit: the parent tree minus ``delete`` plus ``add`` (atomic)."""
         if parent_commit != self.head:
             raise OSError("412: parent commit is not the head of main")
         self._n += 1
         sha = f"{self._n:040x}"
-        allow = set(allow_patterns or [])
-        pushed = {
-            p.relative_to(folder).as_posix(): p.read_bytes()
-            for p in folder.rglob("*")
-            if p.is_file() and (not allow or p.relative_to(folder).as_posix() in allow)
-        }
-        self.files.update({(sha, k): v for k, v in pushed.items()})
+        tree = {p: v for (r, p), v in self.files.items() if r == self.head and p not in delete}
+        pushed = {n: (folder / n).read_bytes() for n in add}
+        tree.update(pushed)
+        self.files.update({(sha, p): v for p, v in tree.items()})
         self.uploads.append(
-            {"sha": sha, "files": sorted(pushed), "parent": parent_commit, "allow": allow_patterns}
+            {
+                "sha": sha,
+                "files": sorted(pushed),
+                "parent": parent_commit,
+                "allow": add,
+                "deleted": sorted(delete),
+                "tree": sorted(tree),
+            }
         )
         self.head = sha
         return sha
@@ -264,7 +272,7 @@ def test_failed_push_marks_run_failed(
     def boom(*a: Any, **k: Any) -> str:
         raise OSError("hub down")
 
-    monkeypatch.setattr(hub, "upload_folder", boom)
+    monkeypatch.setattr(hub, "commit_files", boom)
     with pytest.raises(OSError):
         run_publish(hub, tracker, built)
     run_id = tracker.client.search_runs([tracker.experiment_id()])[0].info.run_id
