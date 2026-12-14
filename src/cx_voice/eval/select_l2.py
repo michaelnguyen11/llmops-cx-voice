@@ -3,47 +3,45 @@
 For every prompt of the selection set (``cx_voice.eval.select_set``), Claude sees the
 conversation and two candidate next agent messages and picks the one a real human support agent
 wrote (``A``, ``B`` or ``TIE``, with one sentence of reasoning). Each pair runs in **both orders**
-(candidate as A, then as B), so a candidate costs at most ``2 * n`` calls (600 for n = 300).
+(candidate as A, then as B): ``2 * n`` judge items per candidate.
 
 Rubric: the ``# Human-likeness (pairwise)`` section of ``resources/judge_rubric.md`` plus a fixed
 answer-format paragraph (``ANSWER_FORMAT``); the report records the sha256 of that system text.
-The correctness / policy section of the rubric is not used here (selection only).
 
-**Outcome per prompt** (spec 5: "disagreements count as ties"):
+**Outcome per prompt** (spec 5: "disagreements count as ties"): both orders pick the candidate:
+win (1); both pick the reference: loss (0); else a tie (0.5) of one kind: ``judge_tie`` (TIE in an
+order), ``disagree`` (the orders picked different replies), ``identical`` (whitespace-equal
+replies, no call) or ``failed`` (a verdict failed, or was not run because the cap was reached).
 
-* both orders pick the candidate: win (1); both pick the reference: loss (0);
-* anything else (TIE in either order, the two orders disagreeing, or a failed verdict): tie (0.5).
-  A failed verdict is counted, never dropped (``failed`` in the report), so a judge that fails on
-  a hard prompt cannot raise a win rate. Identical replies are a tie without a call.
+**Report** (:func:`l2_report`): ``win_rate`` (failures as ties) with a percentile bootstrap 95%
+interval over prompts (both orders of a pair stay together), the range with failures counted as
+losses / wins, W/L, tie kinds, an exact sign test of wins vs losses, ``position_flip_rate`` (spec 5
+calibration: share of fully answered prompts whose two orders map to different answers) with the
+both-A / both-B counts, and the share of decisive prompts won by the longer reply. A result is
+``selection_eligible`` only with no retryable failure and at most ``MAX_FAILED_PROMPT_SHARE`` of
+prompts failed; failed verdicts are listed by reason.
 
-**Report**: ``win_rate`` = mean outcome over prompts, with a percentile bootstrap 95% interval over
-prompts (the prompt is the resampling unit, so the two orders of one pair stay together; 2,000
-resamples, ``random.Random(seed)``); ``wins`` / ``ties`` / ``losses``; ``decisive_win_rate`` =
-wins / (wins + losses); ``position_bias_rate`` = share of prompts with two valid non-TIE verdicts
-where the judge picked the same POSITION in both orders (so it changed its mind when the order
-changed); ``a_share`` = share of valid non-TIE verdicts that picked A (0.5 is unbiased).
-
-**Call cap** (owner decision: judge calls approved for selection only, at most 600 per candidate):
-:class:`CallLedger` keeps the number of real calls made per candidate in the store directory,
-across runs. :func:`judge_pairs` refuses (``CapExceeded``, before any call) when the calls already
-made plus the calls still needed would exceed ``cap``. Verdicts read from the resumable
-:class:`~cx_voice.common.judge.JudgeStore` cost nothing; a retryable failure is not stored and
-needs a new call, which the ledger counts. The store lives under
-``$CXV_RUNS_DIR/eval-select/judge-<spec digest>/``, never under the data scoring stores.
-
-Tracing: pass a :class:`~cx_voice.common.judge_trace.JudgeObserver` with ``sample=1.0`` and an
-MLflow sink; every real call becomes a trace.
-
-Host code: no swift, vllm, trl or unsloth imports.
+**Call cap** (owner: judge calls approved for selection only, at most 600 per candidate): one
+:class:`CallLedger` (``$CXV_RUNS_DIR/eval-select/calls.json``, flock-held during a run) counts
+real calls per candidate identity across runs and judge settings. :func:`judge_pairs` refuses
+before any call when the items alone exceed the cap, then judges in chunks reserved at the worst
+case (``claude_cli`` retries an item up to ``MAX_ATTEMPTS`` times) and reconciled to the real count
+in a ``finally``, so the cap holds even if every call is retried and a stopped run gives back what
+it did not use. Stored verdicts (the scorer's own resumable store under ``eval-select/``, never
+the data scoring stores) cost nothing.
 """
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
+import math
 import random
 import re
-from collections.abc import Mapping, Sequence
+from collections import Counter
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -55,16 +53,18 @@ from cx_voice.common.config import JudgeConfig
 from cx_voice.common.judge import (
     CLI_BACKEND,
     DEFAULT_EFFORT,
-    CallObserver,
     Judge,
     JudgeError,
     JudgeItem,
     JudgeSpec,
     JudgeStore,
     Scorer,
+    Verdict,
     make_client,
 )
 from cx_voice.common.judge_cli import DEFAULT_CONCURRENCY, DEFAULT_TIMEOUT_S, ClaudeCliJudge
+from cx_voice.common.judge_cli import MAX_ATTEMPTS as CLI_MAX_ATTEMPTS
+from cx_voice.common.judge_trace import JudgeObserver
 
 RUBRIC_PATH: Final = Path(__file__).resolve().parents[3] / "resources" / "judge_rubric.md"
 SECTION: Final = "# Human-likeness (pairwise)"
@@ -82,6 +82,9 @@ MAX_REPLY_CHARS: Final = 3000
 BOOTSTRAP_RESAMPLES: Final = 2000
 CI_LEVEL: Final = 0.95
 LEDGER_FILE: Final = "calls.json"
+MAX_FAILED_PROMPT_SHARE: Final = 0.02
+"""A result is ``selection_eligible`` only with no retryable failure and at most this share of
+prompts with a failed verdict (ml-engineer review of 4.2)."""
 
 PAIRWISE_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -127,8 +130,9 @@ def system_sha256(system: str | None = None) -> str:
 
 
 def _esc(text: str, limit: int) -> str:
-    clipped = text if len(text) <= limit else text[:limit] + " [clipped]"
-    return clipped.replace("<", "&lt;")
+    """Escape for the tag frame. Clipping is silent: a marker on one reply would tell the judge
+    which one ran long (replies over the limit are rare and counted by L1's length stats)."""
+    return text[:limit].replace("&", "&amp;").replace("<", "&lt;")
 
 
 _ROLE = {"user": "customer", "assistant": "agent", "tool": "system action"}
@@ -200,24 +204,50 @@ def make_judge(
 
 
 class CallLedger:
-    """Real judge calls made per candidate, persisted next to the store (``calls.json``)."""
+    """Real judge calls per candidate, one file for all judge settings, locked while in use.
 
-    def __init__(self, root: Path) -> None:
-        self.path = root / LEDGER_FILE
+    ``$CXV_RUNS_DIR/eval-select/calls.json``: ``{candidate: {"calls": n, "judges": [digest...]}}``.
+    The candidate key is a fixed identity chosen by the caller (the adapter's ``repo@revision``
+    or the train run id), never a free label, and the judge-settings digests are recorded for
+    audit only: changing the rubric or model does NOT reset a candidate's allowance.
+    :meth:`hold` takes an exclusive, non-blocking ``flock`` on ``calls.lock``; a second run
+    (any candidate) is refused while one holds it.
+    """
 
-    def _read(self) -> dict[str, int]:
+    def __init__(self, runs_dir: Path) -> None:
+        self.root = runs_dir / "eval-select"
+        self.path = self.root / LEDGER_FILE
+        self._lock_path = self.root / "calls.lock"
+
+    @contextmanager
+    def hold(self) -> Iterator[None]:
+        self.root.mkdir(parents=True, exist_ok=True)
+        with self._lock_path.open("a") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise JudgeError("another selection judge run holds the call ledger") from None
+            try:
+                yield
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+
+    def _read(self) -> dict[str, dict[str, Any]]:
         if not self.path.is_file():
             return {}
         raw = json.loads(self.path.read_text())
-        return {str(k): int(v) for k, v in raw.items()}
+        return {str(k): dict(v) for k, v in raw.items()}
 
     def made(self, candidate: str) -> int:
-        return self._read().get(candidate, 0)
+        return int(self._read().get(candidate, {}).get("calls", 0))
 
-    def add(self, candidate: str, calls: int) -> None:
+    def add(self, candidate: str, calls: int, judge_digest: str | None = None) -> None:
         data = self._read()
-        data[candidate] = data.get(candidate, 0) + calls
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        entry = data.setdefault(candidate, {"calls": 0, "judges": []})
+        entry["calls"] = max(0, int(entry["calls"]) + calls)
+        if judge_digest and judge_digest not in entry["judges"]:
+            entry["judges"].append(judge_digest)
+        self.root.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
         tmp.replace(self.path)
@@ -230,37 +260,67 @@ class Pair:
     candidate: str
     reference: str
 
+    @property
+    def identical(self) -> bool:
+        return " ".join(self.candidate.split()) == " ".join(self.reference.split())
+
+
+@dataclass(frozen=True)
+class Answer:
+    """One order's judge answer: ``winner`` (``A``/``B``/``TIE``) or a failure ``reason``."""
+
+    winner: str | None = None
+    reason: str | None = None
+    retryable: bool = False
+
 
 @dataclass(frozen=True)
 class PairResult:
     item_id: str
-    ab: str | None
-    """Judge answer with the candidate as A (``A``/``B``/``TIE``), ``None`` when it failed."""
-    ba: str | None
-    """Judge answer with the candidate as B."""
+    ab: Answer
+    """The candidate is message A."""
+    ba: Answer
+    """The candidate is message B."""
     identical: bool = False
+    len_diff: int = 0
+    """``len(candidate) - len(reference)`` in characters, for the length-bias check."""
+
+    def mapped(self, order: Order) -> str | None:
+        """``cand`` / ``ref`` / ``tie`` for one order, ``None`` when it failed."""
+        w = (self.ab if order == "ab" else self.ba).winner
+        if w is None:
+            return None
+        if w == "TIE":
+            return "tie"
+        return "cand" if (w == "A") == (order == "ab") else "ref"
 
     @property
-    def failed(self) -> int:
-        return 0 if self.identical else int(self.ab is None) + int(self.ba is None)
+    def failed(self) -> bool:
+        return not self.identical and (self.ab.winner is None or self.ba.winner is None)
 
     @property
-    def outcome(self) -> float:
+    def kind(self) -> str:
+        """``win``, ``loss``, or the kind of tie: ``identical``, ``failed``, ``judge_tie``,
+        ``disagree`` (the two orders picked different candidates)."""
         if self.identical:
-            return 0.5
-        cand_ab = {"A": "cand", "B": "ref"}.get(self.ab or "")
-        cand_ba = {"B": "cand", "A": "ref"}.get(self.ba or "")
-        if cand_ab == cand_ba == "cand":
-            return 1.0
-        if cand_ab == cand_ba == "ref":
-            return 0.0
-        return 0.5
+            return "identical"
+        if self.failed:
+            return "failed"
+        a, b = self.mapped("ab"), self.mapped("ba")
+        if a == b == "cand":
+            return "win"
+        if a == b == "ref":
+            return "loss"
+        return "judge_tie" if "tie" in (a, b) else "disagree"
+
+    def outcome(self, failed_as: float = 0.5) -> float:
+        return {"win": 1.0, "loss": 0.0, "failed": failed_as}.get(self.kind, 0.5)
 
 
 def _items(pairs: Sequence[Pair]) -> list[tuple[Pair, Order, JudgeItem]]:
     out: list[tuple[Pair, Order, JudgeItem]] = []
     for p in pairs:
-        if p.candidate == p.reference:
+        if p.identical:
             continue
         for order in ("ab", "ba"):
             a, b = (p.candidate, p.reference) if order == "ab" else (p.reference, p.candidate)
@@ -272,57 +332,115 @@ def _items(pairs: Sequence[Pair]) -> list[tuple[Pair, Order, JudgeItem]]:
     return out
 
 
-def plan_calls(pairs: Sequence[Pair], store: JudgeStore | None) -> tuple[int, int]:
-    """``(judge items, items without a stored verdict)``: the second is the calls still needed."""
-    items = [it for _, _, it in _items(pairs)]
-    pending = [it for it in items if store is None or store.get(it) is None]
-    return len(items), len(pending)
-
-
-def _winner(payload: Mapping[str, Any] | None) -> str | None:
-    if payload is None:
-        return None
+def _answer(v: Verdict | None) -> Answer:
+    if v is None:
+        return Answer(reason="not_run", retryable=True)
+    if v.payload is None:
+        return Answer(reason=(v.reason or "no_verdict").split(":", 1)[0], retryable=v.retryable)
     try:
-        return PairwiseVerdict.model_validate(payload).winner
+        return Answer(winner=PairwiseVerdict.model_validate(v.payload).winner)
     except ValidationError:
-        return None
+        return Answer(reason="bad_verdict")
+
+
+def _snapshot(scorer: Scorer) -> object | None:
+    stats = getattr(scorer, "call_stats", None)
+    return stats() if callable(stats) else None
+
+
+def _real_calls(
+    scorer: Scorer, observer: JudgeObserver, snap: object | None, before: int, fallback: int
+) -> int:
+    """Real calls of the last chunk: ``claude_cli``'s own count (retries included; unchanged
+    stats, the same object as the snapshot, mean the run stopped before its first call, e.g. at
+    the login check), else the observer's verdict count (one ``messages.create`` per item; SDK
+    transport retries of one request are not separate judge calls)."""
+    stats = getattr(scorer, "call_stats", None)
+    if callable(stats):
+        now = stats()
+        return 0 if now is snap else int(now.calls)
+    seen = observer.calls - before
+    return seen if seen >= 0 else fallback
 
 
 def judge_pairs(
     pairs: Sequence[Pair],
     scorer: Scorer,
-    store: JudgeStore | None,
     ledger: CallLedger,
     candidate: str,
     *,
+    observer: JudgeObserver,
     cap: int = DEFAULT_CAP,
-    observer: CallObserver | None = None,
 ) -> list[PairResult]:
-    """Both orders of every pair; refuses before any call when the cap would be exceeded."""
+    """Both orders of every pair, never more than ``cap`` real calls for ``candidate``.
+
+    The store is the scorer's own (``scorer.store``); stored verdicts cost nothing. Items are
+    judged in chunks sized so that even if every item used its worst case (``MAX_ATTEMPTS``
+    calls for ``claude_cli``, 1 for the API) the cap holds; each chunk is reserved at that worst
+    case and then reconciled to the real count in a ``finally`` (a usage-limit pause, a login
+    error or a crash gives back what was not used; only a SIGKILL leaves an over-count). Items
+    left when the cap is reached stay unjudged (``reason: cap``), and the report is incomplete.
+    Refuses before any call when the pairs alone need more than ``cap`` items.
+    """
     if len({p.item_id for p in pairs}) != len(pairs):
         raise JudgeError("pair item ids must be unique")
+    spec: JudgeSpec | None = getattr(scorer, "spec", None)
+    if spec is not None and spec.batch_size != 1:
+        raise JudgeError("selection L2 needs batch_size 1 (one call per judge item)")
+    store: JudgeStore | None = getattr(scorer, "store", None)
+    worst = CLI_MAX_ATTEMPTS if isinstance(scorer, ClaudeCliJudge) else 1
     plan = _items(pairs)
-    total, pending = plan_calls(pairs, store)
-    made = ledger.made(candidate)
-    if total > cap or made + pending > cap:
-        raise CapExceeded(
-            f"candidate {candidate}: {made} calls made + {pending} needed > cap {cap} "
-            f"({total} judge items for {len(pairs)} prompts)"
-        )
-    if observer is not None and hasattr(scorer, "observer"):
+    if len(plan) > cap:
+        raise CapExceeded(f"{len(plan)} judge items for {len(pairs)} prompts > cap {cap}")
+    digest = spec.digest() if spec is not None else None
+    previous = getattr(scorer, "observer", None)
+    if hasattr(scorer, "observer"):
         scorer.observer = observer
-    ledger.add(candidate, pending)  # reserved before calling: a crash mid-run never under-counts
-    verdicts = scorer.run([it for _, _, it in plan], mode="sync") if plan else {}
-    answers: dict[tuple[str, str], str | None] = {}
+    verdicts: dict[str, Verdict] = {}
+    try:
+        with ledger.hold():
+            todo: list[JudgeItem] = []
+            for _, _, it in plan:
+                hit = store.get(it) if store is not None else None
+                if hit is None:
+                    todo.append(it)
+                else:
+                    verdicts[it.custom_id] = hit
+            if todo and ledger.made(candidate) + worst > cap:
+                raise CapExceeded(
+                    f"candidate {candidate}: {ledger.made(candidate)} calls made, cap {cap}: "
+                    f"{len(todo)} judge items cannot be run"
+                )
+            while todo:
+                k = min(len(todo), (cap - ledger.made(candidate)) // worst)
+                if k <= 0:
+                    break
+                chunk, todo = todo[:k], todo[k:]
+                ledger.add(candidate, k * worst, digest)
+                before, snap = observer.calls, _snapshot(scorer)
+                try:
+                    verdicts |= scorer.run(chunk, mode="sync")
+                finally:
+                    real = _real_calls(scorer, observer, snap, before, k * worst)
+                    ledger.add(candidate, real - k * worst)
+            capped = {it.custom_id for it in todo}
+    finally:
+        if hasattr(scorer, "observer"):
+            scorer.observer = previous
+    answers: dict[tuple[str, str], Answer] = {}
     for p, order, it in plan:
-        v = verdicts.get(it.custom_id)
-        answers[(p.item_id, order)] = _winner(v.payload if v is not None else None)
+        if it.custom_id in capped:
+            answers[(p.item_id, order)] = Answer(reason="cap", retryable=False)
+        else:
+            answers[(p.item_id, order)] = _answer(verdicts.get(it.custom_id))
+    none = Answer()
     return [
         PairResult(
             p.item_id,
-            answers.get((p.item_id, "ab")),
-            answers.get((p.item_id, "ba")),
-            identical=p.candidate == p.reference,
+            answers.get((p.item_id, "ab"), none),
+            answers.get((p.item_id, "ba"), none),
+            identical=p.identical,
+            len_diff=len(p.candidate) - len(p.reference),
         )
         for p in pairs
     ]
@@ -345,38 +463,84 @@ def bootstrap_mean(
     return lo, hi
 
 
+def sign_test_p(wins: int, losses: int) -> float | None:
+    """Exact two-sided binomial sign test of wins vs losses (ties excluded), p = 0.5."""
+    n = wins + losses
+    if n == 0:
+        return None
+    k = min(wins, losses)
+    tail: float = sum(math.comb(n, i) for i in range(k + 1)) / float(2**n)
+    return min(1.0, 2 * tail)
+
+
 def l2_report(results: Sequence[PairResult], *, seed: str = "select-l2") -> dict[str, Any]:
+    """Win rate (failures as ties) with a prompt-level bootstrap CI, the range with failures as
+    losses / wins, W/L and the kinds of tie, completeness, flip rate and a sign test."""
     n = len(results)
     if n == 0:
         raise ValueError("no pairs")
-    outcomes = [r.outcome for r in results]
-    wins = sum(o == 1.0 for o in outcomes)
-    losses = sum(o == 0.0 for o in outcomes)
+    kinds = Counter(r.kind for r in results)
+    outcomes = [r.outcome() for r in results]
     ci = bootstrap_mean(outcomes, seed=seed)
-    both = [r for r in results if r.ab in ("A", "B") and r.ba in ("A", "B")]
-    picks = [w for r in results for w in (r.ab, r.ba) if w in ("A", "B")]
+    wins, losses = kinds["win"], kinds["loss"]
+    reasons: Counter[str] = Counter()
+    retryable = 0
+    for r in results:
+        if r.identical:
+            continue
+        for a in (r.ab, r.ba):
+            if a.winner is None:
+                reasons[a.reason or "unknown"] += 1
+                retryable += int(a.retryable)
+    failed = kinds["failed"]
+    valid = [r for r in results if not r.identical and not r.failed]
+    flips = sum(r.mapped("ab") != r.mapped("ba") for r in valid)
+    both_a = sum(r.ab.winner == r.ba.winner == "A" for r in valid)
+    both_b = sum(r.ab.winner == r.ba.winner == "B" for r in valid)
+    decisive = [r for r in valid if r.kind in ("win", "loss")]
+    longer_wins = sum((r.len_diff > 0) == (r.kind == "win") for r in decisive if r.len_diff != 0)
+    with_diff = sum(r.len_diff != 0 for r in decisive)
+    p = sign_test_p(wins, losses)
+    complete = failed == 0
+    eligible = retryable == 0 and failed / n <= MAX_FAILED_PROMPT_SHARE
     return {
         "n": n,
         "win_rate": sum(outcomes) / n,
         "win_rate_ci95": list(ci) if ci else None,
+        "ci_excludes_half": bool(ci and (ci[0] > 0.5 or ci[1] < 0.5)),
+        "win_rate_failed_as_loss": sum(r.outcome(0.0) for r in results) / n,
+        "win_rate_failed_as_win": sum(r.outcome(1.0) for r in results) / n,
         "wins": wins,
-        "ties": n - wins - losses,
         "losses": losses,
+        "ties": n - wins - losses,
+        "tie_kinds": {k: kinds[k] for k in ("judge_tie", "disagree", "failed", "identical")},
         "decisive_win_rate": wins / (wins + losses) if wins + losses else None,
-        "identical": sum(r.identical for r in results),
-        "failed_verdicts": sum(r.failed for r in results),
-        "position_bias_rate": (sum(r.ab == r.ba for r in both) / len(both)) if both else None,
-        "position_bias_n": len(both),
-        "a_share": (sum(w == "A" for w in picks) / len(picks)) if picks else None,
+        "sign_test_p": p,
+        "complete": complete,
+        "selection_eligible": eligible,
+        "failed_prompts": failed,
+        "failed_verdicts_by_reason": dict(sorted(reasons.items())),
+        "retryable_failures": retryable,
+        "position_flip_rate": flips / len(valid) if valid else None,
+        "position_flip_n": len(valid),
+        "both_a": both_a,
+        "both_b": both_b,
+        "longer_reply_wins_share": longer_wins / with_diff if with_diff else None,
     }
 
 
 def l2_metrics(report: Mapping[str, Any], prefix: str = "l2.") -> dict[str, float]:
     out: dict[str, float] = {}
-    for key in ("n", "win_rate", "wins", "ties", "losses", "decisive_win_rate", "identical",
-                "failed_verdicts", "position_bias_rate", "a_share"):  # fmt: skip
+    for key in ("n", "win_rate", "win_rate_failed_as_loss", "win_rate_failed_as_win", "wins",
+                "losses", "ties", "decisive_win_rate", "sign_test_p", "failed_prompts",
+                "retryable_failures", "position_flip_rate", "both_a", "both_b",
+                "longer_reply_wins_share"):  # fmt: skip
         if report.get(key) is not None:
             out[prefix + key] = float(report[key])
+    for key in ("complete", "selection_eligible", "ci_excludes_half"):
+        out[prefix + key] = float(bool(report.get(key)))
+    for kind, count in report.get("tie_kinds", {}).items():
+        out[f"{prefix}tie.{kind}"] = float(count)
     if report.get("win_rate_ci95"):
         out[prefix + "win_rate_ci_lo"] = float(report["win_rate_ci95"][0])
         out[prefix + "win_rate_ci_hi"] = float(report["win_rate_ci95"][1])
@@ -387,6 +551,7 @@ __all__ = [
     "DEFAULT_CAP",
     "CallLedger",
     "CapExceeded",
+    "Answer",
     "Pair",
     "PairResult",
     "bootstrap_mean",
@@ -396,7 +561,7 @@ __all__ = [
     "l2_metrics",
     "l2_report",
     "load_system",
+    "sign_test_p",
     "make_judge",
-    "plan_calls",
     "system_sha256",
 ]
