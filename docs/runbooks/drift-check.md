@@ -47,7 +47,35 @@ CXV_SESSION=post-train-measure CXV_TASK=3.7 CXV_PR=<n> uv run python -m cx_voice
 ```
 
 The first `--replies` is the baseline; every later name must be `opsd-<N>` (its MLflow step),
-except `sft` right after a `base` baseline.
+except `sft` right after a `base` baseline, or a sampled model the plan records (below).
+
+## Sampled decoding
+
+Serving may sample, so drift can be measured under the same decoding:
+
+```bash
+uv run python -m cx_voice.eval.drift plan --input $W --sft-adapter <adapter> --run-dir <run dir> \
+  --sft-only --temperature 0.7 --top-p 0.9 --seed 42
+```
+
+Every model but `base` (the greedy baseline) is sampled and named `<name>-<tag>`
+(`sft-t0.7-p0.9-s42`). Leave out `--base` when the base replies already exist: with it, `plan`
+prints the `base` job again, and running it would overwrite `replies/base.jsonl`. The baseline
+of a `score` must be greedy. The plan for the same run is extended, not replaced (a name already
+planned with another adapter, or another run, is refused). Score it against `base` and, under
+another `--name`, against its greedy twin:
+
+```bash
+... score --input $W --eval <eval> --name <run>-d1-vs-base \
+  --replies base=$W/replies/base.jsonl --replies sft=$W/replies/sft.jsonl \
+  --replies sft-t0.7-p0.9-s42=$W/replies/sft-t0.7-p0.9-s42.jsonl
+... score --input $W --eval <eval> --name <run>-d1-vs-greedy \
+  --replies sft=$W/replies/sft.jsonl --replies sft-t0.7-p0.9-s42=$W/replies/sft-t0.7-p0.9-s42.jsonl
+```
+
+A sampled model logs `sampled/<tag>/tool.<metric>` (and `_delta`) at its greedy twin's step,
+param `<name>.decoding`, tag `cxv.decoding`. The seed is the vLLM engine seed (ms-swift `--seed`;
+no per-request seed), so a rerun is best-effort reproducible, not guaranteed.
 
 `tool.<metric>_delta` is measured against that run's baseline (param `baseline`). Don't compare
 deltas across runs with different baselines: older runs used `sft`, new runs use `base`. To get

@@ -12,6 +12,11 @@ Roadmap step 1, item 3. Three steps, ``python -m cx_voice.eval.drift <step>``:
 
 ``plan --input <dir> --sft-adapter <path> --run-dir <opsd run dir>``
     ``--base`` adds the base model first (name ``base``, no adapter), as the baseline.
+    ``--sft-only`` plans the SFT adapter alone (an SFT run: its checkpoints are not OPSD steps).
+    ``--temperature T [--top-p P] --seed S`` sample every model but ``base`` (the greedy
+    baseline), named ``<name>-<tag>`` (``sft-t0.7-p0.9-s42``; :mod:`cx_voice.eval.decoding`);
+    the decoding is recorded per name in ``drift-plan.json``. An existing plan for the same run is
+    extended, not replaced.
     Prints one ``cxv queue submit --image swift -- swift infer ...`` per model: the SFT adapter
     (name ``sft``) and every ``<run-dir>/output/**/checkpoint-<N>`` (name ``opsd-<N>``), greedy,
     thinking off, no vision tower, with the run's base model and revision from
@@ -24,8 +29,11 @@ Roadmap step 1, item 3. Three steps, ``python -m cx_voice.eval.drift <step>``:
 
 ``score --input <dir> --replies name=path [--replies ...] --name <report>``
     The first ``--replies`` is the baseline; every later name must be ``opsd-<N>``, except
-    ``sft`` right after a ``base`` baseline. MLflow: ``base`` logs ``base.tool.<metric>`` at step
-    0 (``sft`` keeps ``tool.<metric>`` there), plus params ``model`` / ``model_revision``.
+    ``sft`` right after a ``base`` baseline, or a sampled ``sft-<tag>`` / ``opsd-<N>-<tag>`` that
+    the plan records (score it after ``sft`` too for the sampled-vs-greedy delta). A sampled
+    model logs ``sampled/<tag>/tool.<metric>`` (and ``_delta``) at its greedy twin's step, param
+    ``<name>.decoding`` and tag ``cxv.decoding``. MLflow: ``base`` logs ``base.tool.<metric>`` at
+    step 0 (``sft`` keeps ``tool.<metric>`` there), plus params ``model`` / ``model_revision``.
     Reads each ``swift infer`` result file (a ``response`` per row, in input order), runs
     :func:`cx_voice.eval.tool_l1.check_tool_item` on the tool items, and writes
     ``reports/eval/drift-<report>.md`` / ``.json``: per model the rates of ``parsed``,
@@ -55,6 +63,7 @@ from typing import Any
 
 import yaml
 
+from cx_voice.eval.decoding import GREEDY, Decoding
 from cx_voice.eval.grounded_compare import bootstrap_delta
 from cx_voice.eval.grounded_l1 import wilson
 from cx_voice.eval.tool_l1 import METRICS, ToolCheck, check_tool_item
@@ -178,12 +187,25 @@ def infer_command(
     ]  # fmt: skip
 
 
-def plan(input_dir: Path, sft_adapter: Path, run_dir: Path, base: bool = False) -> list[list[str]]:
+def plan(
+    input_dir: Path,
+    sft_adapter: Path,
+    run_dir: Path,
+    base: bool = False,
+    *,
+    decoding: Decoding = GREEDY,
+    sft_only: bool = False,
+) -> list[list[str]]:
     """Commands for ``sft`` and every ``opsd-<N>``; ``base``: first the base model, no adapter.
 
     With ``base`` the base model is the baseline of the drift deltas: a voice-only SFT start
     point can already sit at the floor of tool calling (pilot A: 0.1% parsed vs 93.2% for the
     base model), so OPSD-vs-SFT deltas alone cannot show the loss.
+
+    ``decoding`` (sampled) applies to every model but ``base``, which stays the greedy baseline;
+    those models are named ``<name>-<tag>`` (``sft-t0.7-p0.9-s42``). ``sft_only`` plans the SFT
+    adapter alone (an SFT run, whose checkpoints are not OPSD steps). An existing plan for the
+    same run is extended, never replaced: its names, adapters and notes stay.
     """
     resolved = yaml.safe_load((run_dir / "resolved.yaml").read_text())
     model, revision = str(resolved["model"]), str(resolved["model_revision"])
@@ -191,23 +213,84 @@ def plan(input_dir: Path, sft_adapter: Path, run_dir: Path, base: bool = False) 
     inp = input_dir / INPUT_FILE
     if not inp.is_file():
         raise DriftError(f"{inp} missing: run `prepare` first")
-    models: list[tuple[str, Path | None]] = [("base", None)] if base else []
-    models += [("sft", sft_adapter)] + [(f"opsd-{n}", p) for n, p in checkpoints(run_dir)]
-    if len(models) == 1:
-        raise DriftError(f"no checkpoint-<N> under {run_dir / 'output'} (or pass --base)")
+    suffix = "" if decoding.greedy else f"-{decoding.tag}"
+    tuned: list[tuple[str, Path | None]] = [("sft", sft_adapter)]
+    if not sft_only:
+        tuned += [(f"opsd-{n}", p) for n, p in checkpoints(run_dir)]
+        if len(tuned) == 1 and not base:
+            raise DriftError(
+                f"no checkpoint-<N> under {run_dir / 'output'} (or pass --base or --sft-only)"
+            )
+    tuned = [(name + suffix, path) for name, path in tuned]
+    if bad := [name for name, _ in tuned if not _NAME.match(name)]:
+        raise DriftError(f"decoding {decoding.tag!r} gives names that are not [a-z0-9._-]: {bad}")
+    models: list[tuple[str, Path | None]] = ([("base", None)] if base else []) + tuned
     resolved_bytes = (run_dir / "resolved.yaml").read_bytes()
-    record = {
+    record: dict[str, Any] = {
         "model": model,
         "model_revision": revision,
         "opsd_run_dir": str(run_dir),
         "opsd_resolved_sha256": hashlib.sha256(resolved_bytes).hexdigest(),
         "adapters": {name: None if path is None else str(path) for name, path in models},
     }
+    if not decoding.greedy:
+        record["decodings"] = {name: decoding.as_dict() for name, _ in tuned}
+    record = _merge_plan(input_dir / PLAN_FILE, record)
     (input_dir / PLAN_FILE).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
-    return [
-        infer_command(model, revision, path, inp, input_dir / "replies" / f"{name}.jsonl", rank)
-        for name, path in models
+    cmds = []
+    for name, path in models:
+        dec = GREEDY if name == "base" else decoding
+        result = input_dir / "replies" / f"{name}.jsonl"
+        cmds.append(
+            infer_command(
+                model,
+                revision,
+                path,
+                inp,
+                result,
+                rank,
+                temperature=dec.temperature,
+                top_p=dec.top_p,
+                seed=dec.seed,
+            )  # fmt: skip
+        )
+    return cmds
+
+
+_RUN_KEYS = ("model", "model_revision", "opsd_run_dir", "opsd_resolved_sha256")
+
+
+def _sampled_twin(name: str, decodings: Mapping[str, Any]) -> tuple[str, str] | None:
+    """``(greedy twin, tag)`` when ``name`` is ``<sft|opsd-N>-<tag>`` and ``decodings`` (the
+    plan's) records that decoding for it, else ``None``. Read from the plan, not parsed from the
+    name, so every tag :class:`Decoding` can make is recognised."""
+    if name not in decodings:
+        return None
+    tag = Decoding(**decodings[name]).tag
+    twin = name.removesuffix(f"-{tag}")
+    if tag and twin != name and (twin == "sft" or _OPSD_NAME.match(twin)):
+        return twin, tag
+    return None
+
+
+def _merge_plan(path: Path, record: dict[str, Any]) -> dict[str, Any]:
+    """``record`` added to the plan already at ``path`` (same run only; a planned name keeps its
+    adapter), so planning a sampled model later keeps the greedy names' lineage."""
+    if not path.is_file():
+        return record
+    old = json.loads(path.read_text())
+    if any(old.get(k) != record[k] for k in _RUN_KEYS):
+        raise DriftError(f"{path} was planned for another run or model: use another --input dir")
+    clash = [
+        n for n, a in record["adapters"].items() if n in old["adapters"] and old["adapters"][n] != a
     ]
+    if clash:
+        raise DriftError(f"{path} already plans {clash} with another adapter")
+    merged = {**old, "adapters": {**old["adapters"], **record["adapters"]}}
+    decodings = {**old.get("decodings", {}), **record.get("decodings", {})}
+    if decodings:
+        merged["decodings"] = decodings
+    return merged
 
 
 # --- score --------------------------------------------------------------------------------------
@@ -265,14 +348,18 @@ def score(input_dir: Path, eval_path: Path, replies: Sequence[tuple[str, Path]])
     names = [n for n, _ in replies]
     if len(set(names)) != len(names) or not all(_NAME.match(n) for n in names):
         raise DriftError(f"replies names must be unique, lower case [a-z0-9._-]: {names}")
-    later = names[2:] if names[:2] == ["base", "sft"] else names[1:]
-    if not all(_OPSD_NAME.match(n) for n in later):
-        raise DriftError(
-            "after the baseline (and `sft` after `base`), every --replies name must be "
-            f"opsd-<N>: {names}"
-        )
     plan_path = input_dir / PLAN_FILE
     planned = json.loads(plan_path.read_text()) if plan_path.is_file() else None
+    decodings: dict[str, Any] = (planned or {}).get("decodings", {})
+    sampled = {n for n in names if _sampled_twin(n, decodings)}
+    if names[0] in sampled:
+        raise DriftError(f"the baseline must be greedy, not the sampled {names[0]!r}")
+    later = names[2:] if names[:2] == ["base", "sft"] else names[1:]
+    if not all(_OPSD_NAME.match(n) or n in sampled for n in later):
+        raise DriftError(
+            "after the baseline (and `sft` after `base`), every --replies name must be "
+            f"opsd-<N> or a sampled <sft|opsd-N>-<tag> that {PLAN_FILE} records: {names}"
+        )
     if planned is None:
         print(f"warning: {plan_path} missing: no adapter lineage in the report", file=sys.stderr)
     elif unplanned := [n for n in names if n not in planned["adapters"]]:
@@ -305,6 +392,8 @@ def score(input_dir: Path, eval_path: Path, replies: Sequence[tuple[str, Path]])
         models[name]["replies_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
         if planned:
             models[name]["adapter"] = planned["adapters"].get(name)
+        if name in decodings:
+            models[name]["decoding"] = decodings[name]
     return {
         "eval_file": meta["eval_file"],
         "eval_sha256": meta["eval_sha256"],
@@ -351,6 +440,20 @@ def render(report: Mapping[str, Any], name: str) -> str:
         lines += [
             f"Policy items: {counts['policy']} (replies generated; L1 has no policy check, "
             "they are scored by the L2 judge).",
+            "",
+        ]
+    sampled = {m: e["decoding"] for m, e in report["models"].items() if e.get("decoding")}
+    if sampled:
+        lines += [
+            "Decoding: greedy (temperature 0) except "
+            + "; ".join(
+                f"`{m}` sampled at temperature {d['temperature']:g}"
+                + (f", top_p {d['top_p']:g}" if d.get("top_p") is not None else "")
+                + f", seed {d['seed']}"
+                for m, d in sampled.items()
+            )
+            + ". The seed is the vLLM engine seed (no per-request seed): a rerun is best-effort "
+            "reproducible, not guaranteed.",
             "",
         ]
     lines += [
@@ -404,22 +507,37 @@ def log_mlflow(report: Mapping[str, Any], name: str, tracker: Any = None) -> str
         if plan_rec:  # the base model every adapter sits on (and the `base` reference itself)
             params["model"] = plan_rec["model"]
             params["model_revision"] = plan_rec["model_revision"]
+        tags_sampled = []
+        twins = {
+            m: twin for m, e in report["models"].items()
+            if (twin := _sampled_twin(m, {m: e["decoding"]} if e.get("decoding") else {}))
+        }  # fmt: skip
         for model, entry in report["models"].items():
             params[f"{model}.replies_sha256"] = entry["replies_sha256"]
             if entry.get("adapter"):
                 params[f"{model}.adapter"] = entry["adapter"]
+            if model in twins:
+                params[f"{model}.decoding"] = twins[model][1]
+                tags_sampled.append(twins[model][1])
+        if tags_sampled:
+            tracker.set_tags(rid, {"cxv.decoding": ",".join(sorted(set(tags_sampled)))})
         tracker.log_params(rid, params)
         for model, entry in report["models"].items():
-            found = _OPSD_NAME.match(model)
+            twin, tag = twins.get(model, (model, ""))
+            found = _OPSD_NAME.match(twin)
             step = int(found.group(1)) if found else 0
-            key = "base.tool" if model == "base" else "tool"  # base and sft share step 0
+            # base and sft share step 0; a sampled model shares its greedy twin's step: own keys
+            key = "base.tool" if model == "base" else "tool"
+            if tag:
+                key = f"sampled/{tag}/tool"
             metrics = {
                 f"{key}.{m}": entry[m]["rate"] for m in METRICS if entry[m]["rate"] is not None
             }
+            delta_key = key if tag else "tool"
             for m in METRICS:
                 d = entry.get("delta", {}).get(m, {}).get("delta")
                 if d is not None:
-                    metrics[f"tool.{m}_delta"] = d
+                    metrics[f"{delta_key}.{m}_delta"] = d
             tracker.log_metrics(rid, metrics, step=step)
         tracker.log_dict(rid, dict(report), f"drift-{name}.json")
         return str(rid)
@@ -446,6 +564,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--sft-adapter", type=Path, required=True)
     p.add_argument("--base", action="store_true", help="also run the base model (no adapter)")
     p.add_argument("--run-dir", type=Path, required=True)
+    p.add_argument("--sft-only", action="store_true", help="plan the SFT adapter alone")
+    p.add_argument("--temperature", type=float, default=0.0, help="sample (0 = greedy)")
+    p.add_argument("--top-p", type=float, default=None)
+    p.add_argument("--seed", type=int, default=None, help="vLLM engine seed (needed to sample)")
     p = sub.add_parser("score")
     p.add_argument("--input", type=Path, required=True, dest="input_dir")
     p.add_argument("--eval", type=Path, required=True, dest="eval_path")
@@ -459,7 +581,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             meta = prepare(args.eval_path, args.out)
             print(json.dumps({"counts": meta["counts"], "eval_sha256": meta["eval_sha256"]}))
         elif args.cmd == "plan":
-            for cmd in plan(args.input_dir, args.sft_adapter, args.run_dir, base=args.base):
+            try:
+                decoding = Decoding(args.temperature, args.top_p, args.seed)
+            except ValueError as exc:
+                raise DriftError(str(exc)) from exc
+            cmds = plan(
+                args.input_dir, args.sft_adapter, args.run_dir, base=args.base,
+                decoding=decoding, sft_only=args.sft_only,
+            )  # fmt: skip
+            for cmd in cmds:
                 print(shlex.join(cmd))
         else:
             if not _NAME.match(args.name):

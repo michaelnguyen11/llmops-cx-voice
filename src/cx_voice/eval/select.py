@@ -45,13 +45,12 @@ from cx_voice.common.judge_trace import JudgeObserver
 from cx_voice.common.tracking import TrackingError, TrackingServerError
 from cx_voice.eval import drift as drift_mod
 from cx_voice.eval import select_l1, select_l2, select_set
+from cx_voice.eval.decoding import GREEDY, Decoding
 from cx_voice.ops.launcher import capture_job_vars
 from cx_voice.ops.queue import DONE, QUEUED, RUNNING
 from cx_voice.train.generate import (
-    GREEDY,
     ITEMS_FILE,
     REPLIES_FILE,
-    Decoding,
     TraceBackend,
     find_adapter,
     infer_argv,
@@ -416,7 +415,8 @@ def _decoding_lines(c: Mapping[str, Any]) -> list[str]:
         f"- Candidate decoding: sampled, temperature {d['temperature']:g}"
         + (f", top_p {d['top_p']:g}" if d.get("top_p") is not None else "")
         + (f", seed {d['seed']}" if d.get("seed") is not None else "")
-        + " (vLLM engine seed). Its replies, eval run and call ceiling are its own."
+        + " (the vLLM engine seed; no per-request seed, so a rerun is best-effort reproducible,"
+        + " not guaranteed). Its replies, eval run and call ceiling are its own."
     ]
 
 
