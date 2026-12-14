@@ -32,7 +32,7 @@ uv run cxv eval select --candidate <run_id> --reference <run_id> \
 
 - A queue worker must be running (`cxv queue worker`). The command queues one `swift infer` per run that has no replies yet; the reference's replies are reused by every later comparison.
 - `--no-wait` returns once the jobs are queued. Run the same command again later: it reuses the jobs, the MLflow run and the judge store.
-- `claude` must be logged in with the Claude subscription (`claude` → `/login`). The judge runs both orders: 600 items for 300 prompts, at most 660 real invocations per candidate ever (`$CXV_RUNS_DIR/eval-select/calls.json`). If the ceiling or a usage limit stops a run, the summary says incomplete and the MLflow run stays open; re-run after the reset.
+- `claude` must be logged in with the Claude subscription (`claude` → `/login`). The judge runs both orders: 600 items for 300 prompts, at most 660 real invocations per candidate ever (`$CXV_RUNS_DIR/eval-select/calls.json`). If the ceiling stops a run the summary says incomplete and the MLflow run stays open. A usage-limit pause exits 1 with `paused_usage_limit` and the reset time, before any summary; re-run after the reset (stored verdicts are kept).
 - Tool drift: run `drift.py plan --base` / `score` separately (`docs/runbooks/drift-check.md`) and pass the score report whose baseline is `base`.
 - Output: the summary markdown next to the replies (path in the JSON output) and the MLflow run `select-<candidate>-vs-<reference>` under the candidate's training run.
 - Read the summary: `selection_eligible` false means too many failed verdicts; differences under about 7 pp are ties.

@@ -8,7 +8,8 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -98,11 +99,22 @@ class Judge:
 
 
 class Sink:
-    def __init__(self) -> None:
-        self.n = 0
+    def __init__(self, fail: bool = False) -> None:
+        self.n, self.fail, self.runs = 0, fail, []  # type: ignore[var-annotated]
 
     def emit(self, name: str, **kw: object) -> None:
+        if self.fail:
+            raise RuntimeError("trace export failed")
         self.n += 1
+
+
+def backend_of(sink: Sink) -> Any:
+    @contextmanager
+    def backend(run_id: str) -> Iterator[Sink]:
+        sink.runs.append(run_id)
+        yield sink
+
+    return backend
 
 
 def jobs(deps: RunDeps) -> list[Any]:
@@ -133,14 +145,14 @@ def finish(deps: RunDeps, tag: str, status: str = "done") -> None:
 
 
 def opts(selection: Path, **kw: Any) -> select.SelectOptions:
-    kw.setdefault("judge_backend", "anthropic")
+    kw.setdefault("judge_backend", "claude_cli")
     return select.SelectOptions(CAND, REF, selection, **kw)
 
 
-def run(
-    deps: RunDeps, o: select.SelectOptions, judge: Judge | None = None, sink: Sink | None = None
-):  # type: ignore[no-untyped-def]
-    return select.run_select(deps, o, lambda _m: None, scorer=judge or Judge(), sink=sink or Sink())
+def run(deps: RunDeps, o: select.SelectOptions, judge: Any = None, sink: Sink | None = None):  # type: ignore[no-untyped-def]
+    return select.run_select(
+        deps, o, lambda _m: None, scorer=judge or Judge(), backend=backend_of(sink or Sink())
+    )
 
 
 def test_no_wait_submits_two_infer_jobs_then_resumes(
@@ -180,8 +192,8 @@ def test_reference_replies_are_reused_by_a_second_candidate(
     finish(deps, "x")
     other = "sft-20261214T090000Z-00000c"
     make_run(deps, tracker, other)
-    o = select.SelectOptions(other, REF, selection, "anthropic", wait=False)
-    code, out = select.run_select(deps, o, lambda _m: None, scorer=Judge(), sink=Sink())
+    o = select.SelectOptions(other, REF, selection, "claude_cli", wait=False)
+    code, out = run(deps, o)
     assert out["status"] == "submitted"
     assert len(jobs(deps)) == 3  # only the new candidate's job
 
@@ -210,60 +222,158 @@ def test_jobs_failed_while_waiting(deps: RunDeps, runs: tuple[Path, Path], selec
 
 
 def test_refusals(deps: RunDeps, runs: tuple[Path, Path], selection: Path) -> None:
-    code, out = run(deps, select.SelectOptions(CAND, CAND, selection, "anthropic"))
+    code, out = run(deps, select.SelectOptions(CAND, CAND, selection, "claude_cli"))
     assert code == 3 and "same run" in out["error"]
-    code, out = run(deps, select.SelectOptions(CAND, REF, selection, None))
-    assert code == 3 and "--judge-backend" in out["error"]
+    for backend in (None, "anthropic"):
+        code, out = run(deps, select.SelectOptions(CAND, REF, selection, backend))
+        assert code == 3 and "claude_cli is required" in out["error"]
     selection.write_text(selection.read_text() + "\n")
     code, out = run(deps, opts(selection))
     assert code == 3 and "sha256" in out["error"]
 
 
-def test_no_judge_and_drift_ingest(
-    deps: RunDeps, runs: tuple[Path, Path], selection: Path, tmp_path: Path, tracker: Tracker
-) -> None:
-    cand_dir, _ = runs
-    delta = {
-        m: {"n": 10, "a": 0.9, "b": 0.5, "delta": -0.4, "lo": -0.5, "hi": -0.3}
-        for m in select.DRIFT_METRICS
-    }
+def drift_report(cand_dir: Path, path: Path) -> Path:
+    def delta(b: float) -> dict[str, Any]:
+        return {
+            m: {"n": 10, "a": 0.9, "b": b, "delta": b - 0.9, "lo": b - 1.0, "hi": b - 0.8}
+            for m in select.DRIFT_METRICS
+        }
+
     report = {
         "baseline": "base",
         "eval_sha256": "e",
         "counts": {"tool": 10},
+        "plan": {"adapters": {"base": None}},
         "models": {
             "base": {"adapter": None},
-            "sft": {"adapter": str(cand_dir / "output" / "checkpoint-20"), "delta": delta},
+            "opsd-10": {"adapter": str(cand_dir / "output" / "checkpoint-10"), "delta": delta(0.1)},
+            "opsd-20": {"adapter": str(cand_dir / "output" / "checkpoint-20"), "delta": delta(0.5)},
         },
     }
-    path = tmp_path / "drift.json"
     path.write_text(json.dumps(report))
+    return path
+
+
+def test_no_judge_then_judge_and_drift_ingest(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path, tmp_path: Path, tracker: Tracker
+) -> None:
+    cand_dir, _ = runs
+    (cand_dir / "output" / "checkpoint-10").mkdir()
+    path = drift_report(cand_dir, tmp_path / "drift.json")
     run(deps, opts(selection, wait=False, judge=False, drift_report=path))
     finish(deps, "x")
     judge = Judge()
     code, res = run(deps, opts(selection, judge=False, drift_report=path), judge)
     assert code == 0 and judge.calls == 0
     text = Path(res["summary"]).read_text()
+    # the replies' adapter is checkpoint-20, never the earlier opsd-10
     assert "Not run (`--no-judge`)" in text and "-40.0 pp [-50.0, -30.0]" in text
     m = tracker.client.get_run(res["mlflow_run_id"]).data.metrics
     assert m["drift.parsed.delta"] == pytest.approx(-0.4)
-    bad = {**report, "baseline": "sft"}
-    path.write_text(json.dumps(bad))
-    with pytest.raises(select.Refused, match="not 'base'"):
-        select.drift_summary(path, cand_dir)
+    # the same command with the judge is not "already finished": a new eval run judges
+    code, res2 = run(deps, opts(selection, drift_report=path), judge)
+    assert code == 0 and judge.calls == 12 and res2["mlflow_run_id"] != res["mlflow_run_id"]
+    code, again = run(deps, opts(selection, drift_report=path), judge)
+    assert again["already_finished"] and judge.calls == 12
 
 
-def test_incomplete_l2_stays_open_and_resumes(
+def test_drift_report_must_have_a_planned_base_and_the_exact_adapter(
+    runs: tuple[Path, Path], tmp_path: Path
+) -> None:
+    cand_dir, _ = runs
+    path = drift_report(cand_dir, tmp_path / "drift.json")
+    adapter = cand_dir / "output" / "checkpoint-20"
+    assert select.drift_summary(path, adapter)["model"] == "opsd-20"
+    with pytest.raises(select.Refused, match="no model with adapter"):
+        select.drift_summary(path, cand_dir / "output" / "checkpoint-30")
+    report = json.loads(path.read_text())
+    for bad in ({**report, "baseline": "sft"}, {**report, "plan": {"adapters": {"base": "x"}}}):
+        path.write_text(json.dumps(bad))
+        with pytest.raises(select.Refused, match="planned base"):
+            select.drift_summary(path, adapter)
+
+
+def _ledger(deps: RunDeps, calls: int) -> None:
+    root = deps.settings.cxv_runs_dir / "eval-select"
+    root.mkdir(parents=True, exist_ok=True)
+    ident = f"acme/cx-voice-qwen35-4b/runs/{CAND}@{'f' * 40}"
+    (root / "calls.json").write_text(json.dumps({ident: {"calls": calls, "judges": []}}))
+
+
+def test_incomplete_l2_stays_open_then_finishes_with_tags_reset(
     deps: RunDeps, runs: tuple[Path, Path], selection: Path, tracker: Tracker
 ) -> None:
     run(deps, opts(selection, wait=False))
+    for j in deps.queue.list():  # a failed first attempt leaves cxv.failure behind
+        complete_job(deps, Path("/x"), j.job_id, FAILED, write_output=False)
+    code, out = run(dataclasses.replace(deps, sleep=lambda _s: None), opts(selection, wait=False))
     finish(deps, "x")
-    ledger = deps.settings.cxv_runs_dir / "eval-select"
-    ledger.mkdir(parents=True, exist_ok=True)
-    ident = f"acme/cx-voice-qwen35-4b/runs/{CAND}@{'f' * 40}"
-    (ledger / "calls.json").write_text(json.dumps({ident: {"calls": 654, "judges": []}}))
+    _ledger(deps, 654)
     judge = Judge()
     code, res = run(deps, opts(selection), judge)
     assert code == 1 and res["status"] == "incomplete" and judge.calls == 6
-    assert tracker.client.get_run(res["mlflow_run_id"]).info.status == "RUNNING"
+    r = tracker.client.get_run(res["mlflow_run_id"])
+    assert r.info.status == "RUNNING" and r.data.tags["cxv.select.complete"] == "false"
     assert "ceiling" in Path(res["summary"]).read_text()
+    _ledger(deps, 0)  # e.g. a higher ceiling agreed later (this fake has no store: 12 again)
+    code, res = run(deps, opts(selection), judge)
+    assert code == 0 and res["status"] == "finished" and judge.calls == 18
+    r = tracker.client.get_run(res["mlflow_run_id"])
+    assert r.info.status == "FINISHED" and r.data.tags["cxv.select.complete"] == "true"
+    assert r.data.tags["cxv.failure"] == "none"
+    assert r.data.tags["cxv.candidate.infer_job"] and r.data.tags["cxv.judge.model"]
+
+
+def test_untraced_calls_keep_the_comparison_unusable(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path
+) -> None:
+    run(deps, opts(selection, wait=False))
+    finish(deps, "x")
+    code, res = run(deps, opts(selection), Judge(), Sink(fail=True))
+    assert code == 1 and "not traced" in res["error"]
+    code, res = run(deps, opts(selection), Judge(), Sink())  # verdicts stored: no new calls
+    assert code == 1 and res["status"] == "incomplete" and "not traced" in res["error"]
+
+
+def test_judge_settings_change_is_refused(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path
+) -> None:
+    run(deps, opts(selection, wait=False))
+    finish(deps, "x")
+    _ledger(deps, 654)
+    run(deps, opts(selection), Judge())
+    other = dataclasses.replace(
+        deps, settings=deps.settings.model_copy(update={"cxv_judge_model": "claude-other"})
+    )
+    code, out = run(other, opts(selection), Judge())
+    assert code == 3 and "judge settings changed" in out["error"]
+
+
+def test_unknown_or_short_jobs_are_resubmitted(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path
+) -> None:
+    run(deps, opts(selection, wait=False))
+    finish(deps, "x")
+    gen = next((deps.settings.cxv_runs_dir / "eval-select").glob(f"sel-*/{CAND}"))
+    (gen / "replies.jsonl").write_text("")  # done but short
+    state = json.loads((gen.parent / REF / "select-gen.json").read_text())
+    state["job_id"] = "gone"
+    (gen.parent / REF / "select-gen.json").write_text(json.dumps(state))
+    code, out = run(deps, opts(selection, wait=False))
+    assert out["status"] == "submitted" and len(jobs(deps)) == 4
+
+
+def test_claude_cli_worst_case_reserves_two_and_counts_real(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cx_voice.eval import select_l2
+
+    monkeypatch.setattr(select_l2, "ClaudeCliJudge", Judge)
+    run(deps, opts(selection, wait=False))
+    finish(deps, "x")
+    _ledger(deps, 640)  # 20 left: worst case 2 per item -> 10 items, then 2 left -> 1 more...
+    judge = Judge()
+    code, res = run(deps, opts(selection), judge)
+    calls = json.loads((deps.settings.cxv_runs_dir / "eval-select" / "calls.json").read_text())
+    used = next(iter(calls.values()))["calls"]
+    assert used <= 660 and judge.calls == 12 and used == 652

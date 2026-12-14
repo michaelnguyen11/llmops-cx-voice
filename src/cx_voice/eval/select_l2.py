@@ -477,8 +477,8 @@ def judge_pairs(
                     judged += sum(1 for it in chunk if it.custom_id in got)
                 finally:
                     real = _real_calls(scorer, observer, snap, before, k * worst)
-                    if real == 0 and worst == 1 and sys.exc_info()[0] is not None:
-                        real = 1  # an API 4xx raises before the observer records the call
+                    if worst == 1 and sys.exc_info()[0] is not None:
+                        real += 1  # the API call that raised is never recorded by the observer
                     ledger.add(candidate, real - k * worst)
                     calls += real
             capped = {it.custom_id for it in todo}

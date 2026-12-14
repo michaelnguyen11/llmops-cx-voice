@@ -195,6 +195,14 @@ def load(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     manifest = json.loads(manifest_path.read_text())
     if hashlib.sha256(path.read_bytes()).hexdigest() != manifest.get("sha256"):
         raise SelectionError(f"{path} does not match the sha256 in {manifest_path.name}")
+    if manifest.get("kind") != "sweep_selection_set":
+        raise SelectionError(f"{manifest_path.name} is not a sweep selection manifest")
+    source = Path(str(manifest.get("source_file") or ""))
+    if _looks_like_eval(path) or _looks_like_eval(source) or source.name != "test.jsonl":
+        raise SelectionError(
+            f"{path}: built from {source.name or 'an unknown file'}, not sft/test: sweep "
+            "selection never uses the frozen eval"
+        )
     return _read(path), manifest
 
 

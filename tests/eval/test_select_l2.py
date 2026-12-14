@@ -252,7 +252,7 @@ def test_crash_mid_run_reconciles(tmp_path: Path) -> None:
     ledger = l2.CallLedger(tmp_path)
     with pytest.raises(JudgeError, match="usage limit"):
         _run(_pairs(5), FakeScorer(_cand_wins, raise_after=3), ledger)
-    assert ledger.made("c") == 3
+    assert ledger.made("c") == 4  # 3 answered + the API call that raised
 
 
 def test_ledger_lock_refuses_second_run(tmp_path: Path) -> None:
