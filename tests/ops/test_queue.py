@@ -376,3 +376,70 @@ def test_jobs_written_before_max_seconds_still_load() -> None:
     old = '{"job_id": "j", "command": ["true"], "status": "done"}'
     job = Job.from_json(old)
     assert job.max_seconds is None and job.timed_out is False
+
+
+def test_job_ignoring_sigterm_is_killed_after_the_grace(
+    queue: JobQueue, make_deps: MakeDeps
+) -> None:
+    job = queue.submit(sh("trap '' TERM; sleep 30"), max_seconds=1)
+    t0 = time.monotonic()
+    queue.run_next(make_deps())
+    done = queue.status(job.job_id)
+    assert done.status == FAILED and done.timed_out and time.monotonic() - t0 < 8
+
+
+def test_time_out_flags_do_not_leak_to_the_next_job(queue: JobQueue, make_deps: MakeDeps) -> None:
+    a = queue.submit(sh("sleep 30"), max_seconds=1)
+    b = queue.submit(["true"])
+    queue.worker(make_deps(), once=True)
+    assert queue.status(a.job_id).timed_out
+    nxt = queue.status(b.job_id)
+    assert nxt.status == DONE and not nxt.timed_out and nxt.note == ""
+
+
+def test_time_out_removes_the_job_containers(
+    queue: JobQueue, make_deps: MakeDeps, docker_dir: Path
+) -> None:
+    (docker_dir / "containers").write_text("abc123\n")
+    queue.submit(sh("sleep 30"), max_seconds=1)
+    queue.run_next(make_deps())
+    assert "abc123" in (docker_dir / "kills").read_text()
+
+
+def test_cancel_in_the_grace_after_a_time_out_stays_a_time_out(
+    queue: JobQueue, make_deps: MakeDeps
+) -> None:
+    job = queue.submit(sh("trap '' TERM; sleep 30"), max_seconds=1)
+    deps = make_deps()
+    thread = threading.Thread(target=lambda: queue.run_next(deps))
+    thread.start()
+    time.sleep(1.8)  # SIGTERM sent at ~1 s; still inside the 2 s grace
+    queue.cancel(job.job_id)
+    thread.join(timeout=15)
+    done = queue.status(job.job_id)
+    assert done.status == FAILED and done.timed_out and "time limit reached" in done.note
+
+
+def test_watchdog_kill_in_the_grace_keeps_the_time_out_flag(
+    queue: JobQueue, make_deps: MakeDeps, meminfo: Path
+) -> None:
+    job = queue.submit(sh("trap '' TERM; sleep 30"), max_seconds=1)
+    deps = make_deps()
+    thread = threading.Thread(target=lambda: queue.run_next(deps))
+    thread.start()
+    time.sleep(1.6)
+    write_meminfo(meminfo, 3.0)
+    thread.join(timeout=15)
+    done = queue.status(job.job_id)
+    assert done.status == FAILED and done.killed_by_watchdog and done.timed_out
+    assert "watchdog" in done.note
+
+
+def test_whole_and_fractional_limits_format_plainly() -> None:
+    assert (
+        job_params(Job(job_id="j", command=["true"], max_seconds=1234567))["queue.max_seconds"]
+        == "1234567"
+    )
+    assert (
+        job_params(Job(job_id="j", command=["true"], max_seconds=1.5))["queue.max_seconds"] == "1.5"
+    )

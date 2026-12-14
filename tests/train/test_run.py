@@ -1058,3 +1058,24 @@ def test_no_max_seconds_means_no_limit(deps: RunDeps, tracker: Tracker) -> None:
 
 def test_non_positive_max_seconds_is_refused(deps: RunDeps) -> None:
     assert run(deps, max_seconds=0)[0] == 3
+
+
+def test_finish_of_a_timed_out_job_tags_the_cause(
+    deps: RunDeps, tracker: Tracker, hub: FakeHub
+) -> None:
+    _, sub = run(deps, max_seconds=9000)
+    complete_job(deps, deps.settings.cxv_runs_dir / sub["run_id"], sub["job_id"], FAILED)
+    job = deps.queue.status(sub["job_id"])
+    job.timed_out = True
+    deps.queue._save(job)
+    code, _ = finish(deps, sub["run_id"])
+    assert code == 1 and run_status(tracker, sub["parent_run_id"]) == "FAILED"
+    assert tags_of(tracker, sub["parent_run_id"])["cxv.stop_reason"] == "time_limit"
+    assert hub.uploads == []
+
+
+def test_failed_job_without_time_out_has_no_stop_reason(deps: RunDeps, tracker: Tracker) -> None:
+    _, sub = run(deps)
+    complete_job(deps, deps.settings.cxv_runs_dir / sub["run_id"], sub["job_id"], FAILED)
+    finish(deps, sub["run_id"])
+    assert "cxv.stop_reason" not in tags_of(tracker, sub["parent_run_id"])

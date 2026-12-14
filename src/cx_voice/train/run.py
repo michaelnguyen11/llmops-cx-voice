@@ -50,7 +50,16 @@ from cx_voice.common.swift_config import check_swift_config
 from cx_voice.common.tracking import TrackingError, TrackingServerError
 from cx_voice.data.cli_ops import config_env
 from cx_voice.ops.launcher import docker_prefix, git_state, resolve_image_id
-from cx_voice.ops.queue import CANCELLED, DONE, FAILED, QUEUED, RUNNING, Job, JobQueue
+from cx_voice.ops.queue import (
+    CANCELLED,
+    DONE,
+    FAILED,
+    QUEUED,
+    RUNNING,
+    Job,
+    JobQueue,
+    fmt_seconds,
+)
 
 EXIT_OK, EXIT_ERROR, EXIT_REFUSED = 0, 1, 3
 DATASET_VERSION_TAG = "cxv.dataset_version"  # not `dataset_version`: `cxv data approve` searches it
@@ -833,7 +842,7 @@ def _create_runs(deps: RunDeps, opts: RunOptions, prep: Prepared) -> tuple[str, 
     if opts.max_steps is not None:
         ptags["cxv.max_steps"] = str(opts.max_steps)
     if opts.max_seconds is not None:
-        ptags["cxv.max_seconds"] = f"{opts.max_seconds:g}"
+        ptags["cxv.max_seconds"] = fmt_seconds(opts.max_seconds)
     if prep.val_subset:
         ptags["cxv.val_subset"] = str(prep.val_subset["n"])
     parent = t.create_child_run(f"train-{prep.kind}-{prep.run_id}", tags=ptags)
@@ -990,6 +999,9 @@ def _finish(deps: RunDeps, run_id: str, log: Log) -> Result:
             else (deps.tracker.kill_run_if_running)
         )
         _log_partial(deps, state, run_dir, job)
+        if job.timed_out:  # find FAILED runs by cause: the queue's time limit stopped them
+            with suppress(Exception):
+                deps.tracker.set_tags(state["parent_run_id"], {"cxv.stop_reason": "time_limit"})
         end(state["parent_run_id"])
         return EXIT_ERROR, {"status": job.status, "note": job.note, **ids}
     try:

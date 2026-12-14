@@ -26,9 +26,13 @@ uv run cxv train run configs/swift/opsd-qwen35-4b.yaml --data v1 --adapter runs/
 - Smoke: `--max-steps 20 --no-push` (injects `max_steps`; the parent gets tag `cxv.max_steps`).
 - Hard stop: `--max-seconds N` gives the queue job a run-time limit enforced by the worker (see
   `queue-and-watchdog.md`); the parent gets tag `cxv.max_seconds`. A job stopped by the limit is
-  `failed` (`timed_out`), so `finish` marks the parent FAILED and pushes nothing; the checkpoints
-  ms-swift already saved stay under `output/checkpoint-<step>` in the run dir. Pushing such a
-  checkpoint is not automated yet: do it by hand and say so in the report.
+  `failed` (`timed_out`), so `finish` marks the parent FAILED (tag `cxv.stop_reason=time_limit`)
+  and pushes nothing; the checkpoints ms-swift already saved stay under `output/checkpoint-<step>`
+  in the run dir, and the partial metrics and `log_history.json` are still on the parent. Do not
+  push a cut-off checkpoint by hand (its lineage would claim a finished run and it would have no
+  model card): evaluate it from the run dir with `cxv train generate` and its local adapter option,
+  and open a task if a partial push is ever needed. Check the worker runs this code first
+  (`queue-and-watchdog.md`, Time limit).
 - `--val-subset N` (N >= 1; Typer rejects 0 or a negative N as a usage error): mid-training evals
   use N seeded rows of the SFT val/test file, after the legacy shim below picks the file (the same
   rows every eval; ms-swift has no eval-only mode and evaluates the whole `val_dataset` at each eval

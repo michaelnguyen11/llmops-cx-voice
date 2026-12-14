@@ -110,6 +110,11 @@ class Job:
 END_STATUS = {DONE: "FINISHED", CANCELLED: "KILLED"}
 
 
+def fmt_seconds(value: float) -> str:
+    """``9000`` for whole seconds, else the plain decimal (never exponent notation)."""
+    return str(int(value)) if float(value).is_integer() else repr(float(value))
+
+
 def job_params(job: Job) -> dict[str, str]:
     """Queue params of a job's run; ``cxv.git_sha`` / ``cxv.git_dirty`` from the job env
     (``CXV_GIT_COMMIT`` / ``CXV_GIT_DIRTY``, set by the launcher) when it carries them."""
@@ -119,7 +124,7 @@ def job_params(job: Job) -> dict[str, str]:
         "queue.cmd_kind": cmd_kind(job.command),
     }
     if job.max_seconds is not None:
-        params["queue.max_seconds"] = f"{job.max_seconds:g}"
+        params["queue.max_seconds"] = fmt_seconds(job.max_seconds)
     if job.env.get("CXV_GIT_COMMIT"):
         params["cxv.git_sha"] = job.env["CXV_GIT_COMMIT"]
     if job.env.get("CXV_GIT_DIRTY") in ("0", "1"):
@@ -573,8 +578,9 @@ class JobQueue:
         max_seconds: float | None = None,
     ) -> int:
         """Wait; on cancel, shutdown or ``max_seconds`` of run time SIGTERM the group, SIGKILL
-        after the grace period. The limit is measured in this process (monotonic), so nothing
-        outside the worker has to stay alive to enforce it."""
+        after the grace period. The limit is measured in this process (monotonic) from the start
+        of the job's process, so stopping serve and resolving the image do not count (they do
+        count in ``queue.run_s``); nothing outside the worker has to stay alive to enforce it."""
         term_at: float | None = None
         started = time.monotonic()
         self._term_sent = self._timed_out = False
@@ -594,17 +600,20 @@ class JobQueue:
                 _signal_group(proc.pid, signal.SIGKILL)
 
     def _finalize(self, job: Job, dog: MemoryWatchdog) -> None:
+        # Recorded whatever ends the job: a watchdog kill in the grace period keeps its status
+        # and note, but the record still shows the limit had been reached first.
+        job.timed_out = self._timed_out
         if dog.triggered:
             at = f" at {dog.reading_gb:.2f} GiB available" if dog.reading_gb is not None else ""
             self._finish(job, FAILED, "killed by memory watchdog" + at)
         elif dog.error:
             blind = "watchdog blind: meminfo unreadable"
             self._finish(job, FAILED, blind if dog.blind else "watchdog error")
+        elif self._timed_out:  # before cancel: a cancel in the grace period does not hide it
+            limit = fmt_seconds(job.max_seconds or 0)
+            self._finish(job, FAILED, f"time limit reached: stopped after {limit} s")
         elif self._term_sent and self._cancel_path(job.job_id).exists():
             self._finish(job, CANCELLED, "cancelled while running")
-        elif self._timed_out:
-            job.timed_out = True
-            self._finish(job, FAILED, f"time limit reached: stopped after {job.max_seconds:g} s")
         elif self._term_sent and self._shutdown.is_set():
             self._finish(job, FAILED, "interrupted by worker shutdown")
         else:
