@@ -79,8 +79,20 @@ class CliLikeScorer(FakeScorer):
         return out
 
 
-def _obs() -> JudgeObserver:
-    return JudgeObserver(model="m", backend="test", rubric_sha="s")
+class ListSink:
+    """Collects emitted traces."""
+
+    def __init__(self) -> None:
+        self.traces: list[str] = []
+
+    def emit(self, name: str, **kw: object) -> None:
+        self.traces.append(name)
+
+
+def _obs(sink: ListSink | None = None) -> JudgeObserver:
+    return JudgeObserver(
+        model="m", backend="test", rubric_sha="s", sample=1.0, sink=sink or ListSink()
+    )
 
 
 def _pairs(n: int, cand: str = "cand", ref: str = "ref") -> list[l2.Pair]:
@@ -168,8 +180,15 @@ def test_cap_refuses_before_any_call_and_ledger_persists(tmp_path: Path) -> None
     assert scorer.calls == 0
     j = _judge(_pairs(5), scorer, ledger, ceiling=10)
     assert ledger.made("c") == 10 and scorer.calls == 10
-    assert j.usage() == {"items": 10, "items_judged": 10, "items_stored": 0, "calls": 10,
-                         "retries": 0, "calls_total": 10, "stopped_at_ceiling": 0}  # fmt: skip
+    assert j.usage() == {
+        "items": 10,
+        "items_judged": 10,
+        "items_stored": 0,
+        "calls": 10,
+        "retries": 0,
+        "calls_total": 10,
+        "stopped_at_ceiling": 0,
+    }
     j = _judge(_pairs(5), scorer, ledger, ceiling=10)  # stored verdicts are free
     assert scorer.calls == 10 and l2.CallLedger(tmp_path).made("c") == 10
     assert j.items_stored == 10 and j.calls == 0
@@ -233,7 +252,7 @@ def test_crash_mid_run_reconciles(tmp_path: Path) -> None:
     ledger = l2.CallLedger(tmp_path)
     with pytest.raises(JudgeError, match="usage limit"):
         _run(_pairs(5), FakeScorer(_cand_wins, raise_after=3), ledger)
-    assert ledger.made("c") == 3
+    assert ledger.made("c") == 4  # 3 answered + the API call that raised
 
 
 def test_ledger_lock_refuses_second_run(tmp_path: Path) -> None:
@@ -242,10 +261,24 @@ def test_ledger_lock_refuses_second_run(tmp_path: Path) -> None:
         _run(_pairs(1), FakeScorer(_cand_wins), l2.CallLedger(tmp_path))
 
 
-def test_observer_is_set_and_restored(tmp_path: Path) -> None:
-    scorer, obs = FakeScorer(_cand_wins), _obs()
+def test_observer_is_set_restored_and_traces_every_call(tmp_path: Path) -> None:
+    sink = ListSink()
+    scorer, obs = FakeScorer(_cand_wins), _obs(sink)
     l2.judge_pairs(_pairs(2), scorer, l2.CallLedger(tmp_path), "c", observer=obs)
-    assert obs.calls == 4 and scorer.observer is None
+    assert obs.calls == 4 and len(sink.traces) == 4 and scorer.observer is None
+    for bad in (
+        JudgeObserver(model="m", backend="t", rubric_sha="s", sample=1.0),
+        JudgeObserver(model="m", backend="t", rubric_sha="s", sample=0.5, sink=sink),
+    ):
+        with pytest.raises(JudgeError, match="traces every call"):
+            l2.judge_pairs(_pairs(1), scorer, l2.CallLedger(tmp_path), "c", observer=bad)
+
+
+def test_api_error_counts_one_call(tmp_path: Path) -> None:
+    ledger = l2.CallLedger(tmp_path)
+    with pytest.raises(JudgeError):
+        _run(_pairs(2), FakeScorer(_cand_wins, raise_after=0), ledger)
+    assert ledger.made("c") == 1
 
 
 def test_bootstrap_and_sign_test() -> None:

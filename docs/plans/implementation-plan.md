@@ -115,7 +115,7 @@ Owner decision (2026-12-08): remove everything from the previous setup and rebui
 | # | Task | Est. | Status |
 |---|---|---|---|
 | 4.1 | L1 checks; replies via queued `swift infer`; IFEval via `swift eval`. Sweep selection set (`cx_voice.eval.select_set`, owner-delegated sweep) | 2.5 | In progress |
-| 4.2 | L2 pairwise judge (Claude), both orders, traces, bootstrap intervals | 2.5 | Not started |
+| 4.2 | L2 pairwise judge (Claude), both orders, traces, bootstrap intervals. Sweep selection L2 (`select_l2`, `cxv eval select`) | 2.5 | In progress |
 | 4.3 | Calibration: ~100 labelled pairs, kappa, position bias | 1.5 | Not started |
 | 4.4 | `cxv gate run`; stock Qwen3.5-4B baseline report | 1.5 | Not started |
 

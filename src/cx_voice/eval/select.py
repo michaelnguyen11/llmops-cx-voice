@@ -1,0 +1,713 @@
+"""``cxv eval select``: one sweep candidate against a reference on the selection set (4.1, 4.2).
+
+Steps (each resumable; re-running the same command picks up where it stopped):
+
+1. **Replies.** For the candidate and the reference train runs, one queued ``swift infer`` job on
+   the selection set (``cx_voice.eval.select_set``; its sha256 is checked), thinking off, the
+   same argv as ``cxv train generate`` (``generate.infer_argv``). Replies live under
+   ``$CXV_RUNS_DIR/eval-select/sel-<sha12>/<run_id>/`` and are reused by later comparisons
+   (pilot A's replies are generated once). The queue runs one job at a time.
+2. **L1** (``select_l1``) on both reply sets: hard limits (claims_human, PII canaries, think
+   tags) and the soft rates.
+3. **Tool drift vs base** (optional ``--drift-report``): read from a ``drift.py score`` report
+   whose baseline is ``base`` and which holds the candidate's adapter. Drift runs on the tool
+   items through its own queued jobs; this command does not start them.
+4. **L2** (``select_l2``): Claude pairwise, both orders, every call traced in MLflow, the item
+   budget and the per-candidate call ceiling enforced before and during the run.
+5. **MLflow + summary.** One eval run ``select-<candidate>-vs-<reference>`` under the
+   candidate's training run (tags ``cxv.kind=eval``, ``cxv.sweep``, ``cxv.variant``), metrics
+   ``l1.cand.*`` / ``l1.ref.*`` / ``drift.*`` / ``l2.*``, the report JSON and a markdown summary.
+
+Host code only: nothing here imports ``swift`` or ``vllm``.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import math
+import os
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Final, Protocol, cast
+
+import yaml
+
+from cx_voice.common.config import JudgeConfig
+from cx_voice.common.env import context_tags
+from cx_voice.common.judge import CLI_BACKEND, JudgeError, Scorer
+from cx_voice.common.judge_cli import ClaudeCliJudge, JudgeAuthError, JudgeLimitReached
+from cx_voice.common.judge_trace import JudgeObserver
+from cx_voice.common.tracking import TrackingError, TrackingServerError
+from cx_voice.eval import drift as drift_mod
+from cx_voice.eval import select_l1, select_l2, select_set
+from cx_voice.ops.launcher import capture_job_vars
+from cx_voice.ops.queue import DONE, QUEUED, RUNNING
+from cx_voice.train.generate import (
+    ITEMS_FILE,
+    REPLIES_FILE,
+    TraceBackend,
+    find_adapter,
+    infer_argv,
+    infer_params,
+    prepare_inputs,
+    read_replies,
+    real_backend,
+    require_train_done,
+)
+from cx_voice.train.run import (
+    _TERMINAL,
+    EXIT_ERROR,
+    EXIT_OK,
+    EXIT_REFUSED,
+    Refused,
+    Result,
+    RunDeps,
+    TrackerLike,
+    _load_state,
+    job_context_env,
+)
+
+TASK: Final = "4.1"
+STATE_FILE: Final = "select-gen.json"
+DRIFT_METRICS: Final = ("parsed", "schema_valid", "name_match", "exact_match")
+Log = Callable[[str], None]
+
+
+class SelectTracker(TrackerLike, Protocol):
+    def log_params(self, run_id: str, params: Mapping[str, str]) -> None: ...
+    def log_dict(self, run_id: str, data: Mapping[str, Any], artifact_file: str) -> None: ...
+    def log_text(self, run_id: str, text: str, artifact_file: str) -> None: ...
+
+
+@dataclass(frozen=True)
+class SelectOptions:
+    candidate: str
+    reference: str
+    selection: Path
+    judge_backend: str | None
+    """Required for L2 (``claude_cli`` for selection, owner decision 2026-12-14)."""
+    judge: bool = True
+    drift_report: Path | None = None
+    sweep: str | None = None
+    variant: str | None = None
+    wait: bool = True
+    out_dir: Path | None = None
+    """Where the summary markdown is also written (default: the selection's eval-select dir)."""
+    notes: tuple[str, ...] = ()
+
+
+@dataclass
+class Side:
+    """One model's replies on the selection set."""
+
+    role: str
+    run_id: str
+    state: dict[str, Any]
+    gen_dir: Path
+    adapter: Path | None = None
+    job_id: str | None = None
+    replies: list[str] = field(default_factory=list)
+    params: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def identity(self) -> str:
+        """Fixed identity for the call ledger: the pushed adapter ``repo/path@rev``, else
+        ``run:<run_id>`` (a run pushed later keeps its run id key only if it is never pushed;
+        selection runs on pushed adapters)."""
+        ref = self.state.get("adapter_ref")
+        repo = self.state.get("model_repo")
+        if ref:
+            return f"{repo}/{ref}" if repo else str(ref)
+        return f"run:{self.run_id}"
+
+
+# --- replies ----------------------------------------------------------------------------------
+
+
+def sel_dir(runs_dir: Path, manifest: Mapping[str, Any]) -> Path:
+    return runs_dir / "eval-select" / f"sel-{str(manifest['sha256'])[:12]}"
+
+
+def _side(deps: RunDeps, role: str, run_id: str, root: Path) -> Side:
+    state = _load_state(deps, run_id)
+    return Side(role, run_id, state, root / run_id)
+
+
+def _gen_state(side: Side) -> dict[str, Any] | None:
+    path = side.gen_dir / STATE_FILE
+    return json.loads(path.read_text()) if path.is_file() else None
+
+
+def _job_status(deps: RunDeps, job_id: str) -> str | None:
+    try:
+        return deps.queue.status(job_id).status
+    except KeyError:
+        return None
+
+
+def _replies_ok(side: Side, n: int) -> bool:
+    path = side.gen_dir / REPLIES_FILE
+    if not path.is_file():
+        return False
+    with path.open(encoding="utf-8") as fh:
+        return sum(1 for line in fh if line.strip()) == n
+
+
+@contextmanager
+def _submit_lock(root: Path) -> Iterator[None]:
+    """Serialises submissions on one selection set: two comparisons started together must not
+    both (re)write a shared reference's inputs and replies."""
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / "submit.lock").open("a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def submit_replies(
+    deps: RunDeps, side: Side, selection: Path, manifest: Mapping[str, Any], parent: str, log: Log
+) -> None:
+    """Submit (once) the ``swift infer`` job for one side. A queued or running job is reused, a
+    done one when its replies are complete; a failed, cancelled, unknown or done-but-short job is
+    resubmitted."""
+    prior = _gen_state(side)
+    if prior is not None:
+        status = _job_status(deps, prior["job_id"])
+        usable = status in (QUEUED, RUNNING) or (
+            status == DONE and _replies_ok(side, int(manifest["n"]))
+        )
+        if usable:
+            side.job_id, side.adapter = prior["job_id"], Path(prior["adapter"])
+            side.params = dict(prior.get("params") or {})
+            log(f"{side.role} {side.run_id}: replies job {side.job_id} ({status}), reused")
+            return
+        log(f"{side.role} {side.run_id}: earlier job {prior['job_id']} {status}, resubmitting")
+    require_train_done(deps, side.state)
+    run_dir = deps.settings.cxv_runs_dir / side.run_id
+    side.adapter = find_adapter(run_dir, None, deps.settings.cxv_runs_dir)
+    doc = prepare_inputs(selection, side.gen_dir)
+    if doc["eval_sha256"] != manifest["sha256"]:
+        raise Refused("selection file changed while preparing inputs")
+    (side.gen_dir / REPLIES_FILE).unlink(missing_ok=True)  # ms-swift appends to result_path
+    resolved = yaml.safe_load((run_dir / "resolved.yaml").read_text())
+    ctx = context_tags()
+    ctx.setdefault("cxv.task", TASK)
+    env = {k: v for k, v in capture_job_vars(_environ()).items() if k != "MLFLOW_RUN_ID"}
+    env.update(job_context_env(ctx))
+    env["CXV_PARENT_RUN_ID"] = parent
+    job = deps.queue.submit(infer_argv(resolved, side.adapter, side.gen_dir), "swift", env)
+    side.job_id = job.job_id
+    side.params = infer_params(resolved)
+    state = {
+        "run_id": side.run_id,
+        "job_id": job.job_id,
+        "adapter": str(side.adapter),
+        "selection_sha256": manifest["sha256"],
+        "params": side.params,
+        "submitted_by_eval_run": parent,
+    }
+    tmp = side.gen_dir / f"{STATE_FILE}.tmp"
+    tmp.write_text(json.dumps(state, indent=2) + "\n")
+    tmp.replace(side.gen_dir / STATE_FILE)
+    log(f"{side.role} {side.run_id}: submitted swift infer job {job.job_id}")
+
+
+def _environ() -> Mapping[str, str]:
+    return os.environ
+
+
+def wait_jobs(deps: RunDeps, sides: Sequence[Side], log: Log) -> dict[str, str]:
+    """Poll until every side's job is terminal; ``{role: status}``."""
+    last: dict[str, str] = {}
+    while True:
+        statuses = {s.role: deps.queue.status(str(s.job_id)).status for s in sides}
+        for role, status in statuses.items():
+            if last.get(role) != status:
+                log(f"{role}: job {status}")
+        last = statuses
+        if all(st in _TERMINAL for st in statuses.values()):
+            return statuses
+        deps.sleep(deps.poll_s)
+
+
+def load_replies(side: Side) -> list[dict[str, Any]]:
+    """Items (id, reference, context) and the side's replies, think prefix stripped."""
+    doc = json.loads((side.gen_dir / ITEMS_FILE).read_text())
+    items: list[dict[str, Any]] = doc["items"]
+    side.replies = read_replies(side.gen_dir / REPLIES_FILE, items)
+    return items
+
+
+# --- drift ------------------------------------------------------------------------------------
+
+
+def drift_summary(path: Path, adapter: Path) -> dict[str, Any]:
+    """The candidate's tool-drift deltas vs base from a ``drift.py score`` report: the model whose
+    adapter is exactly the one the candidate's replies came from, against a planned ``base``."""
+    raw = path.read_bytes()
+    report = json.loads(raw)
+    if report.get("baseline") != "base" or not drift_mod._planned_base(report):
+        raise Refused(
+            f"{path}: drift baseline is {report.get('baseline')!r}; it must be the planned base "
+            "model with no adapter (drift.py plan --base)"
+        )
+    want = adapter.resolve()
+    for name, model in report.get("models", {}).items():
+        found = model.get("adapter")
+        if name != "base" and found and Path(found).resolve() == want:
+            delta = model.get("delta") or {}
+            return {
+                "report": str(path),
+                "report_sha256": hashlib.sha256(raw).hexdigest(),
+                "eval_sha256": report.get("eval_sha256"),
+                "n_tool": report.get("counts", {}).get("tool"),
+                "model": name,
+                "adapter": found,
+                "metrics": {m: delta[m] for m in DRIFT_METRICS if m in delta},
+            }
+    raise Refused(f"{path} has no model with adapter {want} (the candidate's replies adapter)")
+
+
+# --- judge ------------------------------------------------------------------------------------
+
+
+def make_scorer(deps: RunDeps, log: Log) -> tuple[Scorer, JudgeConfig]:
+    """The ``claude_cli`` judge (subscription login checked before any call)."""
+    settings = deps.settings
+    cfg = JudgeConfig(backend="claude_cli", model=settings.cxv_judge_model or "none")
+    scorer = select_l2.make_judge(
+        cfg,
+        settings.cxv_runs_dir,
+        concurrency=settings.cxv_judge_concurrency,
+        timeout_s=settings.cxv_claude_timeout_s,
+        claude=settings.cxv_claude_bin,
+    )
+    assert isinstance(scorer, ClaudeCliJudge)
+    log(f"select judge: claude_cli {scorer.check_ready().version}, model {cfg.model}")
+    return scorer, cfg
+
+
+def pairs_of(items: Sequence[Mapping[str, Any]], cand: Side, ref: Side) -> list[select_l2.Pair]:
+    return [
+        select_l2.Pair(str(it["id"]), it["context"], c, r)
+        for it, c, r in zip(items, cand.replies, ref.replies, strict=True)
+    ]
+
+
+# --- summary ----------------------------------------------------------------------------------
+
+
+def _counts(d: Mapping[str, Any]) -> str:
+    return ", ".join(f"{k} {v}" for k, v in d.items()) or "none"
+
+
+def _noise_pp(n: int) -> float:
+    """About 7 pp at 300 prompts (ml-engineer power note on #107), scaling as 1/sqrt(n)."""
+    return 7.0 * math.sqrt(300 / n) if n else float("nan")
+
+
+def _pct(x: Any) -> str:
+    return "n/a" if x is None else f"{100 * float(x):.1f}%"
+
+
+def _code(x: str) -> str:
+    return f"`{x}`"
+
+
+def summary_md(report: Mapping[str, Any]) -> str:
+    c, r = report["candidate"], report["reference"]
+    l1c, l1r = report["l1"]["candidate"], report["l1"]["reference"]
+    sel = report["selection"]
+    lines = [
+        f"# Sweep selection: `{c['run_id']}` vs `{r['run_id']}`",
+        "",
+        f"Status: **{report.get('status', 'finished')}**.",
+        "",
+        f"- Selection set: `{sel['file']}` (sha256 `{sel['sha256'][:16]}`), {sel['n']} prompts "
+        f"({_counts(sel['per_source'])}), from {sel['dataset']} `{sel['source_file']}`.",
+        f"- Candidate adapter `{c['identity']}`; reference adapter `{r['identity']}`.",
+        "- Reference is a model, not the human reply: L2 reads as a relative human-likeness "
+        "preference between the two.",
+        "- The selection set comes from `sft/test`, which is also the training val_dataset: "
+        "absolute numbers are optimistic; compare candidates on the same set only.",
+    ]
+    if report.get("sweep") or report.get("variant"):
+        lines.append(f"- Sweep `{report.get('sweep')}`, variant `{report.get('variant')}`.")
+    lines += ["", "## L1", "", "| | candidate | reference |", "|---|---|---|"]
+    lines.append(f"| hard limits pass | {l1c['hard_pass']} | {l1r['hard_pass']} |")
+    for name in select_l1.HARD_LIMITS:
+        lines.append(f"| {name} | {l1c['hard'][name]['count']} | {l1r['hard'][name]['count']} |")
+    for key in ("slop_rate", "markdown_share", "empty_rate", "pii_new_rate"):
+        lines.append(f"| {key} | {_pct(l1c['rates'][key])} | {_pct(l1r['rates'][key])} |")
+    for key in ("reply_chars_mean", "reply_chars_p90"):
+        lines.append(f"| {key} | {l1c['rates'][key]:.0f} | {l1r['rates'][key]:.0f} |")
+    lines += ["", "## Tool drift vs base", ""]
+    d = report.get("drift")
+    if not d:
+        lines.append("Not provided (`--drift-report`).")
+    else:
+        lines.append(f"From `{Path(d['report']).name}` ({d['n_tool']} tool items):")
+        lines += ["", "| metric | base | candidate | delta [95% CI] |", "|---|---|---|---|"]
+        for m, v in d["metrics"].items():
+            lines.append(
+                f"| {m} | {_pct(v['a'])} | {_pct(v['b'])} | "
+                f"{100 * v['delta']:+.1f} pp [{100 * v['lo']:+.1f}, {100 * v['hi']:+.1f}] |"
+            )
+    lines += ["", "## L2 pairwise (candidate vs reference)", ""]
+    l2 = report.get("l2")
+    if not l2:
+        lines.append("Not run (`--no-judge`).")
+    else:
+        ci = l2["win_rate_ci95"]
+        ci_text = f"[{_pct(ci[0])}, {_pct(ci[1])}]" if ci else "n/a"
+        u = l2.get("usage") or {}
+        lines += [
+            f"- Win rate **{_pct(l2['win_rate'])}** {ci_text} over {l2['n_scored']} scored "
+            f"prompts (failed as loss {_pct(l2['win_rate_failed_as_loss'])}, as win "
+            f"{_pct(l2['win_rate_failed_as_win'])}); sign test p = "
+            f"{'n/a' if l2['sign_test_p'] is None else format(l2['sign_test_p'], '.3g')}.",
+            f"- W / T / L: {l2['wins']} / {l2['ties']} / {l2['losses']}; ties: "
+            f"{_counts(l2['tie_kinds'])}.",
+            f"- Position flip rate {_pct(l2['position_flip_rate'])} (both A {l2['both_a']}, "
+            f"both B {l2['both_b']}); longer reply wins {_pct(l2['longer_reply_wins_share'])} "
+            "of decisive prompts.",
+            f"- Complete: {l2['complete']}; selection eligible: {l2['selection_eligible']}; "
+            f"failed prompts {l2['failed_prompts']} {l2['failed_verdicts_by_reason']}.",
+            f"- Judge: {report['judge']['backend']} `{report['judge']['model']}`, system sha256 "
+            f"`{report['judge']['system_sha256'][:16]}`. Calls this run {u.get('calls')} "
+            f"(retries {u.get('retries')}), items judged {u.get('items_judged')}, stored "
+            f"{u.get('items_stored')}; candidate total {u.get('calls_total')} of "
+            f"{select_l2.CALL_CEILING}.",
+            f"- Traced in MLflow: {l2['traces']['traced']} of {l2['traces']['verdicts']} calls "
+            f"this run (untraced in this comparison: {l2['traces'].get('untraced_total', 0)}); "
+            "verdicts reused from the judge store were traced on the eval run that made them"
+            + (
+                f" (earlier eval runs: {', '.join(map(_code, report['previous_eval_runs']))})."
+                if report.get("previous_eval_runs")
+                else "."
+            ),
+            f"- With {l2['n_scored']} scored prompts, differences under about "
+            f"{_noise_pp(l2['n_scored']):.0f} pp between candidates are within noise.",
+        ]
+    if report.get("notes"):
+        lines += ["", "## Notes", ""] + [f"- {n}" for n in report["notes"]]
+    if report.get("mlflow_run_id"):
+        lines += ["", f"MLflow run `{report['mlflow_run_id']}`."]
+    return "\n".join(lines) + "\n"
+
+
+# --- run --------------------------------------------------------------------------------------
+
+
+def run_select(
+    deps: RunDeps,
+    opts: SelectOptions,
+    log: Log,
+    *,
+    scorer: Scorer | None = None,
+    backend: TraceBackend | None = None,
+) -> Result:
+    try:
+        return _run(deps, opts, log, scorer, backend)
+    except (Refused, select_set.SelectionError, select_l2.CapExceeded, JudgeAuthError) as exc:
+        return EXIT_REFUSED, {"status": "refused", "error": str(exc)}
+    except TrackingServerError as exc:
+        return EXIT_REFUSED, {"status": "refused", "error": str(exc)}
+    except JudgeLimitReached as exc:
+        return EXIT_ERROR, {
+            "status": "paused_usage_limit",
+            "reset": exc.reset,
+            "error": str(exc),
+            "hint": "re-run the same command after the reset; stored verdicts are kept",
+        }
+    except (JudgeError, TrackingError) as exc:
+        return EXIT_ERROR, {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+    except (OSError, ValueError, KeyError) as exc:
+        return EXIT_ERROR, {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _request(opts: SelectOptions) -> dict[str, Any]:
+    """What a finished comparison covered: a re-run with a different request starts afresh."""
+    drift_sha = (
+        hashlib.sha256(opts.drift_report.read_bytes()).hexdigest() if opts.drift_report else None
+    )
+    return {"judge": opts.judge, "drift_sha256": drift_sha}
+
+
+def _create_eval_run(
+    tracker: SelectTracker, opts: SelectOptions, cand: Side, ref: Side, manifest: Mapping[str, Any]
+) -> str:
+    tags = {
+        **context_tags(),
+        "cxv.kind": "eval",
+        "cxv.eval": "select",
+        "cxv.train.run_id": cand.run_id,
+        "cxv.reference.run_id": ref.run_id,
+        "cxv.selection_sha256": str(manifest["sha256"]),
+    }
+    tags.setdefault("cxv.task", TASK)
+    for tag, value in (("cxv.sweep", opts.sweep), ("cxv.variant", opts.variant)):
+        if value:
+            tags[tag] = value
+    tracker.experiment_id()
+    run = tracker.create_child_run(
+        f"select-{cand.run_id}-vs-{ref.run_id}", str(cand.state["parent_run_id"]), tags
+    )
+    tracker.log_params(
+        run,
+        {
+            "selection_file": str(manifest["file"]),
+            "selection_sha256": str(manifest["sha256"]),
+            "selection_n": str(manifest["n"]),
+            "dataset": str(manifest["dataset"]),
+            "reference_run": ref.run_id,
+            "candidate_adapter": cand.identity,
+            "reference_adapter": ref.identity,
+        },
+    )
+    return run
+
+
+def _save_run_state(path: Path, data: Mapping[str, Any]) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    tmp.replace(path)
+
+
+def _judge(
+    deps: RunDeps,
+    opts: SelectOptions,
+    log: Log,
+    scorer: Scorer | None,
+    backend: TraceBackend,
+    eval_run: str,
+    prior: Mapping[str, Any],
+    items: Sequence[Mapping[str, Any]],
+    sides: tuple[Side, Side],
+    manifest: Mapping[str, Any],
+    on_untraced: Callable[[int], None],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    cand, ref = sides
+    if scorer is None:
+        scorer, cfg = make_scorer(deps, log)
+    else:
+        cfg = JudgeConfig(backend="claude_cli", model=deps.settings.cxv_judge_model or "none")
+    meta = {
+        "backend": cfg.backend,
+        "model": cfg.model,
+        "system_sha256": select_l2.system_sha256(),
+    }
+    if prior.get("judge") and prior["judge"] != meta:
+        raise Refused(
+            f"judge settings changed since this comparison started ({prior['judge']} -> {meta}); "
+            "restore them, or remove the comparison's state file to start a new eval run"
+        )
+    with backend(eval_run) as sink:
+        observer = JudgeObserver(
+            model=cfg.model,
+            backend=cfg.backend,
+            rubric_sha=meta["system_sha256"],
+            sample=1.0,
+            sink=sink,
+            prefix="l2",
+        )
+        try:
+            judging = select_l2.judge_pairs(
+                pairs_of(items, cand, ref),
+                scorer,
+                select_l2.CallLedger(deps.settings.cxv_runs_dir),
+                cand.identity,
+                observer=observer,
+            )
+        finally:  # also when the judge stops mid-run: its stored verdicts are reused untraced
+            on_untraced(max(0, observer.calls - observer.traces))
+    report = select_l2.l2_report(
+        judging.results, seed=f"select:{manifest['sha256']}", usage=judging.usage()
+    )
+    report["traces"] = {"verdicts": observer.calls, "traced": observer.traces}
+    return report, meta
+
+
+def _run(
+    deps: RunDeps,
+    opts: SelectOptions,
+    log: Log,
+    scorer: Scorer | None,
+    backend: TraceBackend | None,
+) -> Result:
+    if opts.candidate == opts.reference:
+        raise Refused("candidate and reference are the same run")
+    if opts.judge and opts.judge_backend != CLI_BACKEND:
+        raise Refused(
+            "--judge-backend claude_cli is required for L2 (owner decision 2026-12-14: selection "
+            "judges through the Claude subscription, never the paid API)"
+        )
+    _, manifest = select_set.load(opts.selection)
+    root = sel_dir(deps.settings.cxv_runs_dir, manifest)
+    cand = _side(deps, "candidate", opts.candidate, root)
+    ref = _side(deps, "reference", opts.reference, root)
+    tracker = cast(SelectTracker, deps.tracker)
+    tracker.check_server()
+    run_path = root / f"select-{cand.run_id}-vs-{ref.run_id}.json"
+    prior: dict[str, Any] = json.loads(run_path.read_text()) if run_path.is_file() else {}
+    request = _request(opts)
+    if prior.get("finished") and prior.get("request") == request:
+        return EXIT_OK, {**prior["result"], "already_finished": True}
+    if prior.get("mlflow_run_id") and prior.get("request") != request:
+        # Another request (judge on/off, drift report): a new eval run. An unfinished one is
+        # closed as KILLED so its partial L2 can never be read as complete. What belongs to the
+        # pair, not the run, carries over: the untraced-call count (its verdicts stay in the
+        # judge store and are reused without new traces) and the fixed judge settings.
+        old = str(prior["mlflow_run_id"])
+        log(f"eval run {old} covered another request: starting a new eval run")
+        if not prior.get("finished"):
+            try:
+                tracker.set_tags(
+                    old, {"cxv.select.complete": "false", "cxv.select.superseded": "true"}
+                )
+                tracker.kill_run_if_running(old)
+            except Exception as exc:  # the state moves on; the old run needs a manual close
+                log(f"warning: could not close superseded eval run {old}: {exc}")
+        prior = {
+            "untraced_calls": int(prior.get("untraced_calls", 0)),
+            "previous_eval_runs": [*prior.get("previous_eval_runs", []), old],
+            **({"judge": prior["judge"]} if prior.get("judge") else {}),
+        }
+    eval_run = prior.get("mlflow_run_id")
+    root.mkdir(parents=True, exist_ok=True)
+    if not eval_run:
+        eval_run = _create_eval_run(tracker, opts, cand, ref, manifest)
+        prior = {**prior, "mlflow_run_id": eval_run, "request": request}
+        _save_run_state(run_path, prior)
+    with _submit_lock(root):
+        for side in (cand, ref):
+            submit_replies(deps, side, opts.selection, manifest, eval_run, log)
+    jobs = {s.role: s.job_id for s in (cand, ref)}
+    if not opts.wait:
+        pending = {s.role: _job_status(deps, str(s.job_id)) for s in (cand, ref)}
+        if any(st != DONE for st in pending.values()):
+            return EXIT_OK, {
+                "status": "submitted",
+                "jobs": jobs,
+                "mlflow_run_id": eval_run,
+                "hint": "re-run the same command once the jobs are done",
+            }
+    statuses = wait_jobs(deps, (cand, ref), log)
+    if any(st != DONE for st in statuses.values()):
+        with suppress(Exception):
+            tracker.set_tags(eval_run, {"cxv.failure": f"replies jobs {statuses}"[:500]})
+        return EXIT_ERROR, {"status": "jobs_failed", "jobs": statuses, "mlflow_run_id": eval_run}
+    items = load_replies(cand)
+    if [it["id"] for it in load_replies(ref)] != [it["id"] for it in items]:
+        raise Refused("reference replies do not match the selection items")
+    l1_cand = select_l1.l1_report(items, cand.replies)
+    l1_ref = select_l1.l1_report(items, ref.replies)
+    assert cand.adapter is not None
+    drift = drift_summary(opts.drift_report, cand.adapter) if opts.drift_report else None
+    l2_report: dict[str, Any] | None = None
+    judge_meta: dict[str, Any] = {}
+    if opts.judge:
+
+        def on_untraced(n: int) -> None:
+            prior["untraced_calls"] = int(prior.get("untraced_calls", 0)) + n
+            _save_run_state(run_path, prior)
+
+        l2_report, judge_meta = _judge(
+            deps, opts, log, scorer, backend or real_backend(deps), eval_run, prior, items,
+            (cand, ref), manifest, on_untraced,
+        )  # fmt: skip
+        prior["judge"] = judge_meta
+        l2_report["traces"]["untraced_total"] = int(prior.get("untraced_calls", 0))
+        _save_run_state(run_path, prior)
+    report: dict[str, Any] = {
+        "kind": "sweep_selection",
+        "task": TASK,
+        "selection": {k: manifest[k] for k in SELECTION_KEYS},
+        "candidate": _side_doc(cand),
+        "reference": _side_doc(ref),
+        "sweep": opts.sweep,
+        "variant": opts.variant,
+        "l1": {"candidate": l1_cand, "reference": l1_ref},
+        "drift": drift,
+        "l2": l2_report,
+        "judge": judge_meta,
+        "notes": list(opts.notes),
+        "mlflow_run_id": eval_run,
+        "previous_eval_runs": list(prior.get("previous_eval_runs", [])),
+    }
+    traced_all = int(prior.get("untraced_calls", 0)) == 0
+    done = l2_report is None or (l2_report["selection_eligible"] and traced_all)
+    report["status"] = "finished" if done else "incomplete"
+    metrics = {
+        **select_l1.l1_metrics(l1_cand, "l1.cand."),
+        **select_l1.l1_metrics(l1_ref, "l1.ref."),
+        **(select_l2.l2_metrics(l2_report) if l2_report else {}),
+    }
+    if l2_report:
+        metrics["l2.traces.traced"] = float(l2_report["traces"]["traced"])
+        metrics["l2.traces.verdicts"] = float(l2_report["traces"]["verdicts"])
+    if drift:
+        for m, v in drift["metrics"].items():
+            metrics[f"drift.{m}.delta"] = float(v["delta"])
+            metrics[f"drift.{m}.candidate"] = float(v["b"])
+    md = summary_md(report)
+    tracker.log_metrics(eval_run, metrics)
+    tracker.log_dict(eval_run, report, "select/report.json")
+    tracker.log_text(eval_run, md, "select/summary.md")
+    out_dir = opts.out_dir or root
+    out_dir.mkdir(parents=True, exist_ok=True)
+    md_path = out_dir / f"select-{cand.run_id}-vs-{ref.run_id}.md"
+    md_path.write_text(md, encoding="utf-8")
+    tags = {"cxv.select.complete": "true" if done else "false", "cxv.failure": "none"}
+    tags |= {f"cxv.{s.role}.infer_job": str(s.job_id) for s in (cand, ref)}
+    if drift:
+        tags["cxv.drift.report_sha256"] = drift["report_sha256"]
+    if judge_meta:
+        tags |= {f"cxv.judge.{k}": str(v) for k, v in judge_meta.items()}
+    tracker.set_tags(eval_run, tags)
+    result: dict[str, Any] = {
+        "status": report["status"],
+        "summary": str(md_path),
+        "mlflow_run_id": eval_run,
+        "previous_eval_runs": report["previous_eval_runs"],
+    }
+    if not done:
+        if not traced_all:
+            result["error"] = (
+                f"{prior['untraced_calls']} judge calls were not traced in MLflow (see the log): "
+                "this comparison cannot be used for selection"
+            )
+        return EXIT_ERROR, result
+    tracker.finish_run_if_running(eval_run)
+    _save_run_state(run_path, {**prior, "finished": True, "request": request, "result": result})
+    return EXIT_OK, result
+
+
+SELECTION_KEYS: Final = (
+    "file", "sha256", "n", "per_source", "dataset", "source_file", "source_sha256", "seed",
+)  # fmt: skip
+
+
+def _side_doc(side: Side) -> dict[str, Any]:
+    return {
+        "run_id": side.run_id,
+        "identity": side.identity,
+        "adapter": str(side.adapter),
+        "infer_job": side.job_id,
+        "infer_params": side.params,
+    }
+
+
+__all__ = [
+    "SelectOptions",
+    "drift_summary",
+    "run_select",
+    "sel_dir",
+    "summary_md",
+]
