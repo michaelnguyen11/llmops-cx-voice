@@ -82,3 +82,15 @@ def test_job_context_ignores_env_file(tmp_path: Path, monkeypatch: pytest.Monkey
     monkeypatch.delenv("CXV_JOB_ID")
     monkeypatch.delenv("HF_ORG")
     assert load_settings().hf_org == "from_file"
+
+
+def test_submit_max_seconds_reaches_the_job() -> None:
+    code, out = call("submit", "--max-seconds", "9000", "--", "true")
+    assert code == 0 and out["max_seconds"] == 9000
+    code, job = call("status", out["job_id"])
+    assert code == 0 and job["max_seconds"] == 9000 and job["timed_out"] is False
+
+
+def test_submit_max_seconds_below_one_is_a_usage_error() -> None:
+    result = runner.invoke(app, ["queue", "submit", "--max-seconds", "0", "--", "true"])
+    assert result.exit_code == 2

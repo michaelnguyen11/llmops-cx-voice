@@ -1037,3 +1037,45 @@ def test_train_files_tag_on_both_runs(deps: RunDeps, tracker: Tracker, hub: Fake
     _, out = run(deps)
     for rid in (out["parent_run_id"], out["child_run_id"]):
         assert tags_of(tracker, rid)["cxv.train_files"] == "sft/train.jsonl,sft/base.jsonl"
+
+
+# --- --max-seconds: hard stop enforced by the queue worker ------------------------------------
+
+
+def test_max_seconds_goes_to_the_queue_job_and_the_parent(deps: RunDeps, tracker: Tracker) -> None:
+    code, out = run(deps, max_seconds=9000)
+    assert code == 0
+    assert deps.queue.status(out["job_id"]).max_seconds == 9000
+    assert tags_of(tracker, out["parent_run_id"])["cxv.max_seconds"] == "9000"
+    assert state_of(deps, out["run_id"])["max_seconds"] == 9000
+
+
+def test_no_max_seconds_means_no_limit(deps: RunDeps, tracker: Tracker) -> None:
+    _, out = run(deps)
+    assert deps.queue.status(out["job_id"]).max_seconds is None
+    assert "cxv.max_seconds" not in tags_of(tracker, out["parent_run_id"])
+
+
+def test_non_positive_max_seconds_is_refused(deps: RunDeps) -> None:
+    assert run(deps, max_seconds=0)[0] == 3
+
+
+def test_finish_of_a_timed_out_job_tags_the_cause(
+    deps: RunDeps, tracker: Tracker, hub: FakeHub
+) -> None:
+    _, sub = run(deps, max_seconds=9000)
+    complete_job(deps, deps.settings.cxv_runs_dir / sub["run_id"], sub["job_id"], FAILED)
+    job = deps.queue.status(sub["job_id"])
+    job.timed_out = True
+    deps.queue._save(job)
+    code, _ = finish(deps, sub["run_id"])
+    assert code == 1 and run_status(tracker, sub["parent_run_id"]) == "FAILED"
+    assert tags_of(tracker, sub["parent_run_id"])["cxv.stop_reason"] == "time_limit"
+    assert hub.uploads == []
+
+
+def test_failed_job_without_time_out_has_no_stop_reason(deps: RunDeps, tracker: Tracker) -> None:
+    _, sub = run(deps)
+    complete_job(deps, deps.settings.cxv_runs_dir / sub["run_id"], sub["job_id"], FAILED)
+    finish(deps, sub["run_id"])
+    assert "cxv.stop_reason" not in tags_of(tracker, sub["parent_run_id"])

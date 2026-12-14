@@ -43,6 +43,26 @@ Cancel: a queued job is marked `cancelled`. A running job gets SIGTERM, then SIG
 10 s grace. Stopping the worker (`systemctl --user stop cxv-queue`) also stops the running job and
 does not restart serve.
 
+Time limit: `cxv queue submit --max-seconds N` (or `cxv train run --max-seconds N`) makes the
+worker stop the job after N s of run time, the same way as a cancel (SIGTERM, SIGKILL after the
+grace, containers removed). The limit is enforced inside the worker that runs the job, next to the
+watchdog, so no extra process has to stay alive for it (pilot A and B used a host-side sidecar
+script for this; one failed `cxv queue status` call stopped it for 59 s during pilot B). The job
+ends `failed` with `timed_out: true` and note `time limit reached: stopped after N s`; its MLflow
+run gets param `queue.max_seconds` and tag `cxv.queue.timed_out=true` (a watchdog kill or a
+cancel in the grace period keeps `timed_out: true`). The limit counts from the start of the job's
+process: stopping serve and resolving the image are not included (they are in `queue.run_s`).
+Use it for every approved time box (for example a 2.5 h hard stop: `--max-seconds 9000`).
+
+**Before relying on it, make sure the worker runs this code.** A worker started from older code
+silently drops `max_seconds` (its `Job` does not know the field) and runs the job with no limit:
+
+1. With no job running (`cxv queue list`), restart the worker on this version:
+   `systemctl --user restart cxv-queue`, or stop and start your own `cxv queue worker`.
+2. After the job turns `running`, `cxv queue status <job_id>` must still show a non-null
+   `max_seconds`. `null` means an old worker took it: cancel it, or enforce the time box another
+   way, and fix the worker first.
+
 ## Install the worker
 
 Needs `make setup` (so `.venv/bin/cxv` exists) and a `.env` (mode 600).
