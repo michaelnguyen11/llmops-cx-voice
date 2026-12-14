@@ -567,11 +567,13 @@ def _run(
         old = str(prior["mlflow_run_id"])
         log(f"eval run {old} covered another request: starting a new eval run")
         if not prior.get("finished"):
-            with suppress(Exception):
+            try:
                 tracker.set_tags(
                     old, {"cxv.select.complete": "false", "cxv.select.superseded": "true"}
                 )
                 tracker.kill_run_if_running(old)
+            except Exception as exc:  # the state moves on; the old run needs a manual close
+                log(f"warning: could not close superseded eval run {old}: {exc}")
         prior = {
             "untraced_calls": int(prior.get("untraced_calls", 0)),
             "previous_eval_runs": [*prior.get("previous_eval_runs", []), old],
