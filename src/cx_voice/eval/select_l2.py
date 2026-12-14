@@ -11,24 +11,27 @@ answer-format paragraph (``ANSWER_FORMAT``); the report records the sha256 of th
 **Outcome per prompt** (spec 5: "disagreements count as ties"): both orders pick the candidate:
 win (1); both pick the reference: loss (0); else a tie (0.5) of one kind: ``judge_tie`` (TIE in an
 order), ``disagree`` (the orders picked different replies), ``identical`` (whitespace-equal
-replies, no call) or ``failed`` (a verdict failed, or was not run because the cap was reached).
+replies, no call). A prompt with a failed verdict (or one not run at the call ceiling) is
+**missing**: left out of the win rate, counted, and bounded by the failed-as-loss / -win range.
 
-**Report** (:func:`l2_report`): ``win_rate`` (failures as ties) with a percentile bootstrap 95%
+**Report** (:func:`l2_report`): ``win_rate`` over scored prompts with a percentile bootstrap 95%
 interval over prompts (both orders of a pair stay together), the range with failures counted as
-losses / wins, W/L, tie kinds, an exact sign test of wins vs losses, ``position_flip_rate`` (spec 5
-calibration: share of fully answered prompts whose two orders map to different answers) with the
-both-A / both-B counts, and the share of decisive prompts won by the longer reply. A result is
+losses / wins over all prompts, W/L, tie kinds, an exact sign test of wins vs losses,
+``position_flip_rate`` (spec 5 calibration: share of fully answered prompts whose two orders map
+to different answers) with the both-A / both-B counts, the share of decisive prompts won by the
+longer reply, and the call usage (items, real invocations, retries). A result is
 ``selection_eligible`` only with no retryable failure and at most ``MAX_FAILED_PROMPT_SHARE`` of
 prompts failed; failed verdicts are listed by reason.
 
-**Call cap** (owner: judge calls approved for selection only, at most 600 per candidate): one
-:class:`CallLedger` (``$CXV_RUNS_DIR/eval-select/calls.json``, flock-held during a run) counts
-real calls per candidate identity across runs and judge settings. :func:`judge_pairs` refuses
-before any call when the items alone exceed the cap, then judges in chunks reserved at the worst
-case (``claude_cli`` retries an item up to ``MAX_ATTEMPTS`` times) and reconciled to the real count
-in a ``finally``, so the cap holds even if every call is retried and a stopped run gives back what
-it did not use. Stored verdicts (the scorer's own resumable store under ``eval-select/``, never
-the data scoring stores) cost nothing.
+**Budget** (owner: "up to ~600 judge calls per shortlisted candidate"; orchestrator rule): at
+most ``ITEM_BUDGET`` (600) judge items per run, refused before any call; a hard ceiling of
+``CALL_CEILING`` (660) real invocations per candidate, retries included. One :class:`CallLedger`
+(``$CXV_RUNS_DIR/eval-select/calls.json``, flock-held during a run) counts real invocations per
+candidate identity across runs and judge settings. :func:`judge_pairs` judges in chunks reserved
+at the worst case (``claude_cli`` tries an item up to ``MAX_ATTEMPTS`` times) and reconciled to the
+real count in a ``finally``, so the ceiling holds even if every call is retried, and a stopped
+run gives back what it did not use. Stored verdicts (the scorer's own resumable store under
+``eval-select/``, never the data scoring stores) cost nothing.
 """
 
 from __future__ import annotations
@@ -75,7 +78,12 @@ ANSWER_FORMAT: Final = (
     "more polite or more complete. Answer with JSON: winner (A, B or TIE) and reason (one "
     "sentence, at most 300 characters)."
 )
-DEFAULT_CAP: Final = 600
+ITEM_BUDGET: Final = 600
+"""Judge items per candidate (owner: "up to ~600 judge calls per shortlisted candidate"): 300
+prompts x 2 orders. A run whose pairs need more is refused before any call."""
+CALL_CEILING: Final = 660
+"""Hard ceiling on real ``claude`` invocations per candidate, retries included (10% headroom
+over the item budget). A run stops cleanly, reported incomplete, rather than pass it."""
 L2_MAX_TOKENS: Final = 1024
 MAX_CONTEXT_CHARS: Final = 4000
 MAX_REPLY_CHARS: Final = 3000
@@ -107,7 +115,7 @@ class PairwiseVerdict(BaseModel):
 
 
 class CapExceeded(JudgeError):
-    """The calls a run needs would exceed the per-candidate cap: nothing was called."""
+    """The item budget or the call ceiling refuses the run before any call."""
 
 
 # --- prompt ----------------------------------------------------------------------------------
@@ -363,6 +371,39 @@ def _real_calls(
     return seen if seen >= 0 else fallback
 
 
+@dataclass(frozen=True)
+class Judging:
+    """What :func:`judge_pairs` returns: per-prompt results and this run's call usage."""
+
+    results: list[PairResult]
+    items: int
+    """Judge items the pairs need (both orders of every non-identical pair)."""
+    items_judged: int
+    """Items answered by a call made in this run (stored verdicts excluded)."""
+    items_stored: int
+    calls: int
+    """Real invocations this run (retries included)."""
+    calls_total: int
+    """Real invocations for this candidate across all runs (the ledger)."""
+    stopped_at_ceiling: int
+    """Items left unjudged because the next chunk could pass the call ceiling."""
+
+    @property
+    def retries(self) -> int:
+        return max(0, self.calls - self.items_judged)
+
+    def usage(self) -> dict[str, int]:
+        return {
+            "items": self.items,
+            "items_judged": self.items_judged,
+            "items_stored": self.items_stored,
+            "calls": self.calls,
+            "retries": self.retries,
+            "calls_total": self.calls_total,
+            "stopped_at_ceiling": self.stopped_at_ceiling,
+        }
+
+
 def judge_pairs(
     pairs: Sequence[Pair],
     scorer: Scorer,
@@ -370,17 +411,20 @@ def judge_pairs(
     candidate: str,
     *,
     observer: JudgeObserver,
-    cap: int = DEFAULT_CAP,
-) -> list[PairResult]:
-    """Both orders of every pair, never more than ``cap`` real calls for ``candidate``.
+    item_budget: int = ITEM_BUDGET,
+    ceiling: int = CALL_CEILING,
+) -> Judging:
+    """Both orders of every pair: at most ``item_budget`` items, never more than ``ceiling`` real
+    invocations for ``candidate`` across runs.
 
     The store is the scorer's own (``scorer.store``); stored verdicts cost nothing. Items are
     judged in chunks sized so that even if every item used its worst case (``MAX_ATTEMPTS``
-    calls for ``claude_cli``, 1 for the API) the cap holds; each chunk is reserved at that worst
-    case and then reconciled to the real count in a ``finally`` (a usage-limit pause, a login
-    error or a crash gives back what was not used; only a SIGKILL leaves an over-count). Items
-    left when the cap is reached stay unjudged (``reason: cap``), and the report is incomplete.
-    Refuses before any call when the pairs alone need more than ``cap`` items.
+    invocations for ``claude_cli``, 1 for the API) the ceiling holds; each chunk is reserved at
+    that worst case and reconciled to the real count in a ``finally`` (a usage-limit pause, a
+    login error or a crash gives back what was not used; only a SIGKILL leaves an over-count).
+    Items left when the next chunk could pass the ceiling stay unjudged (``reason: ceiling``) and
+    the report is incomplete. Refuses before any call when the pairs need more than
+    ``item_budget`` items, or when the ceiling leaves no room for one item.
     """
     if len({p.item_id for p in pairs}) != len(pairs):
         raise JudgeError("pair item ids must be unique")
@@ -390,13 +434,16 @@ def judge_pairs(
     store: JudgeStore | None = getattr(scorer, "store", None)
     worst = CLI_MAX_ATTEMPTS if isinstance(scorer, ClaudeCliJudge) else 1
     plan = _items(pairs)
-    if len(plan) > cap:
-        raise CapExceeded(f"{len(plan)} judge items for {len(pairs)} prompts > cap {cap}")
+    if len(plan) > item_budget:
+        raise CapExceeded(
+            f"{len(plan)} judge items for {len(pairs)} prompts > item budget {item_budget}"
+        )
     digest = spec.digest() if spec is not None else None
     previous = getattr(scorer, "observer", None)
     if hasattr(scorer, "observer"):
         scorer.observer = observer
     verdicts: dict[str, Verdict] = {}
+    calls = judged = 0
     try:
         with ledger.hold():
             todo: list[JudgeItem] = []
@@ -406,35 +453,40 @@ def judge_pairs(
                     todo.append(it)
                 else:
                     verdicts[it.custom_id] = hit
-            if todo and ledger.made(candidate) + worst > cap:
+            stored = len(verdicts)
+            if todo and ledger.made(candidate) + worst > ceiling:
                 raise CapExceeded(
-                    f"candidate {candidate}: {ledger.made(candidate)} calls made, cap {cap}: "
-                    f"{len(todo)} judge items cannot be run"
+                    f"candidate {candidate}: {ledger.made(candidate)} real calls made, ceiling "
+                    f"{ceiling}: {len(todo)} judge items cannot be run"
                 )
             while todo:
-                k = min(len(todo), (cap - ledger.made(candidate)) // worst)
+                k = min(len(todo), (ceiling - ledger.made(candidate)) // worst)
                 if k <= 0:
                     break
                 chunk, todo = todo[:k], todo[k:]
                 ledger.add(candidate, k * worst, digest)
                 before, snap = observer.calls, _snapshot(scorer)
                 try:
-                    verdicts |= scorer.run(chunk, mode="sync")
+                    got = scorer.run(chunk, mode="sync")
+                    verdicts |= got
+                    judged += sum(1 for it in chunk if it.custom_id in got)
                 finally:
                     real = _real_calls(scorer, observer, snap, before, k * worst)
                     ledger.add(candidate, real - k * worst)
+                    calls += real
             capped = {it.custom_id for it in todo}
+            total = ledger.made(candidate)
     finally:
         if hasattr(scorer, "observer"):
             scorer.observer = previous
     answers: dict[tuple[str, str], Answer] = {}
     for p, order, it in plan:
         if it.custom_id in capped:
-            answers[(p.item_id, order)] = Answer(reason="cap", retryable=False)
+            answers[(p.item_id, order)] = Answer(reason="ceiling", retryable=False)
         else:
             answers[(p.item_id, order)] = _answer(verdicts.get(it.custom_id))
     none = Answer()
-    return [
+    results = [
         PairResult(
             p.item_id,
             answers.get((p.item_id, "ab"), none),
@@ -444,6 +496,7 @@ def judge_pairs(
         )
         for p in pairs
     ]
+    return Judging(results, len(plan), judged, stored, calls, total, len(capped))
 
 
 # --- report ----------------------------------------------------------------------------------
@@ -473,14 +526,21 @@ def sign_test_p(wins: int, losses: int) -> float | None:
     return min(1.0, 2 * tail)
 
 
-def l2_report(results: Sequence[PairResult], *, seed: str = "select-l2") -> dict[str, Any]:
-    """Win rate (failures as ties) with a prompt-level bootstrap CI, the range with failures as
-    losses / wins, W/L and the kinds of tie, completeness, flip rate and a sign test."""
+def l2_report(
+    results: Sequence[PairResult],
+    *,
+    seed: str = "select-l2",
+    usage: Mapping[str, int] | None = None,
+) -> dict[str, Any]:
+    """Win rate over the scored prompts (a prompt with a failed or unrun verdict is missing, not
+    a tie) with a prompt-level bootstrap CI; the range with failures counted as losses / wins over
+    all prompts; W/L, tie kinds, completeness, flip rate, a sign test and the call usage."""
     n = len(results)
     if n == 0:
         raise ValueError("no pairs")
     kinds = Counter(r.kind for r in results)
-    outcomes = [r.outcome() for r in results]
+    scored = [r for r in results if not r.failed]
+    outcomes = [r.outcome() for r in scored]
     ci = bootstrap_mean(outcomes, seed=seed)
     wins, losses = kinds["win"], kinds["loss"]
     reasons: Counter[str] = Counter()
@@ -493,31 +553,29 @@ def l2_report(results: Sequence[PairResult], *, seed: str = "select-l2") -> dict
                 reasons[a.reason or "unknown"] += 1
                 retryable += int(a.retryable)
     failed = kinds["failed"]
-    valid = [r for r in results if not r.identical and not r.failed]
+    valid = [r for r in scored if not r.identical]
     flips = sum(r.mapped("ab") != r.mapped("ba") for r in valid)
     both_a = sum(r.ab.winner == r.ba.winner == "A" for r in valid)
     both_b = sum(r.ab.winner == r.ba.winner == "B" for r in valid)
     decisive = [r for r in valid if r.kind in ("win", "loss")]
     longer_wins = sum((r.len_diff > 0) == (r.kind == "win") for r in decisive if r.len_diff != 0)
     with_diff = sum(r.len_diff != 0 for r in decisive)
-    p = sign_test_p(wins, losses)
-    complete = failed == 0
-    eligible = retryable == 0 and failed / n <= MAX_FAILED_PROMPT_SHARE
     return {
         "n": n,
-        "win_rate": sum(outcomes) / n,
+        "n_scored": len(scored),
+        "win_rate": sum(outcomes) / len(scored) if scored else None,
         "win_rate_ci95": list(ci) if ci else None,
         "ci_excludes_half": bool(ci and (ci[0] > 0.5 or ci[1] < 0.5)),
         "win_rate_failed_as_loss": sum(r.outcome(0.0) for r in results) / n,
         "win_rate_failed_as_win": sum(r.outcome(1.0) for r in results) / n,
         "wins": wins,
         "losses": losses,
-        "ties": n - wins - losses,
-        "tie_kinds": {k: kinds[k] for k in ("judge_tie", "disagree", "failed", "identical")},
+        "ties": len(scored) - wins - losses,
+        "tie_kinds": {k: kinds[k] for k in ("judge_tie", "disagree", "identical")},
         "decisive_win_rate": wins / (wins + losses) if wins + losses else None,
-        "sign_test_p": p,
-        "complete": complete,
-        "selection_eligible": eligible,
+        "sign_test_p": sign_test_p(wins, losses),
+        "complete": failed == 0,
+        "selection_eligible": retryable == 0 and failed / n <= MAX_FAILED_PROMPT_SHARE,
         "failed_prompts": failed,
         "failed_verdicts_by_reason": dict(sorted(reasons.items())),
         "retryable_failures": retryable,
@@ -526,6 +584,7 @@ def l2_report(results: Sequence[PairResult], *, seed: str = "select-l2") -> dict
         "both_a": both_a,
         "both_b": both_b,
         "longer_reply_wins_share": longer_wins / with_diff if with_diff else None,
+        "usage": dict(usage) if usage is not None else None,
     }
 
 
@@ -534,11 +593,13 @@ def l2_metrics(report: Mapping[str, Any], prefix: str = "l2.") -> dict[str, floa
     for key in ("n", "win_rate", "win_rate_failed_as_loss", "win_rate_failed_as_win", "wins",
                 "losses", "ties", "decisive_win_rate", "sign_test_p", "failed_prompts",
                 "retryable_failures", "position_flip_rate", "both_a", "both_b",
-                "longer_reply_wins_share"):  # fmt: skip
+                "longer_reply_wins_share", "n_scored"):  # fmt: skip
         if report.get(key) is not None:
             out[prefix + key] = float(report[key])
     for key in ("complete", "selection_eligible", "ci_excludes_half"):
         out[prefix + key] = float(bool(report.get(key)))
+    for key, value in (report.get("usage") or {}).items():
+        out[f"{prefix}usage.{key}"] = float(value)
     for kind, count in report.get("tie_kinds", {}).items():
         out[f"{prefix}tie.{kind}"] = float(count)
     if report.get("win_rate_ci95"):
@@ -548,7 +609,9 @@ def l2_metrics(report: Mapping[str, Any], prefix: str = "l2.") -> dict[str, floa
 
 
 __all__ = [
-    "DEFAULT_CAP",
+    "CALL_CEILING",
+    "ITEM_BUDGET",
+    "Judging",
     "CallLedger",
     "CapExceeded",
     "Answer",

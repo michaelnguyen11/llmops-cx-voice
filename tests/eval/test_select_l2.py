@@ -91,8 +91,12 @@ def _cand_wins(a: str, b: str) -> str:
     return "A" if a.startswith("cand") else "B"
 
 
-def _run(pairs, scorer, ledger, cand="c", **kw):  # type: ignore[no-untyped-def]
+def _judge(pairs, scorer, ledger, cand="c", **kw):  # type: ignore[no-untyped-def]
     return l2.judge_pairs(pairs, scorer, ledger, cand, observer=_obs(), **kw)
+
+
+def _run(pairs, scorer, ledger, cand="c", **kw):  # type: ignore[no-untyped-def]
+    return _judge(pairs, scorer, ledger, cand, **kw).results
 
 
 def test_system_is_the_pairwise_section_plus_format() -> None:
@@ -136,9 +140,9 @@ def test_failures_and_identical(tmp_path: Path) -> None:
     scorer = FakeScorer(rule)
     rep = l2.l2_report(_run(pairs, scorer, l2.CallLedger(tmp_path)))
     assert scorer.calls == 4  # whitespace-equal replies cost nothing
-    assert rep["tie_kinds"] == {"judge_tie": 0, "disagree": 0, "failed": 1, "identical": 1}
-    assert rep["failed_verdicts_by_reason"] == {"max_tokens": 2}
-    assert rep["losses"] == 1 and rep["win_rate"] == pytest.approx(1 / 3)
+    assert rep["tie_kinds"] == {"judge_tie": 0, "disagree": 0, "identical": 1}
+    assert rep["failed_verdicts_by_reason"] == {"max_tokens": 2} and rep["failed_prompts"] == 1
+    assert rep["n_scored"] == 2 and rep["losses"] == 1 and rep["win_rate"] == pytest.approx(1 / 4)
     assert rep["win_rate_failed_as_loss"] == pytest.approx(1 / 6)
     assert rep["win_rate_failed_as_win"] == pytest.approx(1 / 2)
     assert not rep["complete"] and not rep["selection_eligible"]  # 1/3 > 2%
@@ -159,16 +163,19 @@ def test_cap_refuses_before_any_call_and_ledger_persists(tmp_path: Path) -> None
     store = JudgeStore(l2.store_dir(tmp_path, spec), spec)
     ledger = l2.CallLedger(tmp_path)
     scorer = FakeScorer(lambda a, b: "TIE", store)
-    with pytest.raises(l2.CapExceeded, match="> cap 9"):
-        _run(_pairs(5), scorer, ledger, cap=9)
+    with pytest.raises(l2.CapExceeded, match="> item budget 9"):
+        _run(_pairs(5), scorer, ledger, item_budget=9)
     assert scorer.calls == 0
-    _run(_pairs(5), scorer, ledger, cap=10)
+    j = _judge(_pairs(5), scorer, ledger, ceiling=10)
     assert ledger.made("c") == 10 and scorer.calls == 10
-    _run(_pairs(5), scorer, ledger, cap=10)  # stored verdicts are free
+    assert j.usage() == {"items": 10, "items_judged": 10, "items_stored": 0, "calls": 10,
+                         "retries": 0, "calls_total": 10, "stopped_at_ceiling": 0}  # fmt: skip
+    j = _judge(_pairs(5), scorer, ledger, ceiling=10)  # stored verdicts are free
     assert scorer.calls == 10 and l2.CallLedger(tmp_path).made("c") == 10
+    assert j.items_stored == 10 and j.calls == 0
     ledger.add("c", 2)  # e.g. calls an earlier store spent
-    with pytest.raises(l2.CapExceeded, match="12 calls made"):
-        _run(_pairs(6), scorer, ledger, cap=12)  # one new prompt, no allowance left
+    with pytest.raises(l2.CapExceeded, match="12 real calls made"):
+        _run(_pairs(6), scorer, ledger, ceiling=12)  # one new prompt, no room left
     assert scorer.calls == 10
 
 
@@ -178,10 +185,10 @@ def test_ledger_spans_judge_settings(tmp_path: Path) -> None:
         spec = l2.build_spec(JudgeConfig(backend="anthropic", model=model))
         store = JudgeStore(l2.store_dir(tmp_path, spec), spec)
         if model == "m1":
-            _run(_pairs(5), FakeScorer(lambda a, b: "TIE", store), ledger, cap=10)
+            _run(_pairs(5), FakeScorer(lambda a, b: "TIE", store), ledger, ceiling=10)
         else:
             with pytest.raises(l2.CapExceeded):
-                _run(_pairs(5), FakeScorer(lambda a, b: "TIE", store), ledger, cap=10)
+                _run(_pairs(5), FakeScorer(lambda a, b: "TIE", store), ledger, ceiling=10)
     assert ledger.made("c") == 10 and ledger.made("other") == 0
 
 
@@ -189,9 +196,11 @@ def test_partial_cap_leaves_items_unjudged(tmp_path: Path) -> None:
     ledger = l2.CallLedger(tmp_path)
     ledger.add("c", 6)
     scorer = FakeScorer(_cand_wins)
-    rep = l2.l2_report(_run(_pairs(3), scorer, ledger, cap=10))
-    assert scorer.calls == 4 and ledger.made("c") == 10
-    assert rep["failed_verdicts_by_reason"] == {"cap": 2} and not rep["complete"]
+    j = _judge(_pairs(3), scorer, ledger, ceiling=10)
+    rep = l2.l2_report(j.results, usage=j.usage())
+    assert scorer.calls == 4 and ledger.made("c") == 10 and j.stopped_at_ceiling == 2
+    assert rep["failed_verdicts_by_reason"] == {"ceiling": 2} and not rep["complete"]
+    assert rep["n_scored"] == 2 and rep["usage"]["calls_total"] == 10
 
 
 def test_cli_worst_case_reservation_and_real_count(
@@ -200,11 +209,14 @@ def test_cli_worst_case_reservation_and_real_count(
     monkeypatch.setattr(l2, "ClaudeCliJudge", CliLikeScorer)
     ledger = l2.CallLedger(tmp_path)
     scorer = CliLikeScorer(_cand_wins, per_item=1)
-    _run(_pairs(3), scorer, ledger, cap=10)  # 6 items x worst 2 = 12 > 10: two chunks
+    _run(_pairs(3), scorer, ledger, ceiling=10)  # 6 items x worst 2 = 12 > 10: two chunks
     assert scorer.calls == 6 and ledger.made("c") == 6
     retrying = CliLikeScorer(_cand_wins, per_item=2)
-    l2.judge_pairs(_pairs(2), retrying, ledger, "d", observer=_obs(), cap=8)
-    assert ledger.made("d") == 8  # every retry counted
+    j = _judge(_pairs(2), retrying, ledger, "d", ceiling=8)
+    assert ledger.made("d") == 8 and j.retries == 4  # every retry counted
+    # every item retried: the ceiling still holds, the rest is left unjudged
+    j = _judge(_pairs(6), CliLikeScorer(_cand_wins, per_item=2), ledger, "e", ceiling=13)
+    assert ledger.made("e") <= 13 and j.stopped_at_ceiling > 0
 
 
 def test_failed_login_gives_back_the_reservation(
@@ -213,14 +225,14 @@ def test_failed_login_gives_back_the_reservation(
     monkeypatch.setattr(l2, "ClaudeCliJudge", CliLikeScorer)
     ledger = l2.CallLedger(tmp_path)
     with pytest.raises(JudgeError, match="logged in"):
-        _run(_pairs(3), CliLikeScorer(_cand_wins, fail_ready=True), ledger, cap=600)
+        _run(_pairs(3), CliLikeScorer(_cand_wins, fail_ready=True), ledger)
     assert ledger.made("c") == 0
 
 
 def test_crash_mid_run_reconciles(tmp_path: Path) -> None:
     ledger = l2.CallLedger(tmp_path)
     with pytest.raises(JudgeError, match="usage limit"):
-        _run(_pairs(5), FakeScorer(_cand_wins, raise_after=3), ledger, cap=600)
+        _run(_pairs(5), FakeScorer(_cand_wins, raise_after=3), ledger)
     assert ledger.made("c") == 3
 
 
@@ -252,6 +264,15 @@ def test_metrics_and_spec_guards() -> None:
     ]
     m = l2.l2_metrics(l2.l2_report(res))
     assert m["l2.win_rate"] == 0.5 and "l2.win_rate_ci_lo" in m and m["l2.wins"] == 1.0
-    assert m["l2.selection_eligible"] == 1.0 and m["l2.tie.failed"] == 0.0
+    assert m["l2.selection_eligible"] == 1.0 and m["l2.tie.identical"] == 0.0
     with pytest.raises(l2.JudgeError, match="real judge model"):
         l2.build_spec(JudgeConfig(backend="anthropic", model="none"))
+
+
+def test_full_set_fits_ceiling_without_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(l2, "ClaudeCliJudge", CliLikeScorer)
+    j = _judge(_pairs(300), CliLikeScorer(_cand_wins), l2.CallLedger(tmp_path))
+    assert j.items == l2.ITEM_BUDGET == 600 and j.items_judged == 600
+    assert j.calls == 600 and j.stopped_at_ceiling == 0
