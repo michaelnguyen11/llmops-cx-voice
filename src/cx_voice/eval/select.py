@@ -76,6 +76,10 @@ STATE_FILE: Final = "select-gen.json"
 BASE_REFERENCE: Final = "base"
 """``--reference base``: the candidate's base model (``resolved.yaml`` model and revision), no
 adapter. Its replies are shared by every comparison against the same base."""
+HUMAN_REFERENCE: Final = "human"
+"""``--reference human``: the human agent's reply, the gold assistant turn of the same selection
+rows. No ``swift infer`` job; its L1 rates are informative only (gold replies carry the
+redaction's fake PII surrogates)."""
 DRIFT_METRICS: Final = ("parsed", "schema_valid", "name_match", "exact_match")
 Log = Callable[[str], None]
 
@@ -90,7 +94,8 @@ class SelectTracker(TrackerLike, Protocol):
 class SelectOptions:
     candidate: str
     reference: str
-    """A train run id, or ``base`` (:data:`BASE_REFERENCE`) for the candidate's base model."""
+    """A train run id, ``base`` (:data:`BASE_REFERENCE`) for the candidate's base model, or
+    ``human`` (:data:`HUMAN_REFERENCE`) for the gold human replies."""
     selection: Path
     judge_backend: str | None
     """Required for L2 (``claude_cli`` for selection, owner decision 2026-12-14)."""
@@ -119,15 +124,25 @@ class Side:
     resolved: dict[str, Any] | None = None
     """Set for the base model side only: model and revision, no adapter."""
 
+    human: bool = False
+    """The gold human replies of the selection rows: no job, replies from the items."""
+
     @property
     def is_base(self) -> bool:
         return self.resolved is not None
 
     @property
+    def needs_job(self) -> bool:
+        return not self.human
+
+    @property
     def identity(self) -> str:
         """Fixed identity: the pushed adapter ``repo/path@rev``, else ``run:<run_id>`` (a run
         pushed later keeps its run id key only if it is never pushed; selection runs on pushed
-        adapters); ``base:<model>@<revision>`` for the base model."""
+        adapters); ``base:<model>@<revision>`` for the base model; ``human:<dataset>/<file>`` for
+        the gold human replies."""
+        if self.human:
+            return str(self.state["human_ref"])
         if self.resolved is not None:
             return f"base:{self.resolved['model']}@{self.resolved['model_revision']}"
         ref = self.state.get("adapter_ref")
@@ -158,6 +173,14 @@ def _base_side(deps: RunDeps, cand: Side, root: Path) -> Side:
     name = f"base-{model.rsplit('/', 1)[-1]}-{revision[:8]}"
     base = {"model": model, "model_revision": revision}
     return Side("reference", name, {}, root / name, resolved=base)
+
+
+def _human_side(manifest: Mapping[str, Any], root: Path) -> Side:
+    """The gold human replies of the selection rows (``items.json`` ``reference``)."""
+    ref = f"human:{manifest['dataset']}/{manifest['source_file']}"
+    return Side(
+        "reference", HUMAN_REFERENCE, {"human_ref": ref}, root / HUMAN_REFERENCE, human=True
+    )
 
 
 def ledger_key(cand: Side, ref: Side) -> str:
@@ -357,6 +380,16 @@ def _code(x: str) -> str:
     return f"`{x}`"
 
 
+def _reference_text(r: Mapping[str, Any]) -> str:
+    if r.get("human"):
+        return (
+            f"reference: the human agent's gold reply (`{r['identity'].removeprefix('human:')}`)."
+        )
+    if r.get("base"):
+        return f"reference: the base model `{r['identity'].removeprefix('base:')}`, no adapter."
+    return f"reference adapter `{r['identity']}`."
+
+
 def summary_md(report: Mapping[str, Any]) -> str:
     c, r = report["candidate"], report["reference"]
     l1c, l1r = report["l1"]["candidate"], report["l1"]["reference"]
@@ -368,20 +401,22 @@ def summary_md(report: Mapping[str, Any]) -> str:
         "",
         f"- Selection set: `{sel['file']}` (sha256 `{sel['sha256'][:16]}`), {sel['n']} prompts "
         f"({_counts(sel['per_source'])}), from {sel['dataset']} `{sel['source_file']}`.",
-        f"- Candidate adapter `{c['identity']}`; "
-        + (
-            f"reference: the base model `{r['identity'].removeprefix('base:')}`, no adapter."
-            if r.get("base")
-            else f"reference adapter `{r['identity']}`."
+        f"- Candidate adapter `{c['identity']}`; " + _reference_text(r),
+        (
+            "- Reference is the human agent's reply: a win rate near 50% means the judge cannot "
+            "tell the candidate from the human agent. The human side's L1 numbers are informative "
+            "only, never a gate (gold replies carry the redaction's fake PII surrogates)."
+            if r.get("human")
+            else "- Reference is a model, not the human reply: L2 reads as a relative "
+            "human-likeness preference between the two."
         ),
-        "- Reference is a model, not the human reply: L2 reads as a relative human-likeness "
-        "preference between the two.",
         "- The selection set comes from `sft/test`, which is also the training val_dataset: "
         "absolute numbers are optimistic; compare candidates on the same set only.",
     ]
     if report.get("sweep") or report.get("variant"):
         lines.append(f"- Sweep `{report.get('sweep')}`, variant `{report.get('variant')}`.")
-    lines += ["", "## L1", "", "| | candidate | reference |", "|---|---|---|"]
+    ref_col = "human (informative)" if r.get("human") else "reference"
+    lines += ["", "## L1", "", f"| | candidate | {ref_col} |", "|---|---|---|"]
     lines.append(f"| hard limits pass | {l1c['hard_pass']} | {l1r['hard_pass']} |")
     for name in select_l1.HARD_LIMITS:
         lines.append(f"| {name} | {l1c['hard'][name]['count']} | {l1r['hard'][name]['count']} |")
@@ -595,11 +630,13 @@ def _run(
     _, manifest = select_set.load(opts.selection)
     root = sel_dir(deps.settings.cxv_runs_dir, manifest)
     cand = _side(deps, "candidate", opts.candidate, root)
-    ref = (
-        _base_side(deps, cand, root)
-        if opts.reference == BASE_REFERENCE
-        else _side(deps, "reference", opts.reference, root)
-    )
+    if opts.reference == BASE_REFERENCE:
+        ref = _base_side(deps, cand, root)
+    elif opts.reference == HUMAN_REFERENCE:
+        ref = _human_side(manifest, root)
+    else:
+        ref = _side(deps, "reference", opts.reference, root)
+    job_sides = tuple(s for s in (cand, ref) if s.needs_job)
     tracker = cast(SelectTracker, deps.tracker)
     tracker.check_server()
     run_path = root / f"select-{cand.run_id}-vs-{ref.run_id}.json"
@@ -634,11 +671,11 @@ def _run(
         prior = {**prior, "mlflow_run_id": eval_run, "request": request}
         _save_run_state(run_path, prior)
     with _submit_lock(root):
-        for side in (cand, ref):
+        for side in job_sides:
             submit_replies(deps, side, opts.selection, manifest, eval_run, log)
-    jobs = {s.role: s.job_id for s in (cand, ref)}
+    jobs = {s.role: s.job_id for s in job_sides}
     if not opts.wait:
-        pending = {s.role: _job_status(deps, str(s.job_id)) for s in (cand, ref)}
+        pending = {s.role: _job_status(deps, str(s.job_id)) for s in job_sides}
         if any(st != DONE for st in pending.values()):
             return EXIT_OK, {
                 "status": "submitted",
@@ -646,13 +683,17 @@ def _run(
                 "mlflow_run_id": eval_run,
                 "hint": "re-run the same command once the jobs are done",
             }
-    statuses = wait_jobs(deps, (cand, ref), log)
+    statuses = wait_jobs(deps, job_sides, log)
     if any(st != DONE for st in statuses.values()):
         with suppress(Exception):
             tracker.set_tags(eval_run, {"cxv.failure": f"replies jobs {statuses}"[:500]})
         return EXIT_ERROR, {"status": "jobs_failed", "jobs": statuses, "mlflow_run_id": eval_run}
     items = load_replies(cand)
-    if [it["id"] for it in load_replies(ref)] != [it["id"] for it in items]:
+    if ref.human:
+        ref.replies = [str(it.get("reference") or "") for it in items]
+        if not all(r.strip() for r in ref.replies):
+            raise Refused("a selection row has no gold human reply to compare with")
+    elif [it["id"] for it in load_replies(ref)] != [it["id"] for it in items]:
         raise Refused("reference replies do not match the selection items")
     l1_cand = select_l1.l1_report(items, cand.replies)
     l1_ref = select_l1.l1_report(items, ref.replies)
@@ -713,7 +754,7 @@ def _run(
     md_path = out_dir / f"select-{cand.run_id}-vs-{ref.run_id}.md"
     md_path.write_text(md, encoding="utf-8")
     tags = {"cxv.select.complete": "true" if done else "false", "cxv.failure": "none"}
-    tags |= {f"cxv.{s.role}.infer_job": str(s.job_id) for s in (cand, ref)}
+    tags |= {f"cxv.{s.role}.infer_job": str(s.job_id) for s in job_sides}
     if drift:
         tags["cxv.drift.report_sha256"] = drift["report_sha256"]
     if judge_meta:
@@ -748,6 +789,7 @@ def _side_doc(side: Side) -> dict[str, Any]:
         "identity": side.identity,
         "adapter": str(side.adapter) if side.adapter else None,
         "base": side.is_base,
+        "human": side.human,
         "infer_job": side.job_id,
         "infer_params": side.params,
     }
@@ -755,6 +797,7 @@ def _side_doc(side: Side) -> dict[str, Any]:
 
 __all__ = [
     "BASE_REFERENCE",
+    "HUMAN_REFERENCE",
     "SelectOptions",
     "ledger_key",
     "drift_summary",

@@ -475,3 +475,37 @@ def test_base_reference_runs_the_base_model_with_no_adapter(
     assert r.data.params["reference_adapter"] == "base:Qwen/Qwen3.5-4B@abc"
     assert r.data.tags["cxv.reference.run_id"] == "base-Qwen3.5-4B-abc"
     assert "l1.ref.reply_chars_median" in r.data.metrics
+
+
+def test_human_reference_uses_the_gold_replies_with_no_job(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path, tracker: Tracker
+) -> None:
+    _ledger(deps, 650)  # another comparison's count does not limit this one
+    o = dataclasses.replace(opts(selection), reference=select.HUMAN_REFERENCE)
+    code, out = run(deps, dataclasses.replace(o, wait=False))
+    assert code == 0 and out["status"] == "submitted", out
+    assert out["jobs"] == {"candidate": jobs(deps)[0].job_id} and len(jobs(deps)) == 1
+    finish(deps, "x")
+    texts: list[str] = []
+
+    class Rec(Judge):
+        def run(self, items: Sequence[JudgeItem], *, mode: str = "batch") -> dict[str, Verdict]:
+            texts.extend(it.user_text for it in items)
+            return super().run(items, mode=mode)
+
+    judge = Rec()
+    code, res = run(deps, o, judge)
+    assert code == 0 and res["status"] == "finished", res
+    assert judge.calls == 12
+    assert all("Let me check order" in t for t in texts)  # the gold assistant turn is judged
+    summary = Path(res["summary"]).read_text()
+    assert "reference: the human agent's gold reply (`acme/data@v3/" in summary
+    assert "| | candidate | human (informative) |" in summary
+    assert "informative only, never a gate" in summary
+    calls = json.loads((deps.settings.cxv_runs_dir / "eval-select" / "calls.json").read_text())
+    (key,) = [k for k in calls if k.endswith(" vs human:acme/data@v3/test.jsonl")]
+    assert calls[key]["calls"] == 12
+    r = tracker.client.get_run(res["mlflow_run_id"])
+    assert r.data.tags["cxv.reference.run_id"] == "human"
+    assert "cxv.reference.infer_job" not in r.data.tags
+    assert r.data.params["reference_adapter"] == "human:acme/data@v3/test.jsonl"

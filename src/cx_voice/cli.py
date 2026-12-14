@@ -424,8 +424,8 @@ def eval_select(
     reference: Annotated[
         str,
         typer.Option(
-            help="Reference train run id (e.g. pilot A), or `base` for the candidate's base "
-            "model with no adapter"
+            help="Reference train run id (e.g. pilot A), `base` for the candidate's base model "
+            "with no adapter, or `human` for the gold human replies of the same rows"
         ),
     ],
     selection: Annotated[
