@@ -549,7 +549,10 @@ def queue_submit(
 ) -> None:
     """Queue a GPU job; jobs run one at a time under the watchdog."""
     settings = _settings()
-    job = _queue(settings).submit(command, image, capture_job_vars(os.environ), max_seconds)
+    try:
+        job = _queue(settings).submit(command, image, capture_job_vars(os.environ), max_seconds)
+    except ValueError as exc:
+        _emit({"status": "refused", "error": str(exc)}, 3)
     out: dict[str, object] = {"job_id": job.job_id, "status": job.status, "image": job.image}
     if max_seconds is not None:
         out["max_seconds"] = max_seconds
