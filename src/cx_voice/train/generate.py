@@ -41,6 +41,7 @@ from cx_voice.common.env import context_tags
 from cx_voice.common.judge_trace import MlflowTraceSink, TraceSink
 from cx_voice.common.tracking import TrackingError, TrackingServerError
 from cx_voice.eval import drift
+from cx_voice.eval.decoding import GREEDY, Decoding
 from cx_voice.eval.reply_checks import has_markdown, load_slop_patterns, percentile, slop_matches
 from cx_voice.ops.launcher import capture_job_vars
 from cx_voice.ops.queue import CANCELLED, DONE, FAILED, QUEUED, RUNNING, Job, job_metrics
@@ -178,44 +179,6 @@ def prepare_inputs(eval_path: Path, gen_dir: Path) -> dict[str, Any]:
     }
     (gen_dir / ITEMS_FILE).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
     return doc
-
-
-@dataclass(frozen=True)
-class Decoding:
-    """``swift infer`` decoding. The default is greedy (temperature 0, vLLM's top_p/top_k and
-    repetition penalty: Qwen3.5 ships no ``generation_config.json``). Sampling needs a fixed
-    ``seed`` (ms-swift ``--seed``, passed to the vLLM engine) so a rerun is reproducible."""
-
-    temperature: float = 0.0
-    top_p: float | None = None
-    seed: int | None = None
-
-    def __post_init__(self) -> None:
-        if self.temperature < 0:
-            raise ValueError("temperature must be >= 0")
-        if self.top_p is not None and not 0 < self.top_p <= 1:
-            raise ValueError("top_p must be in (0, 1]")
-        if self.temperature > 0 and self.seed is None:
-            raise ValueError("sampling (temperature > 0) needs a fixed seed")
-
-    @property
-    def greedy(self) -> bool:
-        return self.temperature == 0 and self.top_p is None and self.seed is None
-
-    @property
-    def tag(self) -> str:
-        """``""`` for greedy, else e.g. ``t0.7-p0.9-s42``: names the replies and the comparison."""
-        if self.greedy:
-            return ""
-        parts = [f"t{self.temperature:g}"]
-        if self.top_p is not None:
-            parts.append(f"p{self.top_p:g}")
-        if self.seed is not None:
-            parts.append(f"s{self.seed}")
-        return "-".join(parts)
-
-
-GREEDY: Decoding = Decoding()
 
 
 def infer_argv(

@@ -333,3 +333,90 @@ def test_base_label_needs_the_plan(setup: tuple[Path, Path, int], tmp_path: Path
     good = _write(tmp_path / "b.jsonl", [_call(str(i)) for i in range(n)])
     report = drift.score(inp, eval_path, [("base", good)])  # no drift-plan.json
     assert "(the base model, no adapter)" not in drift.render(report, "unit")
+
+
+def test_plan_samples_all_but_base_and_extends_the_plan(
+    setup: tuple[Path, Path, int], tmp_path: Path
+) -> None:
+    from cx_voice.eval.decoding import Decoding
+
+    _, inp, _ = setup
+    run = _run_dir(tmp_path, [50])
+    drift.plan(inp, tmp_path / "sft-adapter", run, base=True)
+    first = json.loads((inp / drift.PLAN_FILE).read_text())
+    cmds = drift.plan(
+        inp, tmp_path / "sft-adapter", run, base=True, decoding=Decoding(0.7, 0.9, 42),
+        sft_only=True,
+    )  # fmt: skip
+    by_name = {c[c.index("--result_path") + 1].rsplit("/", 1)[1]: c for c in cmds}
+    assert set(by_name) == {"base.jsonl", "sft-t0.7-p0.9-s42.jsonl"}
+    base, sft = by_name["base.jsonl"], by_name["sft-t0.7-p0.9-s42.jsonl"]
+    assert base[base.index("--temperature") + 1] == "0" and "--seed" not in base
+    assert sft[sft.index("--temperature") + 1] == "0.7"
+    assert sft[sft.index("--top_p") + 1] == "0.9" and sft[sft.index("--seed") + 1] == "42"
+    rec = json.loads((inp / drift.PLAN_FILE).read_text())
+    assert first["adapters"].items() <= rec["adapters"].items()  # greedy names kept
+    assert rec["adapters"]["sft-t0.7-p0.9-s42"] == str(tmp_path / "sft-adapter")
+    assert rec["decodings"] == {"sft-t0.7-p0.9-s42": {"temperature": 0.7, "top_p": 0.9, "seed": 42}}
+    with pytest.raises(drift.DriftError, match="another adapter"):
+        drift.plan(inp, tmp_path / "other", run, sft_only=True)
+    other = tmp_path / "other-run"
+    other.mkdir()
+    (other / "resolved.yaml").write_text("model: m\nmodel_revision: r2\n")
+    with pytest.raises(drift.DriftError, match="another run"):
+        drift.plan(inp, tmp_path / "sft-adapter", other, sft_only=True)
+
+
+def test_score_sampled_vs_base_and_vs_greedy(setup: tuple[Path, Path, int], tmp_path: Path) -> None:
+    from cx_voice.eval.decoding import Decoding
+
+    eval_path, inp, n = setup
+    run = _run_dir(tmp_path, [])
+    drift.plan(inp, tmp_path / "sft-adapter", run, base=True, sft_only=True)
+    drift.plan(inp, tmp_path / "sft-adapter", run, decoding=Decoding(0.7, 0.9, 42), sft_only=True)
+    good = [_call(str(i)) for i in range(n)]
+    files = [
+        ("base", _write(tmp_path / "b.jsonl", good)),
+        ("sft", _write(tmp_path / "s.jsonl", good)),
+        ("sft-t0.7-p0.9-s42", _write(tmp_path / "d.jsonl", ["no"] * 2 + good[2:])),
+    ]
+    report = drift.score(inp, eval_path, files)
+    d1 = report["models"]["sft-t0.7-p0.9-s42"]
+    assert d1["decoding"] == {"temperature": 0.7, "top_p": 0.9, "seed": 42}
+    assert d1["delta"]["exact_match"]["delta"] == pytest.approx(-2 / n)
+    assert "`sft-t0.7-p0.9-s42` sampled at temperature 0.7, top_p 0.9, seed 42" in drift.render(
+        report, "unit"
+    )
+    fake = FakeTracker()
+    drift.log_mlflow(report, "unit", tracker=fake)
+    assert fake.tags["cxv.decoding"] == "t0.7-p0.9-s42"
+    assert fake.params["sft-t0.7-p0.9-s42.decoding"] == "t0.7-p0.9-s42"
+    step0: dict[str, float] = {}
+    for step, m in fake.metrics:
+        assert step == 0
+        step0.update(m)
+    assert step0["tool.exact_match"] == 1.0  # greedy sft keeps its keys
+    assert step0["sampled/t0.7-p0.9-s42/tool.exact_match"] == pytest.approx(1 - 2 / n)
+    assert step0["sampled/t0.7-p0.9-s42/tool.exact_match_delta"] == pytest.approx(-2 / n)
+    # vs the greedy twin: score again with sft first
+    vs_greedy = drift.score(inp, eval_path, files[1:])
+    assert vs_greedy["baseline"] == "sft"
+    assert vs_greedy["models"]["sft-t0.7-p0.9-s42"]["broke"]["exact_match"] == 2
+    # a tag the plan does not record, or no plan at all, is refused
+    with pytest.raises(drift.DriftError, match="no adapter for"):
+        drift.score(inp, eval_path, [files[0], ("sft-t1-p0.95-s42", files[2][1])])
+    (inp / drift.PLAN_FILE).unlink()
+    with pytest.raises(drift.DriftError, match="need its decoding"):
+        drift.score(inp, eval_path, files)
+
+
+def test_cli_plan_refuses_greedy_with_sampling_flags(
+    setup: tuple[Path, Path, int], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, inp, _ = setup
+    run = _run_dir(tmp_path, [50])
+    code = drift.main(
+        ["plan", "--input", str(inp), "--sft-adapter", str(tmp_path / "a"), "--run-dir", str(run),
+         "--seed", "42"]
+    )  # fmt: skip
+    assert code == 3 and "only to sampling" in capsys.readouterr().err

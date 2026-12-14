@@ -541,7 +541,7 @@ def test_human_reference_refuses_an_empty_gold_reply(
 def test_sampled_candidate_is_its_own_comparison(
     deps: RunDeps, runs: tuple[Path, Path], selection: Path, tracker: Tracker
 ) -> None:
-    from cx_voice.train.generate import Decoding
+    from cx_voice.eval.decoding import Decoding
 
     d = Decoding(0.7, 0.9, 42)
     o = dataclasses.replace(opts(selection), reference=select.HUMAN_REFERENCE, decoding=d)
@@ -572,10 +572,41 @@ def test_sampled_candidate_is_its_own_comparison(
 
 
 def test_decoding_validation() -> None:
-    from cx_voice.train.generate import GREEDY, Decoding
+    from cx_voice.eval.decoding import GREEDY, Decoding
 
     assert GREEDY.greedy and GREEDY.tag == ""
     with pytest.raises(ValueError, match="fixed seed"):
         Decoding(0.7)
     with pytest.raises(ValueError, match="top_p"):
         Decoding(0.7, 1.5, 1)
+    # greedy ignores top_p and seed: a tag would start a new comparison that is greedy anyway
+    for kw in ({"top_p": 0.9}, {"seed": 42}):
+        with pytest.raises(ValueError, match="only to sampling"):
+            Decoding(0.0, **kw)  # type: ignore[arg-type]
+    assert Decoding(0.7, None, 42).tag == "t0.7-s42"
+
+
+def test_sampled_candidate_vs_its_own_greedy_replies(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path, tracker: Tracker
+) -> None:
+    from cx_voice.eval.decoding import Decoding
+
+    same = dataclasses.replace(opts(selection, wait=False), reference=CAND)
+    code, out = run(deps, same)
+    assert code == 3 and "same run" in out["error"], out
+    o = dataclasses.replace(same, decoding=Decoding(0.7, 0.9, 42))
+    run(deps, o)
+    temps = sorted(j.command[j.command.index("--temperature") + 1] for j in jobs(deps))
+    assert temps == ["0", "0.7"]  # one sampled job, one greedy job for the reference
+    finish(deps, "x")
+    (sampled,) = (deps.settings.cxv_runs_dir / "eval-select").glob(
+        f"sel-*/{CAND}@t0.7-p0.9-s42/replies.jsonl"
+    )
+    sampled.write_text(sampled.read_text().replace("CAND x", "CAND sampled"))  # differ: judged
+    code, res = run(deps, dataclasses.replace(o, wait=True))
+    assert code == 0 and res["status"] == "finished", res
+    assert res["summary"].endswith(f"select-{CAND}@t0.7-p0.9-s42-vs-{CAND}.md")
+    calls = json.loads((deps.settings.cxv_runs_dir / "eval-select" / "calls.json").read_text())
+    (key,) = [k for k in calls if "@t0.7-p0.9-s42 vs " in k]
+    assert key.split(" vs ")[1].endswith(f"/runs/{CAND}@" + key.split("@")[1].split(" ")[0])
+    assert "best-effort reproducible" in Path(res["summary"]).read_text()

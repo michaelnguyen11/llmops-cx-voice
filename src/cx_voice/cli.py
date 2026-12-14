@@ -419,7 +419,7 @@ def eval_l2(
 
 
 def _decoding(temperature: float, top_p: float | None, seed: int | None) -> Any:
-    from cx_voice.train.generate import Decoding
+    from cx_voice.eval.decoding import Decoding
 
     try:
         return Decoding(temperature, top_p, seed)
@@ -456,9 +456,14 @@ def eval_select(
     temperature: Annotated[
         float, typer.Option(help="Candidate decoding temperature (0 = greedy, the default)")
     ] = 0.0,
-    top_p: Annotated[float | None, typer.Option(help="Candidate decoding top_p")] = None,
+    top_p: Annotated[
+        float | None, typer.Option(help="Candidate top_p (needs --temperature > 0)")
+    ] = None,
     seed: Annotated[
-        int | None, typer.Option(help="Candidate sampling seed (required with --temperature > 0)")
+        int | None,
+        typer.Option(
+            help="Candidate vLLM engine seed (required with, and only with, --temperature > 0)"
+        ),
     ] = None,
 ) -> None:
     """Sweep selection: candidate vs reference on the selection set (L1, drift, L2 pairwise).
