@@ -536,3 +536,46 @@ def test_human_reference_refuses_an_empty_gold_reply(
     items_file.write_text(json.dumps(doc))
     code, out = run(deps, o)
     assert code == 3 and "no gold human reply" in out["error"], out
+
+
+def test_sampled_candidate_is_its_own_comparison(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path, tracker: Tracker
+) -> None:
+    from cx_voice.train.generate import Decoding
+
+    d = Decoding(0.7, 0.9, 42)
+    o = dataclasses.replace(opts(selection), reference=select.HUMAN_REFERENCE, decoding=d)
+    run(deps, dataclasses.replace(o, wait=False))
+    (job,) = jobs(deps)
+    i = job.command.index
+    assert job.command[i("--temperature") + 1] == "0.7"
+    assert job.command[i("--top_p") + 1] == "0.9" and job.command[i("--seed") + 1] == "42"
+    assert f"/{CAND}@t0.7-p0.9-s42/" in job.command[i("--result_path") + 1]
+    # the greedy candidate is a separate comparison with its own replies
+    run(deps, dataclasses.replace(opts(selection), reference=select.HUMAN_REFERENCE, wait=False))
+    greedy = [j for j in jobs(deps) if j.job_id != job.job_id]
+    assert (
+        len(greedy) == 1 and greedy[0].command[greedy[0].command.index("--temperature") + 1] == "0"
+    )
+    assert "--top_p" not in greedy[0].command and "--seed" not in greedy[0].command
+    finish(deps, "x")
+    code, res = run(deps, o)
+    assert code == 0 and res["status"] == "finished", res
+    assert res["summary"].endswith(f"select-{CAND}@t0.7-p0.9-s42-vs-human.md")
+    summary = Path(res["summary"]).read_text()
+    assert "Candidate decoding: sampled, temperature 0.7, top_p 0.9, seed 42" in summary
+    calls = json.loads((deps.settings.cxv_runs_dir / "eval-select" / "calls.json").read_text())
+    assert [k for k in calls if "@t0.7-p0.9-s42 vs human:" in k]
+    r = tracker.client.get_run(res["mlflow_run_id"])
+    assert r.data.tags["cxv.decoding"] == "t0.7-p0.9-s42"
+    assert r.data.params["candidate_decoding"] == "t0.7-p0.9-s42"
+
+
+def test_decoding_validation() -> None:
+    from cx_voice.train.generate import GREEDY, Decoding
+
+    assert GREEDY.greedy and GREEDY.tag == ""
+    with pytest.raises(ValueError, match="fixed seed"):
+        Decoding(0.7)
+    with pytest.raises(ValueError, match="top_p"):
+        Decoding(0.7, 1.5, 1)

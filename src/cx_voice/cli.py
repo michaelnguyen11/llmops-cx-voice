@@ -418,6 +418,15 @@ def eval_l2(
     _todo("eval l2", "4.2")
 
 
+def _decoding(temperature: float, top_p: float | None, seed: int | None) -> Any:
+    from cx_voice.train.generate import Decoding
+
+    try:
+        return Decoding(temperature, top_p, seed)
+    except ValueError as exc:
+        _emit({"status": "refused", "error": str(exc)}, 3)
+
+
 @eval_app.command("select")
 def eval_select(
     candidate: Annotated[str, typer.Option(help="Candidate train run id")],
@@ -444,6 +453,13 @@ def eval_select(
     wait: Annotated[bool, typer.Option("--wait/--no-wait", help="Wait for the infer jobs")] = True,
     out_dir: Annotated[Path | None, typer.Option(help="Also write the summary here")] = None,
     note: Annotated[list[str] | None, typer.Option(help="Line for the summary's notes")] = None,
+    temperature: Annotated[
+        float, typer.Option(help="Candidate decoding temperature (0 = greedy, the default)")
+    ] = 0.0,
+    top_p: Annotated[float | None, typer.Option(help="Candidate decoding top_p")] = None,
+    seed: Annotated[
+        int | None, typer.Option(help="Candidate sampling seed (required with --temperature > 0)")
+    ] = None,
 ) -> None:
     """Sweep selection: candidate vs reference on the selection set (L1, drift, L2 pairwise).
 
@@ -466,6 +482,7 @@ def eval_select(
         wait=wait,
         out_dir=out_dir,
         notes=tuple(note or ()),
+        decoding=_decoding(temperature, top_p, seed),
     )
     code, payload = select.run_select(_train_deps(_settings()), opts, _err)
     _emit(payload, code)

@@ -180,7 +180,50 @@ def prepare_inputs(eval_path: Path, gen_dir: Path) -> dict[str, Any]:
     return doc
 
 
-def infer_argv(resolved: Mapping[str, Any], adapter: Path | None, gen_dir: Path) -> list[str]:
+@dataclass(frozen=True)
+class Decoding:
+    """``swift infer`` decoding. The default is greedy (temperature 0, vLLM's top_p/top_k and
+    repetition penalty: Qwen3.5 ships no ``generation_config.json``). Sampling needs a fixed
+    ``seed`` (ms-swift ``--seed``, passed to the vLLM engine) so a rerun is reproducible."""
+
+    temperature: float = 0.0
+    top_p: float | None = None
+    seed: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.temperature < 0:
+            raise ValueError("temperature must be >= 0")
+        if self.top_p is not None and not 0 < self.top_p <= 1:
+            raise ValueError("top_p must be in (0, 1]")
+        if self.temperature > 0 and self.seed is None:
+            raise ValueError("sampling (temperature > 0) needs a fixed seed")
+
+    @property
+    def greedy(self) -> bool:
+        return self.temperature == 0 and self.top_p is None and self.seed is None
+
+    @property
+    def tag(self) -> str:
+        """``""`` for greedy, else e.g. ``t0.7-p0.9-s42``: names the replies and the comparison."""
+        if self.greedy:
+            return ""
+        parts = [f"t{self.temperature:g}"]
+        if self.top_p is not None:
+            parts.append(f"p{self.top_p:g}")
+        if self.seed is not None:
+            parts.append(f"s{self.seed}")
+        return "-".join(parts)
+
+
+GREEDY: Decoding = Decoding()
+
+
+def infer_argv(
+    resolved: Mapping[str, Any],
+    adapter: Path | None,
+    gen_dir: Path,
+    decoding: Decoding = GREEDY,
+) -> list[str]:
     """The ``swift infer`` argv for the queue: ``drift.infer_command`` minus its
     ``cxv queue submit --image swift --`` prefix (we submit in-process). ``adapter=None`` is the
     base model with no LoRA."""
@@ -191,16 +234,23 @@ def infer_argv(resolved: Mapping[str, Any], adapter: Path | None, gen_dir: Path)
         gen_dir / INPUT_FILE,
         gen_dir / REPLIES_FILE,
         int(resolved.get("lora_rank", 64)),
+        temperature=decoding.temperature,
+        top_p=decoding.top_p,
+        seed=decoding.seed,
     )
     return full[full.index("--") + 1 :]
 
 
-def infer_params(resolved: Mapping[str, Any]) -> dict[str, str]:
+def infer_params(resolved: Mapping[str, Any], decoding: Decoding = GREEDY) -> dict[str, str]:
+    sampling = {"top_p": f"{decoding.top_p:g}"} if decoding.top_p is not None else {}
+    if decoding.seed is not None:
+        sampling["seed"] = str(decoding.seed)
     return {
         "model": str(resolved["model"]),
         "revision": str(resolved["model_revision"]),
         "lora_rank": str(int(resolved.get("lora_rank", 64))),
-        "temperature": "0",
+        "temperature": f"{decoding.temperature:g}",
+        **sampling,
         "max_new_tokens": str(drift.MAX_NEW_TOKENS),
         "enable_thinking": "false",
         "infer_backend": "vllm",
