@@ -153,8 +153,8 @@ class RunOptions:
     """``key=value`` overrides of the swift YAML (``--set``); see ``parse_overrides``."""
     sweep: str | None = None
     """Tag ``cxv.sweep`` on both runs (e.g. ``r1``)."""
-    variant_id: str | None = None
-    """Tag ``cxv.variant`` on both runs (the sweep arm, e.g. ``r1c``)."""
+    sweep_arm: str | None = None
+    """Tag ``cxv.sweep_arm`` on both runs (the arm within the sweep, e.g. ``r1a``)."""
 
 
 @dataclass
@@ -341,14 +341,26 @@ def make_val_subset(
     return path, record, {**record, "ids": ids}
 
 
-# Keys --set may not change: cxv injects them (spec 3.3, use --max-steps for max_steps) or a hard
-# rule fixes them (use_hf, thinking off, the pinned base model).
+# Keys --set may not change:
+# - cxv injects them (spec 3.3; use --max-steps for max_steps);
+# - a hard rule fixes them (use_hf, thinking off, the pinned base model);
+# - the data or the pipeline depends on them: loss_scale (rows are one target turn with the history
+#   as context, built for last_round, spec 2.2; another strategy would train the turns the build
+#   excluded as targets), rlhf_type / tuner_type (the file plan, push, generate and drift assume
+#   this algorithm and a LoRA adapter), remove_unused_columns (OPSD needs its extra columns), seed
+#   (it also picks the --val-subset rows, so arms would be monitored on different rows).
 NO_OVERRIDE = frozenset(
     {
         "dataset", "val_dataset", "adapters", "output_dir", "run_name", "logging_dir",
         "add_version", "max_steps", "use_hf", "enable_thinking", "model", "model_revision",
+        "loss_scale", "rlhf_type", "tuner_type", "remove_unused_columns", "seed",
     }
 )  # fmt: skip
+# LoRA shape: refused with --adapter (ms-swift loads the start adapter as it is and ignores these;
+# the tags and resolved.yaml would then record a shape that was not trained).
+LORA_SHAPE = frozenset({"lora_rank", "lora_alpha", "target_modules"})
+# May only be lowered: unified memory, an out-of-memory hangs the whole GB10.
+LOWER_ONLY = frozenset({"vllm_gpu_memory_utilization"})
 _SCALARS = (bool, int, float, str)
 
 
@@ -378,7 +390,7 @@ def parse_overrides(cfg: Mapping[str, Any], raw: tuple[str, ...]) -> dict[str, A
         if isinstance(old, bool) or isinstance(value, bool):
             ok = isinstance(old, bool) and isinstance(value, bool)
         elif isinstance(old, float):
-            if isinstance(value, str):  # YAML 1.1 reads 5e-5 (no dot) as a string
+            if isinstance(value, str) and "_" not in value:  # YAML 1.1 reads 5e-5 as a str
                 with suppress(ValueError):
                     value = float(value)
             ok = isinstance(value, int | float) and math.isfinite(value)
@@ -389,6 +401,10 @@ def parse_overrides(cfg: Mapping[str, Any], raw: tuple[str, ...]) -> dict[str, A
             raise Refused(
                 f"--set {key}={text}: expected {type(old).__name__} like the YAML ({old!r})"
             )
+        if isinstance(value, int | float) and not isinstance(value, bool) and value <= 0:
+            raise Refused(f"--set {key}={text}: must be above 0")
+        if key in LOWER_ONLY and value > old:
+            raise Refused(f"--set {key}={text}: may only be lowered (the YAML has {old!r})")
         out[key] = value
     return out
 
@@ -595,6 +611,11 @@ def prepare(
     Removes the run directory again if anything refuses or fails.
     """
     overrides = parse_overrides(cfg, opts.overrides)
+    shape = sorted(LORA_SHAPE & set(overrides))
+    if shape and opts.adapter:
+        raise Refused(
+            f"--set {', '.join(shape)} with --adapter: the start adapter keeps its own LoRA shape"
+        )
     if overrides:
         cfg = {**cfg, **overrides}
         errors = check_swift_config(cfg)
@@ -803,8 +824,8 @@ def run_tags(opts: RunOptions, prep: Prepared) -> dict[str, str]:
     tags["cxv.train_files"] = ",".join(prep.train_files)
     if opts.sweep:
         tags["cxv.sweep"] = opts.sweep
-    if opts.variant_id:
-        tags["cxv.variant"] = opts.variant_id
+    if opts.sweep_arm:
+        tags["cxv.sweep_arm"] = opts.sweep_arm
     for key, value in prep.overrides.items():
         tags[f"cxv.hp.{key}"] = str(value)
     if prep.val_file:

@@ -319,8 +319,8 @@ def train_run(
         ),
     ] = None,
     sweep: Annotated[str | None, typer.Option(help="Tag cxv.sweep on both runs")] = None,
-    variant_id: Annotated[
-        str | None, typer.Option("--variant-id", help="Tag cxv.variant on both runs")
+    sweep_arm: Annotated[
+        str | None, typer.Option("--sweep-arm", help="Tag cxv.sweep_arm on both runs")
     ] = None,
 ) -> None:
     """Inject run keys, open the MLflow parent run, queue `swift sft|rlhf`, push the adapter.
@@ -333,7 +333,7 @@ def train_run(
     opts = train.RunOptions(
         swift_yaml, data, adapter, dry_run, max_steps, push, wait,
         allow_unapproved_dataset, session, task, pr, val_subset, max_seconds,
-        tuple(set_ or ()), sweep, variant_id,
+        tuple(set_ or ()), sweep, sweep_arm,
     )  # fmt: skip
     code, payload = train.run_train(_train_deps(_settings()), opts, _err)
     _emit(payload, code)
