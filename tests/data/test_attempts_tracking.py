@@ -12,7 +12,6 @@ import re
 import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -426,15 +425,17 @@ def test_publish_without_a_group_records_null(tmp_path: Path, tracker: Tracker) 
 
 
 def test_queue_job_params_copy_the_git_state() -> None:
-    from cx_voice.ops.queue import job_params
+    from cx_voice.ops.queue import Job, job_params
 
-    job = SimpleNamespace(
+    # a real Job (not a stand-in), so fields added to it later (max_seconds, #106) keep working
+    job = Job(
+        job_id="j",
+        command=["swift", "sft"],
         submitted_at=1.0,
         image_id="sha256:x",
-        command=["swift", "sft"],
         env={"CXV_GIT_COMMIT": "c" * 40, "CXV_GIT_DIRTY": "1"},
     )
-    p = job_params(job)  # type: ignore[arg-type]
+    p = job_params(job)
     assert p["cxv.git_sha"] == "c" * 40 and p["cxv.git_dirty"] == "true"
     job.env = {}
-    assert "cxv.git_sha" not in job_params(job)  # type: ignore[arg-type]
+    assert "cxv.git_sha" not in job_params(job)
