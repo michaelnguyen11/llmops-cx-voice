@@ -502,13 +502,18 @@ def test_human_reference_uses_the_gold_replies_with_no_job(
     assert "reference: the human agent's gold reply (`acme/data@v3/" in summary
     assert "| | candidate | human (informative) |" in summary
     assert "informative only, never a gate" in summary
+    assert "Gold normalisation `v1`" in summary and "judge prompt version 2" in summary
+    assert res["summary"].endswith(f"select-{CAND}-vs-human@gold-v1.md")
     calls = json.loads((deps.settings.cxv_runs_dir / "eval-select" / "calls.json").read_text())
-    (key,) = [k for k in calls if k.endswith(" vs human:acme/data@v3/test.jsonl")]
+    (key,) = [k for k in calls if k.endswith(" vs human:acme/data@v3/test.jsonl@gold-v1")]
     assert calls[key]["calls"] == 12
     r = tracker.client.get_run(res["mlflow_run_id"])
     assert r.data.tags["cxv.reference.run_id"] == "human"
     assert "cxv.reference.infer_job" not in r.data.tags
-    assert r.data.params["reference_adapter"] == "human:acme/data@v3/test.jsonl"
+    assert r.data.params["reference_adapter"] == "human:acme/data@v3/test.jsonl@gold-v1"
+    assert r.data.params["gold_norm"] == "v1" and r.data.params["judge_prompt_version"] == "2"
+    assert r.data.tags["cxv.gold_norm"] == "v1" and r.data.tags["cxv.judge_prompt"] == "2"
+    assert r.data.metrics["l2.gold_norm.excluded"] == 0.0
 
 
 def test_reused_base_replies_must_be_of_the_candidate_base(
@@ -561,11 +566,11 @@ def test_sampled_candidate_is_its_own_comparison(
     finish(deps, "x")
     code, res = run(deps, o)
     assert code == 0 and res["status"] == "finished", res
-    assert res["summary"].endswith(f"select-{CAND}@t0.7-p0.9-s42-vs-human.md")
+    assert res["summary"].endswith(f"select-{CAND}@t0.7-p0.9-s42-vs-human@gold-v1.md")
     summary = Path(res["summary"]).read_text()
     assert "Candidate decoding: sampled, temperature 0.7, top_p 0.9, seed 42" in summary
     calls = json.loads((deps.settings.cxv_runs_dir / "eval-select" / "calls.json").read_text())
-    assert [k for k in calls if "@t0.7-p0.9-s42 vs human:" in k]
+    assert [k for k in calls if "@t0.7-p0.9-s42 vs human:" in k and k.endswith("@gold-v1")]
     r = tracker.client.get_run(res["mlflow_run_id"])
     assert r.data.tags["cxv.decoding"] == "t0.7-p0.9-s42"
     assert r.data.params["candidate_decoding"] == "t0.7-p0.9-s42"
@@ -618,3 +623,112 @@ def test_sampled_candidate_vs_its_own_greedy_replies(
     (key,) = [k for k in calls if "@t0.7-p0.9-s42 vs " in k]
     assert key.split(" vs ")[1].endswith(f"/runs/{CAND}@" + key.split("@")[1].split(" ")[0])
     assert "best-effort reproducible" in Path(res["summary"]).read_text()
+
+
+def _gold(deps: RunDeps, replace: dict[int, str]) -> None:
+    (items_file,) = (deps.settings.cxv_runs_dir / "eval-select").glob(f"sel-*/{CAND}/items.json")
+    doc = json.loads(items_file.read_text())
+    for i, text in replace.items():
+        doc["items"][i]["reference"] = text
+    items_file.write_text(json.dumps(doc))
+
+
+class Rec(Judge):
+    def __init__(self) -> None:
+        super().__init__()
+        self.texts: list[str] = []
+
+    def run(self, items: Sequence[JudgeItem], *, mode: str = "batch") -> dict[str, Verdict]:
+        self.texts.extend(it.user_text for it in items)
+        return super().run(items, mode=mode)
+
+
+def test_normalised_gold_is_judged_and_excluded_items_are_left_out(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path, tracker: Tracker
+) -> None:
+    o = dataclasses.replace(opts(selection), reference=select.HUMAN_REFERENCE)
+    run(deps, dataclasses.replace(o, wait=False))
+    finish(deps, "x")
+    _gold(deps, {0: "card &amp; address\\", 1: "chat with us here:."})
+    judge = Rec()
+    code, res = run(deps, o, judge)
+    assert code == 0 and res["status"] == "finished", res
+    assert judge.calls == 10  # 5 of 6 prompts: the stripped-link gold is not judged
+    assert all("here:." not in t for t in judge.texts)
+    assert any("\ncard & address\n</" in t for t in judge.texts)  # unescaped, junk gone
+    summary = Path(res["summary"]).read_text()
+    assert "1 replies changed (junk 1, unescape 1), 1 prompts left out of L2 (stripped_link 1)" in (
+        summary
+    )
+    m = tracker.client.get_run(res["mlflow_run_id"]).data.metrics
+    assert m["l2.gold_norm.excluded"] == 1.0 and m["l2.gold_norm.excluded.stripped_link"] == 1.0
+    assert m["l2.gold_norm.changed"] == 1.0 and m["l2.n"] == 5.0
+
+
+def test_a_comparison_judged_on_the_raw_gold_keeps_it_and_its_prompt(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path
+) -> None:
+    raw = dataclasses.replace(opts(selection), reference=select.HUMAN_REFERENCE, gold_norm="off")
+    run(deps, dataclasses.replace(raw, wait=False))
+    (state,) = (deps.settings.cxv_runs_dir / "eval-select").glob(
+        f"sel-*/select-{CAND}-vs-human.json"
+    )
+    doc = json.loads(state.read_text())
+    assert doc["judge_prompt"] == 2
+    del doc["judge_prompt"]  # state written before task 4.3
+    state.write_text(json.dumps(doc))
+    finish(deps, "x")
+    _gold(deps, {0: "a & b"})
+    judge = Rec()
+    code, res = run(deps, dataclasses.replace(raw, gold_norm=None), judge)  # default: auto
+    assert code == 0 and res["summary"].endswith(f"select-{CAND}-vs-human.md"), res
+    assert any("\na &amp; b\n</" in t for t in judge.texts)  # pinned to prompt version 1
+    summary = Path(res["summary"]).read_text()
+    assert "Gold replies as written" in summary and "judge prompt version 1" in summary
+    assert json.loads(state.read_text())["judge_prompt"] == 1
+    # asking for the normalised gold on the same candidate is a separate comparison
+    again = Rec()
+    code, res = run(deps, dataclasses.replace(raw, gold_norm="v1"), again)
+    assert code == 0 and res["summary"].endswith(f"select-{CAND}-vs-human@gold-v1.md"), res
+    assert again.calls == 12 and any("\na & b\n</" in t for t in again.texts)
+
+
+def test_ledger_calls_on_the_raw_gold_keep_it(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path
+) -> None:
+    root = deps.settings.cxv_runs_dir / "eval-select"
+    root.mkdir(parents=True, exist_ok=True)
+    key = f"acme/cx-voice-qwen35-4b/runs/{CAND}@{'f' * 40} vs human:acme/data@v3/test.jsonl"
+    (root / "calls.json").write_text(json.dumps({key: {"calls": 4, "judges": []}}))
+    o = dataclasses.replace(opts(selection), reference=select.HUMAN_REFERENCE, wait=False)
+    code, out = run(deps, o)
+    assert code == 0, out
+    assert list(root.glob(f"sel-*/select-{CAND}-vs-human.json"))
+    assert not list(root.glob("sel-*/*@gold-v1.json"))
+
+
+def test_gold_norm_refusals(deps: RunDeps, runs: tuple[Path, Path], selection: Path) -> None:
+    code, out = run(deps, opts(selection, gold_norm="v1"))
+    assert code == 3 and "--reference human only" in out["error"], out
+    o = dataclasses.replace(opts(selection), reference=select.HUMAN_REFERENCE, gold_norm="v9")
+    code, out = run(deps, o)
+    assert code == 3 and "use v1 or off" in out["error"], out
+
+
+def test_a_report_from_before_4_3_still_renders(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path, tracker: Tracker
+) -> None:
+    o = dataclasses.replace(opts(selection), reference=select.HUMAN_REFERENCE)
+    run(deps, dataclasses.replace(o, wait=False))
+    finish(deps, "x")
+    code, res = run(deps, o)
+    assert code == 0, res
+    report = tracker.load_json_artifact(res["mlflow_run_id"], "select/report.json")
+    for key in ("judge_prompt", "gold_norm"):
+        del report[key]
+    for key in ("position_a_share", "position_decisive_answers", "position_warnings"):
+        del report["l2"][key]
+    del report["reference"]["gold_norm"]
+    md = select.summary_md(report)
+    assert "judge prompt version 1" in md and "slot A takes n/a" in md
+    assert "Gold normalisation" not in md and "position-bias warning" not in md

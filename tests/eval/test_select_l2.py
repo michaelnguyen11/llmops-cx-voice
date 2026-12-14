@@ -121,7 +121,39 @@ def test_system_is_the_pairwise_section_plus_format() -> None:
 def test_prompt_escapes_and_maps_roles() -> None:
     text = l2.build_user_text(CTX, "a & <b>", "b")
     assert "[customer] my order &lt;is> late" in text and "[system action] lookup" in text
-    assert "<a>\na &amp; &lt;b>\n</a>" in text
+    assert "<a>\na & &lt;b>\n</a>" in text  # only '<' is escaped (version 2)
+
+
+def test_gold_entity_reaches_the_judge_as_written() -> None:
+    """4.3: version 1 escaped '&', so a gold '&amp;' reached the judge as '&amp;amp;'."""
+    gold = "card &amp; postal address"
+    assert _ab(l2.build_user_text(CTX, "cand", gold))[1] == gold
+    assert (
+        _ab(l2.build_user_text(CTX, "cand", gold, version=1))[1] == "card &amp;amp; postal address"
+    )
+    with pytest.raises(JudgeError, match="unknown judge prompt version"):
+        l2.build_user_text(CTX, "a", "b", version=3)
+
+
+def test_a_rendering_change_misses_the_store(tmp_path: Path) -> None:
+    """Verdicts are reused only for the exact rendered prompt (``JudgeStore.get`` checks the
+    sha256 of the user text): a pair whose rendering changed is judged again, others are not."""
+    spec = l2.build_spec(JudgeConfig(backend="claude_cli", model="m"))
+    store = JudgeStore(l2.store_dir(tmp_path, spec), spec)
+    amp = l2.Pair("x:1#1", CTX, "cand & co", "ref")
+    plain = l2.Pair("x:2#1", CTX, "cand", "ref")
+    seed = FakeScorer(_cand_wins, store)
+    _judge([amp, plain], seed, l2.CallLedger(tmp_path), prompt_version=1)
+    assert seed.calls == 4
+    old = FakeScorer(_cand_wins, store)
+    _judge([amp, plain], old, l2.CallLedger(tmp_path), prompt_version=1)
+    assert old.calls == 0  # a comparison pinned to version 1 reuses every verdict
+    again = FakeScorer(_cand_wins, store)
+    _judge([amp, plain], again, l2.CallLedger(tmp_path))
+    assert again.calls == 2  # only the pair with '&' renders differently under version 2
+    same = FakeScorer(_cand_wins, store)
+    _judge([amp, plain], same, l2.CallLedger(tmp_path))
+    assert same.calls == 0
 
 
 def test_win_when_both_orders_pick_candidate(tmp_path: Path) -> None:
@@ -138,6 +170,21 @@ def test_position_bias_gives_ties(tmp_path: Path) -> None:
     rep = l2.l2_report(_run(_pairs(4), FakeScorer(lambda a, b: "A"), l2.CallLedger(tmp_path)))
     assert rep["win_rate"] == 0.5 and rep["tie_kinds"]["disagree"] == 4
     assert rep["position_flip_rate"] == 1.0 and rep["both_a"] == 4 and rep["sign_test_p"] is None
+
+
+def test_position_bias_fields_and_warnings(tmp_path: Path) -> None:
+    always_a = l2.l2_report(_run(_pairs(4), FakeScorer(lambda a, b: "A"), l2.CallLedger(tmp_path)))
+    assert always_a["position_a_share"] == 1.0 and always_a["position_decisive_answers"] == 8
+    assert always_a["position_warnings"] == ["A-share 1.00 > 0.60", "flip rate 1.00 > 0.30"]
+    m = l2.l2_metrics(always_a)
+    assert m["l2.position_warning"] == 1.0 and m["l2.position_a_share"] == 1.0
+    clean = l2.l2_report(_run(_pairs(4), FakeScorer(_cand_wins), l2.CallLedger(tmp_path / "c")))
+    assert clean["position_a_share"] == 0.5 and clean["position_warnings"] == []
+    assert l2.l2_metrics(clean)["l2.position_warning"] == 0.0
+    ties = l2.l2_report(
+        _run(_pairs(2), FakeScorer(lambda a, b: "TIE"), l2.CallLedger(tmp_path / "t"))
+    )
+    assert ties["position_a_share"] is None and ties["position_warnings"] == []
 
 
 def test_judge_tie_flip_counts(tmp_path: Path) -> None:

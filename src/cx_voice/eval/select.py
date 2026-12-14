@@ -44,7 +44,7 @@ from cx_voice.common.judge_cli import ClaudeCliJudge, JudgeAuthError, JudgeLimit
 from cx_voice.common.judge_trace import JudgeObserver
 from cx_voice.common.tracking import TrackingError, TrackingServerError
 from cx_voice.eval import drift as drift_mod
-from cx_voice.eval import select_l1, select_l2, select_set
+from cx_voice.eval import gold_norm, select_l1, select_l2, select_set
 from cx_voice.eval.decoding import GREEDY, Decoding
 from cx_voice.ops.launcher import capture_job_vars
 from cx_voice.ops.queue import DONE, QUEUED, RUNNING
@@ -112,6 +112,11 @@ class SelectOptions:
     decoding: Decoding = GREEDY
     """The candidate's decoding (default greedy). A sampled candidate is its own comparison: its
     replies, eval run, state and call ceiling are named ``<run_id>@<decoding tag>``."""
+    gold_norm: str | None = None
+    """``--reference human`` only: ``v1`` (:mod:`cx_voice.eval.gold_norm`) or ``off``. ``None``
+    (default): ``v1`` for a new comparison, ``off`` for one already judged against the raw gold
+    (its state file or ledger entry exists), so it is never re-judged. A normalised gold is its
+    own reference: ``human@gold-v1`` (eval run, state, call ceiling)."""
 
 
 @dataclass
@@ -132,11 +137,18 @@ class Side:
     human: bool = False
     """The gold human replies of the selection rows: no job, replies from the items."""
     decoding: Decoding = GREEDY
+    gold_norm: str | None = None
+    """Human side only: the gold normalisation version, or ``None`` for the raw gold."""
+
+    @property
+    def _tags(self) -> list[str]:
+        return [t for t in (self.decoding.tag, self.gold_norm and f"gold-{self.gold_norm}") if t]
 
     @property
     def label(self) -> str:
-        """``run_id``, or ``run_id@<decoding tag>`` for a non-greedy side."""
-        return f"{self.run_id}@{self.decoding.tag}" if self.decoding.tag else self.run_id
+        """``run_id``, plus ``@<decoding tag>`` for a non-greedy side and ``@gold-<version>`` for
+        a normalised gold."""
+        return "@".join([self.run_id, *self._tags])
 
     @property
     def is_base(self) -> bool:
@@ -152,8 +164,7 @@ class Side:
         pushed later keeps its run id key only if it is never pushed; selection runs on pushed
         adapters); ``base:<model>@<revision>`` for the base model; ``human:<dataset>/<file>`` for
         the gold human replies."""
-        base = self._identity()
-        return f"{base}@{self.decoding.tag}" if self.decoding.tag else base
+        return "@".join([self._identity(), *self._tags])
 
     def _identity(self) -> str:
         if self.human:
@@ -198,6 +209,24 @@ def _human_side(manifest: Mapping[str, Any], root: Path) -> Side:
     return Side(
         "reference", HUMAN_REFERENCE, {"human_ref": ref}, root / HUMAN_REFERENCE, human=True
     )
+
+
+def resolve_gold_norm(
+    opts: SelectOptions, runs_dir: Path, cand: Side, ref: Side, root: Path, log: Log
+) -> str | None:
+    """The gold normalisation for a ``human`` reference (``ref`` is the raw-gold side): the
+    explicit ``--gold-norm``, else ``v1`` unless the comparison was already judged on the raw
+    gold (state file or ledger calls), which keeps its raw gold and is never re-judged."""
+    if opts.gold_norm is not None:
+        return None if opts.gold_norm == gold_norm.OFF else opts.gold_norm
+    state = root / f"select-{cand.label}-vs-{ref.label}.json"
+    if state.is_file() or select_l2.CallLedger(runs_dir).made(ledger_key(cand, ref)):
+        log(
+            f"{cand.label} vs {ref.label} was judged on the raw gold: keeping it "
+            "(--gold-norm v1 starts a separate normalised comparison)"
+        )
+        return None
+    return gold_norm.VERSION
 
 
 def ledger_key(cand: Side, ref: Side) -> str:
@@ -430,6 +459,22 @@ def _reference_text(r: Mapping[str, Any]) -> str:
     return f"reference adapter `{r['identity']}`."
 
 
+def _bias_text(l2: Mapping[str, Any]) -> str:
+    warnings = l2.get("position_warnings") or []
+    return f" **position-bias warning: {'; '.join(warnings)}**" if warnings else ""
+
+
+def _gold_norm_text(g: Mapping[str, Any]) -> str:
+    if g.get("version") == gold_norm.OFF:
+        return "- Gold replies as written (no normalisation)."
+    return (
+        f"- Gold normalisation `{g['version']}` (pipeline debris removed; typos, casing, line "
+        f"breaks kept): {g['changed']} replies changed ({_counts(g['changed_by_rule'])}), "
+        f"{g['excluded']} prompts left out of L2 ({_counts(g['excluded_by_reason'])}). "
+        "L1's human column reads the gold as written."
+    )
+
+
 def summary_md(report: Mapping[str, Any]) -> str:
     c, r = report["candidate"], report["reference"]
     l1c, l1r = report["l1"]["candidate"], report["l1"]["reference"]
@@ -454,6 +499,8 @@ def summary_md(report: Mapping[str, Any]) -> str:
         "- The selection set comes from `sft/test`, which is also the training val_dataset: "
         "absolute numbers are optimistic; compare candidates on the same set only.",
     ]
+    if report.get("gold_norm"):
+        lines.append(_gold_norm_text(report["gold_norm"]))
     if report.get("sweep") or report.get("variant"):
         lines.append(f"- Sweep `{report.get('sweep')}`, variant `{report.get('variant')}`.")
     ref_col = "human (informative)" if r.get("human") else "reference"
@@ -499,12 +546,15 @@ def summary_md(report: Mapping[str, Any]) -> str:
             f"{_counts(l2['tie_kinds'])}; identical replies "
             f"{l2['tie_kinds'].get('identical', 0)} of {l2['n_scored']}.",
             f"- Position flip rate {_pct(l2['position_flip_rate'])} (both A {l2['both_a']}, "
-            f"both B {l2['both_b']}); longer reply wins {_pct(l2['longer_reply_wins_share'])} "
-            "of decisive prompts.",
+            f"both B {l2['both_b']}; slot A takes {_pct(l2.get('position_a_share'))} of decisive "
+            f"answers){_bias_text(l2)}; longer reply wins "
+            f"{_pct(l2['longer_reply_wins_share'])} of decisive prompts.",
             f"- Complete: {l2['complete']}; selection eligible: {l2['selection_eligible']}; "
             f"failed prompts {l2['failed_prompts']} {l2['failed_verdicts_by_reason']}.",
             f"- Judge: {report['judge']['backend']} `{report['judge']['model']}`, system sha256 "
-            f"`{report['judge']['system_sha256'][:16]}`. Calls this run {u.get('calls')} "
+            f"`{report['judge']['system_sha256'][:16]}`, judge prompt version "
+            f"{(report.get('judge_prompt') or {}).get('version', 1)}. Calls this run "
+            f"{u.get('calls')} "
             f"(retries {u.get('retries')}), items judged {u.get('items_judged')}, stored "
             f"{u.get('items_stored')}; comparison total {u.get('calls_total')} of "
             f"{select_l2.CALL_CEILING}.",
@@ -565,7 +615,12 @@ def _request(opts: SelectOptions) -> dict[str, Any]:
 
 
 def _create_eval_run(
-    tracker: SelectTracker, opts: SelectOptions, cand: Side, ref: Side, manifest: Mapping[str, Any]
+    tracker: SelectTracker,
+    opts: SelectOptions,
+    cand: Side,
+    ref: Side,
+    manifest: Mapping[str, Any],
+    prompt_version: int,
 ) -> str:
     tags = {
         **context_tags(),
@@ -577,6 +632,9 @@ def _create_eval_run(
     }
     tags.setdefault("cxv.task", TASK)
     tags["cxv.decoding"] = cand.decoding.tag or "greedy"
+    tags["cxv.judge_prompt"] = str(prompt_version)
+    if ref.human:
+        tags["cxv.gold_norm"] = ref.gold_norm or gold_norm.OFF
     for tag, value in (("cxv.sweep", opts.sweep), ("cxv.variant", opts.variant)):
         if value:
             tags[tag] = value
@@ -595,6 +653,8 @@ def _create_eval_run(
             "candidate_adapter": cand.identity,
             "reference_adapter": ref.identity,
             "candidate_decoding": cand.decoding.tag or "greedy",
+            "judge_prompt_version": str(prompt_version),
+            **({"gold_norm": ref.gold_norm or gold_norm.OFF} if ref.human else {}),
         },
     )
     return run
@@ -618,7 +678,10 @@ def _judge(
     sides: tuple[Side, Side],
     manifest: Mapping[str, Any],
     on_untraced: Callable[[int], None],
+    prompt_version: int,
+    skip: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    """L2 on every pair but the ``skip`` item ids (gold items excluded by the normalisation)."""
     cand, ref = sides
     if scorer is None:
         scorer, cfg = make_scorer(deps, log)
@@ -645,11 +708,12 @@ def _judge(
         )
         try:
             judging = select_l2.judge_pairs(
-                pairs_of(items, cand, ref),
+                [p for p in pairs_of(items, cand, ref) if p.item_id not in skip],
                 scorer,
                 select_l2.CallLedger(deps.settings.cxv_runs_dir),
                 ledger_key(cand, ref),
                 observer=observer,
+                prompt_version=prompt_version,
             )
         finally:  # also when the judge stops mid-run: its stored verdicts are reused untraced
             on_untraced(max(0, observer.calls - observer.traces))
@@ -657,6 +721,8 @@ def _judge(
         judging.results, seed=f"select:{manifest['sha256']}", usage=judging.usage()
     )
     report["traces"] = {"verdicts": observer.calls, "traced": observer.traces}
+    for w in report["position_warnings"]:
+        log(f"warning: position bias: {w}")
     return report, meta
 
 
@@ -669,6 +735,13 @@ def _run(
 ) -> Result:
     if opts.candidate == opts.reference and opts.decoding.greedy:
         raise Refused("candidate and reference are the same run")
+    if opts.gold_norm is not None:
+        if opts.reference != HUMAN_REFERENCE:
+            raise Refused("--gold-norm applies to --reference human only")
+        if opts.gold_norm not in (gold_norm.OFF, *gold_norm.VERSIONS):
+            raise Refused(
+                f"--gold-norm {opts.gold_norm!r}: use {', '.join(gold_norm.VERSIONS)} or off"
+            )
     if opts.judge and opts.judge_backend != CLI_BACKEND:
         raise Refused(
             "--judge-backend claude_cli is required for L2 (owner decision 2026-12-14: selection "
@@ -681,6 +754,7 @@ def _run(
         ref = _base_side(deps, cand, root)
     elif opts.reference == HUMAN_REFERENCE:
         ref = _human_side(manifest, root)
+        ref.gold_norm = resolve_gold_norm(opts, deps.settings.cxv_runs_dir, cand, ref, root, log)
     else:
         ref = _side(deps, "reference", opts.reference, root)
     job_sides = tuple(s for s in (cand, ref) if s.needs_job)
@@ -688,6 +762,8 @@ def _run(
     tracker.check_server()
     run_path = root / f"select-{cand.label}-vs-{ref.label}.json"
     prior: dict[str, Any] = json.loads(run_path.read_text()) if run_path.is_file() else {}
+    # A comparison keeps the judge prompt it started with; state from before versioning is 1.
+    prompt_version = int(prior.get("judge_prompt", 1)) if prior else select_l2.PROMPT_VERSION
     request = _request(opts)
     if prior.get("finished") and prior.get("request") == request:
         return EXIT_OK, {**prior["result"], "already_finished": True}
@@ -711,10 +787,11 @@ def _run(
             "previous_eval_runs": [*prior.get("previous_eval_runs", []), old],
             **({"judge": prior["judge"]} if prior.get("judge") else {}),
         }
+    prior["judge_prompt"] = prompt_version
     eval_run = prior.get("mlflow_run_id")
     root.mkdir(parents=True, exist_ok=True)
     if not eval_run:
-        eval_run = _create_eval_run(tracker, opts, cand, ref, manifest)
+        eval_run = _create_eval_run(tracker, opts, cand, ref, manifest, prompt_version)
         prior = {**prior, "mlflow_run_id": eval_run, "request": request}
         _save_run_state(run_path, prior)
     with _submit_lock(root):
@@ -736,14 +813,24 @@ def _run(
             tracker.set_tags(eval_run, {"cxv.failure": f"replies jobs {statuses}"[:500]})
         return EXIT_ERROR, {"status": "jobs_failed", "jobs": statuses, "mlflow_run_id": eval_run}
     items = load_replies(cand)
+    norm: gold_norm.Normalised | None = None
+    raw_ref: list[str] | None = None
     if ref.human:
         ref.replies = [str(it.get("reference") or "") for it in items]
         if not all(r.strip() for r in ref.replies):
             raise Refused("a selection row has no gold human reply to compare with")
+        if ref.gold_norm:
+            raw_ref = ref.replies
+            norm = gold_norm.apply(items, raw_ref, ref.gold_norm)
+            ref.replies = norm.replies
+            log(
+                f"gold normalisation {ref.gold_norm}: {norm.n_changed} replies changed, "
+                f"{len(norm.excluded)} excluded from L2"
+            )
     elif [it["id"] for it in load_replies(ref)] != [it["id"] for it in items]:
         raise Refused("reference replies do not match the selection items")
     l1_cand = select_l1.l1_report(items, cand.replies)
-    l1_ref = select_l1.l1_report(items, ref.replies)
+    l1_ref = select_l1.l1_report(items, raw_ref or ref.replies)  # the gold as written
     assert cand.adapter is not None
     drift = drift_summary(opts.drift_report, cand.adapter) if opts.drift_report else None
     l2_report: dict[str, Any] | None = None
@@ -756,7 +843,8 @@ def _run(
 
         l2_report, judge_meta = _judge(
             deps, opts, log, scorer, backend or real_backend(deps), eval_run, prior, items,
-            (cand, ref), manifest, on_untraced,
+            (cand, ref), manifest, on_untraced, prompt_version,
+            frozenset(norm.excluded) if norm else frozenset(),
         )  # fmt: skip
         prior["judge"] = judge_meta
         l2_report["traces"]["untraced_total"] = int(prior.get("untraced_calls", 0))
@@ -773,6 +861,8 @@ def _run(
         "drift": drift,
         "l2": l2_report,
         "judge": judge_meta,
+        "judge_prompt": {"version": prompt_version},
+        "gold_norm": (norm.doc() if norm else {"version": gold_norm.OFF}) if ref.human else None,
         "notes": list(opts.notes),
         "mlflow_run_id": eval_run,
         "previous_eval_runs": list(prior.get("previous_eval_runs", [])),
@@ -785,6 +875,11 @@ def _run(
         **select_l1.l1_metrics(l1_ref, "l1.ref."),
         **(select_l2.l2_metrics(l2_report) if l2_report else {}),
     }
+    if norm:
+        metrics["l2.gold_norm.changed"] = float(norm.n_changed)
+        metrics["l2.gold_norm.excluded"] = float(len(norm.excluded))
+        for reason, count in norm.doc()["excluded_by_reason"].items():
+            metrics[f"l2.gold_norm.excluded.{reason}"] = float(count)
     if l2_report:
         metrics["l2.traces.traced"] = float(l2_report["traces"]["traced"])
         metrics["l2.traces.verdicts"] = float(l2_report["traces"]["verdicts"])
@@ -806,6 +901,8 @@ def _run(
         tags["cxv.drift.report_sha256"] = drift["report_sha256"]
     if judge_meta:
         tags |= {f"cxv.judge.{k}": str(v) for k, v in judge_meta.items()}
+    if l2_report:
+        tags["cxv.l2.position_warning"] = "; ".join(l2_report["position_warnings"]) or "none"
     tracker.set_tags(eval_run, tags)
     result: dict[str, Any] = {
         "status": report["status"],
@@ -839,6 +936,7 @@ def _side_doc(side: Side) -> dict[str, Any]:
         "adapter": str(side.adapter) if side.adapter else None,
         "base": side.is_base,
         "human": side.human,
+        "gold_norm": side.gold_norm,
         "infer_job": side.job_id,
         "infer_params": side.params,
     }

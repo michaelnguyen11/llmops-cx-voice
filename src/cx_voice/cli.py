@@ -465,6 +465,14 @@ def eval_select(
             help="Candidate vLLM engine seed (required with, and only with, --temperature > 0)"
         ),
     ] = None,
+    gold_norm: Annotated[
+        str | None,
+        typer.Option(
+            help="--reference human only: gold normalisation `v1` or `off`. Default: v1 for a new "
+            "comparison, off for one already judged on the raw gold (never re-judged); v1 on such "
+            "a candidate starts a separate comparison vs human@gold-v1 (new judge calls)"
+        ),
+    ] = None,
 ) -> None:
     """Sweep selection: candidate vs reference on the selection set (L1, drift, L2 pairwise).
 
@@ -488,6 +496,7 @@ def eval_select(
         out_dir=out_dir,
         notes=tuple(note or ()),
         decoding=_decoding(temperature, top_p, seed),
+        gold_norm=gold_norm,
     )
     code, payload = select.run_select(_train_deps(_settings()), opts, _err)
     _emit(payload, code)
