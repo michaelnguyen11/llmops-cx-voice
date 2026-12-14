@@ -74,8 +74,15 @@ _RUN_ID = re.compile(r"^(sft|rlhf)-\d{8}T\d{6}Z-[0-9a-f]{6}$")
 _MS_SWIFT_REF = re.compile(r"^ARG MS_SWIFT_REF=(\S+)\s*$", re.MULTILINE)
 _NUMBER = re.compile(r"^\s*([0-9]*\.?[0-9]+)\s*(GiB|GB|MiB|MB)?\s*$", re.IGNORECASE)
 # args.json and training_args.bin hold host and container paths (output_dir, model_dir);
-# lineage.json and resolved.yaml carry the provenance without them.
-_PUSH_DROP_FILES = ("optimizer.pt", "scheduler.pt", "args.json", "training_args.bin")
+# lineage.json and resolved.yaml carry the provenance without them. eval_result.jsonl is what
+# `swift eval` (cxv eval ifeval) appends to the adapter dir, with host paths.
+_PUSH_DROP_FILES = (
+    "optimizer.pt",
+    "scheduler.pt",
+    "args.json",
+    "training_args.bin",
+    "eval_result.jsonl",
+)
 _TERMINAL = frozenset({DONE, FAILED, CANCELLED})
 
 

@@ -471,6 +471,26 @@ def eval_select(
     _emit(payload, code)
 
 
+@eval_app.command("ifeval")
+def eval_ifeval(
+    run_id: Annotated[str, typer.Option("--run", help="Train run id (its adapter)")],
+    base: Annotated[
+        bool, typer.Option("--base", help="Evaluate the run's base model and revision instead")
+    ] = False,
+    wait: Annotated[bool, typer.Option("--wait/--no-wait", help="Wait for the job")] = True,
+) -> None:
+    """IFEval with a queued `swift eval` on the eval image (pinned google/IFEval, thinking off).
+
+    Re-run the same command to resume; a finished result is reused. The gate compares
+    `prompt_level_strict` with the base model's (`l1.ifeval_drop_max`).
+    """
+    from cx_voice.eval import ifeval
+
+    opts = ifeval.IfevalOptions(run_id, base, wait)
+    code, payload = ifeval.run_ifeval(_train_deps(_settings()), opts, _err)
+    _emit(payload, code)
+
+
 @eval_app.command("grounded")
 def eval_grounded(
     eval_file: Annotated[Path, typer.Option("--eval", help="Eval JSONL with grounded items")],

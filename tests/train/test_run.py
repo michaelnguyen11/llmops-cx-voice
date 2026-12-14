@@ -975,6 +975,9 @@ def test_finish_retry_after_failed_upload_pushes_once(
     run_id, parent = sub["run_id"], sub["parent_run_id"]
     run_dir = deps.settings.cxv_runs_dir / run_id
     complete_job(deps, run_dir, sub["job_id"])
+    # `cxv eval ifeval` before finish: swift eval appends host paths to the adapter dir
+    eval_out = next((run_dir / "output").glob("checkpoint-*")) / "eval_result.jsonl"
+    eval_out.write_text('{"eval_output_dir": "/host/runs"}\n')
     real = hub.upload_folder
 
     def refuse(*_a: object, **_k: object) -> str:
@@ -993,7 +996,7 @@ def test_finish_retry_after_failed_upload_pushes_once(
     assert "/hf-cache/" in (ckpt / "README.md").read_text()  # checkpoint untouched by 2 stagings
     files = hub.uploads[0]["files"]
     assert "/hf-cache/" not in files["README.md"]  # type: ignore[index]
-    assert not {"args.json", "training_args.bin"} & set(files)  # type: ignore[arg-type]
+    assert not {"args.json", "training_args.bin", "eval_result.jsonl"} & set(files)  # type: ignore[arg-type]
 
 
 # --- sft/base.jsonl (task 3.2) ----------------------------------------------------------------
