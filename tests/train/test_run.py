@@ -1079,3 +1079,106 @@ def test_failed_job_without_time_out_has_no_stop_reason(deps: RunDeps, tracker: 
     complete_job(deps, deps.settings.cxv_runs_dir / sub["run_id"], sub["job_id"], FAILED)
     finish(deps, sub["run_id"])
     assert "cxv.stop_reason" not in tags_of(tracker, sub["parent_run_id"])
+
+
+# --- --set overrides, sweep tags (Round 1) ----------------------------------------------------
+
+
+def test_set_overrides_reach_resolved_lineage_state_and_tags(
+    deps: RunDeps, tracker: Tracker
+) -> None:
+    base = load_yaml(SFT)
+    sets = ("learning_rate=5e-5", "lora_rank=16", "lora_alpha=32")
+    code, out = run(deps, overrides=sets, sweep="r1", sweep_arm="r1x")
+    assert code == 0
+    want = {"learning_rate": 5e-5, "lora_rank": 16, "lora_alpha": 32}
+    assert out["overrides"] == want
+    run_dir = deps.settings.cxv_runs_dir / out["run_id"]
+    resolved = yaml.safe_load((run_dir / "resolved.yaml").read_text())
+    assert {k: resolved[k] for k in want} == want
+    assert {k: base[k] for k in want} != want  # really changed
+    assert json.loads((run_dir / "lineage.json").read_text())["overrides"] == want
+    assert state_of(deps, out["run_id"])["overrides"] == want
+    for rid in (out["parent_run_id"], out["child_run_id"]):
+        tags = tags_of(tracker, rid)
+        assert tags["cxv.sweep"] == "r1" and tags["cxv.sweep_arm"] == "r1x"
+        assert tags["cxv.hp.learning_rate"] == "5e-05" and tags["cxv.hp.lora_rank"] == "16"
+
+
+def test_no_overrides_records_nothing(deps: RunDeps, tracker: Tracker) -> None:
+    _, out = run(deps)
+    run_dir = deps.settings.cxv_runs_dir / out["run_id"]
+    assert "overrides" not in out
+    assert "overrides" not in json.loads((run_dir / "lineage.json").read_text())
+    tags = tags_of(tracker, out["parent_run_id"])
+    assert not any(k.startswith(("cxv.hp.", "cxv.sweep")) for k in tags)
+
+
+def test_int_stands_for_a_float(deps: RunDeps) -> None:
+    _, out = run(deps, dry_run=True, overrides=("learning_rate=1",))
+    assert out["overrides"] == {"learning_rate": 1.0}
+
+
+@pytest.mark.parametrize(
+    ("item", "why"),
+    [
+        ("learning_rate", "expected key=value"),
+        ("=3", "expected key=value"),
+        ("no_such_key=1", "not a key of the swift YAML"),
+        ("max_steps=5", "not overridable"),
+        ("use_hf=false", "not overridable"),
+        ("enable_thinking=true", "not overridable"),
+        ("model=Qwen/Other", "not overridable"),
+        ("dataset=x.jsonl", "not overridable"),
+        ("lora_rank=16.5", "expected int"),
+        ("lora_rank=sixteen", "expected int"),
+        ("learning_rate=fast", "expected float"),
+        ("learning_rate=.nan", "expected float"),
+        ("loss_scale=default", "not overridable"),
+        ("seed=7", "not overridable"),
+        ("tuner_type=full", "not overridable"),
+        ("learning_rate=0", "must be above 0"),
+        ("learning_rate=-1e-4", "must be above 0"),
+        ("lora_rank=0", "must be above 0"),
+    ],
+)
+def test_bad_overrides_are_refused_before_anything_runs(deps: RunDeps, item: str, why: str) -> None:
+    code, out = run(deps, dry_run=True, overrides=(item,))
+    assert code == 3 and why in out["error"]
+    assert not any(deps.settings.cxv_runs_dir.glob("sft-*"))
+
+
+def test_same_key_twice_is_refused(deps: RunDeps) -> None:
+    code, out = run(deps, dry_run=True, overrides=("lora_rank=8", "lora_rank=16"))
+    assert code == 3 and "given twice" in out["error"]
+
+
+@pytest.mark.parametrize(
+    ("item", "why"),
+    [
+        ("rlhf_type=dpo", "not overridable"),
+        ("remove_unused_columns=true", "not overridable"),
+        ("vllm_gpu_memory_utilization=0.9", "may only be lowered"),
+    ],
+)
+def test_opsd_overrides_that_break_the_pipeline_are_refused(
+    deps: RunDeps, item: str, why: str
+) -> None:
+    code, out = run(deps, OPSD, dry_run=True, adapter="runs/sft-prev", overrides=(item,))
+    assert code == 3 and why in out["error"]
+
+
+def test_opsd_may_lower_vllm_memory(deps: RunDeps) -> None:
+    code, out = run(
+        deps,
+        OPSD,
+        dry_run=True,
+        adapter="runs/sft-prev",
+        overrides=("vllm_gpu_memory_utilization=0.4",),
+    )
+    assert code == 0 and out["overrides"] == {"vllm_gpu_memory_utilization": 0.4}
+
+
+def test_lora_shape_with_a_start_adapter_is_refused(deps: RunDeps) -> None:
+    code, out = run(deps, OPSD, dry_run=True, adapter="runs/sft-prev", overrides=("lora_rank=16",))
+    assert code == 3 and "keeps its own LoRA shape" in out["error"]
