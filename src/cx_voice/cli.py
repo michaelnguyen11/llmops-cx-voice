@@ -63,6 +63,7 @@ for sub, name in (
 
 class Image(StrEnum):
     swift = "swift"
+    eval = "eval"
 
 
 class Stage(StrEnum):
@@ -538,7 +539,9 @@ def _worker_deps(settings: Settings) -> WorkerDeps:
 @queue_app.command("submit")
 def queue_submit(
     command: Annotated[list[str], typer.Argument(help="Command; put `--` before it")],
-    image: Annotated[Image | None, typer.Option(help="Run in the swift image")] = None,
+    image: Annotated[
+        Image | None, typer.Option(help="Run in the swift image (eval: swift eval only)")
+    ] = None,
     max_seconds: Annotated[
         float | None,
         typer.Option(min=1, help="Run-time limit: the worker stops the job (FAILED, timed_out)"),

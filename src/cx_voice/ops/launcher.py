@@ -6,7 +6,7 @@ the worker builds the ``docker run`` itself, so the label (``cxv.job``), user, m
 mounts cannot be forgotten:
 
 * secret values are passed as ``-e NAME`` (taken from the docker client's env), never in argv;
-* the image id of ``cx-voice-swift:latest`` is resolved at launch, recorded and exported as
+* the image id of the job image (``IMAGES``) is resolved at launch, recorded and exported as
   ``CXV_CONTAINER_DIGEST``; an unresolvable image refuses the launch;
 * git commit/dirty are computed on the host (a worktree ``.git`` is unusable in the container).
 
@@ -26,7 +26,9 @@ from pathlib import Path
 
 from cx_voice.common.env import Settings
 
-IMAGES = {"swift": "cx-voice-swift:latest"}
+IMAGES = {"swift": "cx-voice-swift:latest", "eval": "cx-voice-swift:eval"}
+"""``eval``: ``cx-voice-swift:latest`` plus evalscope, for ``swift eval`` only (task 4.1,
+``docker/swift-eval.Dockerfile``); training, export and serving always use ``swift``."""
 JOB_ID_ENV = "CXV_JOB_ID"
 JOB_LABEL = "cxv.job"
 DOCKER_CMD_ENV = "CXV_DOCKER_CMD"
@@ -132,6 +134,15 @@ def job_env(
 def capture_job_vars(environ: Mapping[str, str]) -> dict[str, str]:
     """Per-job variables stored at submit time (run ids of the submitting ``cxv`` command)."""
     return {n: environ[n] for n in JOB_PASSTHROUGH if environ.get(n)}
+
+
+EVAL_ONLY_COMMAND = ["swift", "eval"]
+
+
+def check_image_command(image: str | None, command: list[str]) -> None:
+    """The ``eval`` image runs ``swift eval`` only: it has packages training never saw."""
+    if image == "eval" and command[:2] != EVAL_ONLY_COMMAND:
+        raise LaunchError(f"the eval image runs only `swift eval`, not {' '.join(command[:2])!r}")
 
 
 def image_ref(image: str) -> str:
@@ -351,6 +362,7 @@ def launch_spec(
     env = job_env(settings, base, job_id, extra)
     if image is None:
         return LaunchSpec(command, env, None)
+    check_image_command(image, command)
     prefix = docker_prefix(base)
     image_id = resolve_image_id(prefix, image, run)
     args = docker_run_args(
