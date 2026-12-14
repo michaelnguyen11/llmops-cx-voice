@@ -106,6 +106,11 @@ def test_drop_max_reads_the_gate_thresholds() -> None:
     assert ifeval.drop_max(Path(__file__).resolve().parents[2]) == 0.02
 
 
+def out_of(deps: RunDeps, name: str) -> Path:
+    base = ifeval.ifeval_dir(deps.settings.cxv_runs_dir, name)
+    return base / f"{ifeval.REVISION[:12]}-t{ifeval.MAX_TOKENS}"
+
+
 @pytest.fixture
 def run_dir(deps: RunDeps, tracker: Tracker) -> Path:
     d = deps.settings.cxv_runs_dir / RUN
@@ -139,7 +144,7 @@ def test_run_submits_then_reads_the_report(
     code, res = ifeval.run_ifeval(deps, o, lambda _m: None)  # still queued: no second job
     assert res["status"] == "submitted" and len(deps.queue.list()) == 1
     complete_job(deps, run_dir, job.job_id, write_output=False)
-    write_report(ifeval.ifeval_dir(deps.settings.cxv_runs_dir, RUN), 0.7)
+    write_report(out_of(deps, RUN), 0.7)
     code, res = ifeval.run_ifeval(deps, o, lambda _m: None)
     assert code == 0 and res["status"] == "finished" and res["scores"]["prompt_level_strict"] == 0.7
     r = tracker.client.get_run(res["mlflow_run_id"])
@@ -174,3 +179,60 @@ def test_cli_help_lists_ifeval() -> None:
 def test_v1_report_shape_is_read() -> None:
     raw = {"metrics": [{"name": "prompt_level_strict", "score": 0.5}, {"name": "x", "score": 1}]}
     assert ifeval._metric_scores(raw) == {"prompt_level_strict": 0.5}
+
+
+def test_failed_while_waiting_then_resubmitted_gets_a_new_run(
+    deps: RunDeps, run_dir: Path, tracker: Tracker, fake_hf: Download
+) -> None:
+    import dataclasses
+
+    o = ifeval.IfevalOptions(RUN, wait=False)
+    ifeval.run_ifeval(deps, o, lambda _m: None)
+    (job,) = deps.queue.list()
+    first = json.loads((out_of(deps, RUN) / "state.json").read_text())["mlflow_run_id"]
+
+    def fail(_s: float) -> None:
+        complete_job(deps, run_dir, job.job_id, FAILED, write_output=False)
+
+    code, res = ifeval.run_ifeval(
+        dataclasses.replace(deps, sleep=fail), ifeval.IfevalOptions(RUN), lambda _m: None
+    )
+    assert code == 1 and res["status"] == FAILED
+    assert tracker.client.get_run(first).info.status == "FAILED"
+    ifeval.run_ifeval(deps, o, lambda _m: None)
+    job2 = [j for j in deps.queue.list() if j.job_id != job.job_id][0]
+    complete_job(deps, run_dir, job2.job_id, write_output=False)
+    write_report(out_of(deps, RUN), 0.6)
+    code, res = ifeval.run_ifeval(deps, o, lambda _m: None)
+    assert code == 0 and res["mlflow_run_id"] != first
+    assert res["attempts"] == [{"mlflow_run_id": first, "job_id": job.job_id}]
+    r = tracker.client.get_run(res["mlflow_run_id"])
+    assert r.info.status == "FINISHED" and r.data.tags["cxv.ifeval.previous_run"] == first
+    assert r.data.metrics["ifeval.n"] == 541
+
+
+def test_wrong_count_or_missing_report_fails_the_run(
+    deps: RunDeps, run_dir: Path, tracker: Tracker, fake_hf: Download
+) -> None:
+    o = ifeval.IfevalOptions(RUN, wait=False)
+    ifeval.run_ifeval(deps, o, lambda _m: None)
+    (job,) = deps.queue.list()
+    complete_job(deps, run_dir, job.job_id, write_output=False)
+    code, res = ifeval.run_ifeval(deps, o, lambda _m: None)  # done, but no report
+    assert code == 1 and "no evalscope" in res["error"]
+    run_id = json.loads((out_of(deps, RUN) / "state.json").read_text())["mlflow_run_id"]
+    assert tracker.client.get_run(run_id).info.status == "FAILED"
+
+
+def test_cancelled_job_kills_the_run(
+    deps: RunDeps, run_dir: Path, tracker: Tracker, fake_hf: Download
+) -> None:
+    from cx_voice.ops.queue import CANCELLED
+
+    o = ifeval.IfevalOptions(RUN, wait=False)
+    ifeval.run_ifeval(deps, o, lambda _m: None)
+    (job,) = deps.queue.list()
+    complete_job(deps, run_dir, job.job_id, CANCELLED, write_output=False)
+    run_id = json.loads((out_of(deps, RUN) / "state.json").read_text())["mlflow_run_id"]
+    code, _ = ifeval.run_ifeval(deps, ifeval.IfevalOptions(RUN), lambda _m: None)
+    assert code == 1 and tracker.client.get_run(run_id).info.status == "KILLED"

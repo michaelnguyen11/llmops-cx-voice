@@ -263,101 +263,156 @@ def _target(
     return opts.run_id, resolved, adapter, str(state["parent_run_id"])
 
 
+def _save(path: Path, data: Mapping[str, Any]) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    tmp.replace(path)
+
+
+def _job_status(deps: RunDeps, job_id: str | None) -> str | None:
+    if not job_id:
+        return None
+    try:
+        return str(deps.queue.status(job_id).status)
+    except KeyError:
+        return None
+
+
+def _submit(
+    deps: RunDeps,
+    name: str,
+    resolved: Mapping[str, Any],
+    adapter: Path | None,
+    parent: str | None,
+    out: Path,
+    previous: Mapping[str, Any],
+) -> dict[str, Any]:
+    """A new eval run (params first), then the queued job, then the state file."""
+    tracker = cast(Any, deps.tracker)
+    tracker.check_server()
+    manifest = fetch(deps.settings.cxv_runs_dir, _hf_download(deps))
+    out.mkdir(parents=True, exist_ok=True)
+    tags = {
+        **context_tags(),
+        "cxv.kind": "eval",
+        "cxv.eval": "ifeval",
+        "cxv.ifeval.target": name,
+        "cxv.ifeval.data_revision": REVISION,
+    }
+    tags.setdefault("cxv.task", "4.1")
+    attempts = [*previous.get("attempts", [])]
+    if previous.get("mlflow_run_id"):
+        attempts.append({"mlflow_run_id": previous["mlflow_run_id"], "job_id": previous["job_id"]})
+        tags["cxv.ifeval.previous_run"] = str(previous["mlflow_run_id"])
+    # One eval run per job: a closed (failed / killed) run never receives a later result.
+    eval_run = tracker.create_child_run(f"ifeval-{name}", parent, tags)
+    model, revision = str(resolved["model"]), str(resolved["model_revision"])
+    tracker.log_params(
+        eval_run,
+        {
+            "model": model,
+            "model_revision": revision,
+            "adapter": str(adapter),
+            "ifeval_revision": REVISION,
+            "ifeval_sha256": str(manifest["sha256"]),
+            "ifeval_n": str(manifest["n"]),
+            "max_tokens": str(MAX_TOKENS),
+            "enable_thinking": "false",
+        },
+    )
+    argv = eval_argv(
+        model,
+        revision,
+        adapter,
+        data_dir(deps.settings.cxv_runs_dir),
+        out,
+        int(resolved.get("lora_rank", 64)),
+    )
+    env = {k: v for k, v in capture_job_vars(os.environ).items() if k != "MLFLOW_RUN_ID"}
+    env.update(job_context_env(tags))
+    env["CXV_PARENT_RUN_ID"] = eval_run
+    try:
+        job = deps.queue.submit(argv, "eval", env)
+    except Exception:
+        with suppress(Exception):
+            tracker.fail_run_if_running(eval_run)
+        raise
+    state = {
+        "name": name,
+        "job_id": job.job_id,
+        "mlflow_run_id": eval_run,
+        "adapter": str(adapter) if adapter else None,
+        "data": manifest,
+        "model": model,
+        "model_revision": revision,
+        "max_tokens": MAX_TOKENS,
+        "attempts": attempts,
+    }
+    _save(out / "state.json", state)
+    tracker.set_tags(eval_run, {"cxv.ifeval.job": job.job_id})
+    return state
+
+
 def _run_ifeval(deps: RunDeps, opts: IfevalOptions, log: Callable[[str], None]) -> Result:
     name, resolved, adapter, parent = _target(deps, opts)
-    out = ifeval_dir(deps.settings.cxv_runs_dir, name)
+    # The data revision and token limit are part of the result's identity: a base result made
+    # with other settings is never the baseline of a new candidate.
+    out = ifeval_dir(deps.settings.cxv_runs_dir, name) / f"{REVISION[:12]}-t{MAX_TOKENS}"
     result_path = out / "result.json"
     if result_path.is_file():
         return EXIT_OK, {**json.loads(result_path.read_text()), "already_finished": True}
-    state_path = out / "state.json"
     tracker = cast(Any, deps.tracker)
+    state_path = out / "state.json"
     state: dict[str, Any] = json.loads(state_path.read_text()) if state_path.is_file() else {}
-    status = None
-    if state.get("job_id"):
-        try:
-            status = deps.queue.status(state["job_id"]).status
-        except KeyError:
-            status = None
-    if status is None or status in (FAILED, CANCELLED):
-        tracker.check_server()
-        manifest = fetch(deps.settings.cxv_runs_dir, _hf_download(deps))
-        out.mkdir(parents=True, exist_ok=True)
-        tags = {
-            **context_tags(),
-            "cxv.kind": "eval",
-            "cxv.eval": "ifeval",
-            "cxv.ifeval.target": name,
-            "cxv.ifeval.data_revision": REVISION,
-        }
-        tags.setdefault("cxv.task", "4.1")
-        eval_run = state.get("mlflow_run_id") or tracker.create_child_run(
-            f"ifeval-{name}", parent, tags
-        )
-        argv = eval_argv(
-            str(resolved["model"]),
-            str(resolved["model_revision"]),
-            adapter,
-            data_dir(deps.settings.cxv_runs_dir),
-            out,
-            int(resolved.get("lora_rank", 64)),
-        )
-        env = {k: v for k, v in capture_job_vars(os.environ).items() if k != "MLFLOW_RUN_ID"}
-        env.update(job_context_env(tags))
-        env["CXV_PARENT_RUN_ID"] = eval_run
-        job = deps.queue.submit(argv, "eval", env)
-        state = {
-            "name": name,
-            "job_id": job.job_id,
-            "mlflow_run_id": eval_run,
-            "adapter": str(adapter) if adapter else None,
-            "data": manifest,
-            "model": str(resolved["model"]),
-            "model_revision": str(resolved["model_revision"]),
-        }
-        tmp = state_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state, indent=2) + "\n")
-        tmp.replace(state_path)
-        tracker.log_params(
-            eval_run,
-            {
-                "model": state["model"],
-                "model_revision": state["model_revision"],
-                "adapter": str(state["adapter"]),
-                "ifeval_revision": REVISION,
-                "ifeval_sha256": str(manifest["sha256"]),
-                "max_tokens": str(MAX_TOKENS),
-                "enable_thinking": "false",
-            },
-        )
-        log(f"ifeval {name}: submitted swift eval job {job.job_id}")
+    if _job_status(deps, state.get("job_id")) in (None, FAILED, CANCELLED):
+        state = _submit(deps, name, resolved, adapter, parent, out, state)
+        log(f"ifeval {name}: submitted swift eval job {state['job_id']}")
+    run_id, job_id = str(state["mlflow_run_id"]), str(state["job_id"])
     while True:
-        status = deps.queue.status(state["job_id"]).status
-        if status in _TERMINAL or not opts.wait:
+        status = _job_status(deps, job_id)
+        if status in _TERMINAL or status is None or not opts.wait:
             break
         deps.sleep(deps.poll_s)
     if status in (QUEUED, RUNNING):
-        return EXIT_OK, {"status": "submitted", "job_id": state["job_id"], "name": name}
+        return EXIT_OK, {"status": "submitted", "job_id": job_id, "name": name}
     if status != DONE:
         with suppress(Exception):
-            tracker.fail_run_if_running(state["mlflow_run_id"])
-        return EXIT_ERROR, {"status": status, "job_id": state["job_id"], "name": name}
-    report = read_report(out)
+            if status == CANCELLED:
+                tracker.kill_run_if_running(run_id)
+            else:
+                tracker.fail_run_if_running(run_id)
+        hint = "re-run the same command to resubmit"
+        return EXIT_ERROR, {"status": status, "job_id": job_id, "name": name, "hint": hint}
+    try:
+        report = read_report(out)
+        expected = int(state["data"]["n"])
+        if report["n"] is not None and int(report["n"]) != expected:
+            raise IfevalError(f"evalscope scored {report['n']} prompts, the data has {expected}")
+    except (IfevalError, OSError, ValueError) as exc:
+        with suppress(Exception):
+            tracker.set_tags(run_id, {"cxv.failure": str(exc)[:500]})
+            tracker.fail_run_if_running(run_id)
+        return EXIT_ERROR, {"status": "error", "error": str(exc), "job_id": job_id, "name": name}
     result = {
         "status": "finished",
         "name": name,
         "adapter": state["adapter"],
         "data_revision": REVISION,
         "data_sha256": state["data"]["sha256"],
-        "job_id": state["job_id"],
-        "mlflow_run_id": state["mlflow_run_id"],
+        "max_tokens": MAX_TOKENS,
+        "job_id": job_id,
+        "mlflow_run_id": run_id,
+        "attempts": state.get("attempts", []),
         **report,
     }
-    tracker.log_metrics(
-        state["mlflow_run_id"], {f"ifeval.{k}": v for k, v in report["scores"].items()}
-    )
-    tracker.log_dict(state["mlflow_run_id"], result, "ifeval/result.json")
-    tracker.finish_run_if_running(state["mlflow_run_id"])
-    result_path.write_text(json.dumps(result, indent=2) + "\n")
+    metrics = {f"ifeval.{k}": v for k, v in report["scores"].items()}
+    if report["n"] is not None:
+        metrics["ifeval.n"] = float(report["n"])
+    tracker.log_metrics(run_id, metrics)
+    tracker.log_dict(run_id, result, "ifeval/result.json")
+    tracker.log_dict(run_id, json.loads(Path(report["report"]).read_text()), "ifeval/ifeval.json")
+    tracker.finish_run_if_running(run_id)
+    _save(result_path, result)
     return EXIT_OK, result
 
 
