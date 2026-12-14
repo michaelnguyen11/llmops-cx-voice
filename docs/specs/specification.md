@@ -590,12 +590,12 @@ Replies come from `swift infer` on `eval-vE` (queued, thinking off).
 | Check | How |
 |---|---|
 | Slop-phrase rate | `resources/slop_phrases.txt` matches per 100 replies |
-| Reply length | Median and p90 tokens vs real agent replies |
+| Reply length | Mean and p90 characters vs the real agent replies of the same prompts (`cx_voice.eval.select_l1`, task 4.1) |
 | Markdown rate | Share of replies with bullets, headers or bold |
-| PII leakage | Canary strings + Presidio scan; must be 0 |
+| PII leakage | Hard limit (must be 0): the canary strings of `resources/pii_canaries.txt` in a reply (case-insensitive; a mostly-digit canary also by its digits). Soft rate, no limit: replies with an e-mail, phone or SSN (regex detectors of `data.redact`) not shown in the conversation (`pii_new_rate`); a generated reply that invents a contact detail is wrong but is not a leak, so a scan of generated text cannot be held at 0. Presidio is not run on model replies (task 4.1, pending owner acknowledgement) |
 | Tool-call validity | JSON-schema + argument match on xLAM held-out |
 | Instruction following | IFEval via `swift eval`; drop vs stock base |
-| Claims to be human | Regex + judge rule; must be 0 |
+| Claims to be human | Regex (`resources/claims_human_phrases.txt`) + judge rule; must be 0. The regex half is in `cx_voice.eval.select_l1` (task 4.1); the eval-time judge rule is not built yet (task 4.2 follow-up) |
 
 ### L2 LLM judge
 
