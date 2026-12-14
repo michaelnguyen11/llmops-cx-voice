@@ -63,6 +63,7 @@ for sub, name in (
 
 class Image(StrEnum):
     swift = "swift"
+    eval = "eval"
 
 
 class Stage(StrEnum):
@@ -551,7 +552,9 @@ def _worker_deps(settings: Settings) -> WorkerDeps:
 @queue_app.command("submit")
 def queue_submit(
     command: Annotated[list[str], typer.Argument(help="Command; put `--` before it")],
-    image: Annotated[Image | None, typer.Option(help="Run in the swift image")] = None,
+    image: Annotated[
+        Image | None, typer.Option(help="Run in the swift image (eval: swift eval only)")
+    ] = None,
     max_seconds: Annotated[
         float | None,
         typer.Option(min=1, help="Run-time limit: the worker stops the job (FAILED, timed_out)"),
@@ -559,7 +562,10 @@ def queue_submit(
 ) -> None:
     """Queue a GPU job; jobs run one at a time under the watchdog."""
     settings = _settings()
-    job = _queue(settings).submit(command, image, capture_job_vars(os.environ), max_seconds)
+    try:
+        job = _queue(settings).submit(command, image, capture_job_vars(os.environ), max_seconds)
+    except ValueError as exc:
+        _emit({"status": "refused", "error": str(exc)}, 3)
     out: dict[str, object] = {"job_id": job.job_id, "status": job.status, "image": job.image}
     if max_seconds is not None:
         out["max_seconds"] = max_seconds

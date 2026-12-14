@@ -46,6 +46,7 @@ from cx_voice.ops.launcher import (
     JOB_LABEL,
     LaunchError,
     Runner,
+    check_image_command,
     clean_env,
     docker_argv,
     docker_prefix,
@@ -292,6 +293,10 @@ class JobQueue:
             raise ValueError(f"max_seconds must be > 0, got {max_seconds}")
         if image is not None and image not in IMAGES:
             raise ValueError(f"unknown image {image!r}; choose one of {', '.join(IMAGES)}")
+        try:
+            check_image_command(image, list(command))
+        except LaunchError as exc:
+            raise ValueError(str(exc)) from None
         job = Job(
             job_id=f"{time.time_ns():020d}-{uuid.uuid4().hex[:6]}",
             command=list(command),

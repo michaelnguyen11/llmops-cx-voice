@@ -245,3 +245,10 @@ tokens) are ~15–25 GiB.
 Open: measure vLLM's `total_memory` on the GB10, the real rollout and training peaks, the align-mode
 state size, whether the pinned backup persists, and whether `sleep_level: 2` (weights discarded,
 re-synced from the trainer each step) is worth ~8.7 GiB here.
+
+## Eval image `cx-voice-swift:eval` (task 4.1, 2026-12-14)
+
+- Built by `scripts/gb10/build-eval-image.sh` FROM the exact training image id `sha256:ddd1e19b…` (tagged `cx-voice-swift:pin-ddd1e19bc68b`, 12 hex characters), plus `evalscope==1.15.1`, `langdetect==1.0.9`, `immutabledict==4.3.1` and nltk `punkt_tab`. Result: `sha256:a121c2d1…` (rebuilt with the additions-only guard and an empty build context), label `org.cx-voice.base-image-id`.
+- Additions only (build-time check: all 267 packages of the training image keep their version; 21 added). Key versions: ms-swift 4.7.0.dev0 (93e0f54), vLLM 0.29.0 (NGC 26.09), torch 2.14.0a0 (NGC), transformers 5.16.1.
+- `cx-voice-swift:latest` is not rebuilt or retagged; training stays bit-identical. The queue's `eval` image runs `swift eval` only (launcher and queue refuse any other command).
+- Rebuild only when the training image changes (pass `SWIFT_IMAGE_ID`), and record the new ids here.
