@@ -46,6 +46,9 @@ def test_submit_validates(queue: JobQueue) -> None:
         queue.submit([])
     with pytest.raises(ValueError):
         queue.submit(["x"], image="sft")
+    with pytest.raises(ValueError, match="runs only `swift eval`"):
+        queue.submit(["swift", "sft", "c.yaml"], image="eval")
+    assert queue.submit(["swift", "eval", "--eval_dataset", "ifeval"], image="eval").image == "eval"
 
 
 def test_jobs_run_fifo_one_at_a_time(queue: JobQueue, make_deps: MakeDeps, tmp_path: Path) -> None:

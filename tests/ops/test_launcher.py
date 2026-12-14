@@ -136,6 +136,18 @@ def test_missing_docker_binary_is_refused(settings: Settings, tmp_path: Path) ->
         )
 
 
+def test_eval_image_runs_swift_eval_only(
+    settings: Settings, docker_bin: Path, tmp_path: Path
+) -> None:
+    base = {**BASE, "CXV_DOCKER_CMD": str(docker_bin), "HF_HOME": str(tmp_path / "hf")}
+    kw = dict(settings=settings, base=base, image="eval", job_id="j", repo=tmp_path / "repo")
+    spec = launch_spec(command=["swift", "eval", "--eval_dataset", "ifeval"], **kw)  # type: ignore[arg-type]
+    assert spec.argv[spec.argv.index("cx-voice-swift:eval") + 1 :][:2] == ["swift", "eval"]
+    for bad in (["swift", "sft", "c.yaml"], ["python", "x.py"]):
+        with pytest.raises(LaunchError, match="runs only `swift eval`"):
+            launch_spec(command=bad, **kw)  # type: ignore[arg-type]
+
+
 def test_only_swift_image_allowed(settings: Settings, tmp_path: Path) -> None:
     with pytest.raises(LaunchError, match="unknown image"):
         launch_spec(
