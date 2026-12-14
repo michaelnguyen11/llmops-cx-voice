@@ -156,6 +156,21 @@ def test_a_rendering_change_misses_the_store(tmp_path: Path) -> None:
     assert same.calls == 0
 
 
+def test_versions_never_overwrite_each_other_in_the_store(tmp_path: Path) -> None:
+    """The store keeps the last verdict per id: a pair rendered differently under version 2
+    has its own id, so judging it under 2 never re-opens the version-1 comparison."""
+    spec = l2.build_spec(JudgeConfig(backend="claude_cli", model="m"))
+    amp = l2.Pair("x:1#1", CTX, "cand & co", "ref")
+    plain = l2.Pair("x:2#1", CTX, "cand", "ref")
+    for version, calls in ((1, 4), (2, 2), (1, 0), (2, 0)):
+        store = JudgeStore(l2.store_dir(tmp_path, spec), spec)  # reopened: last line wins
+        scorer = FakeScorer(_cand_wins, store)
+        _judge([amp, plain], scorer, l2.CallLedger(tmp_path), prompt_version=version)
+        assert scorer.calls == calls, (version, scorer.calls)
+    assert l2.custom_id("i", "a & b", "r", "ab", 2) != l2.custom_id("i", "a & b", "r", "ab")
+    assert l2.custom_id("i", "a", "r", "ab", 2) == l2.custom_id("i", "a", "r", "ab")
+
+
 def test_win_when_both_orders_pick_candidate(tmp_path: Path) -> None:
     scorer = FakeScorer(_cand_wins)
     rep = l2.l2_report(_run(_pairs(5), scorer, l2.CallLedger(tmp_path)))

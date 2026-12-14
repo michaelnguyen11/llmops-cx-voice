@@ -154,7 +154,9 @@ written. A comparison keeps the version it started with (``select`` pins it in i
 comparison judged under ``1`` is never re-judged by this change. Stored verdicts are keyed by
 ``custom_id`` and checked against the sha256 of the rendered prompt (``JudgeStore.get``,
 ``JudgeItem.content_sha``): any change to the rendering, a gold normaliser or the replies misses
-the store and is judged again, never served a verdict given to other text."""
+the store and is judged again, never served a verdict given to other text. A pair that renders
+differently under version 2 also gets its own ``custom_id`` (:func:`custom_id`), so its verdict
+never replaces the version-1 one in the store."""
 PROMPT_VERSIONS: Final = (1, 2)
 
 
@@ -195,10 +197,22 @@ def build_user_text(
     )
 
 
-def custom_id(item_id: str, candidate: str, reference: str, order: Order) -> str:
-    """``p`` + 40 hex of ``sha256(item id, both replies, order)``: same pair, same verdict."""
-    blob = json.dumps([item_id, candidate, reference, order])
-    return "p" + hashlib.sha256(blob.encode()).hexdigest()[:40]
+def custom_id(item_id: str, candidate: str, reference: str, order: Order, version: int = 1) -> str:
+    """``p`` + 40 hex of ``sha256(item id, both replies, order)``: same pair, same verdict.
+
+    The store keeps one verdict per id (the last one written wins), so a pair that renders
+    differently under another prompt version gets its own id: the version joins the hash when
+    it is not 1 and changes the text (:func:`renders_like_v1`). Ids of version 1, and of pairs
+    rendered identically by every version, are unchanged, so those verdicts are shared."""
+    parts: list[Any] = [item_id, candidate, reference, order]
+    if version != 1 and not renders_like_v1(candidate, reference):
+        parts.append({"prompt_version": version})
+    return "p" + hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:40]
+
+
+def renders_like_v1(*replies: str) -> bool:
+    """Every prompt version renders these replies as version 1 does (only ``&`` differs)."""
+    return not any("&" in r[:MAX_REPLY_CHARS] for r in replies)
 
 
 # --- judge -----------------------------------------------------------------------------------
@@ -366,7 +380,7 @@ def _items(
         for order in ("ab", "ba"):
             a, b = (p.candidate, p.reference) if order == "ab" else (p.reference, p.candidate)
             item = JudgeItem(
-                custom_id(p.item_id, p.candidate, p.reference, order),
+                custom_id(p.item_id, p.candidate, p.reference, order, version),
                 build_user_text(p.context, a, b, version=version),
             )
             out.append((p, order, item))

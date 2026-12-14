@@ -216,11 +216,13 @@ def resolve_gold_norm(
 ) -> str | None:
     """The gold normalisation for a ``human`` reference (``ref`` is the raw-gold side): the
     explicit ``--gold-norm``, else ``v1`` unless the comparison was already judged on the raw
-    gold (state file or ledger calls), which keeps its raw gold and is never re-judged."""
+    gold (its state records a judge run, or the ledger has calls for it), which keeps its raw
+    gold and is never re-judged."""
     if opts.gold_norm is not None:
         return None if opts.gold_norm == gold_norm.OFF else opts.gold_norm
     state = root / f"select-{cand.label}-vs-{ref.label}.json"
-    if state.is_file() or select_l2.CallLedger(runs_dir).made(ledger_key(cand, ref)):
+    judged = state.is_file() and bool(json.loads(state.read_text()).get("judge"))
+    if judged or select_l2.CallLedger(runs_dir).made(ledger_key(cand, ref)):
         log(
             f"{cand.label} vs {ref.label} was judged on the raw gold: keeping it "
             "(--gold-norm v1 starts a separate normalised comparison)"
@@ -762,8 +764,14 @@ def _run(
     tracker.check_server()
     run_path = root / f"select-{cand.label}-vs-{ref.label}.json"
     prior: dict[str, Any] = json.loads(run_path.read_text()) if run_path.is_file() else {}
-    # A comparison keeps the judge prompt it started with; state from before versioning is 1.
-    prompt_version = int(prior.get("judge_prompt", 1)) if prior else select_l2.PROMPT_VERSION
+    # A comparison keeps the judge prompt it started with: state from before versioning is 1,
+    # and so is one with ledger calls but no state (its verdicts were given under version 1).
+    if prior:
+        prompt_version = int(prior.get("judge_prompt", 1))
+    elif select_l2.CallLedger(deps.settings.cxv_runs_dir).made(ledger_key(cand, ref)):
+        prompt_version = 1
+    else:
+        prompt_version = select_l2.PROMPT_VERSION
     request = _request(opts)
     if prior.get("finished") and prior.get("request") == request:
         return EXIT_OK, {**prior["result"], "already_finished": True}

@@ -675,7 +675,12 @@ def test_a_comparison_judged_on_the_raw_gold_keeps_it_and_its_prompt(
     )
     doc = json.loads(state.read_text())
     assert doc["judge_prompt"] == 2
-    del doc["judge_prompt"]  # state written before task 4.3
+    del doc["judge_prompt"]  # state written before task 4.3, by a judged comparison
+    doc["judge"] = {
+        "backend": "claude_cli",
+        "model": deps.settings.cxv_judge_model or "none",
+        "system_sha256": select.select_l2.system_sha256(),
+    }
     state.write_text(json.dumps(doc))
     finish(deps, "x")
     _gold(deps, {0: "a & b"})
@@ -703,8 +708,20 @@ def test_ledger_calls_on_the_raw_gold_keep_it(
     o = dataclasses.replace(opts(selection), reference=select.HUMAN_REFERENCE, wait=False)
     code, out = run(deps, o)
     assert code == 0, out
-    assert list(root.glob(f"sel-*/select-{CAND}-vs-human.json"))
+    (state,) = root.glob(f"sel-*/select-{CAND}-vs-human.json")
+    assert json.loads(state.read_text())["judge_prompt"] == 1  # its verdicts were version 1
     assert not list(root.glob("sel-*/*@gold-v1.json"))
+
+
+def test_a_raw_gold_state_never_judged_does_not_block_the_normalised_default(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path
+) -> None:
+    raw = dataclasses.replace(opts(selection), reference=select.HUMAN_REFERENCE, gold_norm="off")
+    run(deps, dataclasses.replace(raw, wait=False))  # state written, nothing judged
+    code, out = run(deps, dataclasses.replace(raw, gold_norm=None, wait=False))
+    assert code == 0, out
+    root = deps.settings.cxv_runs_dir / "eval-select"
+    assert list(root.glob(f"sel-*/select-{CAND}-vs-human@gold-v1.json"))
 
 
 def test_gold_norm_refusals(deps: RunDeps, runs: tuple[Path, Path], selection: Path) -> None:

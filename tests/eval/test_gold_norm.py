@@ -47,10 +47,26 @@ def test_rules(raw: str, source: str, want: str, rules: list[str]) -> None:
         ("proces\nprocess refunds, out website", "abcd"),  # typos and self-corrections stay
         ("i've also heard that, its fine :P", "ubuntu"),  # casing, punctuation, emoticons stay
         ("Seat C, 26A to Wadefurt.", "twitter"),  # redaction place surrogates stay
+        ("Thanks for choosing T-Mobile", "twitter"),  # hyphenated words are not signatures
+        ("Connect it on Wi-Fi", "twitter"),
+        ("We are here to help. Anytime", "twitter"),
+        ("Cheers Mate", "twitter"),
     ],
 )
 def test_kept_as_written(raw: str, source: str) -> None:
     assert g.normalise(raw, source) == (raw, [])
+
+
+def test_a_name_the_customer_used_is_theirs_not_a_signature() -> None:
+    assert g.normalise("Thanks, Sarah", "twitter", "hi it's Sarah here") == ("Thanks, Sarah", [])
+    assert g.normalise("Thanks, Sarah", "twitter", "hello") == ("Thanks", ["signoff"])
+    item = {"id": "twitter:x#1", "context": [{"role": "user", "content": "I'm Sarah"}]}
+    assert g.apply([item], ["Done. Sarah"], "v1").replies == ["Done. Sarah"]
+
+
+@pytest.mark.parametrize("raw", ["Happy New Year!", "Happy Black Friday!", "Happy Cyber Monday"])
+def test_holidays_are_not_redaction_slips(raw: str) -> None:
+    assert g.exclusion(raw) is None
 
 
 @pytest.mark.parametrize(
