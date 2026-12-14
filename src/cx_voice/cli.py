@@ -421,7 +421,13 @@ def eval_l2(
 @eval_app.command("select")
 def eval_select(
     candidate: Annotated[str, typer.Option(help="Candidate train run id")],
-    reference: Annotated[str, typer.Option(help="Reference train run id (e.g. pilot A)")],
+    reference: Annotated[
+        str,
+        typer.Option(
+            help="Reference train run id (e.g. pilot A), or `base` for the candidate's base "
+            "model with no adapter"
+        ),
+    ],
     selection: Annotated[
         Path, typer.Option(help="Selection set JSONL from `python -m cx_voice.eval.select_set`")
     ],
@@ -443,7 +449,7 @@ def eval_select(
 
     Queues one `swift infer` per run (reused across comparisons), runs L1 on both, reads tool
     drift vs base from --drift-report, judges both orders (600 items, 660 real calls per
-    candidate at most, every call traced) and logs one eval run under the candidate's training
+    comparison at most, every call traced) and logs one eval run under the candidate's training
     run plus a markdown summary. Re-run the same command to resume.
     """
     from cx_voice.eval import select

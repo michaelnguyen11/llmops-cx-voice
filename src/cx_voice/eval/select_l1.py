@@ -20,8 +20,8 @@ and ``l1.claims_human_max``, plus thinking off from CLAUDE.md):
 * ``slop_rate`` (share of replies with at least one ``resources/slop_phrases.txt`` match) and
   ``slop_per_100`` (matches per 100 replies, spec 5);
 * ``markdown_share`` (bullets, headers or bold: ``reply_checks.has_markdown``);
-* ``reply_chars_mean`` and ``reply_chars_p90`` (characters; the reference human replies' values are
-  reported next to them), ``empty_rate``;
+* ``reply_chars_mean``, ``reply_chars_median`` and ``reply_chars_p90`` (characters; the
+  reference human replies' values are reported next to them), ``empty_rate``;
 * ``pii_new_rate``: replies with an e-mail, phone or SSN span (``data.redact.sweep_spans``) whose
   value (lower case, digits only for phones and SSNs) is not in the conversation shown. Not a hard
   limit: a model that invents a support address is wrong, not leaking; the canaries are the leak
@@ -202,10 +202,12 @@ def l1_report(items: Sequence[Mapping[str, Any]], replies: Sequence[str]) -> dic
             "empty_rate": sum(c.empty for c in checks) / n,
             "pii_new_rate": sum(c.new_pii > 0 for c in checks) / n,
             "reply_chars_mean": sum(chars) / n,
+            "reply_chars_median": percentile(chars, 50),
             "reply_chars_p90": percentile(chars, 90),
         },
         "reference": {
             "reply_chars_mean": sum(refs) / n,
+            "reply_chars_median": percentile(refs, 50),
             "reply_chars_p90": percentile(refs, 90),
         },
     }

@@ -180,9 +180,10 @@ def prepare_inputs(eval_path: Path, gen_dir: Path) -> dict[str, Any]:
     return doc
 
 
-def infer_argv(resolved: Mapping[str, Any], adapter: Path, gen_dir: Path) -> list[str]:
+def infer_argv(resolved: Mapping[str, Any], adapter: Path | None, gen_dir: Path) -> list[str]:
     """The ``swift infer`` argv for the queue: ``drift.infer_command`` minus its
-    ``cxv queue submit --image swift --`` prefix (we submit in-process)."""
+    ``cxv queue submit --image swift --`` prefix (we submit in-process). ``adapter=None`` is the
+    base model with no LoRA."""
     full = drift.infer_command(
         str(resolved["model"]),
         str(resolved["model_revision"]),
