@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -173,8 +174,11 @@ def test_cli_help_lists_ifeval() -> None:
 
     from cx_voice.cli import app
 
-    res = CliRunner().invoke(app, ["eval", "ifeval", "--help"])
-    assert res.exit_code == 0 and "--base" in res.output and "--no-wait" in res.output
+    # independent of the terminal: CI runners force colour and wrap narrow
+    env = {"NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "200", "FORCE_COLOR": None}
+    res = CliRunner().invoke(app, ["eval", "ifeval", "--help"], env=env)
+    out = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", res.output)
+    assert res.exit_code == 0 and "--base" in out and "--no-wait" in out, out
 
 
 def test_v1_report_shape_is_read() -> None:
