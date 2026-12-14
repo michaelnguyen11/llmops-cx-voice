@@ -157,16 +157,19 @@ def test_run_submits_then_reads_the_report(
 
 
 def test_base_has_no_adapter_and_failed_jobs_are_resubmitted(
-    deps: RunDeps, run_dir: Path, fake_hf: Download
+    deps: RunDeps, run_dir: Path, fake_hf: Download, tracker: Tracker
 ) -> None:
     o = ifeval.IfevalOptions(RUN, base=True, wait=False)
     code, res = ifeval.run_ifeval(deps, o, lambda _m: None)
     assert res["name"] == "base-qwen3.5-4b-abcdef12"
     (job,) = deps.queue.list()
     assert "--adapters" not in job.command
+    first = json.loads((out_of(deps, res["name"]) / "state.json").read_text())["mlflow_run_id"]
     complete_job(deps, run_dir, job.job_id, FAILED, write_output=False)
     code, res = ifeval.run_ifeval(deps, o, lambda _m: None)
     assert res["status"] == "submitted" and len(deps.queue.list()) == 2
+    # the failed job's run is closed before the new run starts, never left RUNNING
+    assert tracker.client.get_run(first).info.status == "FAILED"
 
 
 def test_cli_help_lists_ifeval() -> None:

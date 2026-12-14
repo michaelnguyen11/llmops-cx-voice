@@ -364,7 +364,15 @@ def _run_ifeval(deps: RunDeps, opts: IfevalOptions, log: Callable[[str], None]) 
     tracker = cast(Any, deps.tracker)
     state_path = out / "state.json"
     state: dict[str, Any] = json.loads(state_path.read_text()) if state_path.is_file() else {}
-    if _job_status(deps, state.get("job_id")) in (None, FAILED, CANCELLED):
+    prior_status = _job_status(deps, state.get("job_id"))
+    if prior_status in (None, FAILED, CANCELLED):
+        if state.get("mlflow_run_id"):  # its job ended while nobody waited: close its run first
+            with suppress(Exception):
+                old = str(state["mlflow_run_id"])
+                if prior_status == CANCELLED:
+                    tracker.kill_run_if_running(old)
+                else:
+                    tracker.fail_run_if_running(old)
         state = _submit(deps, name, resolved, adapter, parent, out, state)
         log(f"ifeval {name}: submitted swift eval job {state['job_id']}")
     run_id, job_id = str(state["mlflow_run_id"]), str(state["job_id"])
