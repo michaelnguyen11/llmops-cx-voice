@@ -230,6 +230,14 @@ def submit_replies(
     done one when its replies are complete; a failed, cancelled, unknown or done-but-short job is
     resubmitted."""
     prior = _gen_state(side)
+    if prior is not None and side.resolved is not None:
+        params = prior.get("params") or {}
+        want = (side.resolved["model"], side.resolved["model_revision"])
+        if (params.get("model"), params.get("revision")) != want:
+            raise Refused(
+                f"{side.gen_dir} holds replies of {params.get('model')}@{params.get('revision')}, "
+                f"not the candidate's base {want[0]}@{want[1]}"
+            )
     if prior is not None:
         status = _job_status(deps, prior["job_id"])
         usable = status in (QUEUED, RUNNING) or (

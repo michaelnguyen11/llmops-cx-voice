@@ -25,9 +25,10 @@ prompts failed; failed verdicts are listed by reason.
 
 **Budget** (owner: "up to ~600 judge calls per shortlisted candidate"; orchestrator rule): at
 most ``ITEM_BUDGET`` (600) judge items per run, refused before any call; a hard ceiling of
-``CALL_CEILING`` (660) real invocations per candidate, retries included. One :class:`CallLedger`
+``CALL_CEILING`` (660) real invocations per comparison (candidate and reference; a new reference
+gets its own ceiling, orchestrator 2026-12-14), retries included. One :class:`CallLedger`
 (``$CXV_RUNS_DIR/eval-select/calls.json``, flock-held during a run) counts real invocations per
-candidate identity across runs and judge settings. :func:`judge_pairs` judges in chunks reserved
+comparison key across runs and judge settings. :func:`judge_pairs` judges in chunks reserved
 at the worst case (``claude_cli`` tries an item up to ``MAX_ATTEMPTS`` times) and reconciled to the
 real count in a ``finally``, so the ceiling holds even if every call is retried, and a stopped
 run gives back what it did not use. Stored verdicts (the scorer's own resumable store under
@@ -80,10 +81,10 @@ ANSWER_FORMAT: Final = (
     "sentence, at most 300 characters)."
 )
 ITEM_BUDGET: Final = 600
-"""Judge items per candidate (owner: "up to ~600 judge calls per shortlisted candidate"): 300
+"""Judge items per run (owner: "up to ~600 judge calls per shortlisted candidate"): 300
 prompts x 2 orders. A run whose pairs need more is refused before any call."""
 CALL_CEILING: Final = 660
-"""Hard ceiling on real ``claude`` invocations per candidate, retries included (10% headroom
+"""Hard ceiling on real ``claude`` invocations per comparison key, retries included (10% headroom
 over the item budget). A run stops cleanly, reported incomplete, rather than pass it."""
 L2_MAX_TOKENS: Final = 1024
 MAX_CONTEXT_CHARS: Final = 4000
@@ -215,14 +216,14 @@ def make_judge(
 
 
 class CallLedger:
-    """Real judge calls per candidate, one file for all judge settings, locked while in use.
+    """Real judge calls per comparison key, one file for all judge settings, locked while in use.
 
-    ``$CXV_RUNS_DIR/eval-select/calls.json``: ``{candidate: {"calls": n, "judges": [digest...]}}``.
-    The candidate key is a fixed identity chosen by the caller (the adapter's ``repo@revision``
-    or the train run id), never a free label, and the judge-settings digests are recorded for
-    audit only: changing the rubric or model does NOT reset a candidate's allowance.
+    ``$CXV_RUNS_DIR/eval-select/calls.json``: ``{key: {"calls": n, "judges": [digest...]}}``. The
+    key is fixed by the caller from the two sides' identities (``select.ledger_key``:
+    ``<candidate> vs <reference>``), never a free label, and the judge-settings digests are
+    recorded for audit only: changing the rubric or model does NOT reset a comparison's allowance.
     :meth:`hold` takes an exclusive, non-blocking ``flock`` on ``calls.lock``; a second run
-    (any candidate) is refused while one holds it.
+    (any comparison) is refused while one holds it.
     """
 
     def __init__(self, runs_dir: Path) -> None:
@@ -387,7 +388,7 @@ class Judging:
     calls: int
     """Real invocations this run (retries included)."""
     calls_total: int
-    """Real invocations for this candidate across all runs (the ledger)."""
+    """Real invocations for this comparison key across all runs (the ledger)."""
     stopped_at_ceiling: int
     """Items left unjudged because the next chunk could pass the call ceiling."""
 
@@ -418,7 +419,7 @@ def judge_pairs(
     ceiling: int = CALL_CEILING,
 ) -> Judging:
     """Both orders of every pair: at most ``item_budget`` items, never more than ``ceiling`` real
-    invocations for ``candidate`` across runs.
+    invocations for the ledger key ``candidate`` (the comparison) across runs.
 
     The store is the scorer's own (``scorer.store``); stored verdicts cost nothing. Items are
     judged in chunks sized so that even if every item used its worst case (``MAX_ATTEMPTS``
@@ -461,7 +462,7 @@ def judge_pairs(
             stored = len(verdicts)
             if todo and ledger.made(candidate) + worst > ceiling:
                 raise CapExceeded(
-                    f"candidate {candidate}: {ledger.made(candidate)} real calls made, ceiling "
+                    f"comparison {candidate}: {ledger.made(candidate)} real calls made, ceiling "
                     f"{ceiling}: {len(todo)} judge items cannot be run"
                 )
             while todo:

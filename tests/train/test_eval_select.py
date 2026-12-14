@@ -509,3 +509,30 @@ def test_human_reference_uses_the_gold_replies_with_no_job(
     assert r.data.tags["cxv.reference.run_id"] == "human"
     assert "cxv.reference.infer_job" not in r.data.tags
     assert r.data.params["reference_adapter"] == "human:acme/data@v3/test.jsonl"
+
+
+def test_reused_base_replies_must_be_of_the_candidate_base(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path
+) -> None:
+    o = dataclasses.replace(opts(selection), reference=select.BASE_REFERENCE, wait=False)
+    run(deps, o)
+    (gen,) = (deps.settings.cxv_runs_dir / "eval-select").glob("sel-*/base-Qwen3.5-4B-abc")
+    state = json.loads((gen / "select-gen.json").read_text())
+    state["params"]["revision"] = "abcdef-other"
+    (gen / "select-gen.json").write_text(json.dumps(state))
+    code, out = run(deps, o)
+    assert code == 3 and "not the candidate's base Qwen/Qwen3.5-4B@abc" in out["error"], out
+
+
+def test_human_reference_refuses_an_empty_gold_reply(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path
+) -> None:
+    o = dataclasses.replace(opts(selection), reference=select.HUMAN_REFERENCE)
+    run(deps, dataclasses.replace(o, wait=False))
+    finish(deps, "x")
+    (items_file,) = (deps.settings.cxv_runs_dir / "eval-select").glob(f"sel-*/{CAND}/items.json")
+    doc = json.loads(items_file.read_text())
+    doc["items"][0]["reference"] = "  "
+    items_file.write_text(json.dumps(doc))
+    code, out = run(deps, o)
+    assert code == 3 and "no gold human reply" in out["error"], out
