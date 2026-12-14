@@ -33,7 +33,11 @@ uv run cxv train run configs/swift/opsd-qwen35-4b.yaml --data v1 --adapter runs/
   `claims_human` ones included), `rlhf_type`, `tuner_type`, `remove_unused_columns`.
   Seed replicates: `--set seed=N --set data_seed=N` (set both). The `--val-subset` rows are
   still picked with the checked-in YAML's seed, so replicates are monitored on the same rows.
-  `lineage.json` records `seed` and `data_seed`. At 93e0f54:
+  `lineage.json` records `seed` and `data_seed`. `lora_rank` / `lora_alpha` / `target_modules`
+  are refused with `--adapter` (the start adapter keeps its shape); `vllm_gpu_memory_utilization`
+  may only be lowered. Recorded in `resolved.yaml`, `lineage.json` (`overrides`) and tags
+  `cxv.hp.<key>` (values as Python prints them: `5e-05`; parse them as numbers), `cxv.sweep`,
+  `cxv.sweep_arm`. What each seed changes at 93e0f54:
   - `seed` drives `seed_everything` before the model is built (`swift/pipelines/base.py:24-28`):
     LoRA init, dropout.
   - SFT data order follows `data_seed`, which ms-swift pins to 42 (`swift/arguments/base_args/
@@ -41,12 +45,11 @@ uv run cxv train run configs/swift/opsd-qwen35-4b.yaml --data v1 --adapter runs/
     `BatchSamplerShard(data_seed=...)` (`swift/trainers/mixin.py:1486-1497`,
     `swift/dataloader/shard.py:28, 47-54`, `group_by_length` included). Every swift YAML states
     `data_seed: 42` so `--set` can change it.
-  - OPSD (`rlhf_type: gkd`) prompt order follows `seed`, not `data_seed`: the trainer's
-    `RepeatSampler(..., seed=args.seed)` (`swift/rlhf_trainers/gkd_trainer.py:86-94`). The vLLM
-    rollout seed comes from the process index (`swift/rlhf_trainers/rollout_mixin.py:521`). `lora_rank` / `lora_alpha` / `target_modules` are refused
-  with `--adapter` (the start adapter keeps its shape); `vllm_gpu_memory_utilization` may only be
-  lowered. Recorded in `resolved.yaml`, `lineage.json` (`overrides`) and tags `cxv.hp.<key>`
-  (values as Python prints them: `5e-05`; parse them as numbers), `cxv.sweep`, `cxv.sweep_arm`.
+  - OPSD (`rlhf_type: gkd`) prompt order depends on both: the train set is shuffled on load with
+    `data_seed` (`swift/arguments/base_args/base_args.py:432-436`, `data_args.py:163`), then the
+    trainer's `RepeatSampler(..., seed=args.seed)` shuffles again
+    (`swift/rlhf_trainers/gkd_trainer.py:86-94`). The vLLM rollout seed comes from the process
+    index (`swift/rlhf_trainers/rollout_mixin.py:521`).
 - Hard stop: `--max-seconds N` gives the queue job a run-time limit enforced by the worker (see
   `queue-and-watchdog.md`); the parent gets tag `cxv.max_seconds`. A job stopped by the limit is
   `failed` (`timed_out`), so `finish` marks the parent FAILED (tag `cxv.stop_reason=time_limit`)

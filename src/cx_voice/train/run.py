@@ -350,8 +350,9 @@ def make_val_subset(
 #   this algorithm and a LoRA adapter), remove_unused_columns (OPSD needs its extra columns).
 # `seed` and `data_seed` may be overridden (seed replicates; set both): the --val-subset rows are
 # picked with the checked-in YAML's seed, so every replicate is monitored on the same rows. At
-# 93e0f54 `seed` drives init/dropout (pipelines/base.py:24-28) and OPSD prompt order
-# (rlhf_trainers/gkd_trainer.py:86-94); `data_seed` (pinned 42 by ms-swift, data_args.py:93, not
+# 93e0f54 `seed` drives init/dropout (pipelines/base.py:24-28) and the OPSD sampler
+# (rlhf_trainers/gkd_trainer.py:86-94; OPSD order also depends on the data_seed load shuffle,
+# base_args.py:432-436); `data_seed` (pinned 42 by ms-swift, data_args.py:93, not
 # falling back to `seed` as plain HF does) drives the SFT sampler (trainers/mixin.py:1486-1497,
 # dataloader/shard.py:28).
 NO_OVERRIDE = frozenset(

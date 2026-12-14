@@ -411,6 +411,7 @@ gradient_checkpointing: true
 save_steps: 500
 eval_steps: 500                             # one val eval per save
 seed: 42
+data_seed: 42
 report_to: [mlflow]
 external_plugins: [plugins/gb10_conv3d_no_cudnn.py]   # GB10: Conv3d without cuDNN (gb10-notes.md)
 
@@ -447,6 +448,7 @@ save_steps: 50
 gradient_checkpointing: true
 deepspeed: zero0
 seed: 42
+data_seed: 42
 report_to: [mlflow]
 external_plugins: [plugins/gb10_conv3d_no_cudnn.py, plugins/cxv_opsd_metrics.py]   # GB10 Conv3d; OPSD metrics
 callbacks: [cxv_opsd_metrics]   # per-step OPSD metrics (below); registered by the plugin in swift.callbacks.callbacks_map
