@@ -88,8 +88,6 @@ VLLM_MAX_MODEL_LEN = 8192
 VLLM_LIMIT_MM = '{"image": 0, "video": 0}'
 _CKPT = re.compile(r"checkpoint-(\d+)$")
 _OPSD_NAME = re.compile(r"^opsd-(\d+)$")
-# a sampled model: `sft` or `opsd-<N>` plus the Decoding tag, e.g. `sft-t0.7-p0.9-s42`
-_SAMPLED = re.compile(r"^(sft|opsd-(\d+))-(t[0-9.]+(?:-p[0-9.]+)?-s\d+)$")
 _NAME = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 
 
@@ -224,6 +222,8 @@ def plan(
                 f"no checkpoint-<N> under {run_dir / 'output'} (or pass --base or --sft-only)"
             )
     tuned = [(name + suffix, path) for name, path in tuned]
+    if bad := [name for name, _ in tuned if not _NAME.match(name)]:
+        raise DriftError(f"decoding {decoding.tag!r} gives names that are not [a-z0-9._-]: {bad}")
     models: list[tuple[str, Path | None]] = ([("base", None)] if base else []) + tuned
     resolved_bytes = (run_dir / "resolved.yaml").read_bytes()
     record: dict[str, Any] = {
@@ -258,6 +258,19 @@ def plan(
 
 
 _RUN_KEYS = ("model", "model_revision", "opsd_run_dir", "opsd_resolved_sha256")
+
+
+def _sampled_twin(name: str, decodings: Mapping[str, Any]) -> tuple[str, str] | None:
+    """``(greedy twin, tag)`` when ``name`` is ``<sft|opsd-N>-<tag>`` and ``decodings`` (the
+    plan's) records that decoding for it, else ``None``. Read from the plan, not parsed from the
+    name, so every tag :class:`Decoding` can make is recognised."""
+    if name not in decodings:
+        return None
+    tag = Decoding(**decodings[name]).tag
+    twin = name.removesuffix(f"-{tag}")
+    if tag and twin != name and (twin == "sft" or _OPSD_NAME.match(twin)):
+        return twin, tag
+    return None
 
 
 def _merge_plan(path: Path, record: dict[str, Any]) -> dict[str, Any]:
@@ -335,27 +348,22 @@ def score(input_dir: Path, eval_path: Path, replies: Sequence[tuple[str, Path]])
     names = [n for n, _ in replies]
     if len(set(names)) != len(names) or not all(_NAME.match(n) for n in names):
         raise DriftError(f"replies names must be unique, lower case [a-z0-9._-]: {names}")
-    later = names[2:] if names[:2] == ["base", "sft"] else names[1:]
-    if not all(_OPSD_NAME.match(n) or _SAMPLED.match(n) for n in later):
-        raise DriftError(
-            "after the baseline (and `sft` after `base`), every --replies name must be "
-            f"opsd-<N> or a sampled sft-<tag> / opsd-<N>-<tag>: {names}"
-        )
     plan_path = input_dir / PLAN_FILE
     planned = json.loads(plan_path.read_text()) if plan_path.is_file() else None
-    sampled = [n for n in names if _SAMPLED.match(n)]
+    decodings: dict[str, Any] = (planned or {}).get("decodings", {})
+    sampled = {n for n in names if _sampled_twin(n, decodings)}
+    if names[0] in sampled:
+        raise DriftError(f"the baseline must be greedy, not the sampled {names[0]!r}")
+    later = names[2:] if names[:2] == ["base", "sft"] else names[1:]
+    if not all(_OPSD_NAME.match(n) or n in sampled for n in later):
+        raise DriftError(
+            "after the baseline (and `sft` after `base`), every --replies name must be "
+            f"opsd-<N> or a sampled <sft|opsd-N>-<tag> that {PLAN_FILE} records: {names}"
+        )
     if planned is None:
-        if sampled:
-            raise DriftError(f"{plan_path} missing: sampled replies {sampled} need its decoding")
         print(f"warning: {plan_path} missing: no adapter lineage in the report", file=sys.stderr)
     elif unplanned := [n for n in names if n not in planned["adapters"]]:
         raise DriftError(f"{plan_path} has no adapter for {unplanned}: re-run `plan` or rename")
-    decodings: dict[str, Any] = (planned or {}).get("decodings", {})
-    for n in sampled:
-        found = _SAMPLED.match(n)
-        assert found is not None
-        if n not in decodings or Decoding(**decodings[n]).tag != found.group(3):
-            raise DriftError(f"{plan_path} records no decoding {found.group(3)} for {n}")
     checks: dict[str, list[ToolCheck]] = {}
     for name, path in replies:
         resp = _responses(path, len(items))
@@ -500,29 +508,32 @@ def log_mlflow(report: Mapping[str, Any], name: str, tracker: Any = None) -> str
             params["model"] = plan_rec["model"]
             params["model_revision"] = plan_rec["model_revision"]
         tags_sampled = []
+        twins = {
+            m: twin for m, e in report["models"].items()
+            if (twin := _sampled_twin(m, {m: e["decoding"]} if e.get("decoding") else {}))
+        }  # fmt: skip
         for model, entry in report["models"].items():
             params[f"{model}.replies_sha256"] = entry["replies_sha256"]
             if entry.get("adapter"):
                 params[f"{model}.adapter"] = entry["adapter"]
-            if found := _SAMPLED.match(model):
-                params[f"{model}.decoding"] = found.group(3)
-                tags_sampled.append(found.group(3))
+            if model in twins:
+                params[f"{model}.decoding"] = twins[model][1]
+                tags_sampled.append(twins[model][1])
         if tags_sampled:
             tracker.set_tags(rid, {"cxv.decoding": ",".join(sorted(set(tags_sampled)))})
         tracker.log_params(rid, params)
         for model, entry in report["models"].items():
-            sampled_m = _SAMPLED.match(model)
-            found = _OPSD_NAME.match(model)
-            step_text = sampled_m.group(2) if sampled_m else (found.group(1) if found else None)
-            step = int(step_text) if step_text else 0
-            if sampled_m:  # its own keys: a sampled model shares the step of its greedy twin
-                key = f"sampled/{sampled_m.group(3)}/tool"
-            else:
-                key = "base.tool" if model == "base" else "tool"  # base and sft share step 0
+            twin, tag = twins.get(model, (model, ""))
+            found = _OPSD_NAME.match(twin)
+            step = int(found.group(1)) if found else 0
+            # base and sft share step 0; a sampled model shares its greedy twin's step: own keys
+            key = "base.tool" if model == "base" else "tool"
+            if tag:
+                key = f"sampled/{tag}/tool"
             metrics = {
                 f"{key}.{m}": entry[m]["rate"] for m in METRICS if entry[m]["rate"] is not None
             }
-            delta_key = key if sampled_m else "tool"
+            delta_key = key if tag else "tool"
             for m in METRICS:
                 d = entry.get("delta", {}).get(m, {}).get("delta")
                 if d is not None:

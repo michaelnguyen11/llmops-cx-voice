@@ -12,6 +12,7 @@ Host code: no swift or vllm imports.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 
@@ -24,10 +25,12 @@ class Decoding:
     seed: int | None = None
 
     def __post_init__(self) -> None:
-        if self.temperature < 0:
-            raise ValueError("temperature must be >= 0")
-        if self.top_p is not None and not 0 < self.top_p <= 1:
+        if not (math.isfinite(self.temperature) and self.temperature >= 0):
+            raise ValueError("temperature must be a finite number >= 0")
+        if self.top_p is not None and not 0 < self.top_p <= 1:  # NaN fails this too
             raise ValueError("top_p must be in (0, 1]")
+        if self.seed is not None and self.seed < 0:
+            raise ValueError("seed must be >= 0")
         if self.temperature == 0 and (self.top_p is not None or self.seed is not None):
             # greedy ignores both, yet a tag would make it a new comparison (replies, GPU job,
             # judge-call ceiling) that is greedy all the same

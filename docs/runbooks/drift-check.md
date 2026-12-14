@@ -59,7 +59,9 @@ uv run python -m cx_voice.eval.drift plan --input $W --sft-adapter <adapter> --r
 ```
 
 Every model but `base` (the greedy baseline) is sampled and named `<name>-<tag>`
-(`sft-t0.7-p0.9-s42`). The plan for the same run is extended, not replaced (a name already
+(`sft-t0.7-p0.9-s42`). Leave out `--base` when the base replies already exist: with it, `plan`
+prints the `base` job again, and running it would overwrite `replies/base.jsonl`. The baseline
+of a `score` must be greedy. The plan for the same run is extended, not replaced (a name already
 planned with another adapter, or another run, is refused). Score it against `base` and, under
 another `--name`, against its greedy twin:
 

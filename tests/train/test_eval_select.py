@@ -584,6 +584,14 @@ def test_decoding_validation() -> None:
         with pytest.raises(ValueError, match="only to sampling"):
             Decoding(0.0, **kw)  # type: ignore[arg-type]
     assert Decoding(0.7, None, 42).tag == "t0.7-s42"
+    for bad in (
+        (float("nan"), None, 1),
+        (float("inf"), None, 1),
+        (0.7, float("nan"), 1),
+        (0.7, None, -1),
+    ):
+        with pytest.raises(ValueError):
+            Decoding(*bad)  # type: ignore[arg-type]
 
 
 def test_sampled_candidate_vs_its_own_greedy_replies(

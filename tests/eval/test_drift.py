@@ -402,12 +402,39 @@ def test_score_sampled_vs_base_and_vs_greedy(setup: tuple[Path, Path, int], tmp_
     vs_greedy = drift.score(inp, eval_path, files[1:])
     assert vs_greedy["baseline"] == "sft"
     assert vs_greedy["models"]["sft-t0.7-p0.9-s42"]["broke"]["exact_match"] == 2
-    # a tag the plan does not record, or no plan at all, is refused
-    with pytest.raises(drift.DriftError, match="no adapter for"):
+    # a sampled baseline, a tag the plan does not record, or no plan at all, is refused
+    with pytest.raises(drift.DriftError, match="baseline must be greedy"):
+        drift.score(inp, eval_path, [files[2], files[1]])
+    with pytest.raises(drift.DriftError, match="plan.json records"):
         drift.score(inp, eval_path, [files[0], ("sft-t1-p0.95-s42", files[2][1])])
     (inp / drift.PLAN_FILE).unlink()
-    with pytest.raises(drift.DriftError, match="need its decoding"):
+    with pytest.raises(drift.DriftError, match="plan.json records"):
         drift.score(inp, eval_path, files)
+
+
+def test_sampled_names_come_from_the_plan_not_a_pattern(
+    setup: tuple[Path, Path, int], tmp_path: Path
+) -> None:
+    from cx_voice.eval.decoding import Decoding
+
+    eval_path, inp, n = setup
+    run = _run_dir(tmp_path, [50])
+    d = Decoding(1e-05, None, 7)  # tag t1e-05-s7: no fixed pattern needed
+    drift.plan(inp, tmp_path / "a", run, decoding=d)
+    good = [_call(str(i)) for i in range(n)]
+    files = [
+        ("sft", _write(tmp_path / "s.jsonl", good)),
+        ("opsd-50-t1e-05-s7", _write(tmp_path / "o.jsonl", good)),
+    ]
+    drift.plan(inp, tmp_path / "a", run)  # greedy twins too
+    report = drift.score(inp, eval_path, files)
+    fake = FakeTracker()
+    drift.log_mlflow(report, "unit", tracker=fake)
+    steps = {step: m for step, m in fake.metrics}
+    assert steps[50]["sampled/t1e-05-s7/tool.exact_match"] == 1.0
+    assert "tool.exact_match" not in steps[50]  # the greedy series is not touched
+    with pytest.raises(drift.DriftError, match="not \\[a-z0-9"):
+        drift.plan(inp, tmp_path / "a", run, decoding=Decoding(1e17, None, 1))
 
 
 def test_cli_plan_refuses_greedy_with_sampling_flags(
