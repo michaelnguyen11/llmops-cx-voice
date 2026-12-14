@@ -170,6 +170,15 @@ def test_base_has_no_adapter_and_failed_jobs_are_resubmitted(
     assert res["status"] == "submitted" and len(deps.queue.list()) == 2
     # the failed job's run is closed before the new run starts, never left RUNNING
     assert tracker.client.get_run(first).info.status == "FAILED"
+    # a job cancelled while nobody waited: its run is KILLED before the resubmit
+    from cx_voice.ops.queue import CANCELLED
+
+    second = json.loads((out_of(deps, res["name"]) / "state.json").read_text())["mlflow_run_id"]
+    job2 = [j for j in deps.queue.list() if j.job_id != job.job_id][0]
+    complete_job(deps, run_dir, job2.job_id, CANCELLED, write_output=False)
+    ifeval.run_ifeval(deps, o, lambda _m: None)
+    assert len(deps.queue.list()) == 3
+    assert tracker.client.get_run(second).info.status == "KILLED"
 
 
 def test_cli_help_lists_ifeval() -> None:
