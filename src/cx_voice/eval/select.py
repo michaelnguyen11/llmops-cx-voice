@@ -23,6 +23,7 @@ Host code only: nothing here imports ``swift`` or ``vllm``.
 
 from __future__ import annotations
 
+import dataclasses
 import fcntl
 import hashlib
 import json
@@ -47,8 +48,10 @@ from cx_voice.eval import select_l1, select_l2, select_set
 from cx_voice.ops.launcher import capture_job_vars
 from cx_voice.ops.queue import DONE, QUEUED, RUNNING
 from cx_voice.train.generate import (
+    GREEDY,
     ITEMS_FILE,
     REPLIES_FILE,
+    Decoding,
     TraceBackend,
     find_adapter,
     infer_argv,
@@ -107,6 +110,9 @@ class SelectOptions:
     out_dir: Path | None = None
     """Where the summary markdown is also written (default: the selection's eval-select dir)."""
     notes: tuple[str, ...] = ()
+    decoding: Decoding = GREEDY
+    """The candidate's decoding (default greedy). A sampled candidate is its own comparison: its
+    replies, eval run, state and call ceiling are named ``<run_id>@<decoding tag>``."""
 
 
 @dataclass
@@ -126,6 +132,12 @@ class Side:
 
     human: bool = False
     """The gold human replies of the selection rows: no job, replies from the items."""
+    decoding: Decoding = GREEDY
+
+    @property
+    def label(self) -> str:
+        """``run_id``, or ``run_id@<decoding tag>`` for a non-greedy side."""
+        return f"{self.run_id}@{self.decoding.tag}" if self.decoding.tag else self.run_id
 
     @property
     def is_base(self) -> bool:
@@ -141,6 +153,10 @@ class Side:
         pushed later keeps its run id key only if it is never pushed; selection runs on pushed
         adapters); ``base:<model>@<revision>`` for the base model; ``human:<dataset>/<file>`` for
         the gold human replies."""
+        base = self._identity()
+        return f"{base}@{self.decoding.tag}" if self.decoding.tag else base
+
+    def _identity(self) -> str:
         if self.human:
             return str(self.state["human_ref"])
         if self.resolved is not None:
@@ -159,9 +175,11 @@ def sel_dir(runs_dir: Path, manifest: Mapping[str, Any]) -> Path:
     return runs_dir / "eval-select" / f"sel-{str(manifest['sha256'])[:12]}"
 
 
-def _side(deps: RunDeps, role: str, run_id: str, root: Path) -> Side:
+def _side(deps: RunDeps, role: str, run_id: str, root: Path, decoding: Decoding = GREEDY) -> Side:
     state = _load_state(deps, run_id)
-    return Side(role, run_id, state, root / run_id)
+    side = Side(role, run_id, state, root / run_id, decoding=decoding)
+    side.gen_dir = root / side.label
+    return side
 
 
 def _base_side(deps: RunDeps, cand: Side, root: Path) -> Side:
@@ -267,9 +285,11 @@ def submit_replies(
     env = {k: v for k, v in capture_job_vars(_environ()).items() if k != "MLFLOW_RUN_ID"}
     env.update(job_context_env(ctx))
     env["CXV_PARENT_RUN_ID"] = parent
-    job = deps.queue.submit(infer_argv(resolved, side.adapter, side.gen_dir), "swift", env)
+    job = deps.queue.submit(
+        infer_argv(resolved, side.adapter, side.gen_dir, side.decoding), "swift", env
+    )
     side.job_id = job.job_id
-    side.params = infer_params(resolved)
+    side.params = infer_params(resolved, side.decoding)
     if side.adapter is None:
         side.params.pop("lora_rank", None)
     state = {
@@ -388,6 +408,18 @@ def _code(x: str) -> str:
     return f"`{x}`"
 
 
+def _decoding_lines(c: Mapping[str, Any]) -> list[str]:
+    d = c.get("decoding") or {}
+    if not d or (not d.get("temperature") and d.get("top_p") is None and d.get("seed") is None):
+        return ["- Candidate decoding: greedy (temperature 0)."]
+    return [
+        f"- Candidate decoding: sampled, temperature {d['temperature']:g}"
+        + (f", top_p {d['top_p']:g}" if d.get("top_p") is not None else "")
+        + (f", seed {d['seed']}" if d.get("seed") is not None else "")
+        + " (vLLM engine seed). Its replies, eval run and call ceiling are its own."
+    ]
+
+
 def _reference_text(r: Mapping[str, Any]) -> str:
     if r.get("human"):
         return (
@@ -403,13 +435,14 @@ def summary_md(report: Mapping[str, Any]) -> str:
     l1c, l1r = report["l1"]["candidate"], report["l1"]["reference"]
     sel = report["selection"]
     lines = [
-        f"# Sweep selection: `{c['run_id']}` vs `{r['run_id']}`",
+        f"# Sweep selection: `{c.get('label', c['run_id'])}` vs `{r.get('label', r['run_id'])}`",
         "",
         f"Status: **{report.get('status', 'finished')}**.",
         "",
         f"- Selection set: `{sel['file']}` (sha256 `{sel['sha256'][:16]}`), {sel['n']} prompts "
         f"({_counts(sel['per_source'])}), from {sel['dataset']} `{sel['source_file']}`.",
         f"- Candidate adapter `{c['identity']}`; " + _reference_text(r),
+        *_decoding_lines(c),
         (
             "- Reference is the human agent's reply: a win rate near 50% means the judge cannot "
             "tell the candidate from the human agent. The human side's L1 numbers are informative "
@@ -439,6 +472,10 @@ def summary_md(report: Mapping[str, Any]) -> str:
         lines.append("Not provided (`--drift-report`).")
     else:
         lines.append(f"From `{Path(d['report']).name}` ({d['n_tool']} tool items):")
+        if (c.get("decoding") or {}).get("temperature"):
+            lines.append(
+                "(The drift report was scored with greedy decoding, not this candidate's.)"
+            )
         lines += ["", "| metric | base | candidate | delta [95% CI] |", "|---|---|---|---|"]
         for m, v in d["metrics"].items():
             lines.append(
@@ -539,12 +576,13 @@ def _create_eval_run(
         "cxv.selection_sha256": str(manifest["sha256"]),
     }
     tags.setdefault("cxv.task", TASK)
+    tags["cxv.decoding"] = cand.decoding.tag or "greedy"
     for tag, value in (("cxv.sweep", opts.sweep), ("cxv.variant", opts.variant)):
         if value:
             tags[tag] = value
     tracker.experiment_id()
     run = tracker.create_child_run(
-        f"select-{cand.run_id}-vs-{ref.run_id}", str(cand.state["parent_run_id"]), tags
+        f"select-{cand.label}-vs-{ref.label}", str(cand.state["parent_run_id"]), tags
     )
     tracker.log_params(
         run,
@@ -556,6 +594,7 @@ def _create_eval_run(
             "reference_run": ref.run_id,
             "candidate_adapter": cand.identity,
             "reference_adapter": ref.identity,
+            "candidate_decoding": cand.decoding.tag or "greedy",
         },
     )
     return run
@@ -628,7 +667,7 @@ def _run(
     scorer: Scorer | None,
     backend: TraceBackend | None,
 ) -> Result:
-    if opts.candidate == opts.reference:
+    if opts.candidate == opts.reference and opts.decoding.greedy:
         raise Refused("candidate and reference are the same run")
     if opts.judge and opts.judge_backend != CLI_BACKEND:
         raise Refused(
@@ -637,7 +676,7 @@ def _run(
         )
     _, manifest = select_set.load(opts.selection)
     root = sel_dir(deps.settings.cxv_runs_dir, manifest)
-    cand = _side(deps, "candidate", opts.candidate, root)
+    cand = _side(deps, "candidate", opts.candidate, root, opts.decoding)
     if opts.reference == BASE_REFERENCE:
         ref = _base_side(deps, cand, root)
     elif opts.reference == HUMAN_REFERENCE:
@@ -647,7 +686,7 @@ def _run(
     job_sides = tuple(s for s in (cand, ref) if s.needs_job)
     tracker = cast(SelectTracker, deps.tracker)
     tracker.check_server()
-    run_path = root / f"select-{cand.run_id}-vs-{ref.run_id}.json"
+    run_path = root / f"select-{cand.label}-vs-{ref.label}.json"
     prior: dict[str, Any] = json.loads(run_path.read_text()) if run_path.is_file() else {}
     request = _request(opts)
     if prior.get("finished") and prior.get("request") == request:
@@ -759,7 +798,7 @@ def _run(
     tracker.log_text(eval_run, md, "select/summary.md")
     out_dir = opts.out_dir or root
     out_dir.mkdir(parents=True, exist_ok=True)
-    md_path = out_dir / f"select-{cand.run_id}-vs-{ref.run_id}.md"
+    md_path = out_dir / f"select-{cand.label}-vs-{ref.label}.md"
     md_path.write_text(md, encoding="utf-8")
     tags = {"cxv.select.complete": "true" if done else "false", "cxv.failure": "none"}
     tags |= {f"cxv.{s.role}.infer_job": str(s.job_id) for s in job_sides}
@@ -794,7 +833,9 @@ SELECTION_KEYS: Final = (
 def _side_doc(side: Side) -> dict[str, Any]:
     return {
         "run_id": side.run_id,
+        "label": side.label,
         "identity": side.identity,
+        "decoding": dataclasses.asdict(side.decoding),
         "adapter": str(side.adapter) if side.adapter else None,
         "base": side.is_base,
         "human": side.human,

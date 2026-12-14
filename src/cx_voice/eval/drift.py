@@ -141,8 +141,17 @@ def infer_command(
     input_path: Path,
     result: Path,
     lora_rank: int = 64,
+    *,
+    temperature: float = 0.0,
+    top_p: float | None = None,
+    seed: int | None = None,
 ) -> list[str]:
-    """One ``swift infer`` job; ``adapter=None`` is the base model (no LoRA)."""
+    """One ``swift infer`` job; ``adapter=None`` is the base model (no LoRA). The default is greedy
+    (``temperature 0``); ``top_p`` and ``seed`` (``--seed``, the vLLM engine seed) are passed only
+    when set, so the greedy argv is unchanged."""
+    sampling = (["--top_p", f"{top_p:g}"] if top_p is not None else []) + (
+        ["--seed", str(seed)] if seed is not None else []
+    )
     lora = (
         ["--adapters", str(adapter)] + ["--vllm_max_lora_rank", str(max(16, lora_rank))]
         if adapter is not None
@@ -160,7 +169,8 @@ def infer_command(
         "--vllm_gpu_memory_utilization", str(VLLM_GPU_MEMORY_UTILIZATION),
         "--vllm_max_model_len", str(VLLM_MAX_MODEL_LEN),
         "--vllm_limit_mm_per_prompt", VLLM_LIMIT_MM,
-        "--temperature", "0",
+        "--temperature", f"{temperature:g}",
+        *sampling,
         "--max_new_tokens", str(MAX_NEW_TOKENS),
         "--enable_thinking", "false",
         "--result_path", str(result),
