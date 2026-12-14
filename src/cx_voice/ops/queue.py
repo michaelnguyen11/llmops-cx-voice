@@ -97,6 +97,8 @@ class Job:
     run_closed: bool = False  # its MLflow run was ended; reconcile retries when False
     pid: int | None = None
     proc_start: str | None = None
+    max_seconds: float | None = None  # run-time limit; the worker stops the job when it is reached
+    timed_out: bool = False
 
     @classmethod
     def from_json(cls, raw: str) -> Job:
@@ -116,6 +118,8 @@ def job_params(job: Job) -> dict[str, str]:
         "queue.image_digest": job.image_id or "",
         "queue.cmd_kind": cmd_kind(job.command),
     }
+    if job.max_seconds is not None:
+        params["queue.max_seconds"] = f"{job.max_seconds:g}"
     if job.env.get("CXV_GIT_COMMIT"):
         params["cxv.git_sha"] = job.env["CXV_GIT_COMMIT"]
     if job.env.get("CXV_GIT_DIRTY") in ("0", "1"):
@@ -148,6 +152,8 @@ def job_tags(job: Job) -> dict[str, str]:
     tags = {**context_tags(job.env), "cxv.queue.job_id": job.job_id, "cxv.queue.status": job.status}
     if job.killed_by_watchdog:
         tags["cxv.watchdog"] = "killed"
+    if job.timed_out:
+        tags["cxv.queue.timed_out"] = "true"
     return tags
 
 
@@ -212,6 +218,7 @@ class JobQueue:
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self._shutdown = threading.Event()
         self._term_sent = False  # we SIGTERMed the job for cancel or shutdown
+        self._timed_out = False  # we SIGTERMed the job because it reached max_seconds
         self.unreadable: builtins.list[str] = []
         self._sampler: JobSampler | None = None
 
@@ -272,9 +279,12 @@ class JobQueue:
         command: builtins.list[str],
         image: str | None = None,
         env: Mapping[str, str] | None = None,
+        max_seconds: float | None = None,
     ) -> Job:
         if not command:
             raise ValueError("empty command")
+        if max_seconds is not None and not max_seconds > 0:
+            raise ValueError(f"max_seconds must be > 0, got {max_seconds}")
         if image is not None and image not in IMAGES:
             raise ValueError(f"unknown image {image!r}; choose one of {', '.join(IMAGES)}")
         job = Job(
@@ -282,6 +292,7 @@ class JobQueue:
             command=list(command),
             image=image,
             env=dict(env or {}),
+            max_seconds=max_seconds,
         )
         with self._locked():
             self._job_dir(job.job_id).mkdir()
@@ -535,14 +546,15 @@ class JobQueue:
             gpu.start()
         dog.start()
         try:
-            job.exit_code = self._wait(proc, job.job_id, deps.grace_s)
+            job.exit_code = self._wait(proc, job.job_id, deps.grace_s, job.max_seconds)
         finally:
             dog.stop()
             if gpu is not None:
                 gpu.stop()
             _signal_group(proc.pid, signal.SIGKILL)  # nothing may outlive its job
             # A docker client that exits (any reason) does not prove its container is gone.
-            if job.image is not None or dog.triggered or dog.error or self._stopped(job.job_id):
+            stopped = self._stopped(job.job_id) or self._timed_out
+            if job.image is not None or dog.triggered or dog.error or stopped:
                 kill_job_containers(prefix, job.job_id, deps.runner)
         job.killed_by_watchdog = dog.triggered
         job.peak_used_gb, job.min_available_gb = dog.peak_used_gb, dog.min_available_gb
@@ -553,19 +565,30 @@ class JobQueue:
     def _stopped(self, job_id: str) -> bool:
         return self._shutdown.is_set() or self._cancel_path(job_id).exists()
 
-    def _wait(self, proc: subprocess.Popen[bytes], job_id: str, grace_s: float) -> int:
-        """Wait; on cancel or shutdown SIGTERM the group, SIGKILL after the grace period."""
+    def _wait(
+        self,
+        proc: subprocess.Popen[bytes],
+        job_id: str,
+        grace_s: float,
+        max_seconds: float | None = None,
+    ) -> int:
+        """Wait; on cancel, shutdown or ``max_seconds`` of run time SIGTERM the group, SIGKILL
+        after the grace period. The limit is measured in this process (monotonic), so nothing
+        outside the worker has to stay alive to enforce it."""
         term_at: float | None = None
-        self._term_sent = False
+        started = time.monotonic()
+        self._term_sent = self._timed_out = False
         while True:
             try:
                 return proc.wait(timeout=POLL_S)
             except subprocess.TimeoutExpired:
                 pass
             if term_at is None:
-                if self._stopped(job_id):
+                over = max_seconds is not None and time.monotonic() - started >= max_seconds
+                if self._stopped(job_id) or over:
                     term_at = time.monotonic()
                     self._term_sent = True
+                    self._timed_out = over and not self._stopped(job_id)
                     _signal_group(proc.pid, signal.SIGTERM)
             elif time.monotonic() - term_at > grace_s:
                 _signal_group(proc.pid, signal.SIGKILL)
@@ -579,6 +602,9 @@ class JobQueue:
             self._finish(job, FAILED, blind if dog.blind else "watchdog error")
         elif self._term_sent and self._cancel_path(job.job_id).exists():
             self._finish(job, CANCELLED, "cancelled while running")
+        elif self._timed_out:
+            job.timed_out = True
+            self._finish(job, FAILED, f"time limit reached: stopped after {job.max_seconds:g} s")
         elif self._term_sent and self._shutdown.is_set():
             self._finish(job, FAILED, "interrupted by worker shutdown")
         else:

@@ -138,6 +138,8 @@ class RunOptions:
     pr: str | None = None
     val_subset: int | None = None
     """Mid-training evals on N seeded rows of the SFT val/test file (monitoring only)."""
+    max_seconds: float | None = None
+    """Queue run-time limit: the worker stops the job after this many seconds (timed_out)."""
 
 
 @dataclass
@@ -745,6 +747,8 @@ def _run(deps: RunDeps, opts: RunOptions, log: Log) -> Result:
         raise Refused("--max-steps must be at least 1")
     if opts.val_subset is not None and opts.val_subset < 1:
         raise Refused("--val-subset must be at least 1")
+    if opts.max_seconds is not None and not opts.max_seconds > 0:
+        raise Refused("--max-seconds must be above 0")
     cfg = load_swift(deps, opts.swift_yaml)
     deps.tracker.check_server()
     variant = variant_of(opts.swift_yaml)
@@ -828,6 +832,8 @@ def _create_runs(deps: RunDeps, opts: RunOptions, prep: Prepared) -> tuple[str, 
         ptags["cxv.start_adapter_repo"] = str(sa["repo"])
     if opts.max_steps is not None:
         ptags["cxv.max_steps"] = str(opts.max_steps)
+    if opts.max_seconds is not None:
+        ptags["cxv.max_seconds"] = f"{opts.max_seconds:g}"
     if prep.val_subset:
         ptags["cxv.val_subset"] = str(prep.val_subset["n"])
     parent = t.create_child_run(f"train-{prep.kind}-{prep.run_id}", tags=ptags)
@@ -864,6 +870,7 @@ def _start(deps: RunDeps, opts: RunOptions, prep: Prepared) -> dict[str, str]:
                 "CXV_PARENT_RUN_ID": parent,
                 **job_context_env(prep.tags),
             },
+            max_seconds=opts.max_seconds,
         )
         job_id = job.job_id
         _save_state(prep.run_dir, _initial_state(deps, opts, prep, parent, child, job_id))
@@ -898,6 +905,7 @@ def _initial_state(
         "start_adapter": prep.start_adapter,
         "partial_logged": False,
         "max_steps": opts.max_steps,
+        "max_seconds": opts.max_seconds,
         "val_subset": prep.val_subset,
         "val_file": prep.val_file,
         "val_legacy_split": prep.val_legacy,

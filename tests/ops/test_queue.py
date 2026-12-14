@@ -17,9 +17,12 @@ from cx_voice.ops.queue import (
     FAILED,
     QUEUED,
     RUNNING,
+    Job,
     JobQueue,
     WorkerBusy,
     WorkerDeps,
+    job_params,
+    job_tags,
 )
 
 MakeDeps = Callable[..., WorkerDeps]
@@ -314,3 +317,62 @@ def test_serve_not_restored_during_shutdown(
     queue._claim_next()
     queue._restore_serve(queue.status(job.job_id), make_deps(uat=True))
     assert serve.events == []
+
+
+# --- max_seconds (hard stop native to the queue) ----------------------------------------------
+
+
+def test_max_seconds_stops_the_job_and_marks_it_timed_out(
+    queue: JobQueue, make_deps: MakeDeps
+) -> None:
+    job = queue.submit(sh("sleep 30"), max_seconds=1)
+    t0 = time.monotonic()
+    queue.run_next(make_deps())
+    done = queue.status(job.job_id)
+    assert time.monotonic() - t0 < 10
+    assert done.status == FAILED and done.timed_out
+    assert done.note == "time limit reached: stopped after 1 s"
+    assert done.max_seconds == 1
+
+
+def test_job_within_max_seconds_is_untouched(queue: JobQueue, make_deps: MakeDeps) -> None:
+    job = queue.submit(["true"], max_seconds=60)
+    queue.run_next(make_deps())
+    done = queue.status(job.job_id)
+    assert done.status == DONE and not done.timed_out and done.note == ""
+
+
+def test_cancel_before_the_limit_is_still_a_cancel(queue: JobQueue, make_deps: MakeDeps) -> None:
+    job = queue.submit(sh("sleep 30"), max_seconds=60)
+    deps = make_deps()
+    thread = threading.Thread(target=lambda: queue.run_next(deps))
+    thread.start()
+    for _ in range(100):
+        if queue.status(job.job_id).pid:
+            break
+        time.sleep(0.05)
+    queue.cancel(job.job_id)
+    thread.join(timeout=15)
+    done = queue.status(job.job_id)
+    assert done.status == CANCELLED and not done.timed_out
+
+
+@pytest.mark.parametrize("bad", [0, -5])
+def test_max_seconds_must_be_positive(queue: JobQueue, bad: float) -> None:
+    with pytest.raises(ValueError, match="max_seconds"):
+        queue.submit(["true"], max_seconds=bad)
+
+
+def test_timed_out_job_is_tagged_and_carries_its_limit() -> None:
+    job = Job(job_id="j", command=["true"], max_seconds=9000, timed_out=True)
+    assert job_tags(job)["cxv.queue.timed_out"] == "true"
+    assert job_params(job)["queue.max_seconds"] == "9000"
+    plain = Job(job_id="k", command=["true"])
+    assert "cxv.queue.timed_out" not in job_tags(plain)
+    assert "queue.max_seconds" not in job_params(plain)
+
+
+def test_jobs_written_before_max_seconds_still_load() -> None:
+    old = '{"job_id": "j", "command": ["true"], "status": "done"}'
+    job = Job.from_json(old)
+    assert job.max_seconds is None and job.timed_out is False

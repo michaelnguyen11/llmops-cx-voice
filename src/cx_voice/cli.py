@@ -302,6 +302,14 @@ def train_run(
             "(monitoring only, never for checkpoint selection) instead of the whole file",
         ),
     ] = None,
+    max_seconds: Annotated[
+        float | None,
+        typer.Option(
+            min=1,
+            help="Hard stop: the queue worker stops the job after this many seconds of run time "
+            "(job FAILED, timed_out; checkpoints already saved stay in the run dir)",
+        ),
+    ] = None,
 ) -> None:
     """Inject run keys, open the MLflow parent run, queue `swift sft|rlhf`, push the adapter.
 
@@ -312,7 +320,7 @@ def train_run(
 
     opts = train.RunOptions(
         swift_yaml, data, adapter, dry_run, max_steps, push, wait,
-        allow_unapproved_dataset, session, task, pr, val_subset,
+        allow_unapproved_dataset, session, task, pr, val_subset, max_seconds,
     )  # fmt: skip
     code, payload = train.run_train(_train_deps(_settings()), opts, _err)
     _emit(payload, code)
@@ -531,11 +539,18 @@ def _worker_deps(settings: Settings) -> WorkerDeps:
 def queue_submit(
     command: Annotated[list[str], typer.Argument(help="Command; put `--` before it")],
     image: Annotated[Image | None, typer.Option(help="Run in the swift image")] = None,
+    max_seconds: Annotated[
+        float | None,
+        typer.Option(min=1, help="Run-time limit: the worker stops the job (FAILED, timed_out)"),
+    ] = None,
 ) -> None:
     """Queue a GPU job; jobs run one at a time under the watchdog."""
     settings = _settings()
-    job = _queue(settings).submit(command, image, capture_job_vars(os.environ))
-    _emit({"job_id": job.job_id, "status": job.status, "image": job.image})
+    job = _queue(settings).submit(command, image, capture_job_vars(os.environ), max_seconds)
+    out: dict[str, object] = {"job_id": job.job_id, "status": job.status, "image": job.image}
+    if max_seconds is not None:
+        out["max_seconds"] = max_seconds
+    _emit(out)
 
 
 @queue_app.command("status")
