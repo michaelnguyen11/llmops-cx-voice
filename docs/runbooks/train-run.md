@@ -30,8 +30,12 @@ uv run cxv train run configs/swift/opsd-qwen35-4b.yaml --data v1 --adapter runs/
   hard-rule keys (`use_hf`, `enable_thinking`, `model`, `model_revision`), and keys the data or the
   pipeline depends on: `loss_scale` (rows are one target turn with the history as context, built
   for `last_round`; `default` would also train the history turns the build excluded as targets,
-  `claims_human` ones included), `rlhf_type`, `tuner_type`, `remove_unused_columns`, `seed` (it
-  also picks the `--val-subset` rows). `lora_rank` / `lora_alpha` / `target_modules` are refused
+  `claims_human` ones included), `rlhf_type`, `tuner_type`, `remove_unused_columns`.
+  `--set seed=N` is allowed for seed replicates: the `--val-subset` rows are still picked with the
+  checked-in YAML's seed, so replicates are monitored on the same rows. At 93e0f54 `seed` sets
+  LoRA init, dropout and the like; data order follows `data_seed` (ms-swift default 42, not in our
+  YAML, `swift/arguments/base_args/data_args.py:93`), so replicates see the same batches in the
+  same order. `lora_rank` / `lora_alpha` / `target_modules` are refused
   with `--adapter` (the start adapter keeps its shape); `vllm_gpu_memory_utilization` may only be
   lowered. Recorded in `resolved.yaml`, `lineage.json` (`overrides`) and tags `cxv.hp.<key>`
   (values as Python prints them: `5e-05`; parse them as numbers), `cxv.sweep`, `cxv.sweep_arm`.

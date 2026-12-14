@@ -347,13 +347,14 @@ def make_val_subset(
 # - the data or the pipeline depends on them: loss_scale (rows are one target turn with the history
 #   as context, built for last_round, spec 2.2; another strategy would train the turns the build
 #   excluded as targets), rlhf_type / tuner_type (the file plan, push, generate and drift assume
-#   this algorithm and a LoRA adapter), remove_unused_columns (OPSD needs its extra columns), seed
-#   (it also picks the --val-subset rows, so arms would be monitored on different rows).
+#   this algorithm and a LoRA adapter), remove_unused_columns (OPSD needs its extra columns).
+# `seed` may be overridden (seed replicates): the --val-subset rows are picked with the checked-in
+# YAML's seed, so every replicate is monitored on the same rows.
 NO_OVERRIDE = frozenset(
     {
         "dataset", "val_dataset", "adapters", "output_dir", "run_name", "logging_dir",
         "add_version", "max_steps", "use_hf", "enable_thinking", "model", "model_revision",
-        "loss_scale", "rlhf_type", "tuner_type", "remove_unused_columns", "seed",
+        "loss_scale", "rlhf_type", "tuner_type", "remove_unused_columns",
     }
 )  # fmt: skip
 # LoRA shape: refused with --adapter (ms-swift loads the start adapter as it is and ignores these;
@@ -610,6 +611,7 @@ def prepare(
 
     Removes the run directory again if anything refuses or fails.
     """
+    subset_seed = int(cfg["seed"])  # the checked-in seed: replicates share the val-subset rows
     overrides = parse_overrides(cfg, opts.overrides)
     shape = sorted(LORA_SHAPE & set(overrides))
     if shape and opts.adapter:
@@ -639,6 +641,7 @@ def prepare(
             (run_id, kind, variant),
             run_dir,
             overrides,
+            subset_seed,
         )
     except BaseException:
         shutil.rmtree(run_dir, ignore_errors=True)
@@ -655,6 +658,7 @@ def _prepare_in(
     ids: tuple[str, Kind, str],
     run_dir: Path,
     overrides: dict[str, Any] | None = None,
+    subset_seed: int | None = None,
 ) -> Prepared:
     status, prov = provenance_
     run_id, kind, variant = ids
@@ -685,7 +689,10 @@ def _prepare_in(
                 val_note = f"dataset predates task 1.6 (dev->test rename): using legacy {val_rel}"
             if opts.val_subset is not None:
                 val_path, rec, doc = make_val_subset(
-                    val_path, val_rel, opts.val_subset, int(cfg["seed"])
+                    val_path,
+                    val_rel,
+                    opts.val_subset,
+                    int(cfg["seed"]) if subset_seed is None else subset_seed,
                 )
                 subset = (rec, doc)
                 if rec["whole_file"]:
