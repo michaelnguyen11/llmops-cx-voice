@@ -310,6 +310,18 @@ def train_run(
             "(job FAILED, timed_out; checkpoints already saved stay in the run dir)",
         ),
     ] = None,
+    set_: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--set",
+            help="Override a swift YAML key for this run, key=value (repeatable). The key must "
+            "be in the YAML and keep its type; tagged cxv.hp.<key>, recorded in lineage.json",
+        ),
+    ] = None,
+    sweep: Annotated[str | None, typer.Option(help="Tag cxv.sweep on both runs")] = None,
+    variant_id: Annotated[
+        str | None, typer.Option("--variant-id", help="Tag cxv.variant on both runs")
+    ] = None,
 ) -> None:
     """Inject run keys, open the MLflow parent run, queue `swift sft|rlhf`, push the adapter.
 
@@ -321,6 +333,7 @@ def train_run(
     opts = train.RunOptions(
         swift_yaml, data, adapter, dry_run, max_steps, push, wait,
         allow_unapproved_dataset, session, task, pr, val_subset, max_seconds,
+        tuple(set_ or ()), sweep, variant_id,
     )  # fmt: skip
     code, payload = train.run_train(_train_deps(_settings()), opts, _err)
     _emit(payload, code)

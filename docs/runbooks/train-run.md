@@ -24,6 +24,13 @@ uv run cxv train run configs/swift/opsd-qwen35-4b.yaml --data v1 --adapter runs/
 - `--dry-run`: leaves a run directory with the downloaded inputs (safe to delete); downloads the files, writes `$CXV_RUNS_DIR/<run_id>/resolved.yaml` and
   `lineage.json`; no MLflow run, no job. Check the injected keys and `val_note` in the JSON.
 - Smoke: `--max-steps 20 --no-push` (injects `max_steps`; the parent gets tag `cxv.max_steps`).
+- Sweeps: `--set key=value` (repeatable) changes one swift YAML key for this run, e.g.
+  `--set learning_rate=5e-5 --set loss_scale=default --sweep r1 --variant-id r1c`. Only keys
+  already in the YAML, same type; injected and hard-rule keys are refused (use `--max-steps` for
+  `max_steps`). Recorded in `resolved.yaml`, `lineage.json` (`overrides`) and tags `cxv.hp.<key>`,
+  `cxv.sweep`, `cxv.variant`. ms-swift `loss_scale` strategies at the pinned commit are `default`
+  (every assistant turn), `last_round` and `all` (system and user text too):
+  `swift/loss_scale/base.py:9`.
 - Hard stop: `--max-seconds N` gives the queue job a run-time limit enforced by the worker (see
   `queue-and-watchdog.md`); the parent gets tag `cxv.max_seconds`. A job stopped by the limit is
   `failed` (`timed_out`), so `finish` marks the parent FAILED (tag `cxv.stop_reason=time_limit`)

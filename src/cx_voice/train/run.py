@@ -149,6 +149,12 @@ class RunOptions:
     """Mid-training evals on N seeded rows of the SFT val/test file (monitoring only)."""
     max_seconds: float | None = None
     """Queue run-time limit: the worker stops the job after this many seconds (timed_out)."""
+    overrides: tuple[str, ...] = ()
+    """``key=value`` overrides of the swift YAML (``--set``); see ``parse_overrides``."""
+    sweep: str | None = None
+    """Tag ``cxv.sweep`` on both runs (e.g. ``r1``)."""
+    variant_id: str | None = None
+    """Tag ``cxv.variant`` on both runs (the sweep arm, e.g. ``r1c``)."""
 
 
 @dataclass
@@ -256,6 +262,7 @@ class Prepared:
     val_subset: dict[str, Any] | None = None  # the record kept in train_run.json
     val_subset_doc: dict[str, Any] | None = None  # the record plus the row ids (artifact)
     tags: dict[str, str] = field(default_factory=dict)
+    overrides: dict[str, Any] = field(default_factory=dict)  # --set, applied to resolved.yaml
 
 
 # --- planning ---------------------------------------------------------------------------------
@@ -332,6 +339,58 @@ def make_val_subset(
     }
     ids = [_row_id(ln, i) for i, ln in chosen]
     return path, record, {**record, "ids": ids}
+
+
+# Keys --set may not change: cxv injects them (spec 3.3, use --max-steps for max_steps) or a hard
+# rule fixes them (use_hf, thinking off, the pinned base model).
+NO_OVERRIDE = frozenset(
+    {
+        "dataset", "val_dataset", "adapters", "output_dir", "run_name", "logging_dir",
+        "add_version", "max_steps", "use_hf", "enable_thinking", "model", "model_revision",
+    }
+)  # fmt: skip
+_SCALARS = (bool, int, float, str)
+
+
+def parse_overrides(cfg: Mapping[str, Any], raw: tuple[str, ...]) -> dict[str, Any]:
+    """``key=value`` pairs to apply to the swift YAML. The key must already be in the YAML (a
+    typo never adds a key ms-swift ignores) and not in ``NO_OVERRIDE``; the value is read as YAML
+    and must keep the key's type (an int may stand for a float). Refused on any problem."""
+    out: dict[str, Any] = {}
+    for item in raw:
+        key, sep, text = item.partition("=")
+        key = key.strip()
+        if not sep or not key:
+            raise Refused(f"--set {item!r}: expected key=value")
+        if key in out:
+            raise Refused(f"--set {key}: given twice")
+        if key in NO_OVERRIDE:
+            raise Refused(f"--set {key}: not overridable (injected by cxv or fixed by a hard rule)")
+        if key not in cfg:
+            raise Refused(f"--set {key}: not a key of the swift YAML")
+        try:
+            value = yaml.safe_load(text)
+        except yaml.YAMLError as exc:
+            raise Refused(f"--set {key}: cannot read {text!r} ({exc})") from None
+        old = cfg[key]
+        if not isinstance(old, _SCALARS) or not isinstance(value, _SCALARS):
+            raise Refused(f"--set {key}: only scalar values can be overridden")
+        if isinstance(old, bool) or isinstance(value, bool):
+            ok = isinstance(old, bool) and isinstance(value, bool)
+        elif isinstance(old, float):
+            if isinstance(value, str):  # YAML 1.1 reads 5e-5 (no dot) as a string
+                with suppress(ValueError):
+                    value = float(value)
+            ok = isinstance(value, int | float) and math.isfinite(value)
+            value = float(value) if ok else value
+        else:
+            ok = type(value) is type(old)
+        if not ok:
+            raise Refused(
+                f"--set {key}={text}: expected {type(old).__name__} like the YAML ({old!r})"
+            )
+        out[key] = value
+    return out
 
 
 def load_swift(deps: RunDeps, path: Path) -> dict[str, Any]:
@@ -535,6 +594,12 @@ def prepare(
 
     Removes the run directory again if anything refuses or fails.
     """
+    overrides = parse_overrides(cfg, opts.overrides)
+    if overrides:
+        cfg = {**cfg, **overrides}
+        errors = check_swift_config(cfg)
+        if errors:
+            raise Refused("--set makes the ms-swift config invalid", errors)
     kind, variant = kind_of(cfg), variant_of(opts.swift_yaml)
     plan = file_plan(kind, variant)
     adapter = resolve_adapter(deps, opts.adapter) if opts.adapter else None
@@ -544,7 +609,15 @@ def prepare(
     run_dir.mkdir(parents=True, exist_ok=False)
     try:
         return _prepare_in(
-            deps, opts, cfg, (status, prov), plan, adapter, (run_id, kind, variant), run_dir
+            deps,
+            opts,
+            cfg,
+            (status, prov),
+            plan,
+            adapter,
+            (run_id, kind, variant),
+            run_dir,
+            overrides,
         )
     except BaseException:
         shutil.rmtree(run_dir, ignore_errors=True)
@@ -560,6 +633,7 @@ def _prepare_in(
     adapter: AdapterRef | None,
     ids: tuple[str, Kind, str],
     run_dir: Path,
+    overrides: dict[str, Any] | None = None,
 ) -> Prepared:
     status, prov = provenance_
     run_id, kind, variant = ids
@@ -664,6 +738,7 @@ def _prepare_in(
         start_adapter=adapter.as_json(deps.model_repo) if adapter else None,
         val_subset=subset[0] if subset else None,
         val_subset_doc=subset[1] if subset else None,
+        overrides=dict(overrides or {}),
     )
     prep.tags = run_tags(opts, prep)
     if prep.val_subset_doc:
@@ -691,6 +766,8 @@ def lineage_json(prep: Prepared) -> dict[str, Any]:
         }
     if prep.kind == "rlhf":
         out["persona"] = prep.status.persona  # None: the dataset manifest does not record it
+    if prep.overrides:
+        out["overrides"] = prep.overrides
     return out
 
 
@@ -724,6 +801,12 @@ def run_tags(opts: RunOptions, prep: Prepared) -> dict[str, str]:
     if prov.partial is not None:
         tags["cxv.dataset_partial"] = "true" if prov.partial else "false"
     tags["cxv.train_files"] = ",".join(prep.train_files)
+    if opts.sweep:
+        tags["cxv.sweep"] = opts.sweep
+    if opts.variant_id:
+        tags["cxv.variant"] = opts.variant_id
+    for key, value in prep.overrides.items():
+        tags[f"cxv.hp.{key}"] = str(value)
     if prep.val_file:
         tags["cxv.val_file"] = prep.val_file
         tags["cxv.val_legacy_split"] = "true" if prep.val_legacy else "false"
@@ -778,7 +861,9 @@ def _run(deps: RunDeps, opts: RunOptions, log: Log) -> Result:
 
 
 def _base_payload(prep: Prepared) -> dict[str, Any]:
-    note = {"val_note": prep.val_note} if prep.val_note else {}
+    note: dict[str, Any] = {"val_note": prep.val_note} if prep.val_note else {}
+    if prep.overrides:
+        note["overrides"] = prep.overrides
     if prep.data_note:
         note["data_note"] = prep.data_note
     return {
@@ -915,6 +1000,7 @@ def _initial_state(
         "partial_logged": False,
         "max_steps": opts.max_steps,
         "max_seconds": opts.max_seconds,
+        "overrides": prep.overrides,
         "val_subset": prep.val_subset,
         "val_file": prep.val_file,
         "val_legacy_split": prep.val_legacy,
