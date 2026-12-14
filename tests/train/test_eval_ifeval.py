@@ -1,0 +1,176 @@
+"""``cxv eval ifeval``: pinned data, the queued ``swift eval`` argv, report parsing (task 4.1)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from train_fakes import complete_job
+
+from cx_voice.common.tracking import Tracker
+from cx_voice.eval import ifeval
+from cx_voice.ops.launcher import check_image_command
+from cx_voice.ops.queue import FAILED
+from cx_voice.train.run import RunDeps
+
+RUN = "sft-20261214T000000Z-aaaaaa"
+ROWS = [
+    {"key": i, "prompt": f"p{i}", "instruction_id_list": ["x"], "kwargs": [{}]} for i in range(3)
+]
+
+
+class Download:
+    def __init__(self, tmp: Path, rows: list[dict[str, Any]] = ROWS) -> None:
+        self.calls: list[tuple[str, str, str, str]] = []
+        self.src = tmp / "src" / ifeval.FILENAME
+        self.src.parent.mkdir(parents=True, exist_ok=True)
+        self.src.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+    def __call__(self, repo_id: str, filename: str, *, repo_type: str, revision: str) -> str:
+        self.calls.append((repo_id, filename, repo_type, revision))
+        return str(self.src)
+
+
+def test_fetch_pins_the_revision_and_downloads_once(tmp_path: Path) -> None:
+    dl = Download(tmp_path)
+    m = ifeval.fetch(tmp_path / "runs", dl)
+    assert dl.calls == [(ifeval.REPO_ID, ifeval.FILENAME, "dataset", ifeval.REVISION)]
+    assert m["n"] == 3 and m["revision"] == ifeval.REVISION
+    data = ifeval.data_dir(tmp_path / "runs") / "default_train.jsonl"
+    assert data.is_file()
+    assert ifeval.fetch(tmp_path / "runs", dl) == m and len(dl.calls) == 1
+    data.write_text("tampered\n")
+    with pytest.raises(ifeval.IfevalError, match="does not match"):
+        ifeval.fetch(tmp_path / "runs", dl)
+
+
+def test_fetch_refuses_another_format(tmp_path: Path) -> None:
+    with pytest.raises(ifeval.IfevalError, match="input format"):
+        ifeval.fetch(tmp_path / "runs", Download(tmp_path, [{"prompt": "x"}]))
+
+
+def test_eval_argv_is_local_data_thinking_off_and_eval_image_only(tmp_path: Path) -> None:
+    data, out = tmp_path / "d", tmp_path / "o"
+    base = ifeval.eval_argv("Qwen/Qwen3.5-4B", "rev", None, data, out)
+    lora = ifeval.eval_argv("Qwen/Qwen3.5-4B", "rev", tmp_path / "ckpt", data, out, 8)
+    assert "--adapters" not in base and lora[lora.index("--adapters") + 1] == str(tmp_path / "ckpt")
+    assert lora[lora.index("--vllm_max_lora_rank") + 1] == "16"
+    for argv in (base, lora):
+        assert argv[:2] == ["swift", "eval"]
+        assert argv[argv.index("--enable_thinking") + 1] == "false"
+        assert argv[argv.index("--use_hf") + 1] == "true"
+        args = json.loads(argv[argv.index("--eval_dataset_args") + 1])
+        assert args == {"ifeval": {"local_path": str(data)}}
+        assert argv[argv.index("--eval_output_dir") + 1].startswith(str(out))
+        check_image_command("eval", argv)  # accepted by the eval image
+
+
+def write_report(out: Path, prompt_strict: float) -> None:
+    rep = out / "evalscope" / "20261214_000000" / "reports" / "model" / "ifeval.json"
+    rep.parent.mkdir(parents=True, exist_ok=True)
+    metrics = [
+        {
+            "identity": {"name": m, "aggregation": "weighted_mean", "dimensions": {}},
+            "legacy_name": m,
+            "score": prompt_strict,
+        }
+        for m in ifeval.METRICS
+    ]
+    per_subset = {
+        "identity": {
+            "name": "prompt_level_strict",
+            "aggregation": "weighted_mean",
+            "dimensions": {"subset": "default"},
+        },
+        "score": 0.0,
+    }
+    rep.write_text(json.dumps({"name": "ifeval", "num": 541, "metrics": [*metrics, per_subset]}))
+
+
+def test_read_report_and_compare(tmp_path: Path) -> None:
+    with pytest.raises(ifeval.IfevalError, match="no evalscope"):
+        ifeval.read_report(tmp_path)
+    write_report(tmp_path, 0.80)
+    r = ifeval.read_report(tmp_path)
+    assert r["scores"]["prompt_level_strict"] == 0.80 and r["n"] == 541
+    base = {"scores": {"prompt_level_strict": 0.81}}
+    assert ifeval.compare(r, base, 0.02)["pass"]
+    c = ifeval.compare(r, {"scores": {"prompt_level_strict": 0.83}}, 0.02)
+    assert not c["pass"] and c["drop"] == pytest.approx(0.03)
+
+
+def test_drop_max_reads_the_gate_thresholds() -> None:
+    assert ifeval.drop_max(Path(__file__).resolve().parents[2]) == 0.02
+
+
+@pytest.fixture
+def run_dir(deps: RunDeps, tracker: Tracker) -> Path:
+    d = deps.settings.cxv_runs_dir / RUN
+    (d / "output" / "checkpoint-20").mkdir(parents=True)
+    (d / "resolved.yaml").write_text(
+        yaml.safe_dump({"model": "Qwen/Qwen3.5-4B", "model_revision": "abcdef12", "lora_rank": 64})
+    )
+    parent = tracker.create_child_run(f"train-{RUN}", tags={"cxv.kind": "train"})
+    (d / "train_run.json").write_text(
+        json.dumps({"run_id": RUN, "parent_run_id": parent, "job_id": "t", "finished": True})
+    )
+    return d
+
+
+@pytest.fixture
+def fake_hf(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Download:
+    dl = Download(tmp_path)
+    monkeypatch.setattr(ifeval, "_hf_download", lambda _deps: dl)
+    return dl
+
+
+def test_run_submits_then_reads_the_report(
+    deps: RunDeps, run_dir: Path, tracker: Tracker, fake_hf: Download
+) -> None:
+    o = ifeval.IfevalOptions(RUN, wait=False)
+    code, res = ifeval.run_ifeval(deps, o, lambda _m: None)
+    assert code == 0 and res["status"] == "submitted"
+    (job,) = deps.queue.list()
+    assert job.image == "eval" and job.command[:2] == ["swift", "eval"]
+    assert job.command[job.command.index("--adapters") + 1].endswith("checkpoint-20")
+    code, res = ifeval.run_ifeval(deps, o, lambda _m: None)  # still queued: no second job
+    assert res["status"] == "submitted" and len(deps.queue.list()) == 1
+    complete_job(deps, run_dir, job.job_id, write_output=False)
+    write_report(ifeval.ifeval_dir(deps.settings.cxv_runs_dir, RUN), 0.7)
+    code, res = ifeval.run_ifeval(deps, o, lambda _m: None)
+    assert code == 0 and res["status"] == "finished" and res["scores"]["prompt_level_strict"] == 0.7
+    r = tracker.client.get_run(res["mlflow_run_id"])
+    assert r.info.status == "FINISHED" and r.data.metrics["ifeval.prompt_level_strict"] == 0.7
+    assert r.data.tags["cxv.kind"] == "eval" and r.data.params["ifeval_revision"] == ifeval.REVISION
+    code, again = ifeval.run_ifeval(deps, o, lambda _m: None)
+    assert again["already_finished"] and len(fake_hf.calls) == 1
+
+
+def test_base_has_no_adapter_and_failed_jobs_are_resubmitted(
+    deps: RunDeps, run_dir: Path, fake_hf: Download
+) -> None:
+    o = ifeval.IfevalOptions(RUN, base=True, wait=False)
+    code, res = ifeval.run_ifeval(deps, o, lambda _m: None)
+    assert res["name"] == "base-qwen3.5-4b-abcdef12"
+    (job,) = deps.queue.list()
+    assert "--adapters" not in job.command
+    complete_job(deps, run_dir, job.job_id, FAILED, write_output=False)
+    code, res = ifeval.run_ifeval(deps, o, lambda _m: None)
+    assert res["status"] == "submitted" and len(deps.queue.list()) == 2
+
+
+def test_cli_help_lists_ifeval() -> None:
+    from typer.testing import CliRunner
+
+    from cx_voice.cli import app
+
+    res = CliRunner().invoke(app, ["eval", "ifeval", "--help"])
+    assert res.exit_code == 0 and "--base" in res.output and "--no-wait" in res.output
+
+
+def test_v1_report_shape_is_read() -> None:
+    raw = {"metrics": [{"name": "prompt_level_strict", "score": 0.5}, {"name": "x", "score": 1}]}
+    assert ifeval._metric_scores(raw) == {"prompt_level_strict": 0.5}

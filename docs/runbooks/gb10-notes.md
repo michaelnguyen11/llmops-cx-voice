@@ -252,3 +252,14 @@ re-synced from the trainer each step) is worth ~8.7 GiB here.
 - Additions only (build-time check: all 267 packages of the training image keep their version; 21 added). Key versions: ms-swift 4.7.0.dev0 (93e0f54), vLLM 0.29.0 (NGC 26.09), torch 2.14.0a0 (NGC), transformers 5.16.1.
 - `cx-voice-swift:latest` is not rebuilt or retagged; training stays bit-identical. The queue's `eval` image runs `swift eval` only (launcher and queue refuse any other command).
 - Rebuild only when the training image changes (pass `SWIFT_IMAGE_ID`), and record the new ids here.
+
+### Running IFEval (`cxv eval ifeval`)
+
+```bash
+cxv eval ifeval --run <train run id> --base      # once per base model + revision
+cxv eval ifeval --run <train run id>             # the run's adapter
+```
+
+- Data: `google/IFEval` `ifeval_input_data.jsonl` at revision `966cd89545d6b6acfd7638bc708b98261ca58e84` (apache-2.0, 541 prompts), fetched once into `$CXV_RUNS_DIR/eval-data/ifeval-966cd89545d6/default_train.jsonl` with a manifest (revision, sha256). evalscope reads it through `--eval_dataset_args '{"ifeval": {"local_path": ...}}'`, so its ModelScope default (`opencompass/ifeval`) is never downloaded.
+- Output: `$CXV_RUNS_DIR/eval-ifeval/<run id | base-<model>-<rev8>>/` (evalscope under `evalscope/`, report `**/reports/**/ifeval.json`, report schema v2). ms-swift also appends `eval_result.jsonl` to the adapter dir, or for the base model to `result/<model>/` in the mounted repo (gitignored).
+- A finished result is reused (`result.json`); delete the directory to run again.
