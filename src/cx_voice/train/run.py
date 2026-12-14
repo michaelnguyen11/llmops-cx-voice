@@ -348,8 +348,12 @@ def make_val_subset(
 #   as context, built for last_round, spec 2.2; another strategy would train the turns the build
 #   excluded as targets), rlhf_type / tuner_type (the file plan, push, generate and drift assume
 #   this algorithm and a LoRA adapter), remove_unused_columns (OPSD needs its extra columns).
-# `seed` may be overridden (seed replicates): the --val-subset rows are picked with the checked-in
-# YAML's seed, so every replicate is monitored on the same rows.
+# `seed` and `data_seed` may be overridden (seed replicates; set both): the --val-subset rows are
+# picked with the checked-in YAML's seed, so every replicate is monitored on the same rows. At
+# 93e0f54 `seed` drives init/dropout (pipelines/base.py:24-28) and OPSD prompt order
+# (rlhf_trainers/gkd_trainer.py:86-94); `data_seed` (pinned 42 by ms-swift, data_args.py:93, not
+# falling back to `seed` as plain HF does) drives the SFT sampler (trainers/mixin.py:1486-1497,
+# dataloader/shard.py:28).
 NO_OVERRIDE = frozenset(
     {
         "dataset", "val_dataset", "adapters", "output_dir", "run_name", "logging_dir",
@@ -794,6 +798,8 @@ def lineage_json(prep: Prepared) -> dict[str, Any]:
         }
     if prep.kind == "rlhf":
         out["persona"] = prep.status.persona  # None: the dataset manifest does not record it
+    if "data_seed" in prep.resolved:  # data order (sampler shuffle); seed is the lineage record's
+        out["data_seed"] = int(prep.resolved["data_seed"])
     if prep.overrides:
         out["overrides"] = prep.overrides
     return out

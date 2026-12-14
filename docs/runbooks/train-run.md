@@ -31,11 +31,19 @@ uv run cxv train run configs/swift/opsd-qwen35-4b.yaml --data v1 --adapter runs/
   pipeline depends on: `loss_scale` (rows are one target turn with the history as context, built
   for `last_round`; `default` would also train the history turns the build excluded as targets,
   `claims_human` ones included), `rlhf_type`, `tuner_type`, `remove_unused_columns`.
-  `--set seed=N` is allowed for seed replicates: the `--val-subset` rows are still picked with the
-  checked-in YAML's seed, so replicates are monitored on the same rows. At 93e0f54 `seed` sets
-  LoRA init, dropout and the like; data order follows `data_seed` (ms-swift default 42, not in our
-  YAML, `swift/arguments/base_args/data_args.py:93`), so replicates see the same batches in the
-  same order. `lora_rank` / `lora_alpha` / `target_modules` are refused
+  Seed replicates: `--set seed=N --set data_seed=N` (set both). The `--val-subset` rows are
+  still picked with the checked-in YAML's seed, so replicates are monitored on the same rows.
+  `lineage.json` records `seed` and `data_seed`. At 93e0f54:
+  - `seed` drives `seed_everything` before the model is built (`swift/pipelines/base.py:24-28`):
+    LoRA init, dropout.
+  - SFT data order follows `data_seed`, which ms-swift pins to 42 (`swift/arguments/base_args/
+    data_args.py:93`; it does not fall back to `seed` as plain HF does). The train sampler is
+    `BatchSamplerShard(data_seed=...)` (`swift/trainers/mixin.py:1486-1497`,
+    `swift/dataloader/shard.py:28, 47-54`, `group_by_length` included). Every swift YAML states
+    `data_seed: 42` so `--set` can change it.
+  - OPSD (`rlhf_type: gkd`) prompt order follows `seed`, not `data_seed`: the trainer's
+    `RepeatSampler(..., seed=args.seed)` (`swift/rlhf_trainers/gkd_trainer.py:86-94`). The vLLM
+    rollout seed comes from the process index (`swift/rlhf_trainers/rollout_mixin.py:521`). `lora_rank` / `lora_alpha` / `target_modules` are refused
   with `--adapter` (the start adapter keeps its shape); `vllm_gpu_memory_utilization` may only be
   lowered. Recorded in `resolved.yaml`, `lineage.json` (`overrides`) and tags `cxv.hp.<key>`
   (values as Python prints them: `5e-05`; parse them as numbers), `cxv.sweep`, `cxv.sweep_arm`.
