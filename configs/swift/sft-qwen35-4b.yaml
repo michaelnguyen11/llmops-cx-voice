@@ -34,5 +34,6 @@ save_steps: 500                             # HF TrainingArguments field, inheri
 # (swift/arguments/sft_args.py:419-428); one val eval per save.
 eval_steps: 500                             # HF TrainingArguments field
 seed: 42                                    # swift/arguments/base_args/base_args.py:139
+data_seed: 42                               # = the ms-swift default (swift/arguments/base_args/data_args.py:93), stated so --set can replicate data order
 report_to: [mlflow]                         # swift/trainers/arguments.py:150
 external_plugins: [plugins/gb10_conv3d_no_cudnn.py]   # swift/arguments/base_args/base_args.py:128; GB10 cuDNN Conv3d gap (gb10-notes.md)

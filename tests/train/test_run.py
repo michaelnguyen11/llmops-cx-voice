@@ -1135,7 +1135,6 @@ def test_int_stands_for_a_float(deps: RunDeps) -> None:
         ("learning_rate=fast", "expected float"),
         ("learning_rate=.nan", "expected float"),
         ("loss_scale=default", "not overridable"),
-        ("seed=7", "not overridable"),
         ("tuner_type=full", "not overridable"),
         ("learning_rate=0", "must be above 0"),
         ("learning_rate=-1e-4", "must be above 0"),
@@ -1182,3 +1181,34 @@ def test_opsd_may_lower_vllm_memory(deps: RunDeps) -> None:
 def test_lora_shape_with_a_start_adapter_is_refused(deps: RunDeps) -> None:
     code, out = run(deps, OPSD, dry_run=True, adapter="runs/sft-prev", overrides=("lora_rank=16",))
     assert code == 3 and "keeps its own LoRA shape" in out["error"]
+
+
+def test_seed_replicate_keeps_the_val_subset_rows(
+    deps: RunDeps, hub: FakeHub, tracker: Tracker
+) -> None:
+    hub.dataset_files["sft/test.jsonl"] = val_rows(200)  # a real subset, not the whole file
+    _, base = run(deps, val_subset=8)
+    code, rep = run(deps, val_subset=8, overrides=("seed=7", "data_seed=7"))
+    assert code == 0 and rep["overrides"] == {"seed": 7, "data_seed": 7}
+    runs = deps.settings.cxv_runs_dir
+    resolved = yaml.safe_load((runs / rep["run_id"] / "resolved.yaml").read_text())
+    assert resolved["seed"] == 7 and resolved["data_seed"] == 7  # init and data order resampled
+    lin = json.loads((runs / rep["run_id"] / "lineage.json").read_text())
+    assert lin["seed"] == 7 and lin["data_seed"] == 7
+    for rid in (rep["parent_run_id"], rep["child_run_id"]):
+        tags = tags_of(tracker, rid)
+        assert tags["cxv.hp.seed"] == "7" and tags["cxv.hp.data_seed"] == "7"
+    # ... but the val-subset rows are picked with the checked-in seed, as in the base run
+    assert rep["val_subset"]["seed"] == base["val_subset"]["seed"] == load_yaml(SFT)["seed"]
+    assert rep["val_subset"]["sha256"] == base["val_subset"]["sha256"]
+    assert subset_ids(deps, rep) == subset_ids(deps, base)
+
+
+def test_data_seed_is_in_every_swift_config_and_lineage(deps: RunDeps) -> None:
+    for cfg in sorted((REPO / "configs" / "swift").glob("*.yaml")):
+        y = load_yaml(cfg)
+        if "seed" in y:
+            assert y.get("data_seed") == 42, cfg.name  # stated, so --set data_seed works
+    _, rep = run(deps, dry_run=True)
+    lin = json.loads((deps.settings.cxv_runs_dir / rep["run_id"] / "lineage.json").read_text())
+    assert lin["data_seed"] == 42

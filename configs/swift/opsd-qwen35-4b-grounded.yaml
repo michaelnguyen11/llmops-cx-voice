@@ -70,6 +70,7 @@ save_steps: 50                              # HF TrainingArguments field, inheri
 gradient_checkpointing: true                # swift/trainers/arguments.py:135
 deepspeed: zero0                            # HF TrainingArguments field, inherited: swift/trainers/arguments.py:335
 seed: 42                                    # swift/arguments/base_args/base_args.py:139
+data_seed: 42                               # = the ms-swift default (swift/arguments/base_args/data_args.py:93), stated so --set can replicate data order
 report_to: [mlflow]                         # swift/trainers/arguments.py:150
 external_plugins: [plugins/gb10_conv3d_no_cudnn.py, plugins/cxv_opsd_metrics.py]   # swift/arguments/base_args/base_args.py:128; GB10 cuDNN Conv3d gap (gb10-notes.md); OPSD metrics (roadmap step 1)
 # Measurement only (roadmap step 1): per-step completion length, markdown/slop share and probe KL to MLflow.
