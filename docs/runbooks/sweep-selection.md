@@ -18,3 +18,21 @@ uv run python -m cx_voice.eval.select_set build \
 - **Rows are copied unchanged** into `selection-<sha12>.jsonl`. Next to it, `selection-<sha12>.json` records the input file's sha256, the dataset label, the seed and the counts.
 - **The sha256 is the lineage key.** Every candidate's MLflow eval run records it, and candidates are compared only on the same sha256.
 - **Default output directory:** `$CXV_CACHE_DIR/eval-select/` (`~/.cache/cx-voice/eval-select/`).
+
+The v3 set used for the first sweep (2026-12-14): `tienhiep11/cx-voice-data@058499ba9fd1a7abf3be6c7037d06089e97bc048` `sft/test.jsonl` (sha256 `9578f1e4…`), 300 prompts (abcd 224, twitter 61, ubuntu 15), `selection-d97c18f5837f.jsonl`. Download the file pinned to the commit, never the tag name.
+
+## 2. Compare a candidate with a reference (tasks 4.1, 4.2)
+
+```bash
+CXV_SESSION=<session> CXV_TASK=4.1 \
+uv run cxv eval select --candidate <run_id> --reference <run_id> \
+  --selection ~/.cache/cx-voice/eval-select/selection-d97c18f5837f.jsonl \
+  --judge-backend claude_cli [--drift-report <drift score json>] [--sweep S --variant V] [--no-wait]
+```
+
+- A queue worker must be running (`cxv queue worker`). The command queues one `swift infer` per run that has no replies yet; the reference's replies are reused by every later comparison.
+- `--no-wait` returns once the jobs are queued. Run the same command again later: it reuses the jobs, the MLflow run and the judge store.
+- `claude` must be logged in with the Claude subscription (`claude` → `/login`). The judge runs both orders: 600 items for 300 prompts, at most 660 real invocations per candidate ever (`$CXV_RUNS_DIR/eval-select/calls.json`). If the ceiling or a usage limit stops a run, the summary says incomplete and the MLflow run stays open; re-run after the reset.
+- Tool drift: run `drift.py plan --base` / `score` separately (`docs/runbooks/drift-check.md`) and pass the score report whose baseline is `base`.
+- Output: the summary markdown next to the replies (path in the JSON output) and the MLflow run `select-<candidate>-vs-<reference>` under the candidate's training run.
+- Read the summary: `selection_eligible` false means too many failed verdicts; differences under about 7 pp are ties.

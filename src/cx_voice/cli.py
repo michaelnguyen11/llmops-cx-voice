@@ -404,6 +404,53 @@ def eval_l2(
     _todo("eval l2", "4.2")
 
 
+@eval_app.command("select")
+def eval_select(
+    candidate: Annotated[str, typer.Option(help="Candidate train run id")],
+    reference: Annotated[str, typer.Option(help="Reference train run id (e.g. pilot A)")],
+    selection: Annotated[
+        Path, typer.Option(help="Selection set JSONL from `python -m cx_voice.eval.select_set`")
+    ],
+    judge_backend: Annotated[
+        JudgeBackendChoice | None,
+        typer.Option(help="Required with --judge: claude_cli for selection"),
+    ] = None,
+    judge: Annotated[bool, typer.Option("--judge/--no-judge", help="Run the L2 judge")] = True,
+    drift_report: Annotated[
+        Path | None, typer.Option(help="drift.py score report (baseline base) with the candidate")
+    ] = None,
+    sweep: Annotated[str | None, typer.Option(help="Tag cxv.sweep")] = None,
+    variant: Annotated[str | None, typer.Option(help="Tag cxv.variant")] = None,
+    wait: Annotated[bool, typer.Option("--wait/--no-wait", help="Wait for the infer jobs")] = True,
+    out_dir: Annotated[Path | None, typer.Option(help="Also write the summary here")] = None,
+    note: Annotated[list[str] | None, typer.Option(help="Line for the summary's notes")] = None,
+) -> None:
+    """Sweep selection: candidate vs reference on the selection set (L1, drift, L2 pairwise).
+
+    Queues one `swift infer` per run (reused across comparisons), runs L1 on both, reads tool
+    drift vs base from --drift-report, judges both orders (600 items, 660 real calls per
+    candidate at most, every call traced) and logs one eval run under the candidate's training
+    run plus a markdown summary. Re-run the same command to resume.
+    """
+    from cx_voice.eval import select
+
+    opts = select.SelectOptions(
+        candidate,
+        reference,
+        selection,
+        judge_backend.value if judge_backend else None,
+        judge=judge,
+        drift_report=drift_report,
+        sweep=sweep,
+        variant=variant,
+        wait=wait,
+        out_dir=out_dir,
+        notes=tuple(note or ()),
+    )
+    code, payload = select.run_select(_train_deps(_settings()), opts, _err)
+    _emit(payload, code)
+
+
 @eval_app.command("grounded")
 def eval_grounded(
     eval_file: Annotated[Path, typer.Option("--eval", help="Eval JSONL with grounded items")],

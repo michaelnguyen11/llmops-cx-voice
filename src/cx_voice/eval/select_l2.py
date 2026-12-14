@@ -42,6 +42,7 @@ import json
 import math
 import random
 import re
+import sys
 from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -201,14 +202,16 @@ def make_judge(
     client: anthropic.Anthropic | None = None,
     concurrency: int = DEFAULT_CONCURRENCY,
     timeout_s: float = DEFAULT_TIMEOUT_S,
-) -> tuple[Scorer, JudgeStore]:
+    claude: str = "claude",
+) -> Scorer:
+    """The judge with its resumable store (``scorer.store``) under ``eval-select/``."""
     spec = build_spec(judge)
     store = JudgeStore(store_dir(runs_dir, spec), spec)
     if judge.backend == CLI_BACKEND:
         return ClaudeCliJudge(
-            spec, store=store, concurrency=concurrency, timeout_s=timeout_s
-        ), store
-    return Judge(client or make_client(), spec, store=store), store
+            spec, store=store, concurrency=concurrency, timeout_s=timeout_s, claude=claude
+        )
+    return Judge(client or make_client(), spec, store=store)
 
 
 class CallLedger:
@@ -428,6 +431,8 @@ def judge_pairs(
     """
     if len({p.item_id for p in pairs}) != len(pairs):
         raise JudgeError("pair item ids must be unique")
+    if observer.sample < 1.0 or observer.sink is None:
+        raise JudgeError("selection L2 traces every call: the observer needs a sink and sample 1.0")
     spec: JudgeSpec | None = getattr(scorer, "spec", None)
     if spec is not None and spec.batch_size != 1:
         raise JudgeError("selection L2 needs batch_size 1 (one call per judge item)")
@@ -472,6 +477,8 @@ def judge_pairs(
                     judged += sum(1 for it in chunk if it.custom_id in got)
                 finally:
                     real = _real_calls(scorer, observer, snap, before, k * worst)
+                    if real == 0 and worst == 1 and sys.exc_info()[0] is not None:
+                        real = 1  # an API 4xx raises before the observer records the call
                     ledger.add(candidate, real - k * worst)
                     calls += real
             capped = {it.custom_id for it in todo}
