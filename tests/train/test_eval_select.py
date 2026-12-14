@@ -296,7 +296,8 @@ def test_drift_report_must_have_a_planned_base_and_the_exact_adapter(
 def _ledger(deps: RunDeps, calls: int) -> None:
     root = deps.settings.cxv_runs_dir / "eval-select"
     root.mkdir(parents=True, exist_ok=True)
-    ident = f"acme/cx-voice-qwen35-4b/runs/{CAND}@{'f' * 40}"
+    ident = f"acme/cx-voice-qwen35-4b/runs/{CAND}@{'f' * 40} vs "
+    ident += f"acme/cx-voice-qwen35-4b/runs/{REF}@{'f' * 40}"
     (root / "calls.json").write_text(json.dumps({ident: {"calls": calls, "judges": []}}))
 
 
@@ -433,3 +434,44 @@ def test_real_backend_traces_land_in_the_tracking_store(
         return_type="list",
     )
     assert len(traces) == 12
+
+
+def test_base_reference_runs_the_base_model_with_no_adapter(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path, tracker: Tracker
+) -> None:
+    _ledger(deps, 650)  # the candidate's ceiling against pilot A does not limit this comparison
+    o = dataclasses.replace(opts(selection), reference=select.BASE_REFERENCE, wait=False)
+    code, out = run(deps, o)
+    assert code == 0 and out["status"] == "submitted", out
+    base_job = next(j for j in jobs(deps) if "/base-Qwen3.5-4B-abc/" in " ".join(j.command))
+    assert "--adapters" not in base_job.command and "--vllm_max_lora_rank" not in base_job.command
+    i = base_job.command.index
+    assert base_job.command[i("--model") + 1] == "Qwen/Qwen3.5-4B"
+    assert base_job.command[i("--model_revision") + 1] == "abc"
+    assert base_job.command[i("--enable_thinking") + 1] == "false"
+    # the base replies are shared: a second candidate against base queues only its own job
+    other = "sft-20261214T090000Z-00000c"
+    make_run(deps, tracker, other)
+    o2 = select.SelectOptions(other, "base", selection, "claude_cli", wait=False)
+    run(deps, o2)
+    assert len(jobs(deps)) == 3
+    finish(deps, "x")
+    judge = Judge()
+    code, res = run(deps, dataclasses.replace(o, wait=True), judge)
+    assert code == 0 and res["status"] == "finished", res
+    assert judge.calls == 12
+    summary = Path(res["summary"]).read_text()
+    assert "reference: the base model `Qwen/Qwen3.5-4B@abc`, no adapter." in summary
+    assert "| reply_chars_median |" in summary and "identical replies 0 of 6" in summary
+    calls = json.loads((deps.settings.cxv_runs_dir / "eval-select" / "calls.json").read_text())
+    key = select.ledger_key(
+        select.Side("c", CAND, {"model_repo": "acme/cx-voice-qwen35-4b",
+                                "adapter_ref": f"runs/{CAND}@{'f' * 40}"}, Path()),
+        select.Side("r", "b", {}, Path(), resolved={"model": "Qwen/Qwen3.5-4B",
+                                                     "model_revision": "abc"}),
+    )  # fmt: skip
+    assert calls[key]["calls"] == 12
+    r = tracker.client.get_run(res["mlflow_run_id"])
+    assert r.data.params["reference_adapter"] == "base:Qwen/Qwen3.5-4B@abc"
+    assert r.data.tags["cxv.reference.run_id"] == "base-Qwen3.5-4B-abc"
+    assert "l1.ref.reply_chars_median" in r.data.metrics

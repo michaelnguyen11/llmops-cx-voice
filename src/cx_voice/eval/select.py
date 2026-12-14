@@ -73,6 +73,9 @@ from cx_voice.train.run import (
 
 TASK: Final = "4.1"
 STATE_FILE: Final = "select-gen.json"
+BASE_REFERENCE: Final = "base"
+"""``--reference base``: the candidate's base model (``resolved.yaml`` model and revision), no
+adapter. Its replies are shared by every comparison against the same base."""
 DRIFT_METRICS: Final = ("parsed", "schema_valid", "name_match", "exact_match")
 Log = Callable[[str], None]
 
@@ -87,6 +90,7 @@ class SelectTracker(TrackerLike, Protocol):
 class SelectOptions:
     candidate: str
     reference: str
+    """A train run id, or ``base`` (:data:`BASE_REFERENCE`) for the candidate's base model."""
     selection: Path
     judge_backend: str | None
     """Required for L2 (``claude_cli`` for selection, owner decision 2026-12-14)."""
@@ -112,12 +116,20 @@ class Side:
     job_id: str | None = None
     replies: list[str] = field(default_factory=list)
     params: dict[str, str] = field(default_factory=dict)
+    resolved: dict[str, Any] | None = None
+    """Set for the base model side only: model and revision, no adapter."""
+
+    @property
+    def is_base(self) -> bool:
+        return self.resolved is not None
 
     @property
     def identity(self) -> str:
-        """Fixed identity for the call ledger: the pushed adapter ``repo/path@rev``, else
-        ``run:<run_id>`` (a run pushed later keeps its run id key only if it is never pushed;
-        selection runs on pushed adapters)."""
+        """Fixed identity: the pushed adapter ``repo/path@rev``, else ``run:<run_id>`` (a run
+        pushed later keeps its run id key only if it is never pushed; selection runs on pushed
+        adapters); ``base:<model>@<revision>`` for the base model."""
+        if self.resolved is not None:
+            return f"base:{self.resolved['model']}@{self.resolved['model_revision']}"
         ref = self.state.get("adapter_ref")
         repo = self.state.get("model_repo")
         if ref:
@@ -135,6 +147,24 @@ def sel_dir(runs_dir: Path, manifest: Mapping[str, Any]) -> Path:
 def _side(deps: RunDeps, role: str, run_id: str, root: Path) -> Side:
     state = _load_state(deps, run_id)
     return Side(role, run_id, state, root / run_id)
+
+
+def _base_side(deps: RunDeps, cand: Side, root: Path) -> Side:
+    """The candidate's base model as the reference: same model, revision and infer settings as
+    the candidate's replies, no adapter. Named ``base-<model>-<rev8>``."""
+    run_dir = deps.settings.cxv_runs_dir / cand.run_id
+    resolved = yaml.safe_load((run_dir / "resolved.yaml").read_text())
+    model, revision = str(resolved["model"]), str(resolved["model_revision"])
+    name = f"base-{model.rsplit('/', 1)[-1]}-{revision[:8]}"
+    base = {"model": model, "model_revision": revision}
+    return Side("reference", name, {}, root / name, resolved=base)
+
+
+def ledger_key(cand: Side, ref: Side) -> str:
+    """The call-ledger key: the comparison (candidate and reference identities), so each
+    reference gets its own 660-call ceiling (orchestrator 2026-12-14). A candidate compared again
+    with the same reference shares the ceiling across runs and judge settings."""
+    return f"{cand.identity} vs {ref.identity}"
 
 
 def _gen_state(side: Side) -> dict[str, Any] | None:
@@ -183,19 +213,24 @@ def submit_replies(
             status == DONE and _replies_ok(side, int(manifest["n"]))
         )
         if usable:
-            side.job_id, side.adapter = prior["job_id"], Path(prior["adapter"])
+            side.job_id = prior["job_id"]
+            side.adapter = Path(prior["adapter"]) if prior.get("adapter") else None
             side.params = dict(prior.get("params") or {})
             log(f"{side.role} {side.run_id}: replies job {side.job_id} ({status}), reused")
             return
         log(f"{side.role} {side.run_id}: earlier job {prior['job_id']} {status}, resubmitting")
-    require_train_done(deps, side.state)
-    run_dir = deps.settings.cxv_runs_dir / side.run_id
-    side.adapter = find_adapter(run_dir, None, deps.settings.cxv_runs_dir)
+    if side.resolved is not None:
+        resolved: dict[str, Any] = side.resolved
+        side.adapter = None
+    else:
+        require_train_done(deps, side.state)
+        run_dir = deps.settings.cxv_runs_dir / side.run_id
+        side.adapter = find_adapter(run_dir, None, deps.settings.cxv_runs_dir)
+        resolved = yaml.safe_load((run_dir / "resolved.yaml").read_text())
     doc = prepare_inputs(selection, side.gen_dir)
     if doc["eval_sha256"] != manifest["sha256"]:
         raise Refused("selection file changed while preparing inputs")
     (side.gen_dir / REPLIES_FILE).unlink(missing_ok=True)  # ms-swift appends to result_path
-    resolved = yaml.safe_load((run_dir / "resolved.yaml").read_text())
     ctx = context_tags()
     ctx.setdefault("cxv.task", TASK)
     env = {k: v for k, v in capture_job_vars(_environ()).items() if k != "MLFLOW_RUN_ID"}
@@ -204,10 +239,12 @@ def submit_replies(
     job = deps.queue.submit(infer_argv(resolved, side.adapter, side.gen_dir), "swift", env)
     side.job_id = job.job_id
     side.params = infer_params(resolved)
+    if side.adapter is None:
+        side.params.pop("lora_rank", None)
     state = {
         "run_id": side.run_id,
         "job_id": job.job_id,
-        "adapter": str(side.adapter),
+        "adapter": str(side.adapter) if side.adapter else None,
         "selection_sha256": manifest["sha256"],
         "params": side.params,
         "submitted_by_eval_run": parent,
@@ -331,7 +368,12 @@ def summary_md(report: Mapping[str, Any]) -> str:
         "",
         f"- Selection set: `{sel['file']}` (sha256 `{sel['sha256'][:16]}`), {sel['n']} prompts "
         f"({_counts(sel['per_source'])}), from {sel['dataset']} `{sel['source_file']}`.",
-        f"- Candidate adapter `{c['identity']}`; reference adapter `{r['identity']}`.",
+        f"- Candidate adapter `{c['identity']}`; "
+        + (
+            f"reference: the base model `{r['identity'].removeprefix('base:')}`, no adapter."
+            if r.get("base")
+            else f"reference adapter `{r['identity']}`."
+        ),
         "- Reference is a model, not the human reply: L2 reads as a relative human-likeness "
         "preference between the two.",
         "- The selection set comes from `sft/test`, which is also the training val_dataset: "
@@ -345,8 +387,9 @@ def summary_md(report: Mapping[str, Any]) -> str:
         lines.append(f"| {name} | {l1c['hard'][name]['count']} | {l1r['hard'][name]['count']} |")
     for key in ("slop_rate", "markdown_share", "empty_rate", "pii_new_rate"):
         lines.append(f"| {key} | {_pct(l1c['rates'][key])} | {_pct(l1r['rates'][key])} |")
-    for key in ("reply_chars_mean", "reply_chars_p90"):
-        lines.append(f"| {key} | {l1c['rates'][key]:.0f} | {l1r['rates'][key]:.0f} |")
+    for key in ("reply_chars_mean", "reply_chars_median", "reply_chars_p90"):
+        if key in l1c["rates"] and key in l1r["rates"]:
+            lines.append(f"| {key} | {l1c['rates'][key]:.0f} | {l1r['rates'][key]:.0f} |")
     lines += ["", "## Tool drift vs base", ""]
     d = report.get("drift")
     if not d:
@@ -373,7 +416,8 @@ def summary_md(report: Mapping[str, Any]) -> str:
             f"{_pct(l2['win_rate_failed_as_win'])}); sign test p = "
             f"{'n/a' if l2['sign_test_p'] is None else format(l2['sign_test_p'], '.3g')}.",
             f"- W / T / L: {l2['wins']} / {l2['ties']} / {l2['losses']}; ties: "
-            f"{_counts(l2['tie_kinds'])}.",
+            f"{_counts(l2['tie_kinds'])}; identical replies "
+            f"{l2['tie_kinds'].get('identical', 0)} of {l2['n_scored']}.",
             f"- Position flip rate {_pct(l2['position_flip_rate'])} (both A {l2['both_a']}, "
             f"both B {l2['both_b']}); longer reply wins {_pct(l2['longer_reply_wins_share'])} "
             "of decisive prompts.",
@@ -382,7 +426,7 @@ def summary_md(report: Mapping[str, Any]) -> str:
             f"- Judge: {report['judge']['backend']} `{report['judge']['model']}`, system sha256 "
             f"`{report['judge']['system_sha256'][:16]}`. Calls this run {u.get('calls')} "
             f"(retries {u.get('retries')}), items judged {u.get('items_judged')}, stored "
-            f"{u.get('items_stored')}; candidate total {u.get('calls_total')} of "
+            f"{u.get('items_stored')}; comparison total {u.get('calls_total')} of "
             f"{select_l2.CALL_CEILING}.",
             f"- Traced in MLflow: {l2['traces']['traced']} of {l2['traces']['verdicts']} calls "
             f"this run (untraced in this comparison: {l2['traces'].get('untraced_total', 0)}); "
@@ -522,7 +566,7 @@ def _judge(
                 pairs_of(items, cand, ref),
                 scorer,
                 select_l2.CallLedger(deps.settings.cxv_runs_dir),
-                cand.identity,
+                ledger_key(cand, ref),
                 observer=observer,
             )
         finally:  # also when the judge stops mid-run: its stored verdicts are reused untraced
@@ -551,7 +595,11 @@ def _run(
     _, manifest = select_set.load(opts.selection)
     root = sel_dir(deps.settings.cxv_runs_dir, manifest)
     cand = _side(deps, "candidate", opts.candidate, root)
-    ref = _side(deps, "reference", opts.reference, root)
+    ref = (
+        _base_side(deps, cand, root)
+        if opts.reference == BASE_REFERENCE
+        else _side(deps, "reference", opts.reference, root)
+    )
     tracker = cast(SelectTracker, deps.tracker)
     tracker.check_server()
     run_path = root / f"select-{cand.run_id}-vs-{ref.run_id}.json"
@@ -698,14 +746,17 @@ def _side_doc(side: Side) -> dict[str, Any]:
     return {
         "run_id": side.run_id,
         "identity": side.identity,
-        "adapter": str(side.adapter),
+        "adapter": str(side.adapter) if side.adapter else None,
+        "base": side.is_base,
         "infer_job": side.job_id,
         "infer_params": side.params,
     }
 
 
 __all__ = [
+    "BASE_REFERENCE",
     "SelectOptions",
+    "ledger_key",
     "drift_summary",
     "run_select",
     "sel_dir",
