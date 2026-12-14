@@ -316,6 +316,10 @@ def _pct(x: Any) -> str:
     return "n/a" if x is None else f"{100 * float(x):.1f}%"
 
 
+def _code(x: str) -> str:
+    return f"`{x}`"
+
+
 def summary_md(report: Mapping[str, Any]) -> str:
     c, r = report["candidate"], report["reference"]
     l1c, l1r = report["l1"]["candidate"], report["l1"]["reference"]
@@ -381,7 +385,13 @@ def summary_md(report: Mapping[str, Any]) -> str:
             f"{u.get('items_stored')}; candidate total {u.get('calls_total')} of "
             f"{select_l2.CALL_CEILING}.",
             f"- Traced in MLflow: {l2['traces']['traced']} of {l2['traces']['verdicts']} calls "
-            f"this run (untraced in this comparison: {l2['traces'].get('untraced_total', 0)}).",
+            f"this run (untraced in this comparison: {l2['traces'].get('untraced_total', 0)}); "
+            "verdicts reused from the judge store were traced on the eval run that made them"
+            + (
+                f" (earlier eval runs: {', '.join(map(_code, report['previous_eval_runs']))})."
+                if report.get("previous_eval_runs")
+                else "."
+            ),
             f"- With {l2['n_scored']} scored prompts, differences under about "
             f"{_noise_pp(l2['n_scored']):.0f} pp between candidates are within noise.",
         ]
@@ -481,6 +491,7 @@ def _judge(
     items: Sequence[Mapping[str, Any]],
     sides: tuple[Side, Side],
     manifest: Mapping[str, Any],
+    on_untraced: Callable[[int], None],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     cand, ref = sides
     if scorer is None:
@@ -506,13 +517,16 @@ def _judge(
             sink=sink,
             prefix="l2",
         )
-        judging = select_l2.judge_pairs(
-            pairs_of(items, cand, ref),
-            scorer,
-            select_l2.CallLedger(deps.settings.cxv_runs_dir),
-            cand.identity,
-            observer=observer,
-        )
+        try:
+            judging = select_l2.judge_pairs(
+                pairs_of(items, cand, ref),
+                scorer,
+                select_l2.CallLedger(deps.settings.cxv_runs_dir),
+                cand.identity,
+                observer=observer,
+            )
+        finally:  # also when the judge stops mid-run: its stored verdicts are reused untraced
+            on_untraced(max(0, observer.calls - observer.traces))
     report = select_l2.l2_report(
         judging.results, seed=f"select:{manifest['sha256']}", usage=judging.usage()
     )
@@ -545,14 +559,29 @@ def _run(
     request = _request(opts)
     if prior.get("finished") and prior.get("request") == request:
         return EXIT_OK, {**prior["result"], "already_finished": True}
-    if prior.get("finished"):
-        log("the finished comparison covered another request: starting a new eval run")
-        prior = {}
+    if prior.get("mlflow_run_id") and prior.get("request") != request:
+        # Another request (judge on/off, drift report): a new eval run. An unfinished one is
+        # closed as KILLED so its partial L2 can never be read as complete. What belongs to the
+        # pair, not the run, carries over: the untraced-call count (its verdicts stay in the
+        # judge store and are reused without new traces) and the fixed judge settings.
+        old = str(prior["mlflow_run_id"])
+        log(f"eval run {old} covered another request: starting a new eval run")
+        if not prior.get("finished"):
+            with suppress(Exception):
+                tracker.set_tags(
+                    old, {"cxv.select.complete": "false", "cxv.select.superseded": "true"}
+                )
+                tracker.kill_run_if_running(old)
+        prior = {
+            "untraced_calls": int(prior.get("untraced_calls", 0)),
+            "previous_eval_runs": [*prior.get("previous_eval_runs", []), old],
+            **({"judge": prior["judge"]} if prior.get("judge") else {}),
+        }
     eval_run = prior.get("mlflow_run_id")
     root.mkdir(parents=True, exist_ok=True)
     if not eval_run:
         eval_run = _create_eval_run(tracker, opts, cand, ref, manifest)
-        prior = {"mlflow_run_id": eval_run, "request": request}
+        prior = {**prior, "mlflow_run_id": eval_run, "request": request}
         _save_run_state(run_path, prior)
     with _submit_lock(root):
         for side in (cand, ref):
@@ -582,14 +611,17 @@ def _run(
     l2_report: dict[str, Any] | None = None
     judge_meta: dict[str, Any] = {}
     if opts.judge:
+
+        def on_untraced(n: int) -> None:
+            prior["untraced_calls"] = int(prior.get("untraced_calls", 0)) + n
+            _save_run_state(run_path, prior)
+
         l2_report, judge_meta = _judge(
             deps, opts, log, scorer, backend or real_backend(deps), eval_run, prior, items,
-            (cand, ref), manifest,
+            (cand, ref), manifest, on_untraced,
         )  # fmt: skip
         prior["judge"] = judge_meta
-        untraced = l2_report["traces"]["verdicts"] - l2_report["traces"]["traced"]
-        prior["untraced_calls"] = int(prior.get("untraced_calls", 0)) + max(0, untraced)
-        l2_report["traces"]["untraced_total"] = prior["untraced_calls"]
+        l2_report["traces"]["untraced_total"] = int(prior.get("untraced_calls", 0))
         _save_run_state(run_path, prior)
     report: dict[str, Any] = {
         "kind": "sweep_selection",
@@ -605,6 +637,7 @@ def _run(
         "judge": judge_meta,
         "notes": list(opts.notes),
         "mlflow_run_id": eval_run,
+        "previous_eval_runs": list(prior.get("previous_eval_runs", [])),
     }
     traced_all = int(prior.get("untraced_calls", 0)) == 0
     done = l2_report is None or (l2_report["selection_eligible"] and traced_all)
@@ -636,7 +669,12 @@ def _run(
     if judge_meta:
         tags |= {f"cxv.judge.{k}": str(v) for k, v in judge_meta.items()}
     tracker.set_tags(eval_run, tags)
-    result = {"status": report["status"], "summary": str(md_path), "mlflow_run_id": eval_run}
+    result: dict[str, Any] = {
+        "status": report["status"],
+        "summary": str(md_path),
+        "mlflow_run_id": eval_run,
+        "previous_eval_runs": report["previous_eval_runs"],
+    }
     if not done:
         if not traced_all:
             result["error"] = (

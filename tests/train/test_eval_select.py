@@ -17,7 +17,7 @@ import pytest
 import yaml
 from train_fakes import SECRET, complete_job
 
-from cx_voice.common.judge import JudgeItem, Verdict
+from cx_voice.common.judge import JudgeError, JudgeItem, Verdict
 from cx_voice.common.judge_trace import JudgeObserver
 from cx_voice.common.tracking import Tracker
 from cx_voice.eval import select, select_set
@@ -377,3 +377,59 @@ def test_claude_cli_worst_case_reserves_two_and_counts_real(
     calls = json.loads((deps.settings.cxv_runs_dir / "eval-select" / "calls.json").read_text())
     used = next(iter(calls.values()))["calls"]
     assert used <= 660 and judge.calls == 12 and used == 652
+
+
+def test_incomplete_then_no_judge_starts_a_new_run_and_kills_the_old(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path, tracker: Tracker
+) -> None:
+    run(deps, opts(selection, wait=False))
+    finish(deps, "x")
+    code, res = run(deps, opts(selection), Judge(), Sink(fail=True))
+    assert code == 1
+    old = res["mlflow_run_id"]
+    code, res = run(deps, opts(selection, judge=False), Judge())
+    assert code == 0 and res["mlflow_run_id"] != old and old in res["previous_eval_runs"]
+    r_old = tracker.client.get_run(old)
+    assert r_old.info.status == "KILLED" and r_old.data.tags["cxv.select.complete"] == "false"
+    r_new = tracker.client.get_run(res["mlflow_run_id"])
+    assert not any(k.startswith("l2.") for k in r_new.data.metrics)
+    assert "cxv.judge.model" not in r_new.data.tags
+    # the untraced count belongs to the pair: a later judged run is still unusable
+    code, res = run(deps, opts(selection), Judge(), Sink())
+    assert code == 1 and "not traced" in res["error"]
+
+
+def test_untraced_calls_are_saved_when_the_judge_raises(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path
+) -> None:
+    class Boom(Judge):
+        def run(self, items: Sequence[JudgeItem], *, mode: str = "batch") -> dict[str, Verdict]:
+            out = super().run(items[:3], mode=mode)
+            if len(items) > 3 or self.calls > 3:
+                raise JudgeError("boom")
+            return out
+
+    run(deps, opts(selection, wait=False))
+    finish(deps, "x")
+    code, _ = run(deps, opts(selection), Boom(), Sink(fail=True))
+    assert code == 1
+    state = next((deps.settings.cxv_runs_dir / "eval-select").glob("sel-*/select-*.json"))
+    assert json.loads(state.read_text())["untraced_calls"] >= 1
+
+
+def test_real_backend_traces_land_in_the_tracking_store(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path, tracker: Tracker
+) -> None:
+    import mlflow
+
+    run(deps, opts(selection, wait=False))
+    finish(deps, "x")
+    code, res = select.run_select(deps, opts(selection), lambda _m: None, scorer=Judge())
+    assert code == 0, res
+    mlflow.set_tracking_uri(deps.settings.mlflow_tracking_uri)
+    traces = mlflow.search_traces(
+        locations=[tracker.experiment_id()],
+        filter_string=f"metadata.mlflow.sourceRun = '{res['mlflow_run_id']}'",
+        return_type="list",
+    )
+    assert len(traces) == 12
