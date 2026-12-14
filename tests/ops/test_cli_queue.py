@@ -44,6 +44,13 @@ def test_submit_status_list_cancel_roundtrip() -> None:
     assert code == 0 and cancelled["status"] == "cancelled"
 
 
+def test_submit_eval_image_swift_eval_only() -> None:
+    code, out = call("submit", "--image", "eval", "--", "swift", "eval", "--eval_dataset", "ifeval")
+    assert code == 0 and out["image"] == "eval"
+    code, out = call("submit", "--image", "eval", "--", "swift", "sft", "c.yaml")
+    assert code == 3 and "runs only `swift eval`" in out["error"]
+
+
 def test_submit_captures_run_ids(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("CXV_PARENT_RUN_ID", "parent1")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "nope")

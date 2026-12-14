@@ -19,8 +19,9 @@ if [[ "$actual" != "$EXPECTED" ]]; then
 fi
 pin="cx-voice-swift:pin-${EXPECTED#sha256:}"; pin=${pin:0:31}
 d tag "$EXPECTED" "$pin"
-d build -f docker/swift-eval.Dockerfile --build-arg SWIFT_PIN="$pin" \
-  --build-arg SWIFT_IMAGE_ID="$EXPECTED" -t cx-voice-swift:eval .
+# Empty build context (the Dockerfile on stdin): nothing of the repo, .env included, is sent.
+d build --build-arg SWIFT_PIN="$pin" --build-arg SWIFT_IMAGE_ID="$EXPECTED" \
+  -t cx-voice-swift:eval - < docker/swift-eval.Dockerfile
 d image inspect --format 'eval image {{.Id}} base {{index .Config.Labels "org.cx-voice.base-image-id"}}' cx-voice-swift:eval
 # Verify: evalscope + IFEval deps import, ms-swift's eval pipeline imports, no GPU needed.
 d run -i --rm --entrypoint python cx-voice-swift:eval - <<'PY'

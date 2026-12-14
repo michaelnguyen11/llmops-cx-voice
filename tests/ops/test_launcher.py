@@ -143,7 +143,17 @@ def test_eval_image_runs_swift_eval_only(
     kw = dict(settings=settings, base=base, image="eval", job_id="j", repo=tmp_path / "repo")
     spec = launch_spec(command=["swift", "eval", "--eval_dataset", "ifeval"], **kw)  # type: ignore[arg-type]
     assert spec.argv[spec.argv.index("cx-voice-swift:eval") + 1 :][:2] == ["swift", "eval"]
-    for bad in (["swift", "sft", "c.yaml"], ["python", "x.py"]):
+    bypasses = (
+        ["swift", "sft", "c.yaml"],
+        ["python", "x.py"],
+        ["Swift", "eval"],
+        ["/usr/bin/swift", "eval"],
+        ["bash", "-c", "swift eval"],
+        ["env", "swift", "eval"],
+        ["swift"],
+        ["swift", "EVAL"],
+    )
+    for bad in bypasses:
         with pytest.raises(LaunchError, match="runs only `swift eval`"):
             launch_spec(command=bad, **kw)  # type: ignore[arg-type]
 

@@ -16,7 +16,8 @@ For each queued job, oldest first:
 3. Checks that `127.0.0.1:<port>` (the `port` in `configs/serve/serve.yaml`, 8000 by default) answers nothing. If serve still answers, the job
    is refused (exit 3, note `refused: ...`).
 4. Starts the job.
-   - With `--image swift`: resolves the image id of `cx-voice-swift:latest` (refused if missing) and
+   - With `--image swift` (or `--image eval`: `cx-voice-swift:eval`, `swift eval` only, built by
+     `scripts/gb10/build-eval-image.sh`): resolves the image id of `cx-voice-swift:latest` (refused if missing) and
      runs `docker run --rm --gpus all --ipc=host --network host` with:
      - label `cxv.job=<job_id>`;
      - `--user` of the worker user;

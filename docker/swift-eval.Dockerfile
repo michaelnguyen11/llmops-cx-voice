@@ -18,7 +18,9 @@ RUN pip freeze | sort > /opt/freeze-eval-before.txt \
 # IFEval counts sentences with nltk's punkt_tab; without it evalscope downloads it at run time.
 RUN python -c "import nltk; nltk.download('punkt_tab', download_dir='/usr/local/share/nltk_data', quiet=True)" \
  && test -d /usr/local/share/nltk_data/tokenizers/punkt_tab
-# Fail the build if any protected package changed (same rule as swift.Dockerfile).
+# Additions only: fail the build if ANY package of the training image changed version or went
+# away (tokenizers, jinja2, numpy, pydantic... shape vLLM inference and the chat template), or if
+# a new package has a protected name (same rule as swift.Dockerfile).
 RUN python - <<'PY'
 import re
 def parse(path):
@@ -28,10 +30,13 @@ def parse(path):
         if m:
             out[m.group(1).lower().replace("_", "-")] = m.group(2)
     return out
-keep = {l.split("==")[0].lower().replace("_", "-") for l in open("/opt/keep-constraints.txt") if l.strip()}
-assert keep and {"torch", "vllm", "transformers"} <= keep, f"keep list incomplete: {sorted(keep)}"
 before, after = parse("/opt/freeze-eval-before.txt"), parse("/opt/freeze-eval-after.txt")
-changed = sorted(k for k in keep | {"ms-swift", "peft", "trl", "accelerate", "datasets"} if before.get(k) != after.get(k))
-assert not changed, f"protected packages changed: {changed}"
-print("protected packages unchanged:", len(keep), "added:", sorted(after.keys() - before.keys()))
+assert len(before) > 100, f"freeze of the training image looks wrong: {len(before)} packages"
+changed = sorted(k for k in before if before[k] != after.get(k))
+assert not changed, f"training-image packages changed: {changed}"
+protected = re.compile(r"^(torch|torchvision|torchaudio|vllm|flash[-_]attn|triton|xformers|transformers|nvidia-.*)$")
+new_pkgs = sorted(after.keys() - before.keys())
+bad = [k for k in new_pkgs if protected.match(k)]
+assert not bad, f"new protected-named packages installed: {bad}"
+print(f"training-image packages unchanged: {len(before)}; added: {new_pkgs}")
 PY
