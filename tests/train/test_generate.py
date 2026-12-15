@@ -498,3 +498,161 @@ def test_logged_outputs_use_the_stripped_reply(deps: RunDeps, train_run: Path) -
     art = deps.tracker.client.download_artifacts(out["eval_run_id"], gen.REPLIES_FILE)
     logged = [json.loads(ln) for ln in Path(art).read_text().splitlines() if ln.strip()]
     assert "<think>" not in json.dumps(logged[0]) and "<think>" in json.dumps(logged[1])
+
+
+# --- checkpoints and OPSD runs (3.7) ----------------------------------------------------------
+
+OPSD_ID = "rlhf-20261214T100000Z-000002"
+
+
+@pytest.fixture
+def opsd_run(deps: RunDeps, tracker: Tracker, hub: Any) -> Path:
+    """A finished OPSD run: no val file, three checkpoints, a dataset revision on the (fake) Hub."""
+    run_dir = deps.settings.cxv_runs_dir / OPSD_ID
+    run_dir.mkdir(parents=True)
+    (run_dir / "resolved.yaml").write_text(
+        yaml.safe_dump({"model": "Qwen/Qwen3.5-4B", "model_revision": "abc123", "lora_rank": 64})
+    )
+    for step in (10, 20, 30):
+        (run_dir / "output" / f"checkpoint-{step}").mkdir(parents=True)
+    rec = {"last_model_checkpoint": str(run_dir / "output" / "checkpoint-30")}
+    (run_dir / "output" / "logging.jsonl").write_text(json.dumps(rec) + "\n")
+    hub.dataset_files["sft/test.jsonl"] = "".join(json.dumps(row(i)) + "\n" for i in range(2))
+    parent = tracker.create_child_run("train-rlhf-x", tags={"cxv.kind": "train"})
+    state = {
+        "run_id": OPSD_ID,
+        "kind": "rlhf",
+        "variant": "plain",
+        "parent_run_id": parent,
+        "job_id": "train-job",
+        "finished": True,
+        "data_tag": "v1",
+        "data_sha": "d" * 40,
+        "dataset_repo": hub.data_repo,
+        "val_file": None,
+        "config_hash": "h" * 16,
+    }
+    (run_dir / "train_run.json").write_text(json.dumps(state))
+    return run_dir
+
+
+def gen_opts(run_id: str = OPSD_ID, **kw: Any) -> gen.GenOptions:
+    kw.setdefault("wait", False)
+    return gen.GenOptions(run_id, **kw)
+
+
+def test_opsd_run_generates_on_the_dataset_voice_test_file(deps: RunDeps, opsd_run: Path) -> None:
+    mid = opsd_run / "output" / "checkpoint-20"
+    code, out = gen.generate(deps, gen_opts(adapter=mid), lambda _m: None)
+    assert code == 0, out
+    gen_dir = opsd_run / "generate-checkpoint-20"
+    assert (gen_dir / "state.json").is_file() and not (opsd_run / "generate").exists()
+    assert json.loads((gen_dir / "items.json").read_text())["n"] == 2
+    tags = deps.tracker.get_run_tags(out["eval_run_id"])
+    assert tags["mlflow.runName"] == f"gen-{OPSD_ID}@checkpoint-20"
+    assert tags["cxv.checkpoint"] == "checkpoint-20" and tags["cxv.eval_file"] == "sft/test.jsonl"
+    assert tags["cxv.eval_file_source"] == "dataset" and tags["cxv.adapter"] == str(mid.resolve())
+    job = deps.queue.status(out["job_id"])
+    assert job.command[job.command.index("--adapters") + 1] == str(mid.resolve())
+    assert str(gen_dir / "input.jsonl") in job.command
+
+
+def test_opsd_final_checkpoint_keeps_the_plain_names(deps: RunDeps, opsd_run: Path) -> None:
+    for adapter in (None, opsd_run / "output" / "checkpoint-30"):  # implicit and explicit final
+        state_file = opsd_run / "generate" / "state.json"
+        state_file.unlink(missing_ok=True)
+        out = gen.generate(deps, gen_opts(adapter=adapter), lambda _m: None)[1]
+        tags = deps.tracker.get_run_tags(out["eval_run_id"])
+        assert tags["mlflow.runName"] == f"gen-{OPSD_ID}" and "cxv.checkpoint" not in tags
+        assert state_file.is_file()
+
+
+def test_two_checkpoints_are_two_runs_and_two_dirs(deps: RunDeps, opsd_run: Path) -> None:
+    ids = []
+    for step in (10, 20):
+        out = gen.generate(
+            deps, gen_opts(adapter=opsd_run / "output" / f"checkpoint-{step}"), lambda _m: None
+        )[1]
+        ids.append(out)
+    final = gen.generate(deps, gen_opts(), lambda _m: None)[1]
+    assert len({o["eval_run_id"] for o in [*ids, final]}) == 3
+    assert len({o["job_id"] for o in [*ids, final]}) == 3
+    for d in ("generate-checkpoint-10", "generate-checkpoint-20", "generate"):
+        assert (opsd_run / d / "state.json").is_file()
+    # the same checkpoint twice is still refused, not overwritten
+    code, err = gen.generate(
+        deps, gen_opts(adapter=opsd_run / "output" / "checkpoint-10"), lambda _m: None
+    )
+    assert code == 3 and "--score-only" in err["error"]
+
+
+def test_checkpoint_score_only_finds_its_own_dir(deps: RunDeps, opsd_run: Path) -> None:
+    mid = opsd_run / "output" / "checkpoint-10"
+    out = gen.generate(deps, gen_opts(adapter=mid), lambda _m: None)[1]
+    gen_dir = opsd_run / "generate-checkpoint-10"
+    finish_job(deps, opsd_run, out["job_id"])
+    items = json.loads((gen_dir / "items.json").read_text())["items"]
+    rows = [
+        {"response": "ok", "messages": [*i["context"], {"role": "assistant", "content": "ok"}]}
+        for i in items
+    ]
+    (gen_dir / "replies.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    code, res = gen.generate(
+        deps, gen_opts(adapter=mid, score_only=True), lambda _m: None, fake_backend(FakeSink())
+    )
+    assert code == 0 and res["status"] == "finished" and res["n"] == 2
+    assert res["replies"] == str(gen_dir / "replies.jsonl")
+    # without --adapter the plain dir has no generation
+    assert gen.generate(deps, gen_opts(score_only=True), lambda _m: None)[0] == 3
+
+
+def test_missing_checkpoint_is_refused(deps: RunDeps, opsd_run: Path) -> None:
+    code, out = gen.generate(
+        deps, gen_opts(adapter=opsd_run / "output" / "checkpoint-99"), lambda _m: None
+    )
+    assert code == 3 and "not a directory" in out["error"]
+    assert not list(opsd_run.glob("generate*"))
+
+
+def test_opsd_run_without_a_resolvable_eval_file_is_refused(
+    deps: RunDeps, opsd_run: Path, hub: Any
+) -> None:
+    hub.dataset_files["sft/test.jsonl"] = ""  # an empty test file
+    code, out = gen.generate(deps, gen_opts(), lambda _m: None)
+    assert code == 3 and "no eval file" in out["error"]
+    assert not (opsd_run / "generate" / "state.json").exists()
+    path = opsd_run / "train_run.json"
+    state = json.loads(path.read_text())
+    state["data_sha"] = None
+    path.write_text(json.dumps(state))
+    code, out = gen.generate(deps, gen_opts(), lambda _m: None)
+    assert code == 3 and "no dataset revision" in out["error"]
+
+
+def test_opsd_grounded_uses_the_grounded_test_file(deps: RunDeps, opsd_run: Path, hub: Any) -> None:
+    path = opsd_run / "train_run.json"
+    state = json.loads(path.read_text())
+    state["variant"] = "grounded"
+    path.write_text(json.dumps(state))
+    code, out = gen.generate(deps, gen_opts(), lambda _m: None)
+    assert code == 3 and "grounded/sft/test.jsonl" in out["error"]  # empty in the fake
+    hub.dataset_files["grounded/sft/test.jsonl"] = json.dumps(row(0)) + "\n"
+    code, out = gen.generate(deps, gen_opts(), lambda _m: None)
+    assert code == 0, out
+    tags = deps.tracker.get_run_tags(out["eval_run_id"])
+    assert tags["cxv.eval_file"] == "grounded/sft/test.jsonl"
+
+
+def test_sft_checkpoint_other_than_final_gets_its_own_names(deps: RunDeps, train_run: Path) -> None:
+    out = submit(deps, adapter=train_run / "output" / "checkpoint-10")
+    assert (train_run / "generate-checkpoint-10" / "state.json").is_file()
+    assert deps.tracker.get_run_tags(out["eval_run_id"])["cxv.checkpoint"] == "checkpoint-10"
+    # the final one (the highest here, as no logging.jsonl) keeps the plain names
+    plain = submit(deps, adapter=train_run / "output" / "checkpoint-20")
+    assert (train_run / "generate" / "state.json").is_file()
+    assert "cxv.checkpoint" not in deps.tracker.get_run_tags(plain["eval_run_id"])
+
+
+def test_cli_generate_help_mentions_the_checkpoint() -> None:
+    result = runner.invoke(app, ["train", "generate", "--help"])
+    assert result.exit_code == 0 and "gen-<run_id>@<dir" in " ".join(result.output.split())

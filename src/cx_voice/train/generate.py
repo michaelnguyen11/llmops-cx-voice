@@ -1,4 +1,4 @@
-"""``cxv train generate <run_id>``: replies of a finished SFT run on its whole val file (task 2.2).
+"""``cxv train generate <run_id>``: replies of a finished train run on its val file (2.2, 3.7).
 
 FR-T5 (the run's replies are inspectable), FR-O1 (every generation is a trace). The logic lives
 here with the dependencies of ``cx_voice.train.run`` (``RunDeps``); nothing imports ``swift``:
@@ -19,6 +19,16 @@ ms-swift facts at the pinned commit ``93e0f54`` (``swift/pipelines/infer/infer.p
   result to ``--result_path`` as ``{'response': <text>, ..., **row}``, one line per input row, in
   input order (``jsonl_writer.append``, ``:97``, ``:265-277``).
 * The writer APPENDS, so an old ``replies.jsonl`` is removed before every submit.
+
+Task 3.7: any saved checkpoint of a run, OPSD (``rlhf``) runs included.
+
+* A checkpoint other than the run's final one (``--adapter <dir>``) is its own generation: dir
+  ``<run_dir>/generate-<dir name>/``, eval run ``gen-<run_id>@<dir name>``, tag ``cxv.checkpoint``.
+  The final checkpoint keeps ``generate/`` and ``gen-<run_id>`` (nothing changes for existing runs).
+* An OPSD run has no SFT val file (``val_file`` is null in ``train_run.json``), so it generates on
+  the voice test file of its own dataset revision (``sft/test.jsonl``, ``grounded/sft/test.jsonl``,
+  legacy ``dev`` as for SFT), downloaded from the Hub at ``data_sha`` into ``inputs/data``: the same
+  file the start adapter's SFT run validated on when both runs use one dataset revision.
 """
 
 from __future__ import annotations
@@ -28,6 +38,7 @@ import json
 import logging
 import math
 import os
+import re
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, suppress
@@ -56,7 +67,9 @@ from cx_voice.train.run import (
     RunDeps,
     TrackerLike,
     _load_state,
+    file_plan,
     find_checkpoint,
+    has_rows,
     job_context_env,
     last_record,
     ms_swift_commit,
@@ -106,6 +119,30 @@ def eval_file_of(state: Mapping[str, Any], run_dir: Path) -> tuple[str, Path]:
     return rel, path
 
 
+def resolve_eval_file(
+    deps: RunDeps, state: Mapping[str, Any], run_dir: Path
+) -> tuple[str, Path, str]:
+    """``(relative name, path, source)`` of the eval file: the run's own ``val_file`` (source
+    ``val_file``), else for an OPSD run the voice test file of its dataset revision (source
+    ``dataset``). Refuses (exit 3) when neither can be resolved."""
+    if state.get("val_file") or not str(state.get("run_id", "")).startswith("rlhf-"):
+        return (*eval_file_of(state, run_dir), "val_file")  # an SFT run without one: refused
+    repo, sha = state.get("dataset_repo"), state.get("data_sha")
+    if not (isinstance(repo, str) and repo and isinstance(sha, str) and sha):
+        raise Refused(f"train run {state.get('run_id')} records no dataset revision: no eval file")
+    plan = file_plan("sft", "grounded" if state.get("variant") == "grounded" else "plain")
+    names = [n for n in (plan.val, plan.legacy_val) if n]
+    local = run_dir / "inputs" / "data"
+    deps.hub.download_snapshot(repo, "dataset", sha, local, allow_patterns=names)
+    for rel in names:
+        if has_rows(local / rel):
+            return rel, local / rel, "dataset"
+    raise Refused(
+        f"OPSD run {state.get('run_id')}: {' or '.join(names)} is missing or empty in "
+        f"{repo}@{sha[:12]}: no eval file to generate on"
+    )
+
+
 def find_adapter(run_dir: Path, override: Path | None, runs_dir: Path | None = None) -> Path:
     """``--adapter`` (a directory under ``runs_dir``, the only tree the container mounts), else the
     final record's ``last_model_checkpoint``, else the highest ``checkpoint-N`` under ``output``.
@@ -127,6 +164,50 @@ def find_adapter(run_dir: Path, override: Path | None, runs_dir: Path | None = N
     if not found:
         raise Refused(f"no checkpoint under {output}: pass --adapter <dir>")
     return found[-1][1]
+
+
+def final_adapter(deps: RunDeps, state: Mapping[str, Any], run_dir: Path) -> Path | None:
+    """The run's final checkpoint, or ``None`` while its train job is not done (no checkpoint is
+    final yet)."""
+    try:
+        require_train_done(deps, state)
+        return find_adapter(run_dir, None, deps.settings.cxv_runs_dir).resolve()
+    except Refused:
+        return None
+
+
+def checkpoint_suffix(
+    deps: RunDeps, state: Mapping[str, Any], run_dir: Path, adapter: Path | None
+) -> str | None:
+    """``None`` for the run's final checkpoint (no ``--adapter``, or one naming it once the train
+    job is done), else the adapter directory's name made filename-safe (``checkpoint-300``)."""
+    if adapter is None:
+        return None
+    path = adapter.resolve()
+    if path == final_adapter(deps, state, run_dir):
+        return None
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", path.name).strip("-") or "adapter"
+
+
+_CKPT_NAME = re.compile(r"checkpoint-\d+")
+
+
+def named_checkpoint(run_dir: Path, name: str) -> Path:
+    """``output/**/<name>`` for ``checkpoint-<N>``; refuses a bad name, a missing or an ambiguous
+    checkpoint (a resumed run can hold one step in two folders)."""
+    if not _CKPT_NAME.fullmatch(name):
+        raise Refused(f"'{name}' is not a checkpoint name (checkpoint-<N>)")
+    try:
+        found = [p for _, p in drift.checkpoints(run_dir) if p.name == name]
+    except drift.DriftError as exc:
+        raise Refused(str(exc)) from None
+    if not found:
+        raise Refused(f"no {name} under {run_dir / 'output'}")
+    return found[0]
+
+
+def gen_dir_of(run_dir: Path, suffix: str | None) -> Path:
+    return run_dir / (GEN_DIR if suffix is None else f"{GEN_DIR}-{suffix}")
 
 
 def _split(row: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
@@ -241,6 +322,8 @@ def run_tags(
     rel: str,
     sha: str,
     adapter: Path,
+    checkpoint: str | None = None,
+    eval_source: str = "val_file",
 ) -> dict[str, str]:
     tags = {
         **ctx,
@@ -251,6 +334,10 @@ def run_tags(
         "cxv.eval_sha256": sha,
         "cxv.adapter": str(adapter),
     }
+    if checkpoint:
+        tags["cxv.checkpoint"] = checkpoint
+    if eval_source != "val_file":
+        tags["cxv.eval_file_source"] = eval_source
     for tag, key in (
         ("cxv.data_tag", "data_tag"),
         ("cxv.data_sha", "data_sha"),
@@ -308,48 +395,53 @@ def _generate(
         raise Refused(f"'{opts.run_id}' is not a train run id")
     run_dir = deps.settings.cxv_runs_dir / opts.run_id
     if opts.score_only:
-        return _finish(deps, opts, run_dir, log_, backend)
+        suffix = None
+        if opts.adapter is not None:
+            suffix = checkpoint_suffix(deps, _load_state(deps, opts.run_id), run_dir, opts.adapter)
+        return _finish(deps, opts, gen_dir_of(run_dir, suffix), log_, backend)
     state = _load_state(deps, opts.run_id)
-    gen_dir = run_dir / GEN_DIR
+    resolved = yaml.safe_load((run_dir / "resolved.yaml").read_text())
+    if opts.adapter is None:
+        require_train_done(deps, state)
+    adapter = find_adapter(run_dir, opts.adapter, deps.settings.cxv_runs_dir)
+    suffix = checkpoint_suffix(deps, state, run_dir, opts.adapter)
+    gen_dir = gen_dir_of(run_dir, suffix)
     if (gen_dir / STATE_FILE).is_file():
         raise Refused(
             f"{gen_dir / STATE_FILE} exists: use --score-only, or remove {gen_dir} to start over"
         )
-    resolved = yaml.safe_load((run_dir / "resolved.yaml").read_text())
-    rel, eval_path = eval_file_of(state, run_dir)
-    if opts.adapter is None:
-        require_train_done(deps, state)
-    adapter = find_adapter(run_dir, opts.adapter, deps.settings.cxv_runs_dir)
+    rel, eval_path, source = resolve_eval_file(deps, state, run_dir)
     deps.tracker.check_server()
     doc = prepare_inputs(eval_path, gen_dir)
     (gen_dir / REPLIES_FILE).unlink(missing_ok=True)  # ms-swift appends to result_path
     ctx = context_of(opts)
-    tags = run_tags(state, ctx, rel, doc["eval_sha256"], adapter)
+    tags = run_tags(state, ctx, rel, doc["eval_sha256"], adapter, suffix, source)
     params = {**infer_params(resolved), "ms_swift_commit": ms_swift_commit(deps.repo)}
     params["adapter"] = str(adapter)
     params["n"] = str(doc["n"])
+    name = f"gen-{opts.run_id}" + (f"@{suffix}" if suffix else "")
     gen_state = _start(
-        deps, opts, state, (tags, params, ctx), infer_argv(resolved, adapter, gen_dir)
+        deps, opts, state, (name, tags, params, ctx), infer_argv(resolved, adapter, gen_dir)
     )
     gen_state.update(eval_file=rel, eval_sha256=doc["eval_sha256"], n=doc["n"])
-    gen_state["adapter"] = str(adapter)
+    gen_state.update(adapter=str(adapter), checkpoint=suffix, eval_file_source=source)
     _save(gen_dir, gen_state)
     if not opts.wait:
         return EXIT_OK, {"status": "submitted", **_ids(gen_state)}
-    return _wait(deps, opts, run_dir, log_, backend)
+    return _wait(deps, opts, gen_dir, log_, backend)
 
 
 def _start(
     deps: RunDeps,
     opts: GenOptions,
     state: Mapping[str, Any],
-    meta: tuple[dict[str, str], dict[str, str], dict[str, str]],
+    meta: tuple[str, dict[str, str], dict[str, str], dict[str, str]],
     argv: list[str],
 ) -> dict[str, Any]:
-    tags, params, ctx = meta
+    name, tags, params, ctx = meta
     tracker = cast(GenTracker, deps.tracker)
     tracker.experiment_id()  # the configured experiment, never Default
-    eval_run = tracker.create_child_run(f"gen-{opts.run_id}", str(state["parent_run_id"]), tags)
+    eval_run = tracker.create_child_run(name, str(state["parent_run_id"]), tags)
     job_id: str | None = None
     try:
         tracker.log_params(eval_run, params)
@@ -392,11 +484,11 @@ def _save(gen_dir: Path, gen_state: Mapping[str, Any]) -> None:
 def _wait(
     deps: RunDeps,
     opts: GenOptions,
-    run_dir: Path,
+    gen_dir: Path,
     log_: Callable[[str], None],
     backend: TraceBackend | None,
 ) -> Result:
-    gen_state = json.loads((run_dir / GEN_DIR / STATE_FILE).read_text())
+    gen_state = json.loads((gen_dir / STATE_FILE).read_text())
     last = ""
     try:
         while True:
@@ -412,9 +504,10 @@ def _wait(
             "status": "interrupted",
             "run_id": opts.run_id,
             "hint": f"the job keeps running; resume with `cxv train generate {opts.run_id} "
-            "--score-only`",
+            + (f"--adapter {opts.adapter} " if opts.adapter else "")
+            + "--score-only`",
         }
-    return _finish(deps, opts, run_dir, log_, backend)
+    return _finish(deps, opts, gen_dir, log_, backend)
 
 
 # --- score ------------------------------------------------------------------------------------
@@ -423,11 +516,11 @@ def _wait(
 def _finish(
     deps: RunDeps,
     opts: GenOptions,
-    run_dir: Path,
+    gen_dir: Path,
     log_: Callable[[str], None],
     backend: TraceBackend | None,
 ) -> Result:
-    path = run_dir / GEN_DIR / STATE_FILE
+    path = gen_dir / STATE_FILE
     if not path.is_file():
         raise Refused(f"no generation was started for {opts.run_id} (no {path})")
     gen_state: dict[str, Any] = json.loads(path.read_text())
@@ -442,7 +535,7 @@ def _finish(
         return _fail(tracker, gen_state, job, ids)
     assert job.status == DONE
     try:
-        result = log_results(deps, run_dir, gen_state, job, backend or real_backend(deps), log_)
+        result = log_results(deps, gen_dir, gen_state, job, backend or real_backend(deps), log_)
     except Refused as exc:
         with suppress(Exception):
             tracker.set_tags(gen_state["eval_run_id"], {"cxv.failure": str(exc)[:500]})
@@ -451,7 +544,7 @@ def _finish(
         raise
     tracker.finish_run_if_running(gen_state["eval_run_id"])
     gen_state["result"], gen_state["finished"] = result, True
-    _save(run_dir / GEN_DIR, gen_state)
+    _save(gen_dir, gen_state)
     return EXIT_OK, result
 
 
@@ -541,13 +634,12 @@ def reply_metrics(replies: list[str], items: list[dict[str, Any]]) -> dict[str, 
 
 def log_results(
     deps: RunDeps,
-    run_dir: Path,
+    gen_dir: Path,
     gen_state: dict[str, Any],
     job: Job,
     backend: TraceBackend,
     log_: Callable[[str], None],
 ) -> dict[str, Any]:
-    gen_dir = run_dir / GEN_DIR
     doc = json.loads((gen_dir / ITEMS_FILE).read_text())
     items: list[dict[str, Any]] = doc["items"]
     replies = read_replies(gen_dir / REPLIES_FILE, items)

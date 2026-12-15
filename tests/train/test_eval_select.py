@@ -1137,3 +1137,87 @@ def test_same_dataset_records_the_test_sha_as_not_checked(
     params = tracker.client.get_run(out["mlflow_run_id"]).data.params
     assert params["candidate_test_sha256"] == "not checked (same dataset)"
     assert params["selection_source_sha256"] == hashlib.sha256(_source_bytes(selection)).hexdigest()
+
+
+# --- checkpoint choice (3.7) ------------------------------------------------------------------
+
+
+def test_candidate_checkpoint_is_its_own_comparison(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path, tracker: Tracker
+) -> None:
+    cand_dir = runs[0]
+    (cand_dir / "output" / "checkpoint-10").mkdir()
+    mid = dataclasses.replace(opts(selection), candidate_checkpoint="checkpoint-10")
+    code, out = run(deps, dataclasses.replace(mid, wait=False))
+    assert code == 0 and out["status"] == "submitted", out
+    cand_job, ref_job = sorted(jobs(deps), key=lambda j: CAND not in str(j.command))
+    i = cand_job.command.index
+    assert cand_job.command[i("--adapters") + 1] == str(cand_dir / "output" / "checkpoint-10")
+    assert f"/{CAND}@checkpoint-10/" in cand_job.command[i("--result_path") + 1]
+    assert ref_job.command[ref_job.command.index("--adapters") + 1].endswith("checkpoint-20")
+    # no option: the plain comparison is a different eval run with its own replies job
+    code, plain = run(deps, opts(selection, wait=False))
+    assert plain["mlflow_run_id"] != out["mlflow_run_id"]
+    assert len(jobs(deps)) == 3  # the reference replies are shared, the candidate's are not
+    plain_job = [j for j in jobs(deps) if j.job_id not in (cand_job.job_id, ref_job.job_id)][0]
+    assert plain_job.command[plain_job.command.index("--adapters") + 1].endswith("checkpoint-20")
+    assert f"/{CAND}/" in plain_job.command[plain_job.command.index("--result_path") + 1]
+    # the final checkpoint named explicitly is the plain comparison, not a third one
+    final = dataclasses.replace(opts(selection), candidate_checkpoint="checkpoint-20", wait=False)
+    code, again = run(deps, final)
+    assert again["mlflow_run_id"] == plain["mlflow_run_id"] and len(jobs(deps)) == 3
+    finish(deps, "x")
+    code, res = run(deps, mid)
+    assert code == 0 and res["status"] == "finished", res
+    assert res["summary"].endswith(f"select-{CAND}@checkpoint-10-vs-{REF}.md")
+    assert "Candidate checkpoint: `checkpoint-10`" in Path(res["summary"]).read_text()
+    r = tracker.client.get_run(res["mlflow_run_id"])
+    assert r.data.tags["cxv.checkpoint"] == "checkpoint-10"
+    assert r.data.tags["mlflow.runName"] == f"select-{CAND}@checkpoint-10-vs-{REF}"
+    assert r.data.params["candidate_checkpoint"] == "checkpoint-10"
+    assert r.data.params["candidate_adapter"].endswith("@checkpoint-10")
+    calls = json.loads((deps.settings.cxv_runs_dir / "eval-select" / "calls.json").read_text())
+    assert [k for k in calls if f"{CAND}@checkpoint-10 vs" in k or "@checkpoint-10 vs" in k]
+    # the plain comparison has no checkpoint tag and its own ceiling
+    code, res2 = run(deps, opts(selection))
+    assert res2["mlflow_run_id"] == plain["mlflow_run_id"]
+    assert "cxv.checkpoint" not in tracker.client.get_run(res2["mlflow_run_id"]).data.tags
+    assert (
+        len(
+            [
+                k
+                for k in json.loads(
+                    (deps.settings.cxv_runs_dir / "eval-select" / "calls.json").read_text()
+                )
+                if "@checkpoint-10" not in k
+            ]
+        )
+        == 1
+    )
+
+
+def test_candidate_checkpoint_refusals(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path
+) -> None:
+    for bad in ("checkpoint-99", "../output", "final"):
+        o = dataclasses.replace(opts(selection), candidate_checkpoint=bad)
+        code, out = run(deps, o)
+        assert code == 3 and out["status"] == "refused", out
+    assert jobs(deps) == []
+    # the candidate's checkpoint against the same run's final one is a real comparison
+    (runs[0] / "output" / "checkpoint-10").mkdir()
+    o = dataclasses.replace(opts(selection), reference=CAND, candidate_checkpoint="checkpoint-10")
+    assert run(deps, dataclasses.replace(o, wait=False))[0] == 0
+    # ... but naming the final checkpoint against itself is not
+    same = dataclasses.replace(o, candidate_checkpoint="checkpoint-20")
+    code, out = run(deps, same)
+    assert code == 3 and "same run" in out["error"]
+
+
+def test_cli_select_has_the_candidate_checkpoint_option() -> None:
+    from typer.testing import CliRunner
+
+    from cx_voice.cli import app
+
+    out = CliRunner().invoke(app, ["eval", "select", "--help"])
+    assert out.exit_code == 0 and "--candidate-checkpoint" in out.output
