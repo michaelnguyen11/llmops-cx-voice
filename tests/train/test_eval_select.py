@@ -1219,5 +1219,25 @@ def test_cli_select_has_the_candidate_checkpoint_option() -> None:
 
     from cx_voice.cli import app
 
-    out = CliRunner().invoke(app, ["eval", "select", "--help"])
+    env = {"NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "200", "FORCE_COLOR": None}
+    out = CliRunner().invoke(app, ["eval", "select", "--help"], env=env)
     assert out.exit_code == 0 and "--candidate-checkpoint" in out.output
+
+
+def test_mid_run_candidate_checkpoint_is_refused_without_an_orphan_run(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path, tracker: Tracker
+) -> None:
+    (runs[0] / "output" / "checkpoint-10").mkdir()
+    path = runs[0] / "train_run.json"
+    state = json.loads(path.read_text())
+    state.update(finished=False, job_id="running-job")
+    path.write_text(json.dumps(state))
+    job = deps.queue.submit(["swift", "sft", "x"], "swift", {})
+    state["job_id"] = job.job_id
+    path.write_text(json.dumps(state))
+    before = len(tracker.client.search_runs([tracker.experiment_id()]))
+    o = dataclasses.replace(opts(selection), candidate_checkpoint="checkpoint-10")
+    code, out = run(deps, o)
+    assert code == 3 and "not done" in out["error"], out
+    assert len(tracker.client.search_runs([tracker.experiment_id()])) == before
+    assert len(jobs(deps)) == 1  # only the train job

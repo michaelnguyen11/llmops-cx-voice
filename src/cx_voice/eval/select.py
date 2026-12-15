@@ -213,6 +213,7 @@ def _side(
 ) -> Side:
     state = _load_state(deps, run_id)
     if checkpoint is not None:
+        require_train_done(deps, state)  # before any identity or eval run: no orphan RUNNING run
         run_dir = deps.settings.cxv_runs_dir / run_id
         path = named_checkpoint(run_dir, checkpoint)  # refuses a missing one before any job
         if path.resolve() == final_adapter(deps, state, run_dir):

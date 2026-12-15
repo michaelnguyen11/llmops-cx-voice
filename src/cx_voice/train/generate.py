@@ -100,6 +100,8 @@ class GenOptions:
     adapter: Path | None = None
     wait: bool = True
     score_only: bool = False
+    allow_eval_mismatch: bool = False
+    """OPSD run: generate even when its eval file differs from the start adapter's SFT run's."""
     session: str | None = None
     task: str | None = None
     pr: str | None = None
@@ -125,7 +127,7 @@ def resolve_eval_file(
     """``(relative name, path, source)`` of the eval file: the run's own ``val_file`` (source
     ``val_file``), else for an OPSD run the voice test file of its dataset revision (source
     ``dataset``). Refuses (exit 3) when neither can be resolved."""
-    if state.get("val_file") or not str(state.get("run_id", "")).startswith("rlhf-"):
+    if state.get("val_file") or state.get("kind") != "rlhf":
         return (*eval_file_of(state, run_dir), "val_file")  # an SFT run without one: refused
     repo, sha = state.get("dataset_repo"), state.get("data_sha")
     if not (isinstance(repo, str) and repo and isinstance(sha, str) and sha):
@@ -134,11 +136,20 @@ def resolve_eval_file(
     names = [n for n in (plan.val, plan.legacy_val) if n]
     local = run_dir / "inputs" / "data"
     deps.hub.download_snapshot(repo, "dataset", sha, local, allow_patterns=names)
-    for rel in names:
-        if has_rows(local / rel):
-            return rel, local / rel, "dataset"
+    # the rule of `cxv train run` (run.py `_prepare_in`): the legacy dev file only when the test
+    # file does not exist at all; an existing but empty test file is never replaced
+    rel = plan.val
+    if (
+        rel
+        and not (local / rel).exists()
+        and plan.legacy_val
+        and (local / plan.legacy_val).exists()
+    ):
+        rel = plan.legacy_val
+    if rel and has_rows(local / rel):
+        return rel, local / rel, "dataset"
     raise Refused(
-        f"OPSD run {state.get('run_id')}: {' or '.join(names)} is missing or empty in "
+        f"OPSD run {state.get('run_id')}: {rel} is missing or empty in "
         f"{repo}@{sha[:12]}: no eval file to generate on"
     )
 
@@ -204,6 +215,86 @@ def named_checkpoint(run_dir: Path, name: str) -> Path:
     if not found:
         raise Refused(f"no {name} under {run_dir / 'output'}")
     return found[0]
+
+
+def gen_dir_of_adapter(run_dir: Path, adapter: Path) -> Path:
+    """The generation dir that recorded this adapter (``--score-only --adapter``): found by what
+    ``state.json`` says, not by a name, because whether a checkpoint is the run's final one changes
+    while the train job runs. Refuses on none or several."""
+    want = str(adapter.resolve())
+    found = [
+        p.parent
+        for p in sorted(run_dir.glob(f"{GEN_DIR}*/{STATE_FILE}"))
+        if _recorded_adapter(p) == want
+    ]
+    if len(found) != 1:
+        raise Refused(
+            f"{len(found)} generations of {run_dir.name} recorded adapter {want}: "
+            + ("start one without --score-only" if not found else f"remove all but one of {found}")
+        )
+    return found[0]
+
+
+def _recorded_adapter(state_path: Path) -> str | None:
+    try:
+        doc = json.loads(state_path.read_text())
+    except (OSError, ValueError):
+        return None
+    adapter = doc.get("adapter") if isinstance(doc, dict) else None
+    return adapter if isinstance(adapter, str) else None
+
+
+def check_checkpoint_of_run(run_dir: Path, adapter: Path) -> None:
+    """A non-final ``--adapter`` must be a checkpoint of THIS run (under ``<run_dir>/output``: it
+    is labelled as the run's) and unambiguous (a resumed run can hold one step in two folders)."""
+    if not adapter.resolve().is_relative_to((run_dir / "output").resolve()):
+        raise Refused(
+            f"--adapter {adapter} is not under {run_dir / 'output'}: a checkpoint other than the "
+            "run's final one must belong to the run"
+        )
+    try:
+        drift.checkpoints(run_dir)
+    except drift.DriftError as exc:
+        raise Refused(str(exc)) from None
+
+
+def check_not_generated(run_dir: Path, adapter: Path) -> None:
+    for p in sorted(run_dir.glob(f"{GEN_DIR}*/{STATE_FILE}")):
+        if _recorded_adapter(p) == str(adapter.resolve()):
+            raise Refused(
+                f"{p} already records adapter {adapter}: use --score-only --adapter, or remove "
+                f"{p.parent} to start over"
+            )
+
+
+def _start_eval_sha(start_dir: Path) -> str | None:
+    """sha256 of the eval file of a local SFT run: its generation's, else its val file's."""
+    try:
+        sha = json.loads((start_dir / GEN_DIR / STATE_FILE).read_text()).get("eval_sha256")
+        if isinstance(sha, str):
+            return sha
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        sft = json.loads((start_dir / "train_run.json").read_text())
+        val = start_dir / "inputs" / "data" / str(sft["val_file"])
+        return hashlib.sha256(val.read_bytes()).hexdigest()
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def eval_match(deps: RunDeps, state: Mapping[str, Any], sha: str) -> str:
+    """``same``, ``different`` or ``unknown``: this eval file against the one the start adapter's
+    SFT run (a local run named by ``start_adapter.path``) was generated or validated on."""
+    start = state.get("start_adapter")
+    name = Path(str(start.get("path", ""))).name if isinstance(start, dict) else ""
+    if not _RUN_ID.fullmatch(name):
+        return "unknown"
+    start_dir = deps.settings.cxv_runs_dir / name
+    theirs = _start_eval_sha(start_dir)
+    if theirs is None:
+        return "unknown"
+    return "same" if theirs == sha else "different"
 
 
 def gen_dir_of(run_dir: Path, suffix: str | None) -> Path:
@@ -395,27 +486,45 @@ def _generate(
         raise Refused(f"'{opts.run_id}' is not a train run id")
     run_dir = deps.settings.cxv_runs_dir / opts.run_id
     if opts.score_only:
-        suffix = None
+        gen_dir = run_dir / GEN_DIR
         if opts.adapter is not None:
-            suffix = checkpoint_suffix(deps, _load_state(deps, opts.run_id), run_dir, opts.adapter)
-        return _finish(deps, opts, gen_dir_of(run_dir, suffix), log_, backend)
+            gen_dir = gen_dir_of_adapter(run_dir, opts.adapter)
+        return _finish(deps, opts, gen_dir, log_, backend)
     state = _load_state(deps, opts.run_id)
     resolved = yaml.safe_load((run_dir / "resolved.yaml").read_text())
     if opts.adapter is None:
         require_train_done(deps, state)
     adapter = find_adapter(run_dir, opts.adapter, deps.settings.cxv_runs_dir)
     suffix = checkpoint_suffix(deps, state, run_dir, opts.adapter)
+    if suffix:
+        check_checkpoint_of_run(run_dir, adapter)
+    check_not_generated(run_dir, adapter)
     gen_dir = gen_dir_of(run_dir, suffix)
     if (gen_dir / STATE_FILE).is_file():
         raise Refused(
             f"{gen_dir / STATE_FILE} exists: use --score-only, or remove {gen_dir} to start over"
         )
     rel, eval_path, source = resolve_eval_file(deps, state, run_dir)
+    match = None
+    if source == "dataset":
+        match = eval_match(deps, state, hashlib.sha256(eval_path.read_bytes()).hexdigest())
+        if match == "different" and not opts.allow_eval_mismatch:
+            raise Refused(
+                f"{rel} of the OPSD run's dataset revision differs from the file the start "
+                "adapter's SFT run used: its L1 numbers would not be comparable; pass "
+                "--allow-eval-mismatch to generate anyway"
+            )
+        if match == "unknown":
+            log_("warning: cannot tell whether the start adapter's SFT run used this eval file")
     deps.tracker.check_server()
     doc = prepare_inputs(eval_path, gen_dir)
     (gen_dir / REPLIES_FILE).unlink(missing_ok=True)  # ms-swift appends to result_path
     ctx = context_of(opts)
     tags = run_tags(state, ctx, rel, doc["eval_sha256"], adapter, suffix, source)
+    if match:
+        tags["cxv.eval_match"] = match
+        if match == "different":
+            tags["cxv.eval_match_overridden"] = "true"
     params = {**infer_params(resolved), "ms_swift_commit": ms_swift_commit(deps.repo)}
     params["adapter"] = str(adapter)
     params["n"] = str(doc["n"])

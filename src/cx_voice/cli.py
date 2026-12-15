@@ -389,6 +389,14 @@ def train_generate(
         bool,
         typer.Option("--score-only", help="Log the replies of an earlier --no-wait generation"),
     ] = False,
+    allow_eval_mismatch: Annotated[
+        bool,
+        typer.Option(
+            "--allow-eval-mismatch",
+            help="OPSD run: generate even when its eval file differs from the one the start "
+            "adapter's SFT run used (tagged cxv.eval_match=different)",
+        ),
+    ] = False,
     session: Annotated[
         str | None, typer.Option(help="Tag cxv.session (default: env CXV_SESSION)")
     ] = None,
@@ -406,7 +414,7 @@ def train_generate(
     """
     from cx_voice.train import generate as gen
 
-    opts = gen.GenOptions(run_id, adapter, wait, score_only, session, task, pr)
+    opts = gen.GenOptions(run_id, adapter, wait, score_only, allow_eval_mismatch, session, task, pr)
     code, payload = gen.generate(_train_deps(_settings()), opts, _err)
     _emit(payload, code)
 

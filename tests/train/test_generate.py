@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
@@ -636,6 +637,9 @@ def test_opsd_grounded_uses_the_grounded_test_file(deps: RunDeps, opsd_run: Path
     path.write_text(json.dumps(state))
     code, out = gen.generate(deps, gen_opts(), lambda _m: None)
     assert code == 3 and "grounded/sft/test.jsonl" in out["error"]  # empty in the fake
+    # an existing but empty test file is never replaced by the legacy dev file (as in `train run`)
+    hub.dataset_files["grounded/sft/dev.jsonl"] = json.dumps(row(0)) + "\n"
+    assert gen.generate(deps, gen_opts(), lambda _m: None)[0] == 3
     hub.dataset_files["grounded/sft/test.jsonl"] = json.dumps(row(0)) + "\n"
     code, out = gen.generate(deps, gen_opts(), lambda _m: None)
     assert code == 0, out
@@ -654,5 +658,124 @@ def test_sft_checkpoint_other_than_final_gets_its_own_names(deps: RunDeps, train
 
 
 def test_cli_generate_help_mentions_the_checkpoint() -> None:
-    result = runner.invoke(app, ["train", "generate", "--help"])
+    env = {"NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "200", "FORCE_COLOR": None}
+    result = runner.invoke(app, ["train", "generate", "--help"], env=env)
     assert result.exit_code == 0 and "gen-<run_id>@<dir" in " ".join(result.output.split())
+    assert "--allow-eval-mismatch" in result.output
+
+
+def _running(deps: RunDeps, run_dir: Path) -> None:
+    """The train job is still running: no checkpoint is final yet."""
+    path = run_dir / "train_run.json"
+    state = json.loads(path.read_text())
+    job = deps.queue.submit(["swift", "rlhf", "x"], "swift", {})
+    state.update(finished=False, job_id=job.job_id)
+    path.write_text(json.dumps(state))
+    (run_dir / "output" / "logging.jsonl").unlink()
+
+
+def test_score_only_after_the_checkpoint_became_final(deps: RunDeps, opsd_run: Path) -> None:
+    ckpt = opsd_run / "output" / "checkpoint-30"
+    _running(deps, opsd_run)
+    out = gen.generate(deps, gen_opts(adapter=ckpt), lambda _m: None)[1]  # mid-run: non-final name
+    assert (opsd_run / "generate-checkpoint-30" / "state.json").is_file()
+    # the job ends and checkpoint-30 is now the final one
+    path = opsd_run / "train_run.json"
+    state = json.loads(path.read_text())
+    state["finished"] = True
+    path.write_text(json.dumps(state))
+    finish_job(deps, opsd_run, out["job_id"])
+    gen_dir = opsd_run / "generate-checkpoint-30"
+    items = json.loads((gen_dir / "items.json").read_text())["items"]
+    rows = [
+        {"response": "ok", "messages": [*i["context"], {"role": "assistant", "content": "ok"}]}
+        for i in items
+    ]
+    (gen_dir / "replies.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    code, res = gen.generate(
+        deps, gen_opts(adapter=ckpt, score_only=True), lambda _m: None, fake_backend(FakeSink())
+    )
+    assert code == 0 and res["status"] == "finished", res
+    assert deps.tracker.client.get_run(out["eval_run_id"]).info.status == "FINISHED"
+    # and generating it again under the plain name is refused: replies exist already
+    code, err = gen.generate(deps, gen_opts(adapter=ckpt), lambda _m: None)
+    assert code == 3 and "already records adapter" in err["error"]
+
+
+def test_score_only_refuses_zero_or_several_matches(deps: RunDeps, opsd_run: Path) -> None:
+    ckpt = opsd_run / "output" / "checkpoint-10"
+    code, err = gen.generate(deps, gen_opts(adapter=ckpt, score_only=True), lambda _m: None)
+    assert code == 3 and "0 generations" in err["error"]
+    gen.generate(deps, gen_opts(adapter=ckpt), lambda _m: None)
+    twin = opsd_run / "generate-copy"
+    twin.mkdir()
+    (twin / "state.json").write_text((opsd_run / "generate-checkpoint-10/state.json").read_text())
+    code, err = gen.generate(deps, gen_opts(adapter=ckpt, score_only=True), lambda _m: None)
+    assert code == 3 and "2 generations" in err["error"]
+
+
+def test_non_final_adapter_of_another_run_is_refused(
+    deps: RunDeps, opsd_run: Path, train_run: Path
+) -> None:
+    foreign = train_run / "output" / "checkpoint-10"  # under $CXV_RUNS_DIR, but another run's
+    code, err = gen.generate(deps, gen_opts(adapter=foreign), lambda _m: None)
+    assert code == 3 and "not under" in err["error"] and "output" in err["error"]
+    assert not list(opsd_run.glob("generate*"))
+
+
+def test_ambiguous_checkpoint_of_a_resumed_run_is_refused(deps: RunDeps, opsd_run: Path) -> None:
+    (opsd_run / "output" / "v1-x" / "checkpoint-10").mkdir(parents=True)
+    dup = opsd_run / "output" / "v0-x" / "checkpoint-10"
+    dup.mkdir(parents=True)
+    code, err = gen.generate(deps, gen_opts(adapter=dup), lambda _m: None)
+    assert code == 3 and "more than once" in err["error"]
+
+
+def _start_run(deps: RunDeps, opsd_run: Path, test_rows: int, with_generate: bool) -> None:
+    sft_id = "sft-20261210T080000Z-000009"
+    sft = deps.settings.cxv_runs_dir / sft_id
+    write_jsonl(sft / "inputs" / "data" / "sft" / "test.jsonl", [row(i) for i in range(test_rows)])
+    (sft / "train_run.json").write_text(json.dumps({"val_file": "sft/test.jsonl"}))
+    path = opsd_run / "train_run.json"
+    state = json.loads(path.read_text())
+    state["start_adapter"] = {"repo": "r", "path": f"runs/{sft_id}", "revision": "x", "sha": "s"}
+    path.write_text(json.dumps(state))
+    if with_generate:
+        import hashlib
+
+        sha = hashlib.sha256((sft / "inputs/data/sft/test.jsonl").read_bytes()).hexdigest()
+        (sft / "generate").mkdir()
+        (sft / "generate" / "state.json").write_text(json.dumps({"eval_sha256": sha}))
+
+
+def test_eval_file_matching_the_start_run_is_tagged_same(deps: RunDeps, opsd_run: Path) -> None:
+    _start_run(deps, opsd_run, test_rows=2, with_generate=True)
+    out = gen.generate(deps, gen_opts(), lambda _m: None)[1]
+    assert deps.tracker.get_run_tags(out["eval_run_id"])["cxv.eval_match"] == "same"
+
+
+def test_eval_file_differing_from_the_start_run_is_refused_unless_allowed(
+    deps: RunDeps, opsd_run: Path
+) -> None:
+    _start_run(deps, opsd_run, test_rows=3, with_generate=True)
+    code, err = gen.generate(deps, gen_opts(), lambda _m: None)
+    assert code == 3 and "--allow-eval-mismatch" in err["error"]
+    assert not (opsd_run / "generate" / "state.json").exists()
+    out = gen.generate(deps, gen_opts(allow_eval_mismatch=True), lambda _m: None)[1]
+    tags = deps.tracker.get_run_tags(out["eval_run_id"])
+    assert tags["cxv.eval_match"] == "different" and tags["cxv.eval_match_overridden"] == "true"
+
+
+def test_eval_match_falls_back_to_the_start_runs_val_file_then_unknown(
+    deps: RunDeps, opsd_run: Path
+) -> None:
+    _start_run(deps, opsd_run, test_rows=2, with_generate=False)  # no generate/: its val file
+    out = gen.generate(deps, gen_opts(), lambda _m: None)[1]
+    assert deps.tracker.get_run_tags(out["eval_run_id"])["cxv.eval_match"] == "same"
+    # a start run that is not on this host: unknown, with a warning
+    (opsd_run / "generate" / "state.json").unlink()
+    shutil.rmtree(deps.settings.cxv_runs_dir / "sft-20261210T080000Z-000009")
+    msgs: list[str] = []
+    out = gen.generate(deps, gen_opts(), msgs.append)[1]
+    assert deps.tracker.get_run_tags(out["eval_run_id"])["cxv.eval_match"] == "unknown"
+    assert any("warning" in m for m in msgs)
