@@ -51,7 +51,12 @@ Metrics (``cxv/`` prefix):
   ``cxv/probe_len_mean`` is the mean probe completion length. ``cxv/probe_kl_step0`` (~0
   expected) checks the set-up and is logged at MLflow step 0. The reference forward swaps the
   start weights in and back (exact copies in the parameter dtype); scoring keeps only the
-  completion positions' logits (``logits_to_keep``) for 4 sequences at a time. ``probe_kl`` is
+  completion positions' logits (``logits_to_keep``) for 4 sequences at a time. Each scoring
+  forward gets the inputs the GKD trainer gives its own forwards: the template's data collator
+  in the trainer's template context (``gkd_trainer.py:282-286``) minus ``labels`` (``:142``). For
+  Qwen3.5 that is the M-RoPE ``position_ids`` (``swift/template/templates/qwen.py:547-562``); a
+  bare ``input_ids`` call crashed in ``apply_rotary_pos_emb`` (see :func:`completion_logits`).
+  ``probe_kl`` is
   comparable only between runs with the same ``cxv.probe_sha256`` (the probe is drawn from the
   training rows of the dataset version).
 
@@ -179,17 +184,45 @@ def completion_length(tokens: Sequence[int], stop_ids: set[int], pad_id: int | N
     return n
 
 
-def completion_logits(model: Any, ids: Any, n_completion: int) -> Any:
-    """Logits predicting each of the last ``n_completion`` tokens of the 1-D ``ids``.
+def completion_logits(model: Any, inputs: Mapping[str, Any], n_completion: int) -> Any:
+    """Logits predicting each of the last ``n_completion`` tokens of the one sequence in ``inputs``.
+
+    ``inputs`` are the model's forward kwargs for one sequence, built the way the GKD trainer
+    builds them (``OpsdMetricsCallback._forward_inputs``), not a bare ``input_ids``. With
+    Qwen3.5 under ms-swift a bare call crashes: the template's post-encode hook
+    (``swift/template/base.py:1872-1888``, registered on the PEFT model in training,
+    ``swift/trainers/mixin.py:1071``) swaps ``input_ids`` for ``inputs_embeds``
+    (``swift/template/templates/qwen.py:479-493``), so transformers builds the M-RoPE positions
+    from ``model.rope_deltas`` (``modeling_qwen3_5.py:1491-1501``), which the probe's
+    ``generate`` left at shape ``[gen_batch, 1]`` (``:1828-1832``);
+    ``repeat_interleave(1 // gen_batch)`` gives a batch of 0 and ``apply_rotary_pos_emb`` fails.
+    Explicit ``position_ids`` skip that branch (``:1551``).
 
     Asks the model for the last ``n_completion + 1`` positions only (``logits_to_keep``), so the
     full ``[T, vocab]`` tensor is never built; the result is a copy, not a view.
     """
     try:
-        out = model(input_ids=ids[None], use_cache=False, logits_to_keep=n_completion + 1)
+        out = model(**inputs, use_cache=False, logits_to_keep=n_completion + 1)
     except TypeError:  # a model without logits_to_keep
-        out = model(input_ids=ids[None], use_cache=False)
+        out = model(**inputs, use_cache=False)
     return out.logits[0, -n_completion - 1 : -1].clone()
+
+
+@contextmanager
+def kept_rope_deltas(model: Any) -> Iterator[None]:
+    """Restore every module's ``rope_deltas`` on exit.
+
+    HF ``generate`` on an M-RoPE model sets ``model.model.rope_deltas`` to a ``[batch, 1]``
+    tensor (``modeling_qwen3_5.py:1828-1832``); the training forwards never call ``generate``
+    (rollouts are vLLM), so the probe puts back what was there (``None``) and leaves no stale
+    per-batch state behind.
+    """
+    saved = [(m, m.rope_deltas) for m in model.modules() if hasattr(m, "rope_deltas")]
+    try:
+        yield
+    finally:
+        for m, value in saved:
+            m.rope_deltas = value
 
 
 def sequence_kl(policy: Any, ref: Any) -> tuple[float, int]:
@@ -252,6 +285,21 @@ def _build_callback() -> type | None:
             with self.trainer._template_context(template, mode="transformers"):
                 enc = template.encode(TemplateInputs.from_dict({"messages": messages}))
             return list(enc["input_ids"])
+
+        def _forward_inputs(self, ids: list[int], device: Any) -> dict[str, Any]:
+            """One probe sequence as the GKD trainer feeds the model: collated by the template in
+            the trainer's template context (``gkd_trainer.py:282-286``), without ``labels``
+            (``gkd_trainer.py:142``). For Qwen3.5 this adds the M-RoPE ``position_ids``,
+            ``text_position_ids`` and ``attention_mask``
+            (``swift/template/templates/qwen.py:547-562``)."""
+            template = self.trainer.template
+            with self.trainer._template_context(template):
+                batch = template.data_collator([{"input_ids": ids}])
+            return {
+                k: v.to(device) if hasattr(v, "to") else v
+                for k, v in batch.items()
+                if k != "labels"
+            }
 
         def _mlflow(self, tags: dict[str, str], metrics: dict[str, float] | None = None) -> None:
             try:
@@ -372,17 +420,18 @@ def _build_callback() -> type | None:
                     disable_gradient_checkpointing(model, gc),
                 ):
                     torch.manual_seed(self.settings.seed)
-                    seqs = self._generate(model)
+                    with kept_rope_deltas(model):
+                        seqs = self._generate(model)
                     for i in range(0, len(seqs), SCORE_BATCH):
                         chunk = seqs[i : i + SCORE_BATCH]
-                        full = [torch.tensor(p + c, device=device) for p, c in chunk]
+                        full = [self._forward_inputs(p + c, device) for p, c in chunk]
                         pol = [
-                            completion_logits(model, ids, len(c))
-                            for ids, (_, c) in zip(full, chunk, strict=True)
+                            completion_logits(model, inputs, len(c))
+                            for inputs, (_, c) in zip(full, chunk, strict=True)
                         ]
                         with swapped(self._params, self._ref):
-                            for ids, (_, c), lp in zip(full, chunk, pol, strict=True):
-                                s, k = sequence_kl(lp, completion_logits(model, ids, len(c)))
+                            for inputs, (_, c), lp in zip(full, chunk, pol, strict=True):
+                                s, k = sequence_kl(lp, completion_logits(model, inputs, len(c)))
                                 total, tokens = total + s, tokens + k
                                 per_seq.append(s)
                         del pol
@@ -409,6 +458,7 @@ __all__ = [
     "OpsdMetricsCallback",
     "completion_length",
     "completion_logits",
+    "kept_rope_deltas",
     "load_metrics_settings",
     "sequence_kl",
     "snapshot",

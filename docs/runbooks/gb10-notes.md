@@ -92,6 +92,24 @@ Get or re-check a digest without pulling: `docker buildx imagetools inspect nvcr
 
 - `swift rlhf --rlhf_type gkd --use_vllm true --vllm_mode colocate` as one plain process died in vLLM engine init with `KeyError: 'RANK'` (`uniproc_executor.py` `_distributed_args`). The engine uses `external_launcher` (`swift/rlhf_trainers/rollout_mixin.py:526`); ms-swift sets the env via `set_default_ddp_config()` (`swift/utils/torch_utils.py:343-352`) only for GRPO (`swift/arguments/rlhf_args.py:345-346`). Fix: `plugins/single_process_dist.py` calls it at import (no-op under torchrun); both OPSD configs load it first (`tests/test_swift_configs.py::test_opsd_colocate_sets_single_process_dist`). Remove once ms-swift does this for GKD. [verified in source; in-image run pending]
 
+## OPSD KL probe crashed on Qwen3.5 at train begin (3.1, 2026-12-15)
+
+- The first probe past vLLM init died in `cxv_opsd_metrics` `_probe_kl` (`on_train_begin`): `RuntimeError: Sizes of tensors must match except in dimension 3` in `apply_rotary_pos_emb`. Cause: the probe scored with a bare `model(input_ids=...)`. ms-swift's post-encode hook on the PEFT model (`swift/trainers/mixin.py:1071`, `swift/template/base.py:1872-1888`) swaps `input_ids` for `inputs_embeds` in training mode (`swift/template/templates/qwen.py:479-493`), so transformers builds M-RoPE positions from `model.model.rope_deltas` (`modeling_qwen3_5.py:1491-1501`), which the probe's own HF `generate` had left at `[gen_batch, 1]` (`:1828-1832`); `repeat_interleave(1 // 8)` gives batch 0. Fix: score with the inputs the GKD trainer uses (template `data_collator` in the trainer's template context, `gkd_trainer.py:282-286`, which adds the M-RoPE `position_ids`) and restore `rope_deltas` after `generate`. `generate` itself is unaffected: `PeftModel.generate` calls the base model, which has no hook. [verified on CPU in the image: reproduced, fixed]
+
+## Pre-probe gate: tiny OPSD smoke (3.1, 2026-12-15)
+
+Run before every OPSD probe and before a full OPSD run, from the checkout that will run it:
+
+```bash
+CXV_DOCKER_CMD="sg docker -c" uv run pytest -m smoke tests/test_smoke_opsd.py -rxXs   # CPU, ~2 min
+```
+
+- What it runs: `scripts/gb10/smoke_opsd_tiny.py` in `cx-voice-swift:latest`, the real `swift rlhf` GKD path with the keys of `configs/swift/opsd-qwen35-4b.yaml` (plugins, `callbacks`, `log_completions`, LoRA, no `deepspeed`) and only sizes changed: a tiny random Qwen3.5 (4 layers, 3:1 linear/full attention like the 4B, real tokenizer from the HF cache, no download, `--network none`), 2 steps, the KL probe at start and every step (`probe_n: 2`, `gen_batch: 2`, mounted over `configs/train/opsd-metrics.yaml`). Passes when both steps finish and `cxv/probe_kl` and `cxv/completion_*` are in `logging.jsonl`. The checkout under test is mounted (never the queue's `worker-main`); env files are masked as in the queue.
+- `test_opsd_smoke_voice_rows` must pass. `test_opsd_smoke_mixed_rows` (voice rows plus one `opsd/base.jsonl`-style row) is expected to fail on a known ms-swift gap and xfails only on that error: a micro-batch with both kinds encodes a teacher view for every sample (`swift/rlhf_trainers/gkd_helpers.py:65-76`); a base row has `teacher_messages=None` (`swift/rl_core/data.py:97-98,117`) and `replace_assistant_response_with_ids` raises `'NoneType' object is not reversible` (`swift/rlhf_trainers/utils.py:903`). The plain OPSD run feeds `opsd/base.jsonl` (`cx_voice/train/run.py:298`; 6,235 of 20,782 rows in the 3.1 probe) with batch 4, so it would hit this at step 1. Open: how base rows enter OPSD (spec 2.3, M3). [verified on CPU]
+- CPU differences (`--mode cpu`): `use_vllm: false` (vLLM needs the GPU), `use_cpu: true`, `ddp_backend: gloo` (accelerate chose MPI for the one-rank group and DDP's first broadcast failed with `IndexError: map::at`), and `scripts/gb10/smoke_cpu_kernels.py` blocks the CUDA-only `causal_conv1d` / `fla` kernels so transformers uses its torch paths. Not covered on CPU: colocate vLLM (rollouts, weight sync, `sleep_level`, the RANK env from `single_process_dist.py`), the CUDA kernels, bf16 GPU numerics, memory.
+- GPU run (`CXV_SMOKE_GPU=1`, adds `--gpus all`, keeps colocate vLLM at utilization 0.1): a short GPU job outside `cxv queue`, because the queue mounts its own checkout. Run it only with the queue idle and `cx-voice-serve` stopped. [GPU run not yet done]
+- What it does not catch: a file missing from the queue worker's checkout (the queue mounts `worker-main`, not the checkout under test); check that `worker-main` is at the commit you tested.
+
 ## Unverified reports
 
 - Triton crashes and GDN compile errors on DGX Spark (NVIDIA forum topic 380704).

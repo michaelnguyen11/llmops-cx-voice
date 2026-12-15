@@ -1,0 +1,238 @@
+"""Tiny OPSD smoke: the real ``swift rlhf`` GKD path of ``configs/swift/opsd-qwen35-4b.yaml`` on a
+tiny Qwen3.5 (task 3.1). Runs INSIDE the swift image, with the checkout under test at
+``/workspace``. Launched by ``tests/test_smoke_opsd.py`` (``uv run pytest -m smoke``); see
+docs/runbooks/gb10-notes.md "Pre-probe gate".
+
+What it runs: ``swift rlhf <work>/opsd-smoke.yaml``, a copy of ``configs/swift/opsd-qwen35-4b.yaml``
+with that file's keys (rlhf_type gkd, LoRA, external_plugins, callbacks, log_completions, no
+deepspeed, ...) and only sizes, paths and logging changed (:func:`smoke_config`): a tiny
+Qwen3.5 (built here from a reduced copy of the pinned Qwen3.5-4B config, random weights, the
+real tokenizer from the local HF cache, no download), 5 voice OPSD rows with ``teacher_prompt``
+plus, with ``--rows mixed``, one ``opsd/base.jsonl``-style row (no ``teacher_prompt``), 2 steps,
+short completions. The OPSD metrics callback runs with the KL probe on at every step (settings
+file mounted over ``configs/train/opsd-metrics.yaml`` by the launcher).
+
+``--mode cpu``: ``use_vllm false`` (vLLM needs the GPU), ``use_cpu``, ``ddp_backend gloo`` and
+``smoke_cpu_kernels.py`` added to the plugins. ``--mode gpu``: the config's colocate vLLM (at
+utilization 0.1). Exit 0 only if ms-swift finished both
+steps and logged the probe KL and the completion metrics.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import resource
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+REPO = Path(__file__).resolve().parents[2]
+CONFIG = REPO / "configs" / "swift" / "opsd-qwen35-4b.yaml"
+CPU_SHIM = "scripts/gb10/smoke_cpu_kernels.py"
+TOKENIZER_FILES = [
+    "config.json",
+    "chat_template.jinja",
+    "merges.txt",
+    "preprocessor_config.json",
+    "tokenizer_config.json",
+    "tokenizer.json",
+    "video_preprocessor_config.json",
+    "vocab.json",
+]
+STEPS = 2
+PROBE_N = 2  # probe prompts; gen_batch 2 -> rope_deltas [2, 1] after generate, scoring batch 1
+MAX_COMPLETION = 16
+MAX_LENGTH = 512
+
+ROWS = [
+    ("Hi, my order hasn't arrived.", "Check the courier scan before promising a date."),
+    ("I was charged twice for one plan.", "Refunds for duplicates take 3-5 business days."),
+    ("I can't log in after the update.", "Ask for the error text; suggest a password reset."),
+    ("The license key says it's already used.", "One key covers two devices."),
+    ("Can I move to the annual plan?", "Annual saves two months; prorate the rest."),
+]
+
+
+def _load_yaml(path: Path) -> dict[str, Any]:
+    import yaml
+
+    data = yaml.safe_load(path.read_text())
+    assert isinstance(data, dict)
+    return data
+
+
+def build_tiny_model(out: Path, model_id: str, revision: str) -> None:
+    """A random-weight Qwen3.5 with the real tokenizer: the 4B config with small sizes."""
+    import torch
+    from huggingface_hub import snapshot_download
+    from transformers import AutoConfig, Qwen3_5ForConditionalGeneration
+
+    src = Path(
+        snapshot_download(
+            model_id, revision=revision, allow_patterns=TOKENIZER_FILES, local_files_only=True
+        )
+    )
+    cfg = json.loads((src / "config.json").read_text())
+    text = cfg["text_config"]
+    # Sizes kept to kernel-friendly values (head dims 64) so the same model runs in vLLM on the GPU.
+    text.update(
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=4,
+        layer_types=["linear_attention"] * 3 + ["full_attention"],  # the 4B's 3:1 pattern
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        linear_key_head_dim=64,
+        linear_value_head_dim=64,
+        linear_num_key_heads=1,
+        linear_num_value_heads=2,
+        mtp_num_hidden_layers=0,
+    )
+    rotary_half = int(text["head_dim"] * text["rope_parameters"]["partial_rotary_factor"]) // 2
+    text["rope_parameters"]["mrope_section"] = [3, 3, 2]
+    assert sum(text["rope_parameters"]["mrope_section"]) == rotary_half
+    cfg["vision_config"].update(
+        depth=1, hidden_size=64, intermediate_size=128, num_heads=2, out_hidden_size=128
+    )
+    out.mkdir(parents=True, exist_ok=True)
+    for name in TOKENIZER_FILES:
+        if name != "config.json" and (src / name).exists():
+            shutil.copyfile(src / name, out / name)
+    (out / "config.json").write_text(json.dumps(cfg, indent=2))
+    torch.manual_seed(0)
+    model = Qwen3_5ForConditionalGeneration(AutoConfig.from_pretrained(out))
+    model.to(torch.bfloat16).save_pretrained(out)
+
+
+def write_rows(path: Path, mixed: bool) -> None:
+    sys.path.insert(0, str(REPO / "src"))
+    from cx_voice.train.privileged import build_teacher_prompt
+
+    persona = "Warm, brief, plain text. Never claim to be human."
+    with path.open("w") as f:
+        for i, (user, note) in enumerate(ROWS):
+            msgs = [{"role": "user", "content": user}]
+            row = {
+                "messages": msgs,
+                "teacher_prompt": build_teacher_prompt(msgs, persona, [note]),
+                "teacher_id": "self",
+                "id": f"smoke:{i}",
+            }
+            f.write(json.dumps(row) + "\n")
+        if mixed:  # an opsd/base.jsonl row: no teacher view (spec 2.3)
+            base = {
+                "messages": [{"role": "user", "content": "Thanks, that worked!"}],
+                "teacher_id": "base",
+                "id": "smoke:base",
+            }
+            f.write(json.dumps(base) + "\n")
+
+
+def smoke_config(
+    cfg: dict[str, Any], mode: str, model: Path, data: Path, out: Path
+) -> dict[str, Any]:
+    """The OPSD config with only sizes, paths and logging changed (and vLLM off on the CPU)."""
+    overrides: dict[str, Any] = {
+        "model": str(model),
+        "model_type": "qwen3_5",  # a local dir has no hub id: what `Qwen/Qwen3.5-4B` resolves to
+        "template": "qwen3_5",
+        "dataset": [str(data)],
+        "output_dir": str(out),
+        "add_version": False,
+        "max_steps": STEPS,
+        "per_device_train_batch_size": 2,
+        "gradient_accumulation_steps": 1,
+        "lora_rank": 4,
+        "lora_alpha": 8,
+        "max_length": MAX_LENGTH,
+        "max_completion_length": MAX_COMPLETION,
+        "vllm_max_model_len": MAX_LENGTH + MAX_COMPLETION,
+        "logging_steps": 1,
+        "save_steps": STEPS,
+        "report_to": ["none"],  # no MLflow writes from a smoke
+        "dataloader_num_workers": 0,
+    }
+    out_cfg = {k: v for k, v in cfg.items() if k != "model_revision"}  # a local dir: no revision
+    out_cfg.update(overrides)
+    if mode == "cpu":
+        # vLLM needs the GPU; ms-swift refuses vllm_mode without use_vllm (rlhf_args.py:444-445).
+        out_cfg = {k: v for k, v in out_cfg.items() if not k.startswith("vllm_")}
+        out_cfg["use_vllm"] = False
+        out_cfg["use_cpu"] = True  # HF TrainingArguments; bf16 without a GPU is refused otherwise
+        # single_process_dist.py makes a one-rank process group; on CPU accelerate chose MPI here
+        # (the NGC torch has it) and DDP's first broadcast failed (`IndexError: map::at`).
+        out_cfg["ddp_backend"] = "gloo"
+        out_cfg["external_plugins"] = [*cfg["external_plugins"], CPU_SHIM]
+    else:
+        out_cfg["vllm_gpu_memory_utilization"] = 0.1
+    return out_cfg
+
+
+def check(out: Path) -> list[str]:
+    """Problems with the run's logs (empty list = pass)."""
+    logs = [json.loads(line) for line in (out / "logging.jsonl").read_text().splitlines() if line]
+    steps = [r for r in logs if "loss" in r or any(k.startswith("cxv/") for k in r)]
+    problems = []
+    if not any(r.get("global_step/max_steps", "").startswith(f"{STEPS}/") for r in logs):
+        problems.append(f"no log line for step {STEPS}/{STEPS}")
+    wanted = ("cxv/probe_kl", "cxv/probe_len_mean", "cxv/completion_n", "cxv/completion_len_mean")
+    for key in wanted:
+        if not any(key in r for r in steps):
+            problems.append(f"{key} never logged")
+    probe = out / "cxv_probe.json"
+    if not probe.is_file() or json.loads(probe.read_text())["probe_n"] != PROBE_N:
+        problems.append("cxv_probe.json missing or wrong probe_n")
+    return problems
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--mode", choices=["cpu", "gpu"], required=True)
+    ap.add_argument("--work", type=Path, required=True)
+    ap.add_argument(
+        "--rows",
+        choices=["voice", "mixed"],
+        default="mixed",
+        help="voice: teacher_prompt rows only; mixed: plus one opsd/base.jsonl-style row",
+    )
+    a = ap.parse_args()
+    cfg = _load_yaml(CONFIG)
+    work = a.work
+    model, data, out = work / "tiny-qwen35", work / "rows.jsonl", work / "out"
+    for d in (model, out):
+        shutil.rmtree(d, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    build_tiny_model(model, cfg["model"], cfg["model_revision"])
+    write_rows(data, mixed=a.rows == "mixed")
+    import yaml
+
+    smoke_yaml = work / "opsd-smoke.yaml"
+    smoke_yaml.write_text(yaml.safe_dump(smoke_config(cfg, a.mode, model, data, out)))
+    argv = ["swift", "rlhf", str(smoke_yaml)]
+    env = dict(os.environ)
+    if a.mode == "cpu":
+        env["CUDA_VISIBLE_DEVICES"] = ""
+    print("smoke:", " ".join(argv), flush=True)
+    start = time.monotonic()
+    rc = subprocess.run(argv, cwd=REPO, env=env).returncode
+    peak_gb = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024**2
+    print(f"smoke: swift rlhf exit {rc} in {time.monotonic() - start:.0f}s, "
+          f"peak RSS {peak_gb:.2f} GiB", flush=True)  # fmt: skip
+    if rc != 0:
+        return rc
+    problems = check(out)
+    for p in problems:
+        print("smoke: FAIL", p, flush=True)
+    if not problems:
+        print("smoke: PASS", flush=True)
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
