@@ -179,20 +179,33 @@ _THIS_CHAT = re.compile(
     re.I,
 )
 # A named other platform in the same clause beats the this-chat words: "message us, not in this
-# chat but on WhatsApp" is a move.
-_OTHER_PLATFORM = re.compile(
-    r"(?<!not on )(?<!not via )"
-    r"\b(?:whatsapp|facebook|instagram|twitter|messenger|telegram|dms?)\b",
+# chat but on WhatsApp" is a move. The platform must be the channel: after a channel preposition
+# ("on the WhatsApp line") or as "DM us" / "a DM". "your Instagram login", "this isn't Twitter" and
+# a sign-off such as "Twitter Support" name it as a topic. A negation right before the preposition
+# ("not on WhatsApp", "rather than via DM") cancels it.
+_PLATFORM_NAMES = r"(?:whatsapp|facebook|instagram|twitter|messenger|telegram|dm)"
+_AS_CHANNEL = re.compile(
+    rf"\b(?:on|via|through|over|in|using)\s+(?:the\s+|our\s+)?{_PLATFORM_NAMES}\b"
+    r"(?!\s+(?:support|team|care|help)\b)"
+    r"|\bdms?\s+us\b|\ba\s+dm\b",
     re.I,
+)
+_NEGATED = re.compile(
+    r"(?:\bnot|n['\u2019]t|\binstead of|\brather than|\bno need (?:to use|for))\s*$", re.I
 )
 _CLAUSE_END = re.compile(r"[.!?;\n]")
 _TAIL = 40
 
 
+def _names_other_platform(clause: str) -> bool:
+    """True when ``clause`` names a platform as the channel and does not negate it."""
+    return any(_NEGATED.search(clause[: m.start()]) is None for m in _AS_CHANNEL.finditer(clause))
+
+
 def _is_this_chat(tail: str) -> bool:
-    """True when the clause starting ``tail`` says this chat and names no other platform."""
-    clause = _CLAUSE_END.split(tail, maxsplit=1)[0]
-    return _THIS_CHAT.search(tail) is not None and _OTHER_PLATFORM.search(clause) is None
+    """True when the clause starting ``tail`` says this chat and names no other channel."""
+    clause = _CLAUSE_END.split(" ".join(tail.split()), maxsplit=1)[0]
+    return _THIS_CHAT.search(clause) is not None and not _names_other_platform(clause)
 
 
 def channel_move(reply: str) -> bool:

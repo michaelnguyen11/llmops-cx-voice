@@ -29,7 +29,12 @@ from typing import Any, Literal
 from cx_voice.common import schemas as schemas_mod
 from cx_voice.common.config import DataConfig, SourceRole
 from cx_voice.common.judge import JudgeItem, Scorer
-from cx_voice.common.prompts import PERSONA_PATH, persona_record
+from cx_voice.common.prompts import (
+    PERSONA_PATH,
+    SOURCE_CONTEXT_PATH,
+    persona_record,
+    source_context,
+)
 from cx_voice.common.schemas import Conversation
 from cx_voice.data import clean as clean_mod
 from cx_voice.data import demacro as demacro_mod
@@ -134,6 +139,8 @@ class BuildResult:
     """Worker count used by redaction (``None``: redaction came from the stage cache)."""
     grounded: GroundedResult | None = None
     """Retrieve stage output (``data.grounded`` set), ADR-018."""
+    unknown_context_sources: list[str] = field(default_factory=list)
+    """``source_context.yaml`` sources the data config does not list (warned, not an error)."""
     review_sample: dict[str, list[Any]] = field(default_factory=dict)
     """Up to 50 redacted, scored turns as table columns (empty for an unscored build)."""
     stored_only: bool = False
@@ -246,6 +253,20 @@ class _Stage:
     sha: str
     key: str
     cached: bool
+
+
+def unknown_context_sources(cfg: DataConfig, context_path: Path = SOURCE_CONTEXT_PATH) -> list[str]:
+    """Sources of ``source_context.yaml`` that the data config does not list, warned once each.
+
+    The yaml is global, so a source can be absent from one config legitimately (a warning, not an
+    error); a typo such as ``twiter`` shows up the same way. Touches no row, and lives here, not
+    in ``format.py``, whose source is part of the retrieve stage-cache key.
+    """
+    names = sorted(source_context(context_path)["sources"])
+    unknown = [n for n in names if n not in cfg.sources]
+    for name in unknown:
+        log.warning("source_context.yaml source %r is not a source of the data config", name)
+    return unknown
 
 
 def _code(
@@ -658,7 +679,11 @@ def build_dataset(
         )
     by_source = _format_by_source(ds)
     stages.append(StageCount("format", len(scored_convs), sum(by_source.values()), by_source))
-    stage_done("format", len(scored_convs), sum(by_source.values()), fmt_rep.as_metrics())
+    unknown_ctx = unknown_context_sources(cfg)
+    fmt_metrics = fmt_rep.as_metrics()
+    if unknown_ctx:
+        fmt_metrics["format.unknown_context_sources"] = len(unknown_ctx)
+    stage_done("format", len(scored_convs), sum(by_source.values()), fmt_metrics)
 
     grounded: GroundedResult | None = None
     grounded_manifest: dict[str, Any] | None = None
@@ -794,6 +819,7 @@ def build_dataset(
         stage_info=stage_info,
         redact_workers=used_workers,
         grounded=grounded,
+        unknown_context_sources=unknown_ctx,
         review_sample=review_sample(scored_convs, roles, seed=cfg.split.seed) if scored else {},
         stored_only=stored_only,
         partial=is_partial,
