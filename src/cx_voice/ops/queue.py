@@ -792,7 +792,9 @@ class JobQueue:
                         if once:
                             break
                         self._shutdown.wait(poll_s)
-                    elif job.note.startswith(REFUSED_PREFIX):
+                    elif any(
+                        p.startswith(REFUSED_PREFIX) for p in job.note.split("; ")
+                    ):  # notes append (_finish)
                         refused = True
         finally:
             for sig, handler in previous.items():

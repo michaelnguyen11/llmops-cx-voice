@@ -12,7 +12,15 @@ from test_jobtrack import FakeTracker
 
 from cx_voice.ops import jobtrack
 from cx_voice.ops.launcher import WORKER_SHA_ENV, capture_job_vars, worker_git_state
-from cx_voice.ops.queue import DONE, TRAIN_PARENT_ENV, Job, JobQueue, WorkerDeps, job_tags
+from cx_voice.ops.queue import (
+    DONE,
+    EXIT_REFUSED,
+    TRAIN_PARENT_ENV,
+    Job,
+    JobQueue,
+    WorkerDeps,
+    job_tags,
+)
 
 MakeDeps = Callable[..., WorkerDeps]
 
@@ -188,7 +196,8 @@ def test_finish_keeps_the_lineage_notes(
 ) -> None:
     serve.busy = True  # refused: _finish sets its own note
     job = queue.submit(["true"])
-    queue.worker(make_deps(repo=Path("/nonexistent/repo")), once=True)
+    rc = queue.worker(make_deps(repo=Path("/nonexistent/repo")), once=True)
+    assert rc == EXIT_REFUSED  # a note before `refused:` must not hide the refusal
     note = queue.status(job.job_id).note
     assert "worker git state unknown" in note
     assert "refused:" in note
