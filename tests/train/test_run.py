@@ -244,6 +244,7 @@ def test_submit_job_runs_and_tags(deps: RunDeps, tracker: Tracker) -> None:
     assert job.env == {
         "MLFLOW_RUN_ID": child,
         "CXV_PARENT_RUN_ID": parent,
+        "CXV_TRAIN_PARENT_RUN_ID": parent,
         "CXV_SESSION": "s1",
         "CXV_TASK": "2.3",
         "CXV_PR": "12",
@@ -1254,3 +1255,21 @@ def test_data_seed_is_in_every_swift_config_and_lineage(deps: RunDeps) -> None:
     _, rep = run(deps, dry_run=True)
     lin = json.loads((deps.settings.cxv_runs_dir / rep["run_id"] / "lineage.json").read_text())
     assert lin["data_seed"] == 42
+
+
+@pytest.mark.parametrize(("status", "mlflow"), [(FAILED, "FAILED"), (CANCELLED, "KILLED")])
+def test_finish_after_the_queue_ended_the_parent_still_tags_and_stays_ended(
+    deps: RunDeps, tracker: Tracker, hub: FakeHub, status: str, mlflow: str
+) -> None:
+    """R.7: the worker ends the parent when the job fails; `finish` then only adds tags."""
+    _, sub = run(deps, max_seconds=9000)
+    complete_job(deps, deps.settings.cxv_runs_dir / sub["run_id"], sub["job_id"], status)
+    job = deps.queue.status(sub["job_id"])
+    job.timed_out = True
+    deps.queue._save(job)
+    end = tracker.fail_run_if_running if status == FAILED else tracker.kill_run_if_running
+    end(sub["parent_run_id"])  # what the queue worker does
+    code, _ = finish(deps, sub["run_id"])
+    assert code == 1 and run_status(tracker, sub["parent_run_id"]) == mlflow
+    assert tags_of(tracker, sub["parent_run_id"])["cxv.stop_reason"] == "time_limit"
+    assert hub.uploads == []
