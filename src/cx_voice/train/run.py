@@ -317,6 +317,15 @@ def file_plan(kind: Kind, variant: str, no_base: bool = False) -> FilePlan:
     return FilePlan(("opsd/voice.jsonl", "opsd/base.jsonl"), None)
 
 
+def opsd_teacher_state_of(teacher_adapter: Mapping[str, Any] | None) -> str:
+    """``fixed`` (frozen start-adapter teacher, task 3.1) or ``dynamic`` (the student itself)."""
+    return "fixed" if teacher_adapter else "dynamic"
+
+
+def opsd_teacher_state(prep: Prepared) -> str:
+    return opsd_teacher_state_of(prep.teacher_adapter)
+
+
 def opsd_base_state(kind: Kind, variant: str, train_files: Sequence[str]) -> str | None:
     """``on`` / ``off`` for a plain OPSD run (is ``opsd/base.jsonl`` trained on); else ``None``."""
     if kind != "rlhf" or variant != "plain":
@@ -935,6 +944,7 @@ def run_tags(opts: RunOptions, prep: Prepared) -> dict[str, str]:
         persona = prep.status.persona
         tags["cxv.persona_version"] = persona["version"] if persona else UNRECORDED
         tags["cxv.persona_sha256"] = persona["sha256"] if persona else UNRECORDED
+        tags["cxv.opsd_teacher"] = opsd_teacher_state(prep)
     return tags
 
 
@@ -1127,6 +1137,7 @@ def _initial_state(
         "dataset_partial": prep.prov.partial,
         "start_adapter": prep.start_adapter,
         "teacher_adapter": prep.teacher_adapter,
+        "opsd_teacher": opsd_teacher_state(prep) if prep.kind == "rlhf" else None,
         "partial_logged": False,
         "max_steps": opts.max_steps,
         "max_seconds": opts.max_seconds,

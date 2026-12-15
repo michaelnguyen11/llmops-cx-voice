@@ -42,9 +42,11 @@ uv run cxv train run configs/swift/opsd-qwen35-4b.yaml --data v1 --adapter runs/
   as the teacher, `swift/arguments/rlhf_args.py:427-431`), teacher model or revision not equal to the
   student's, a grounded config. `--set teacher_model=...` (or its revision, or `teacher_adapters`) is
   refused. Lineage: parent tags `cxv.teacher_adapter_ref` / `cxv.teacher_adapter_repo`, and
-  `teacher_adapter` in the JSON, `train_run.json` and `lineage.json`. Before the first real run, run
+  `teacher_adapter` in the JSON, `train_run.json` and `lineage.json`; every OPSD run carries
+  `cxv.opsd_teacher` = `fixed`/`dynamic` on both runs (copied by `cxv train generate`). Before the first real run, run
   the smoke through the queue (the GPU must be free; Qwen3.5 tiny model, colocate vLLM, 2 steps; it
-  prints `peak RSS`):
+  prints `peak RSS`; it fails if swift says "using disable_adapter() for fixed teacher" or the
+  trainer has no separate, frozen, LoRA-carrying teacher, `scripts/gb10/smoke_teacher_check.py`):
   `uv run cxv queue submit --image swift --max-seconds 1800 -- python scripts/gb10/smoke_opsd_tiny.py --mode gpu --rows voice --teacher fixed --work /tmp/cxv-smoke-opsd-fixed`.
   The CPU variant is `uv run pytest -m smoke tests/test_smoke_opsd.py -k fixed_teacher`.
 - `--dry-run`: leaves a run directory with the downloaded inputs (safe to delete); downloads the files, writes `$CXV_RUNS_DIR/<run_id>/resolved.yaml` and

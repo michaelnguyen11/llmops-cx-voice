@@ -1512,3 +1512,27 @@ def test_fixed_teacher_with_base_passes_once_the_pin_is_not_broken(
     monkeypatch.setattr(swift_compat, "MIXED_BASE_BROKEN", frozenset({"0" * 40}))
     code, out = run(deps, OPSD_FT, adapter="runs/sft-prev", dry_run=True)
     assert code == 0 and out["opsd_base"] == "on" and out["teacher_adapter"]
+
+
+def test_fixed_teacher_requires_a_gkd_config(deps: RunDeps, tmp_path: Path) -> None:
+    cfg = yaml.safe_load(OPSD_FT.read_text())
+    cfg["rlhf_type"] = "dpo"
+    bad = tmp_path / "opsd-bad.yaml"
+    bad.write_text(yaml.safe_dump(cfg))
+    code, out = run(deps, bad, adapter="runs/sft-prev", dry_run=True)
+    assert code == 3 and "only for OPSD (rlhf_type gkd)" in out["error"]
+    assert not deps.settings.cxv_runs_dir.exists()
+
+
+def test_opsd_teacher_tag_on_both_runs_and_in_state(deps: RunDeps, tracker: Tracker) -> None:
+    _, fixed = run(deps, OPSD_FT, adapter="runs/sft-prev", no_base=True)
+    _, dyn = run(deps, OPSD, adapter="runs/sft-prev", no_base=True)
+    for out, want in ((fixed, "fixed"), (dyn, "dynamic")):
+        for rid in (out["parent_run_id"], out["child_run_id"]):
+            assert tags_of(tracker, rid)["cxv.opsd_teacher"] == want
+        assert state_of(deps, out["run_id"])["opsd_teacher"] == want
+
+
+def test_sft_runs_have_no_opsd_teacher_tag(deps: RunDeps, tracker: Tracker) -> None:
+    _, out = run(deps, SFT)
+    assert "cxv.opsd_teacher" not in tags_of(tracker, out["parent_run_id"])
