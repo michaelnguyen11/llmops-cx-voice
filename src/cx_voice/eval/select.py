@@ -53,9 +53,11 @@ from cx_voice.train.generate import (
     ITEMS_FILE,
     REPLIES_FILE,
     TraceBackend,
+    final_adapter,
     find_adapter,
     infer_argv,
     infer_params,
+    named_checkpoint,
     prepare_inputs,
     read_replies,
     real_backend,
@@ -113,6 +115,11 @@ class SelectOptions:
     decoding: Decoding = GREEDY
     """The candidate's decoding (default greedy). A sampled candidate is its own comparison: its
     replies, eval run, state and call ceiling are named ``<run_id>@<decoding tag>``."""
+    candidate_checkpoint: str | None = None
+    """A saved checkpoint of the candidate run (``checkpoint-<N>``) instead of its final one (task
+    3.7). Its own comparison: replies, eval run, state, call ceiling and tag ``cxv.checkpoint``
+    are named ``<run_id>@<checkpoint>`` (before the decoding tag). Naming the final checkpoint of
+    a finished run is the same comparison as giving none. The reference side stays final-only."""
     gold_norm: str | None = None
     """``--reference human`` only: ``v1`` (:mod:`cx_voice.eval.gold_norm`) or ``off``. ``None``
     (default): ``v1`` for a new comparison, ``off`` for one already judged against the raw gold
@@ -144,16 +151,20 @@ class Side:
     human: bool = False
     """The gold human replies of the selection rows: no job, replies from the items."""
     decoding: Decoding = GREEDY
+    checkpoint: str | None = None
+    """Candidate side only: ``checkpoint-<N>`` when not the run's final checkpoint."""
     gold_norm: str | None = None
     """Human side only: the gold normalisation version, or ``None`` for the raw gold."""
 
     @property
     def _tags(self) -> list[str]:
-        return [t for t in (self.decoding.tag, self.gold_norm and f"gold-{self.gold_norm}") if t]
+        gold = self.gold_norm and f"gold-{self.gold_norm}"
+        return [t for t in (self.checkpoint, self.decoding.tag, gold) if t]
 
     @property
     def label(self) -> str:
-        """``run_id``, plus ``@<decoding tag>`` for a non-greedy side and ``@gold-<version>`` for
+        """``run_id``, plus ``@<checkpoint>`` for a non-final checkpoint, ``@<decoding tag>`` for a
+        non-greedy side and ``@gold-<version>`` for
         a normalised gold."""
         return "@".join([self.run_id, *self._tags])
 
@@ -192,9 +203,22 @@ def sel_dir(runs_dir: Path, manifest: Mapping[str, Any]) -> Path:
     return runs_dir / "eval-select" / f"sel-{str(manifest['sha256'])[:12]}"
 
 
-def _side(deps: RunDeps, role: str, run_id: str, root: Path, decoding: Decoding = GREEDY) -> Side:
+def _side(
+    deps: RunDeps,
+    role: str,
+    run_id: str,
+    root: Path,
+    decoding: Decoding = GREEDY,
+    checkpoint: str | None = None,
+) -> Side:
     state = _load_state(deps, run_id)
-    side = Side(role, run_id, state, root / run_id, decoding=decoding)
+    if checkpoint is not None:
+        require_train_done(deps, state)  # before any identity or eval run: no orphan RUNNING run
+        run_dir = deps.settings.cxv_runs_dir / run_id
+        path = named_checkpoint(run_dir, checkpoint)  # refuses a missing one before any job
+        if path.resolve() == final_adapter(deps, state, run_dir):
+            checkpoint = None  # the final checkpoint is the plain comparison
+    side = Side(role, run_id, state, root / run_id, decoding=decoding, checkpoint=checkpoint)
     side.gen_dir = root / side.label
     return side
 
@@ -438,7 +462,11 @@ def submit_replies(
     else:
         require_train_done(deps, side.state)
         run_dir = deps.settings.cxv_runs_dir / side.run_id
-        side.adapter = find_adapter(run_dir, None, deps.settings.cxv_runs_dir)
+        side.adapter = (
+            named_checkpoint(run_dir, side.checkpoint)
+            if side.checkpoint
+            else find_adapter(run_dir, None, deps.settings.cxv_runs_dir)
+        )
         resolved = yaml.safe_load((run_dir / "resolved.yaml").read_text())
     doc = prepare_inputs(selection, side.gen_dir)
     if doc["eval_sha256"] != manifest["sha256"]:
@@ -572,6 +600,13 @@ def _code(x: str) -> str:
     return f"`{x}`"
 
 
+def _checkpoint_lines(c: Mapping[str, Any]) -> list[str]:
+    ckpt = c.get("checkpoint")
+    if not ckpt:
+        return []
+    return [f"- Candidate checkpoint: `{ckpt}` (not the run's final one; its own comparison)."]
+
+
 def _decoding_lines(c: Mapping[str, Any]) -> list[str]:
     d = c.get("decoding") or {}
     if not d or (not d.get("temperature") and d.get("top_p") is None and d.get("seed") is None):
@@ -653,6 +688,7 @@ def summary_md(report: Mapping[str, Any]) -> str:
         f"- Selection set: `{sel['file']}` (sha256 `{sel['sha256'][:16]}`), {sel['n']} prompts "
         f"({_counts(sel['per_source'])}), from {sel['dataset']} `{sel['source_file']}`.",
         f"- Candidate adapter `{c['identity']}`; " + _reference_text(r),
+        *_checkpoint_lines(c),
         *_decoding_lines(c),
         (
             "- Reference is the human agent's reply: a win rate near 50% means the judge cannot "
@@ -801,6 +837,8 @@ def _create_eval_run(
     }
     tags.setdefault("cxv.task", TASK)
     tags["cxv.decoding"] = cand.decoding.tag or "greedy"
+    if cand.checkpoint:
+        tags["cxv.checkpoint"] = cand.checkpoint
     tags["cxv.judge_prompt"] = str(prompt_version)
     tags["cxv.rendering_match"] = _rendering_tag(rendering)
     if ref.human:
@@ -823,6 +861,7 @@ def _create_eval_run(
             "candidate_adapter": cand.identity,
             "reference_adapter": ref.identity,
             "candidate_decoding": cand.decoding.tag or "greedy",
+            **({"candidate_checkpoint": cand.checkpoint} if cand.checkpoint else {}),
             "judge_prompt_version": str(prompt_version),
             **({"gold_norm": ref.gold_norm or gold_norm.OFF} if ref.human else {}),
             **_rendering_params(rendering),
@@ -930,7 +969,7 @@ def _run(
     scorer: Scorer | None,
     backend: TraceBackend | None,
 ) -> Result:
-    if opts.candidate == opts.reference and opts.decoding.greedy:
+    if opts.candidate == opts.reference and opts.decoding.greedy and not opts.candidate_checkpoint:
         raise Refused("candidate and reference are the same run")
     if opts.gold_norm is not None:
         if opts.reference != HUMAN_REFERENCE:
@@ -946,7 +985,9 @@ def _run(
         )
     _, manifest = select_set.load(opts.selection)
     root = sel_dir(deps.settings.cxv_runs_dir, manifest)
-    cand = _side(deps, "candidate", opts.candidate, root, opts.decoding)
+    cand = _side(deps, "candidate", opts.candidate, root, opts.decoding, opts.candidate_checkpoint)
+    if opts.candidate == opts.reference and cand.checkpoint is None and opts.decoding.greedy:
+        raise Refused("candidate and reference are the same run")  # checkpoint = the final one
     rendering = rendering_check(deps, cand, manifest, opts.allow_cross_dataset)
     if rendering["overridden"]:
         log("warning: --allow-cross-dataset: " + "; ".join(rendering["problems"]))
@@ -1147,6 +1188,7 @@ def _side_doc(side: Side) -> dict[str, Any]:
         "label": side.label,
         "identity": side.identity,
         "decoding": dataclasses.asdict(side.decoding),
+        "checkpoint": side.checkpoint,
         "adapter": str(side.adapter) if side.adapter else None,
         "base": side.is_base,
         "human": side.human,
