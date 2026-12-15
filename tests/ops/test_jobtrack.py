@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterator, Mapping, MutableMapping
 from pathlib import Path
 
 import pytest
-from fakes import write_meminfo
+from fakes import FakeServe, write_meminfo
 
 from cx_voice.common.env import Settings
 from cx_voice.common.tracking import Tracker
@@ -451,7 +451,7 @@ def test_reconcile_stops_after_the_first_failing_close(
 
     def down(run_id: str) -> None:
         calls.append(run_id)
-        raise RuntimeError("down")
+        raise TimeoutError("down")
 
     for n in range(3):
         job = queue.submit(["true"], env={"MLFLOW_RUN_ID": f"r{n}"})
@@ -878,7 +878,7 @@ def test_mlflow_down_is_noted_once_and_not_retried_every_poll(
 
     def down(run_id: str) -> None:
         calls.append(run_id)
-        raise RuntimeError("down")
+        raise TimeoutError("down")
 
     for n in range(3):
         queue.cancel(queue.submit(["true"], env={"MLFLOW_RUN_ID": f"r{n}"}).job_id)
@@ -893,3 +893,108 @@ def test_mlflow_down_is_noted_once_and_not_retried_every_poll(
     queue._close_finished(deps)
     assert len(calls) == 2
     assert sum(j.note.count("not closed") for j in queue.list()) == 1  # same run, no note growth
+
+
+def test_worker_loop_closes_a_job_cancelled_while_another_runs(
+    queue: JobQueue, make_deps: MakeDeps, serve: FakeServe
+) -> None:
+    """reconcile() has already run when the cancel happens: only the loop can close it."""
+    ended = Ended()
+    first = queue.submit(["true"])
+    second = queue.submit(["true"], env=TRAIN_ENV)
+    stop = serve.stop
+
+    def stop_and_cancel() -> None:
+        stop()
+        queue.cancel(second.job_id)
+
+    serve.stop = stop_and_cancel  # type: ignore[method-assign]
+    queue.worker(ended.deps(make_deps), once=True)
+    assert queue.status(first.job_id).status == DONE
+    assert queue.status(second.job_id).status == CANCELLED
+    assert sorted(ended.killed) == ["child", "par"]
+    assert queue.status(second.job_id).run_closed
+
+
+def test_failed_reconcile_close_starts_the_retry_window(
+    queue: JobQueue, make_deps: MakeDeps
+) -> None:
+    calls: list[str] = []
+
+    def down(run_id: str) -> None:
+        calls.append(run_id)
+        raise TimeoutError
+
+    queue.cancel(queue.submit(["true"], env={"MLFLOW_RUN_ID": "a"}).job_id)
+    deps = make_deps(kill_run=down)
+    queue.worker(deps, once=True)  # reconcile fails, then the loop must not retry at once
+    assert calls == ["a"]
+
+
+def test_failed_close_after_a_job_starts_the_retry_window(
+    queue: JobQueue, make_deps: MakeDeps
+) -> None:
+    calls: list[str] = []
+
+    def down(run_id: str) -> None:
+        calls.append(run_id)
+        raise TimeoutError
+
+    queue.submit(sh("exit 1"), env={"MLFLOW_RUN_ID": "a"})
+    queue.submit(sh("exit 1"), env={"MLFLOW_RUN_ID": "b"})
+    queue.worker(make_deps(fail_run=down), once=True)
+    assert calls == ["a", "b"]  # one close per job at its end, never a poll retry
+
+
+def test_a_job_that_always_fails_to_close_does_not_block_newer_jobs(
+    queue: JobQueue, make_deps: MakeDeps
+) -> None:
+    ended = Ended()
+
+    def bad(run_id: str) -> None:
+        if run_id == "bad":
+            raise ValueError("run deleted")
+        ended.killed.append(run_id)
+
+    for rid in ("bad", "good"):
+        queue.cancel(queue.submit(["true"], env={"MLFLOW_RUN_ID": rid}).job_id)
+    queue._close_finished(make_deps(kill_run=bad))
+    jobs = {j.env["MLFLOW_RUN_ID"]: j for j in queue.list()}
+    assert ended.killed == ["good"] and jobs["good"].run_closed
+    assert not jobs["bad"].run_closed and "not closed (ValueError)" in jobs["bad"].note
+
+
+def test_busy_tracking_stops_the_scan(queue: JobQueue, make_deps: MakeDeps) -> None:
+    calls: list[str] = []
+
+    def busy(run_id: str) -> None:
+        calls.append(run_id)
+        raise jobtrack.TrackingBusy("busy")
+
+    for n in range(2):
+        queue.cancel(queue.submit(["true"], env={"MLFLOW_RUN_ID": f"r{n}"}).job_id)
+    queue._close_finished(make_deps(kill_run=busy))
+    assert len(calls) == 1
+
+
+def test_not_closed_note_is_cleared_once_a_retry_succeeds(
+    queue: JobQueue, make_deps: MakeDeps
+) -> None:
+    fail = [True]
+    killed: list[str] = []
+
+    def kill(run_id: str) -> None:
+        if fail[0]:
+            raise TimeoutError
+        killed.append(run_id)
+
+    job = queue.submit(["true"], env={"MLFLOW_RUN_ID": "a"})
+    queue.cancel(job.job_id)
+    deps = make_deps(kill_run=kill)
+    queue._close_finished(deps)
+    assert "not closed" in queue.status(job.job_id).note
+    fail[0] = False
+    queue._close_retry_at = 0.0
+    queue._close_finished(deps)
+    done = queue.status(job.job_id)
+    assert killed == ["a"] and done.run_closed and "not closed" not in done.note

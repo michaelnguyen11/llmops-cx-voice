@@ -19,6 +19,7 @@ import fcntl
 import json
 import logging
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -40,6 +41,7 @@ from cx_voice.ops.jobtrack import (
     JobSampler,
     JobTracker,
     SeriesPoint,
+    TrackingBusy,
     cmd_kind,
     run_bounded,
 )
@@ -68,6 +70,8 @@ TRAIN_PARENT_ENV = "CXV_TRAIN_PARENT_RUN_ID"
 """Job env key (not in the launcher's passthrough, so it never reaches the container): the train
 parent run that ``cxv train run`` leaves open for ``cxv train finish``. The queue ends it only when
 the job FAILED or was CANCELLED. ``CXV_PARENT_RUN_ID`` alone (generate, drift) is never closed."""
+CLOSED, CLOSE_FAILED, MLFLOW_DOWN = "closed", "failed", "down"  # outcome of closing runs
+NOT_CLOSED = re.compile(r"(?:; )?mlflow run \S+ not closed \(\w+\)")
 CLOSE_RETRY_S = 60.0  # after a failed close, wait this long before the worker loop tries again
 
 
@@ -384,25 +388,41 @@ class JobQueue:
                 _signal_group(job.pid, signal.SIGKILL)
             kill_job_containers(docker_prefix(deps.base_env), job.job_id, deps.runner)
             self._finish(job, FAILED, "worker died")
+        self._close_pending(deps)
+
+    def _close_pending(self, deps: WorkerDeps) -> None:
+        """Close the runs of every finished job not yet closed, oldest first. A failure starts
+        the retry window. Stops only when MLflow is unavailable (do not pay the deadline once
+        per job); any other error is noted on its job and the scan goes on."""
         for job in self.list():
             pending = job.status in (DONE, FAILED, CANCELLED) and not job.run_closed
-            if pending and not self._close_runs(job, deps):
-                break  # MLflow is down: do not pay the deadline once per job
+            if pending and self._close_runs(job, deps) == MLFLOW_DOWN:
+                break
 
-    def _close_runs(self, job: Job, deps: WorkerDeps) -> bool:
-        """End every MLflow run of ``job`` by its final status. False if a call failed."""
+    def _close_runs(self, job: Job, deps: WorkerDeps) -> str:
+        """End every MLflow run of ``job`` by its final status. ``CLOSED``, ``MLFLOW_DOWN``
+        (timeout or busy: stop trying others) or ``CLOSE_FAILED``. Any failure starts the
+        ``CLOSE_RETRY_S`` window of the worker loop."""
         ids = {job.env.get("MLFLOW_RUN_ID"), job.track_run_id} - {None, ""}
         parent = job.env.get(TRAIN_PARENT_ENV)
         if parent and self.status(job.job_id).status in (FAILED, CANCELLED):
             ids.add(parent)  # a successful train parent stays open for `cxv train finish`
         if not ids:
-            return True
-        ok = all(self._end_run(job, str(rid), deps) for rid in sorted(ids, key=str))
-        if ok and ids:
+            return CLOSED
+        outcomes = []
+        for rid in sorted(ids, key=str):
+            outcome = self._end_run(job, str(rid), deps)
+            outcomes.append(outcome)
+            if outcome == MLFLOW_DOWN:
+                break
+        if all(o == CLOSED for o in outcomes):
             fresh = self.status(job.job_id)
             fresh.run_closed = True
+            fresh.note = NOT_CLOSED.sub("", fresh.note).strip("; ")  # a retry succeeded
             self._save(fresh)
-        return ok
+            return CLOSED
+        self._close_retry_at = time.monotonic() + CLOSE_RETRY_S
+        return MLFLOW_DOWN if MLFLOW_DOWN in outcomes else CLOSE_FAILED
 
     def run_next(self, deps: WorkerDeps) -> Job | None:
         """Run the oldest queued job. The caller holds the worker lock."""
@@ -485,19 +505,20 @@ class JobQueue:
             if own_run:
                 tracker.end_run(run_id, END_STATUS.get(job.status, "FAILED"))
 
-    def _end_run(self, job: Job, run_id: str, deps: WorkerDeps) -> bool:
+    def _end_run(self, job: Job, run_id: str, deps: WorkerDeps) -> str:
         """End ``run_id`` by the job's final status if it is still RUNNING: done FINISHED,
-        cancelled KILLED, otherwise FAILED. Bounded; a failure is noted. True on success."""
+        cancelled KILLED, otherwise FAILED. Bounded; a failure is noted. Returns ``CLOSED``,
+        ``MLFLOW_DOWN`` (deadline passed or another call still running) or ``CLOSE_FAILED``."""
         status = self.status(job.job_id).status
         fn = {DONE: deps.finish_run, CANCELLED: deps.kill_run}.get(status, deps.fail_run)
         if fn is None:
-            return True
+            return CLOSED
         try:
             run_bounded(lambda: fn(run_id), deps.track_deadline_s)
         except Exception as exc:  # noqa: BLE001 - MLflow may be down; say so in the record
             self._add_note(job, f"mlflow run {run_id} not closed ({type(exc).__name__})")
-            return False
-        return True
+            return MLFLOW_DOWN if isinstance(exc, TimeoutError | TrackingBusy) else CLOSE_FAILED
+        return CLOSED
 
     def _fail_run(self, job: Job, deps: WorkerDeps) -> None:
         """Close the job's MLflow child run if it is still RUNNING (the HF callback ends it
@@ -513,11 +534,7 @@ class JobQueue:
         costs one deadline per minute, not one per poll."""
         if time.monotonic() < self._close_retry_at:
             return
-        for job in self.list():
-            pending = job.status in (DONE, FAILED, CANCELLED) and not job.run_closed
-            if pending and not self._close_runs(job, deps):
-                self._close_retry_at = time.monotonic() + CLOSE_RETRY_S
-                return
+        self._close_pending(deps)
 
     def _restore_serve(self, job: Job, deps: WorkerDeps) -> None:
         if self._shutdown.is_set():
@@ -687,8 +704,8 @@ class JobQueue:
         refused = False
         try:
             with self.worker_lock():
-                self.reconcile(deps)
                 self._close_retry_at = 0.0
+                self.reconcile(deps)  # a failed close in it starts the retry window
                 while not self._shutdown.is_set():
                     self._close_finished(deps)
                     job = self.run_next(deps)
