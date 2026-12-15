@@ -63,7 +63,9 @@ Twitter agent turns also lose
 a trailing ``^Name`` / ``*Name`` sign-off that ``clean`` misses (:func:`strip_tail_signoff`), in
 plain SFT rows, ``voice`` eval items and OPSD ``voice`` prompts, targets and history alike;
 ``clean`` is untouched
-because its output feeds the stage-cache and verdict keys. None of them is
+because its output feeds the stage-cache and verdict keys. The train split (plain SFT and OPSD
+``voice`` only) also loses a bare trailing agent name ("... this. Lydia", v3e); test and eval
+keep it. None of them is
 ``resources/persona.md``: that file is the teacher-only hidden prompt (ADR-012); putting it in the
 student view would stop OPSD from moving the voice into the weights.
 
@@ -300,21 +302,117 @@ whitespace or ``.!?,;:``. So ``*so*``, ``*hugs*``, ``5*3``, ``^^`` and ``:)`` ar
 """
 
 
-def strip_tail_signoff(text: str) -> str:
+_NAME_WORD = r"[A-Z][a-z]{1,14}"
+_BARE_NAME = re.compile(
+    rf"(?:(?<=[.!?])[^\S\n]+|[^\S\n]*\n\s*)"
+    rf"(?P<name>{_NAME_WORD}(?:\s{_NAME_WORD}|\s[A-Z]\.?)?)[^\S\n]?[.!]?\s*\Z"
+)
+"""A bare personal name closing a reply: one capitalised word, ``First Last`` or ``First I(.)``,
+after ``.``, ``!``, ``?`` or a newline, optionally followed by one ``.`` or ``!``."""
+_GLUED_MARK = re.compile(
+    rf"(?<=[.!?])[-\u2013\u2014~^*/]\s?(?P<name>{_NAME_WORD}(?:\s[A-Z]\.?)?|[A-Z]{{2,3}})"
+    rf"[.!]?\s*\Z"
+)
+"""A marker glued to the sentence end ("...inconvenience.-Deborah", "?^Clarissa"); the spaced forms
+are handled by ``clean`` and :data:`_TAIL_SIGNOFF`."""
+_NOT_A_BARE_NAME = frozenset(
+    """
+    thanks thank thx ty cheers bye byebye goodbye haha hehe lol lmao regards welcome sure yes no
+    okay ok great done perfect awesome cool sorry hello hi hey please pls noted understood
+    absolutely certainly anytime enjoy congrats congratulations apologies excellent wonderful
+    perhaps today tomorrow tonight soon again one happy have good merry kind best many all see
+    talk speak be well take stay safe you we it he she they this that there here what why how
+    when who do did is are was if so and but or not sir madam maam dm dms us help
+    monday tuesday wednesday thursday friday saturday sunday january february march april may
+    june july august september october november december
+    amazon apple spotify uber delta xbox playstation twitter facebook instagram google netflix
+    paypal microsoft samsung windows android ios iphone ipad youtube snapchat whatsapp tesco
+    ubuntu linux chrome firefox
+    yay wow nice lovely brilliant agreed indeed exactly yep yup nope oops promise gotcha np
+    """.split()  # noqa: SIM905
+)
+"""Closers that are not a personal name: pleasantries, fillers, brands, days and months."""
+_NOT_A_SURNAME = frozenset(
+    "care service services support team help desk store music pay buy prime video play".split()  # noqa: SIM905
+)
+"""Second word of a two-word closer that is a team or a thing ("Customer Care")."""
+_HONORIFIC_END = re.compile(
+    r"\b(?:Mr|Mrs|Ms|Miss|Mx|Dr)\.?[^\S\n]+[A-Z][A-Za-z'-]*(?:[^\S\n]+[A-Z][A-Za-z'-]*)?"
+    r"[^\S\n]*[.!]?\s*\Z"
+)
+_ABBREVIATIONS = frozenset("st mt ft mr mrs ms dr jr vs".split())  # noqa: SIM905
+"""Tokens whose full stop is not a sentence end ("a store in St. Louis")."""
+
+
+def _is_name(name: str) -> bool:
+    """False for a stop-list closer or a team/thing second word; ``name`` is one to two words."""
+    words = name.split()
+    if words[0].lower() in _NOT_A_BARE_NAME:
+        return False
+    return not (len(words) == 2 and words[1].lower() in _NOT_A_SURNAME | _NOT_A_BARE_NAME)
+
+
+def _bare_name_start(text: str) -> int | None:
+    """Index where a closing bare personal name (with its separator) starts, else ``None``."""
+    m = _BARE_NAME.search(text)
+    if m is None or not _is_name(m.group("name")):
+        return None
+    before = text[: m.start()].rstrip()
+    if before.endswith(":"):  # "your options are:\nUsing Internet" is a list, not a signature
+        return None
+    last = before.split()[-1].rstrip(".").lower() if before.split() else ""
+    if before.endswith(".") and last in _ABBREVIATIONS:  # "in St. Louis", "Ms. Kelly Smith"
+        return None
+    if _HONORIFIC_END.search(text):  # "Ms. Kelly" addresses the customer
+        return None
+    return m.start()
+
+
+def _strip_bare_name_once(text: str) -> str:
+    start = _bare_name_start(text)
+    return text if start is None else text[:start].rstrip()
+
+
+def _strip_one_bare_name(text: str) -> str:
+    """Remove one sign-off: a glued ``-Name`` marker, then at most one bare closing name.
+
+    "Sorry. Lydia.-JD" loses both (one signature written twice); a reply with no marker loses one
+    bare name only.
+    """
+    m = _GLUED_MARK.search(text)
+    if m is None:
+        return _strip_bare_name_once(text)
+    if not _is_name(m.group("name")):
+        return text
+    return _strip_bare_name_once(text[: m.start()].rstrip())
+
+
+def strip_tail_signoff(text: str, *, bare_names: bool = False) -> str:
     """Remove trailing ``^Name`` / ``*Name`` sign-offs (stacked ones too) that clean misses.
+
+    ``bare_names`` also removes **one** bare personal name that closes the reply ("... this.
+    Lydia", "...!\\nLydia", "... Kate B.") or one glued ``-Name`` marker; the train split only
+    (:func:`format_dataset`), so the test split stays byte-identical across dataset versions. It
+    never cascades ("Okay. Karen. Lydia" loses only "Lydia"), so a reply is not stripped back to
+    a pleasantry. The bare-name step runs once and is therefore **not idempotent**: "Sorry! Karen.
+    Lydia" gives "Sorry! Karen.", and a second call would remove "Karen.". Callers apply it once
+    per turn. A glued marker and the bare name before it ("Sorry. Lydia.-JD") count as one sign-off.
 
     Applied by the format stage to twitter agent text only (owner decision, spec 2.6), never in
     ``clean``/``redact``: their output feeds the stage-cache and verdict keys.
+
+    False positives (``bare_names``): a closing capitalised word that is neither on the stop list
+    nor a name (a product or place) is removed too.
     """
     prev = None
     while prev != text:
         prev = text
         text = _TAIL_SIGNOFF.sub("", text).rstrip()
-    return text
+    return _strip_one_bare_name(text) if bare_names else text
 
 
 def _without_signoffs(
-    conv: Conversation, report: FormatReport, kind: str
+    conv: Conversation, report: FormatReport, kind: str, bare_names: bool = False
 ) -> tuple[Conversation, frozenset[int]]:
     """``conv`` with agent turns' tail sign-offs stripped, and the indices that changed.
 
@@ -326,7 +424,7 @@ def _without_signoffs(
     turns: list[Turn] = []
     changed: set[int] = set()
     for i, t in enumerate(conv.turns):
-        new = strip_tail_signoff(t.text) if t.role == "agent" else t.text
+        new = strip_tail_signoff(t.text, bare_names=bare_names) if t.role == "agent" else t.text
         if new != t.text:
             changed.add(i)
         turns.append(t.model_copy(update={"text": new}) if new != t.text else t)
@@ -474,14 +572,16 @@ def sft_rows(
     min_score: float | None = None,
     *,
     drop_channel_move: bool = False,
+    strip_names: bool = False,
 ) -> list[SFTRow]:
     """One SFT row per usable agent turn of a voice conversation.
 
     ``SFTRow.score`` is that turn's ``meta.turn_scores`` entry, ``None`` if unscored.
     ``drop_channel_move`` (train split only, see :func:`format_dataset`) drops Twitter targets
     that are channel moves; the test split keeps them so it stays comparable across versions.
+    ``strip_names`` (train split only) also strips a bare trailing agent name (v3e).
     """
-    conv, changed = _without_signoffs(conv, report, "sft")
+    conv, changed = _without_signoffs(conv, report, "sft", strip_names)
     scores = turn_scores(conv)
     targets = _voice_contexts(conv, report, min_score, drop_channel_move=drop_channel_move)
     _count_signoff_targets(report, "sft", [i for i, _ in targets], changed)
@@ -523,7 +623,12 @@ def voice_eval_items(conv: Conversation, report: FormatReport) -> list[EvalItem]
 
 
 def opsd_voice_rows(
-    conv: Conversation, persona: str, report: FormatReport, min_score: float | None = None
+    conv: Conversation,
+    persona: str,
+    report: FormatReport,
+    min_score: float | None = None,
+    *,
+    strip_names: bool = False,
 ) -> list[OPSDRow]:
     """Prompts ending on a customer turn that a usable agent reply follows; no gold reply.
 
@@ -539,7 +644,7 @@ def opsd_voice_rows(
     the same messages with the last user turn replaced (``teacher_messages``), so it gets the
     same system prompt.
     """
-    stripped, _ = _without_signoffs(conv, report, "opsd")
+    stripped, _ = _without_signoffs(conv, report, "opsd", strip_names)
     system = student_system_for(conv.source, conv.meta)
     out: list[OPSDRow] = []
     for i, t in enumerate(conv.turns):
@@ -846,8 +951,10 @@ def format_dataset(
         role = roles[conv.source]
         if role == "voice":
             if split == "train":
-                ds.sft_train += sft_rows(conv, rep, min_score, drop_channel_move=True)
-                voice_prompts += opsd_voice_rows(conv, persona, rep, min_score)
+                ds.sft_train += sft_rows(
+                    conv, rep, min_score, drop_channel_move=True, strip_names=True
+                )
+                voice_prompts += opsd_voice_rows(conv, persona, rep, min_score, strip_names=True)
             elif split == "test":
                 ds.sft_test += sft_rows(conv, rep, min_score)
             else:
