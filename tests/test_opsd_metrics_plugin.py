@@ -3,12 +3,16 @@
 The settings loader and the callback's bookkeeping run everywhere (ms-swift is stubbed, torch is
 not needed with the probe off). The torch helpers and the probe end to end (a tiny Llama built
 from a config, CPU) skip without torch / transformers: run them with
-``uv run --with torch --with transformers pytest tests/test_opsd_metrics_plugin.py``.
+``uv run --with torch --with transformers pytest tests/test_opsd_metrics_plugin.py``. The smoke
+gate runs this whole file inside the swift image, where nothing may skip
+(``tests/test_smoke_opsd.py::test_plugin_tests_in_image``): keep it free of host-only imports
+(it runs there with ``--noconftest`` and without ``src`` on the path).
 """
 
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 import types
 from collections import defaultdict, deque
@@ -47,8 +51,14 @@ def _no_gc(model: Any, kwargs: Any = None) -> Iterator[None]:
     yield
 
 
+SETTINGS_ENV = "CXV_OPSD_METRICS_SETTINGS"  # the plugin's override (checked below)
+
+
 @pytest.fixture
 def swift_stub(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    # Every callback test goes through here. The tests that set m.SETTINGS_PATH rely on the
+    # override being unset (a developer shell or the smoke container may have it).
+    monkeypatch.delenv(SETTINGS_ENV, raising=False)
     cmap: dict[str, Any] = {}
     mods = {
         "swift": types.ModuleType("swift"),
@@ -199,6 +209,48 @@ def test_resume_turns_probe_off(swift_stub: dict[str, Any], tmp_path: Path) -> N
     assert cb.kl_every == 0
 
 
+def test_settings_env_override(
+    swift_stub: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``CXV_OPSD_METRICS_SETTINGS`` (the smoke's probe settings) wins over ``SETTINGS_PATH``;
+    unset or empty, the repo file is read. The queue never passes it
+    (``tests/ops/test_launcher.py::test_opsd_settings_override_never_reaches_a_job``)."""
+    m = _load("cxv_opsd_metrics_cb")
+    assert m.SETTINGS_ENV == SETTINGS_ENV
+    assert m.settings_path({}) == m.SETTINGS_PATH
+    assert m.settings_path({SETTINGS_ENV: ""}) == m.SETTINGS_PATH
+    smoke = _settings(tmp_path, kl_every=7, probe_n=2)
+    assert m.settings_path({SETTINGS_ENV: str(smoke)}) == smoke
+    m.SETTINGS_PATH = tmp_path / "missing.yaml"  # must not be read
+    monkeypatch.setenv(SETTINGS_ENV, str(smoke))
+    cb = m.OpsdMetricsCallback(_args(tmp_path), _trainer())
+    assert cb.kl_every == 7 and cb.settings.probe_n == 2
+    assert cb.settings_sha == m.load_metrics_settings(smoke)[1]
+
+
+def test_forward_inputs_drop_labels_and_packed_keys(
+    swift_stub: dict[str, Any], tmp_path: Path
+) -> None:
+    """A one-sequence collate adds packed-sequence keys (qwen.py:559-561) that the trainer's
+    batches never carry; the probe forward gets neither them nor ``labels``."""
+    cb, trainer = _callback(swift_stub, tmp_path, kl_every=0)
+
+    @contextmanager
+    def ctx(template: Any, mode: str | None = None) -> Iterator[None]:
+        yield
+
+    def collate(batch: list[dict[str, list[int]]]) -> dict[str, Any]:
+        ids = batch[0]["input_ids"]
+        packed = {"cu_seq_lens_q": [0, 3], "cu_seq_lens_k": [0, 3], "max_length_q": 3,
+                  "max_length_k": 3}  # fmt: skip
+        return {"input_ids": ids, "labels": ids, "position_ids": [0, 1, 2], **packed}
+
+    trainer.template.data_collator = collate
+    trainer._template_context = ctx
+    got = cb._forward_inputs([5, 6, 7], "cpu")
+    assert got == {"input_ids": [5, 6, 7], "position_ids": [0, 1, 2]}
+
+
 def test_no_swift_means_no_callback() -> None:
     m = _load()
     assert m.CALLBACK_NAME == "cxv_opsd_metrics"
@@ -315,7 +367,9 @@ def test_probe_kl_end_to_end(swift_stub: dict[str, Any], tmp_path: Path) -> None
     rng = torch.random.get_rng_state()
     cb.on_train_begin(cb.args, None, None)
     assert torch.equal(torch.random.get_rng_state(), rng)  # probe sampling left training RNG alone
-    assert len(cb._prompts) == 3 and (tmp_path / "out" / "cxv_probe.json").is_file()
+    assert len(cb._prompts) == 3
+    info = json.loads((tmp_path / "out" / "cxv_probe.json").read_text())
+    assert info["probe_n"] == 3 and info["kl_step0"] == pytest.approx(0.0, abs=1e-6)
     start = cb._probe_kl()
     assert start and start["probe_kl"] == pytest.approx(0.0, abs=1e-6)
     assert model.training  # train mode restored
@@ -431,3 +485,34 @@ def test_completion_logits_qwen35_after_generate(monkeypatch: pytest.MonkeyPatch
     assert inner.model.rope_deltas is None  # kept_rope_deltas put back the start value
     assert got.shape == (3, 64)
     assert torch.allclose(got, want, atol=1e-5)
+
+
+def test_kept_rope_deltas_restores_only_owners() -> None:
+    """Only modules that hold ``rope_deltas`` themselves are restored. A PEFT-style wrapper whose
+    ``__getattr__`` forwards to the base model must not get its own (shadowing) copy."""
+    torch = pytest.importorskip("torch")
+    m = _load()
+
+    class Inner(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.rope_deltas: Any = None
+
+    class Forwarding(torch.nn.Module):  # PeftModel / LoraModel forward unknown attributes
+        def __init__(self, base: Any) -> None:
+            super().__init__()
+            self.base_model = base
+
+        def __getattr__(self, name: str) -> Any:
+            try:
+                return super().__getattr__(name)
+            except AttributeError:
+                return getattr(self.base_model, name)
+
+    inner = Inner()
+    wrapper = Forwarding(inner)
+    assert hasattr(wrapper, "rope_deltas") and "rope_deltas" not in vars(wrapper)
+    with m.kept_rope_deltas(wrapper):
+        inner.rope_deltas = torch.zeros(8, 1)  # what generate leaves behind
+    assert inner.rope_deltas is None
+    assert "rope_deltas" not in vars(wrapper)

@@ -344,3 +344,41 @@ def test_sg_prefix_names_the_docker_binary(
 
     argv = docker_argv(docker_prefix({"CXV_DOCKER_CMD": "sg docker -c"}), ["ps", "-aq"])
     assert argv == ["sg", "docker", "-c", "docker ps -aq"]
+
+
+# The OPSD metrics plugin takes its settings path from this variable; only the CPU smoke sets it
+# (scripts/gb10/smoke_opsd_tiny.py). A queued job must never get it (plugins/cxv_opsd_metrics.py).
+OPSD_SETTINGS_ENV = "CXV_OPSD_METRICS_SETTINGS"
+
+
+def test_opsd_settings_override_never_reaches_a_job(
+    settings: Settings, docker_bin: Path, tmp_path: Path
+) -> None:
+    from cx_voice.ops.launcher import (
+        HOST_BASE_ENV,
+        JOB_PASSTHROUGH,
+        capture_job_vars,
+        container_env,
+        settings_env,
+    )
+
+    plugin = Path(__file__).resolve().parents[2] / "plugins" / "cxv_opsd_metrics.py"
+    assert f'SETTINGS_ENV = "{OPSD_SETTINGS_ENV}"' in plugin.read_text()
+    assert OPSD_SETTINGS_ENV not in JOB_PASSTHROUGH
+    assert OPSD_SETTINGS_ENV not in HOST_BASE_ENV
+    assert OPSD_SETTINGS_ENV not in settings_env(settings)
+    assert OPSD_SETTINGS_ENV not in container_env("job1", "sha256:x", ("abc", False), tmp_path)
+    leak = {OPSD_SETTINGS_ENV: "/tmp/other.yaml"}
+    assert OPSD_SETTINGS_ENV not in capture_job_vars(leak)
+    assert OPSD_SETTINGS_ENV not in job_env(settings, {**BASE, **leak}, "job1", leak)
+    base = {**BASE, **leak, "CXV_DOCKER_CMD": str(docker_bin), "HF_HOME": str(tmp_path / "hf")}
+    argv = launch_spec(
+        settings=settings,
+        base=base,
+        image="swift",
+        job_id="job1",
+        command=["swift", "rlhf", "configs/swift/opsd-qwen35-4b.yaml"],
+        repo=tmp_path / "repo",
+        extra=leak,
+    ).argv
+    assert OPSD_SETTINGS_ENV not in "\n".join(argv)

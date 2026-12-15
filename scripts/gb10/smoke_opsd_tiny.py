@@ -7,15 +7,18 @@ What it runs: ``swift rlhf <work>/opsd-smoke.yaml``, a copy of ``configs/swift/o
 with that file's keys (rlhf_type gkd, LoRA, external_plugins, callbacks, log_completions, no
 deepspeed, ...) and only sizes, paths and logging changed (:func:`smoke_config`): a tiny
 Qwen3.5 (built here from a reduced copy of the pinned Qwen3.5-4B config, random weights, the
-real tokenizer from the local HF cache, no download), 5 voice OPSD rows with ``teacher_prompt``
-plus, with ``--rows mixed``, one ``opsd/base.jsonl``-style row (no ``teacher_prompt``), 2 steps,
-short completions. The OPSD metrics callback runs with the KL probe on at every step (settings
-file mounted over ``configs/train/opsd-metrics.yaml`` by the launcher).
+real tokenizer from the local HF cache, no download), 2 steps, short completions. Rows
+(:data:`ROWS`) are shaped like v3d ``opsd/voice`` rows: a per-source system prompt, earlier
+user/assistant turns on some, ``teacher_prompt`` from the real persona. ``--rows voice``: 5 voice
+rows; ``--rows mixed``: 1 voice row and 1 ``opsd/base.jsonl``-style row (no ``teacher_prompt``),
+batch 2, so every batch mixes them. The OPSD metrics callback runs with the KL probe on at every
+step, with the small settings in :data:`PROBE_SETTINGS` (passed by ``CXV_OPSD_METRICS_SETTINGS``).
 
 ``--mode cpu``: ``use_vllm false`` (vLLM needs the GPU), ``use_cpu``, ``ddp_backend gloo`` and
 ``smoke_cpu_kernels.py`` added to the plugins. ``--mode gpu``: the config's colocate vLLM (at
-utilization 0.1). Exit 0 only if ms-swift finished both
-steps and logged the probe KL and the completion metrics.
+utilization 0.1). Exit 0 only if ms-swift finished both steps, logged the probe KL and the
+completion metrics, and the step-0 probe KL (``kl_step0`` in ``cxv_probe.json``) is below
+:data:`KL_STEP0_MAX`.
 """
 
 from __future__ import annotations
@@ -61,12 +64,34 @@ PROBE_N = 2  # probe prompts; gen_batch 2 -> rope_deltas [2, 1] after generate, 
 MAX_COMPLETION = 16
 MAX_LENGTH = 512
 
-ROWS = [
-    ("Hi, my order hasn't arrived.", "Check the courier scan before promising a date."),
-    ("I was charged twice for one plan.", "Refunds for duplicates take 3-5 business days."),
-    ("I can't log in after the update.", "Ask for the error text; suggest a password reset."),
-    ("The license key says it's already used.", "One key covers two devices."),
-    ("Can I move to the annual plan?", "Annual saves two months; prorate the rest."),
+KL_STEP0_MAX = 1e-4  # policy == reference at step 0: the probe KL must be ~0
+
+# Voice rows shaped like v3d ``opsd/voice`` rows (cx_voice/data/format.py ``opsd_voice_rows``):
+# the per-source system prompt (``student_system_for``), the history up to a customer turn
+# (twitter keeps earlier agent turns), and ``teacher_prompt`` = the real persona + the last
+# customer turn, no exemplars. (source, meta, turns as (role, text), the last one the user's.)
+ROWS: list[tuple[str, dict[str, str] | None, list[tuple[str, str]]]] = [
+    (
+        "twitter",
+        {"company": "AmazonHelp"},
+        [
+            ("user", "@AmazonHelp my order hasn't arrived, it said Tuesday"),
+            ("assistant", "Sorry to hear that! Can you DM us the order number?"),
+            ("user", "Sent it. Still nothing on the tracking page."),
+        ],
+    ),
+    ("abcd", None, [("user", "I was charged twice for one pair of jeans.")]),
+    (
+        "ubuntu",
+        None,
+        [
+            ("user", "wifi stopped working after the upgrade"),
+            ("assistant", "which chipset? lspci | grep -i net"),
+            ("user", "Intel AX200, driver iwlwifi"),
+        ],
+    ),
+    ("abcd", None, [("user", "Can I change the shipping address on my order?")]),
+    ("twitter", {"company": "SpotifyCares"}, [("user", "@SpotifyCares app logs me out daily")]),
 ]
 
 
@@ -122,28 +147,48 @@ def build_tiny_model(out: Path, model_id: str, revision: str) -> None:
     model.to(torch.bfloat16).save_pretrained(out)
 
 
-def write_rows(path: Path, mixed: bool) -> None:
-    sys.path.insert(0, str(REPO / "src"))
+def voice_rows() -> list[dict[str, Any]]:
+    """The :data:`ROWS` as ``opsd/voice`` rows (system prompt, history, teacher_prompt)."""
+    if str(REPO / "src") not in sys.path:
+        sys.path.insert(0, str(REPO / "src"))
+    from cx_voice.common.prompts import PERSONA_PATH, load_prompt, student_system_for
     from cx_voice.train.privileged import build_teacher_prompt
 
-    persona = "Warm, brief, plain text. Never claim to be human."
-    with path.open("w") as f:
-        for i, (user, note) in enumerate(ROWS):
-            msgs = [{"role": "user", "content": user}]
-            row = {
-                "messages": msgs,
-                "teacher_prompt": build_teacher_prompt(msgs, persona, [note]),
-                "teacher_id": "self",
+    persona = load_prompt(PERSONA_PATH)
+    out = []
+    for i, (source, meta, turns) in enumerate(ROWS):
+        msgs = [{"role": "system", "content": student_system_for(source, meta)}]
+        msgs += [{"role": r, "content": t} for r, t in turns]
+        out.append(
+            {
                 "id": f"smoke:{i}",
+                "source": source,
+                "license": "unknown",
+                "messages": msgs,
+                "teacher_prompt": build_teacher_prompt(msgs, persona),
+                "teacher_id": "voice",
             }
+        )
+    return out
+
+
+def write_rows(path: Path, mixed: bool) -> None:
+    """``voice``: all voice rows. ``mixed``: one voice row (with history) and one
+    ``opsd/base.jsonl``-style row (no system, no teacher view, spec 2.3); with batch size 2 every
+    batch holds both, whatever the data seed."""
+    rows = voice_rows()
+    if mixed:
+        base = {
+            "id": "smoke:base",
+            "source": "xlam",
+            "license": "unknown",
+            "messages": [{"role": "user", "content": "Thanks, that worked!"}],
+            "teacher_id": "base",
+        }
+        rows = [rows[0], base]
+    with path.open("w") as f:
+        for row in rows:
             f.write(json.dumps(row) + "\n")
-        if mixed:  # an opsd/base.jsonl row: no teacher view (spec 2.3)
-            base = {
-                "messages": [{"role": "user", "content": "Thanks, that worked!"}],
-                "teacher_id": "base",
-                "id": "smoke:base",
-            }
-            f.write(json.dumps(base) + "\n")
 
 
 def smoke_config(
@@ -198,8 +243,16 @@ def check(out: Path) -> list[str]:
         if not any(key in r for r in steps):
             problems.append(f"{key} never logged")
     probe = out / "cxv_probe.json"
-    if not probe.is_file() or json.loads(probe.read_text())["probe_n"] != PROBE_N:
+    info = json.loads(probe.read_text()) if probe.is_file() else {}
+    if info.get("probe_n") != PROBE_N:
         problems.append("cxv_probe.json missing or wrong probe_n")
+    kl0 = info.get("kl_step0")
+    if not isinstance(kl0, (int, float)) or isinstance(kl0, bool):
+        problems.append(f"cxv_probe.json has no step-0 probe KL (kl_step0={kl0!r})")
+    elif not abs(kl0) < KL_STEP0_MAX:  # NaN fails too; float noise may give -1e-9
+        problems.append(f"step-0 probe KL {kl0!r}: |KL| must be < {KL_STEP0_MAX:g}")
+    else:
+        print(f"smoke: step-0 probe KL {kl0:.3g}", flush=True)
     return problems
 
 
@@ -211,7 +264,7 @@ def main() -> int:
         "--rows",
         choices=["voice", "mixed"],
         default="mixed",
-        help="voice: teacher_prompt rows only; mixed: plus one opsd/base.jsonl-style row",
+        help="voice: 5 voice rows; mixed: 1 voice row + 1 opsd/base.jsonl-style row (batch 2)",
     )
     a = ap.parse_args()
     cfg = _load_yaml(CONFIG)
