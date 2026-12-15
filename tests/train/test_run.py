@@ -1137,7 +1137,7 @@ def test_plain_opsd_with_base_refused_at_the_broken_pin(
             "data.py:97-98,117",
             "utils.py:903",
             "test_opsd_smoke_mixed_rows",
-            "MIXED_BASE_BROKEN",
+            "MSWIFT_PIN",
         ):
             assert want in out["error"]
     assert n_runs(tracker) == before

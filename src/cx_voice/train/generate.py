@@ -56,6 +56,7 @@ from cx_voice.eval.decoding import GREEDY, Decoding
 from cx_voice.eval.reply_checks import has_markdown, load_slop_patterns, percentile, slop_matches
 from cx_voice.ops.launcher import capture_job_vars
 from cx_voice.ops.queue import CANCELLED, DONE, FAILED, QUEUED, RUNNING, Job, job_metrics
+from cx_voice.train import swift_compat
 from cx_voice.train.run import (
     _RUN_ID,
     _TERMINAL,
@@ -72,7 +73,6 @@ from cx_voice.train.run import (
     has_rows,
     job_context_env,
     last_record,
-    ms_swift_commit,
 )
 
 log = logging.getLogger(__name__)
@@ -526,7 +526,7 @@ def _generate(
         tags["cxv.eval_match"] = match
         if match == "different":
             tags["cxv.eval_match_overridden"] = "true"
-    params = {**infer_params(resolved), "ms_swift_commit": ms_swift_commit(deps.repo)}
+    params = {**infer_params(resolved), "ms_swift_commit": swift_compat.MSWIFT_PIN}
     params["adapter"] = str(adapter)
     params["n"] = str(doc["n"])
     name = f"gen-{opts.run_id}" + (f"@{suffix}" if suffix else "")

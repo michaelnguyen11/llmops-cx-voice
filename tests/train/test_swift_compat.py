@@ -16,5 +16,6 @@ def test_pin_matches_the_dockerfile() -> None:
 
 
 def test_pinned_commit_is_marked_broken_for_mixed_rows() -> None:
+    # Invert or remove this when MSWIFT_PIN is bumped (only after the mixed-rows smoke passes).
     assert swift_compat.MSWIFT_PIN in swift_compat.MIXED_BASE_BROKEN
     assert swift_compat.mixed_base_broken()

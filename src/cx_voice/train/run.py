@@ -73,7 +73,6 @@ Result = tuple[int, dict[str, Any]]
 Log = Callable[[str], None]
 _VERSION = re.compile(r"^v\d+[a-z]?$")  # vN, or vN plus a letter (experiment variant)
 _RUN_ID = re.compile(r"^(sft|rlhf)-\d{8}T\d{6}Z-[0-9a-f]{6}$")
-_MS_SWIFT_REF = re.compile(r"^ARG MS_SWIFT_REF=(\S+)\s*$", re.MULTILINE)
 _NUMBER = re.compile(r"^\s*([0-9]*\.?[0-9]+)\s*(GiB|GB|MiB|MB)?\s*$", re.IGNORECASE)
 # args.json and training_args.bin hold host and container paths (output_dir, model_dir);
 # lineage.json and resolved.yaml carry the provenance without them. eval_result.jsonl is what
@@ -292,9 +291,9 @@ MIXED_BASE_MESSAGE = (
     f"rows at the pinned ms-swift ({swift_compat.MSWIFT_PIN[:7]}): the GKD helper encodes a "
     "teacher view for every row (swift/rlhf_trainers/gkd_helpers.py:65-76), base rows have "
     "teacher_messages=None (swift/rl_core/data.py:97-98,117) and "
-    "swift/rlhf_trainers/utils.py:903 raises. Use --no-base. The refusal lifts when the pin is "
-    "bumped to an ms-swift where tests/test_smoke_opsd.py::test_opsd_smoke_mixed_rows passes: "
-    "remove the pin from MIXED_BASE_BROKEN (src/cx_voice/train/swift_compat.py)"
+    "swift/rlhf_trainers/utils.py:903 raises. Use --no-base. The refusal lifts on its own when "
+    "MSWIFT_PIN changes (src/cx_voice/train/swift_compat.py); bump the pin only after "
+    "tests/test_smoke_opsd.py::test_opsd_smoke_mixed_rows passes on the new commit"
 )
 
 
@@ -597,15 +596,6 @@ def provenance(status: DatasetStatus, flag: bool, adapter: AdapterRef | None) ->
     )
 
 
-def ms_swift_commit(repo: Path) -> str:
-    try:
-        text = (repo / "docker" / "swift.Dockerfile").read_text()
-    except OSError:
-        return "unknown"
-    found = _MS_SWIFT_REF.search(text)
-    return found.group(1) if found else "unknown"
-
-
 def new_run_id(deps: RunDeps, kind: Kind) -> str:
     return f"{kind}-{deps.now().astimezone(UTC):%Y%m%dT%H%M%SZ}-{deps.token()}"
 
@@ -782,7 +772,7 @@ def _prepare_in(
         base_model=str(cfg["model"]),
         base_revision=str(cfg["model_revision"]),
         config_hash=chash,
-        ms_swift_commit=ms_swift_commit(deps.repo),
+        ms_swift_commit=swift_compat.MSWIFT_PIN,
         image_digest=deps.image_id(),
         seed=int(cfg["seed"]),
         git_sha=git_sha,
