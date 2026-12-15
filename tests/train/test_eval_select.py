@@ -8,8 +8,9 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import os
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -441,6 +442,67 @@ def test_real_backend_traces_land_in_the_tracking_store(
         return_type="list",
     )
     assert len(traces) == 12
+
+
+def _trace_backend_probe(
+    deps: RunDeps, monkeypatch: pytest.MonkeyPatch, flush: Callable[[], None]
+) -> list[str]:
+    """Record set_tracking_uri / flush order, and whether the login is in the env at flush."""
+    import contextlib
+
+    import mlflow
+
+    order: list[str] = []
+    real_set = mlflow.set_tracking_uri
+
+    @contextlib.contextmanager
+    def creds() -> Iterator[None]:
+        with monkeypatch.context() as m:
+            m.setenv("CXV_TEST_LOGIN", "1")
+            yield
+
+    def flush_probe(*_a: object, **_k: object) -> None:
+        order.append("flush+login" if os.environ.get("CXV_TEST_LOGIN") else "flush-no-login")
+        flush()
+
+    def set_uri(uri: str) -> None:
+        order.append("set")
+        real_set(uri)
+
+    monkeypatch.setattr(deps.tracker, "credentials_in_env", creds)
+    monkeypatch.setattr("mlflow.flush_trace_async_logging", flush_probe)
+    monkeypatch.setattr("mlflow.set_tracking_uri", set_uri)
+    return order
+
+
+def test_real_backend_flushes_traces_when_the_judge_stops_mid_run(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A judge that raises (usage limit) still flushes, with the login still in the env, before
+    the tracking URI is restored."""
+    order = _trace_backend_probe(deps, monkeypatch, lambda: None)
+    with pytest.raises(RuntimeError, match="usage limit"), select.real_backend(deps)("run-x"):
+        raise RuntimeError("usage limit")
+    assert order == ["set", "flush+login", "set"]
+    assert "CXV_TEST_LOGIN" not in os.environ
+
+
+def test_real_backend_flush_error_keeps_the_judge_error_and_restores_the_uri(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import mlflow
+
+    def boom() -> None:
+        raise OSError("exporter down")
+
+    previous = mlflow.get_tracking_uri()
+    order = _trace_backend_probe(deps, monkeypatch, boom)
+    with pytest.raises(RuntimeError, match="usage limit"), select.real_backend(deps)("run-x"):
+        raise RuntimeError("usage limit")
+    assert order == ["set", "flush+login", "set"]
+    assert mlflow.get_tracking_uri() == previous
+    with select.real_backend(deps)("run-y"):  # a normal exit with a failing flush does not raise
+        pass
 
 
 def test_base_reference_runs_the_base_model_with_no_adapter(
