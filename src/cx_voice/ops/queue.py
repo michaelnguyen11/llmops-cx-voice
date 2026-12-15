@@ -119,7 +119,7 @@ class Job:
     # job. "" = never stamped (old record); "unknown" = git failed; None flags = not known.
     worker_git_sha: str = ""
     worker_git_dirty: bool | None = None  # tracked files modified (untracked files ignored)
-    worker_git_untracked_code: bool | None = None  # untracked files under plugins/configs/scripts
+    worker_git_untracked_code: bool | None = None  # untracked code (plugins, configs, scripts, src)
 
     @classmethod
     def from_json(cls, raw: str) -> Job:
@@ -188,12 +188,15 @@ def job_tags(job: Job) -> dict[str, str]:
 
 
 def worker_git_tags(job: Job) -> dict[str, str]:
-    """``cxv.worker_git_sha`` / ``cxv.worker_git_dirty`` (omitted for an unstamped old job)."""
+    """``cxv.worker_git_sha`` / ``_dirty`` / ``_untracked_code`` (omitted for an unstamped job;
+    a flag git could not answer is omitted)."""
     if not job.worker_git_sha:
         return {}
     tags = {"cxv.worker_git_sha": job.worker_git_sha}
     if job.worker_git_dirty is not None:
         tags["cxv.worker_git_dirty"] = str(job.worker_git_dirty).lower()
+    if job.worker_git_untracked_code is not None:
+        tags["cxv.worker_git_untracked_code"] = str(job.worker_git_untracked_code).lower()
     return tags
 
 
@@ -373,8 +376,9 @@ class JobQueue:
 
     def _finish(self, job: Job, status: str, note: str = "") -> None:
         job.status, job.finished_at = status, time.time()
-        if note:
-            job.note = note
+        if note:  # keep earlier notes (e.g. the worker git lineage ones); no repeated parts
+            parts = [*job.note.split("; "), note]
+            job.note = "; ".join(dict.fromkeys(p for p in parts if p))
         job.pid = job.proc_start = None
         self._save(job)
 

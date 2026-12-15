@@ -185,9 +185,14 @@ def hf_cache_dir(base: Mapping[str, str]) -> Path:
     return Path(base.get("HF_HOME") or "~/.cache/huggingface").expanduser()
 
 
-def _git(repo: Path, run: Runner, *args: str) -> str:
+def _git(repo: Path, run: Runner, *args: str, read_only: bool = False) -> str:
+    """``read_only``: ``GIT_OPTIONAL_LOCKS=0`` so ``git status`` never refreshes the index of the
+    live checkout (no lock file, no race with a git command running there)."""
     argv = ["git", "-C", str(repo), *args]
-    return run(argv, capture_output=True, text=True, check=True, timeout=30, env=clean_env()).stdout
+    env = clean_env()
+    if read_only:
+        env["GIT_OPTIONAL_LOCKS"] = "0"
+    return run(argv, capture_output=True, text=True, check=True, timeout=30, env=env).stdout
 
 
 def git_state(repo: Path, run: Runner = subprocess.run) -> tuple[str, bool]:
@@ -200,7 +205,7 @@ def git_state(repo: Path, run: Runner = subprocess.run) -> tuple[str, bool]:
     return commit or "unknown", dirty
 
 
-UNTRACKED_CODE_PATHS = ("plugins", "configs", "scripts")
+UNTRACKED_CODE_PATHS = ("plugins", "configs", "scripts", "src")  # src: mounted cx_voice code
 UNKNOWN_SHA = "unknown"
 
 
@@ -222,14 +227,17 @@ def worker_git_state(repo: Path, run: Runner = subprocess.run) -> WorkerGit:
     Untracked files are left out of it on purpose (scratch notes, logs and build output are
     everywhere in a worktree and would make every job dirty); the one place an untracked file does
     change behaviour is code the job loads, so ``untracked_code`` reports untracked, non-ignored
-    files under ``UNTRACKED_CODE_PATHS`` (a mounted plugin or config is picked up as is).
+    files under ``UNTRACKED_CODE_PATHS`` (a mounted plugin, config or ``src/`` module is used
+    as is).
     """
     try:
-        sha = _git(repo, run, "rev-parse", "HEAD").strip()
-        dirty = bool(_git(repo, run, "status", "--porcelain", "--untracked-files=no").strip())
+        sha = _git(repo, run, "rev-parse", "HEAD", read_only=True).strip()
+        status = _git(repo, run, "status", "--porcelain", "--untracked-files=no", read_only=True)
+        dirty = bool(status.strip())
         others = _git(
-            repo, run, "ls-files", "--others", "--exclude-standard", "--", *UNTRACKED_CODE_PATHS
-        )
+            repo, run, "ls-files", "--others", "--exclude-standard", "--",
+            *UNTRACKED_CODE_PATHS, read_only=True,
+        )  # fmt: skip
     except Exception as exc:  # noqa: BLE001 - a lineage stamp must never block a job
         return WorkerGit(UNKNOWN_SHA, None, None, type(exc).__name__)
     if not sha:

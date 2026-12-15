@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import pytest
+from fakes import FakeServe
 from test_jobtrack import FakeTracker
 
 from cx_voice.ops import jobtrack
@@ -51,10 +52,12 @@ def test_untracked_noncode_file_is_ignored(repo: Path) -> None:
     assert (state.dirty, state.untracked_code) == (False, False)
 
 
-@pytest.mark.parametrize("where", ["plugins/new.py", "configs/x.yaml", "scripts/run.sh"])
+@pytest.mark.parametrize(
+    "where", ["plugins/new.py", "configs/x.yaml", "scripts/run.sh", "src/cx_voice/new.py"]
+)
 def test_untracked_code_is_flagged_but_not_dirty(repo: Path, where: str) -> None:
     target = repo / where
-    target.parent.mkdir(exist_ok=True)
+    target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("x")
     state = worker_git_state(repo)
     assert (state.dirty, state.untracked_code) == (False, True)
@@ -74,7 +77,9 @@ def test_job_is_stamped_and_runs(queue: JobQueue, make_deps: MakeDeps, repo: Pat
     assert done.status == DONE
     assert done.worker_git_sha == git(repo, "rev-parse", "HEAD")
     assert (done.worker_git_dirty, done.worker_git_untracked_code) == (False, True)
-    assert job_tags(done)["cxv.worker_git_dirty"] == "false"
+    tags = job_tags(done)
+    assert tags["cxv.worker_git_dirty"] == "false"
+    assert tags["cxv.worker_git_untracked_code"] == "true"
 
 
 def test_container_gets_the_worker_sha(
@@ -119,7 +124,11 @@ def test_mlflow_runs_are_tagged_at_claim(queue: JobQueue, make_deps: MakeDeps, r
     tracker = FakeTracker()
     queue.worker(make_deps(repo=repo, tag_run=tag, tracker=tracker), once=True)
     sha = git(repo, "rev-parse", "HEAD")
-    want = {"cxv.worker_git_sha": sha, "cxv.worker_git_dirty": "false"}
+    want = {
+        "cxv.worker_git_sha": sha,
+        "cxv.worker_git_dirty": "false",
+        "cxv.worker_git_untracked_code": "false",
+    }
     assert calls == [("child", want), ("parent", want)]
     record_tags: dict[str, str] = tracker.records[0]["tags"]  # type: ignore[assignment]
     assert record_tags["cxv.worker_git_sha"] == sha
@@ -148,3 +157,50 @@ def test_busy_tracker_does_not_fail_the_job(
     job = queue.submit(["true"], env={"MLFLOW_RUN_ID": "child"})
     queue.worker(make_deps(repo=repo, tag_run=lambda r, t: None), once=True)
     assert queue.status(job.job_id).status == DONE
+
+
+def test_spoofed_worker_sha_in_job_env_is_replaced(
+    queue: JobQueue, make_deps: MakeDeps, repo: Path, docker_dir: Path
+) -> None:
+    queue.submit(["swift", "sft", "c.yaml"], image="swift", env={WORKER_SHA_ENV: "spoofed"})
+    queue.worker(make_deps(repo=repo), once=True)
+    seen = (docker_dir / "run_env").read_text()
+    assert f"{WORKER_SHA_ENV}={git(repo, 'rev-parse', 'HEAD')}" in seen
+    assert f"{WORKER_SHA_ENV}=spoofed" not in seen
+
+
+def test_tag_timeout_keeps_the_note_and_the_job_runs(
+    queue: JobQueue, make_deps: MakeDeps, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def slow(fn: Callable[[], object], deadline_s: float) -> object:
+        raise TimeoutError("exceeded")
+
+    monkeypatch.setattr("cx_voice.ops.queue.run_bounded", slow)
+    job = queue.submit(["true"], env={"MLFLOW_RUN_ID": "child"})
+    queue.worker(make_deps(repo=repo, tag_run=lambda r, t: None), once=True)
+    done = queue.status(job.job_id)
+    assert done.status == DONE
+    assert "worker git tags not set (TimeoutError)" in done.note
+
+
+def test_finish_keeps_the_lineage_notes(
+    queue: JobQueue, make_deps: MakeDeps, serve: FakeServe
+) -> None:
+    serve.busy = True  # refused: _finish sets its own note
+    job = queue.submit(["true"])
+    queue.worker(make_deps(repo=Path("/nonexistent/repo")), once=True)
+    note = queue.status(job.job_id).note
+    assert "worker git state unknown" in note
+    assert "refused:" in note
+
+
+def test_git_runs_with_optional_locks_off(repo: Path) -> None:
+    seen: list[Mapping[str, str]] = []
+
+    def spy(argv: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        seen.append(kw["env"])  # type: ignore[arg-type]
+        return subprocess.run(argv, **kw)  # type: ignore[call-overload, no-any-return]
+
+    worker_git_state(repo, spy)
+    assert len(seen) == 3
+    assert all(env.get("GIT_OPTIONAL_LOCKS") == "0" for env in seen)
