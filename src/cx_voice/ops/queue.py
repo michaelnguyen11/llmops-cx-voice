@@ -32,6 +32,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from cx_voice.common.env import Settings, context_tags
+from cx_voice.common.tracking import TrackingError
 from cx_voice.ops.jobtrack import (
     SAMPLE_INTERVAL_S,
     TRACK_DEADLINE_S,
@@ -245,6 +246,7 @@ class JobQueue:
         self._timed_out = False  # we SIGTERMed the job because it reached max_seconds
         self.unreadable: builtins.list[str] = []
         self._sampler: JobSampler | None = None
+        self._clock: Callable[[], float] = time.monotonic  # injectable for tests
         self._close_retry_at = 0.0  # monotonic time before which the loop does not retry a close
 
     # --- spool ---
@@ -392,11 +394,18 @@ class JobQueue:
 
     def _close_pending(self, deps: WorkerDeps) -> None:
         """Close the runs of every finished job not yet closed, oldest first. A failure starts
-        the retry window. Stops only when MLflow is unavailable (do not pay the deadline once
-        per job); any other error is noted on its job and the scan goes on."""
+        the retry window. Stops when MLflow is unreachable (any tracking error, timeout or busy
+        call: do not pay the deadline once per job) and, whatever the error, once the scan has
+        used ``track_deadline_s`` in total (a server-side refusal looks like an outage); the
+        next scan resumes after the retry window. Other errors are noted on their job."""
+        started = self._clock()
         for job in self.list():
             pending = job.status in (DONE, FAILED, CANCELLED) and not job.run_closed
-            if pending and self._close_runs(job, deps) == MLFLOW_DOWN:
+            if not pending:
+                continue
+            if self._close_runs(job, deps) == MLFLOW_DOWN:
+                break
+            if self._clock() - started >= deps.track_deadline_s:
                 break
 
     def _close_runs(self, job: Job, deps: WorkerDeps) -> str:
@@ -421,7 +430,7 @@ class JobQueue:
             fresh.note = NOT_CLOSED.sub("", fresh.note).strip("; ")  # a retry succeeded
             self._save(fresh)
             return CLOSED
-        self._close_retry_at = time.monotonic() + CLOSE_RETRY_S
+        self._close_retry_at = self._clock() + CLOSE_RETRY_S
         return MLFLOW_DOWN if MLFLOW_DOWN in outcomes else CLOSE_FAILED
 
     def run_next(self, deps: WorkerDeps) -> Job | None:
@@ -508,7 +517,8 @@ class JobQueue:
     def _end_run(self, job: Job, run_id: str, deps: WorkerDeps) -> str:
         """End ``run_id`` by the job's final status if it is still RUNNING: done FINISHED,
         cancelled KILLED, otherwise FAILED. Bounded; a failure is noted. Returns ``CLOSED``,
-        ``MLFLOW_DOWN`` (deadline passed or another call still running) or ``CLOSE_FAILED``."""
+        ``MLFLOW_DOWN`` (tracking error, deadline passed or another call still running) or
+        ``CLOSE_FAILED``."""
         status = self.status(job.job_id).status
         fn = {DONE: deps.finish_run, CANCELLED: deps.kill_run}.get(status, deps.fail_run)
         if fn is None:
@@ -517,7 +527,11 @@ class JobQueue:
             run_bounded(lambda: fn(run_id), deps.track_deadline_s)
         except Exception as exc:  # noqa: BLE001 - MLflow may be down; say so in the record
             self._add_note(job, f"mlflow run {run_id} not closed ({type(exc).__name__})")
-            return MLFLOW_DOWN if isinstance(exc, TimeoutError | TrackingBusy) else CLOSE_FAILED
+            return (
+                MLFLOW_DOWN
+                if isinstance(exc, TimeoutError | TrackingBusy | TrackingError)
+                else CLOSE_FAILED
+            )
         return CLOSED
 
     def _fail_run(self, job: Job, deps: WorkerDeps) -> None:
@@ -532,7 +546,7 @@ class JobQueue:
         """Worker loop: close the runs of finished jobs not yet closed (a queued job cancelled
         while the worker runs). After a failed close, wait ``CLOSE_RETRY_S`` so a down MLflow
         costs one deadline per minute, not one per poll."""
-        if time.monotonic() < self._close_retry_at:
+        if self._clock() < self._close_retry_at:
             return
         self._close_pending(deps)
 

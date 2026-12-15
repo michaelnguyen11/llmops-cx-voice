@@ -13,7 +13,7 @@ import pytest
 from fakes import FakeServe, write_meminfo
 
 from cx_voice.common.env import Settings
-from cx_voice.common.tracking import Tracker
+from cx_voice.common.tracking import Tracker, TrackingError
 from cx_voice.ops import jobtrack, launcher
 from cx_voice.ops import queue as queue_mod
 from cx_voice.ops.jobtrack import GpuPoller, GpuUnavailable, JobSampler, cmd_kind
@@ -451,7 +451,7 @@ def test_reconcile_stops_after_the_first_failing_close(
 
     def down(run_id: str) -> None:
         calls.append(run_id)
-        raise TimeoutError("down")
+        raise TrackingError("down")
 
     for n in range(3):
         job = queue.submit(["true"], env={"MLFLOW_RUN_ID": f"r{n}"})
@@ -878,7 +878,7 @@ def test_mlflow_down_is_noted_once_and_not_retried_every_poll(
 
     def down(run_id: str) -> None:
         calls.append(run_id)
-        raise TimeoutError("down")
+        raise TrackingError("down")
 
     for n in range(3):
         queue.cancel(queue.submit(["true"], env={"MLFLOW_RUN_ID": f"r{n}"}).job_id)
@@ -998,3 +998,26 @@ def test_not_closed_note_is_cleared_once_a_retry_succeeds(
     queue._close_finished(deps)
     done = queue.status(job.job_id)
     assert killed == ["a"] and done.run_closed and "not closed" not in done.note
+
+
+def test_scan_stops_after_the_time_budget_whatever_the_error(
+    queue: JobQueue, make_deps: MakeDeps
+) -> None:
+    """A server-side refusal is a TrackingError too: a slow failing close ends the scan."""
+    now = [1000.0]
+    calls: list[str] = []
+
+    def refuse(run_id: str) -> None:
+        calls.append(run_id)
+        now[0] += 4.0  # each failing call "takes" 4 s on the injected clock
+        raise ValueError("refused")
+
+    queue._clock = lambda: now[0]
+    for n in range(5):
+        queue.cancel(queue.submit(["true"], env={"MLFLOW_RUN_ID": f"r{n}"}).job_id)
+    deps = make_deps(kill_run=refuse, track_deadline_s=10.0)
+    queue._close_finished(deps)
+    assert calls == ["r0", "r1", "r2"]  # 12 s used >= 10 s budget
+    now[0] += queue_mod.CLOSE_RETRY_S
+    queue._close_finished(deps)
+    assert calls[3:] == ["r0", "r1", "r2"]  # next scan after the window (still unclosed)
