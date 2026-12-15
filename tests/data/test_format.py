@@ -979,3 +979,38 @@ def test_signoff_targets_counted_only_for_emitted_rows() -> None:
     assert len(fmt.sft_rows(conv, rep)) == 1
     assert rep.system_prompts["twitter_signoff_turns.sft"] == 2  # both turns changed
     assert rep.system_prompts["twitter_signoff_targets.sft"] == 1  # one row emitted
+
+
+def _context_yaml(tmp_path: Path, names: list[str]) -> Path:
+    entries = "".join(f"  {n}:\n    brand: Acme\n    channel: web chat\n" for n in names)
+    path = tmp_path / "context.yaml"
+    path.write_text(f"serving:\n  brand: Acme\n  channel: web chat\nsources:\n{entries}")
+    return path
+
+
+def test_unknown_context_source_warns_once_and_is_recorded(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    ctx = _context_yaml(tmp_path, ["abcd", "twiter", "multidoc2dial"])
+    rep = FormatReport()
+    with caplog.at_level("WARNING", logger="cx_voice.data.format"):
+        ds = format_dataset(
+            load_convs(),
+            make_cfg(),
+            eval_version=1,
+            persona=PERSONA,
+            report=rep,
+            context_path=ctx,
+        )
+    assert rep.unknown_context_sources == ["multidoc2dial", "twiter"]
+    msgs = [r.getMessage() for r in caplog.records if "source_context" in r.getMessage()]
+    assert len(msgs) == 2 and "'twiter'" in msgs[1]
+    assert rep.as_metrics()["format.unknown_context_sources"] == 2
+    base, base_rep = run()  # shipped yaml: same rows, bytes and hash
+    assert [r.model_dump_json() for r in ds.sft_train] == [
+        r.model_dump_json() for r in base.sft_train
+    ]
+    assert ds.config_hash == base.config_hash
+    assert base_rep.unknown_context_sources == [
+        n for n in base_rep.unknown_context_sources if n not in make_cfg().sources
+    ]

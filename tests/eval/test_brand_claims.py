@@ -182,6 +182,11 @@ def test_several_categories_at_once() -> None:
         "Contact us on Facebook",
         "You can find us on Instagram",
         "contact us through our Twitter account",
+        "Please message us, not in this chat but on WhatsApp",
+        "message us on WhatsApp",
+        "Message us, not here but on Facebook",
+        "Message us in this chat or on Instagram",
+        "message us via this chat or Telegram",
     ],
 )
 def test_channel_move_positive(reply: str) -> None:
@@ -205,6 +210,8 @@ def test_channel_move_positive(reply: str) -> None:
         "Find us at the store on Main St",
         "Message us here in this chat and we will look",
         "Just send us a message in the chat",
+        "Message us in this chat, not on WhatsApp",
+        "Message us in this chat. We are also on Facebook",
         "Sorry about that, what is your email address?",
         "adm in charge",
         "",

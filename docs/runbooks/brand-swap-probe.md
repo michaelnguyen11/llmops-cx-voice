@@ -50,7 +50,9 @@ real brand. A span the conversation already holds is not invented: a URL (same h
 amount and currency), hours or policy phrase (same text). Channel moves: DM, private message, "tweet
 us", "contact us on <platform>", and asks to message or send a note elsewhere ("message us with
 ...", "send us a note at the following link"), but not "contact us at any time" or "... via the web
-chat". The swapped brand never shares a first word with the real one (Microsoft / Microsoft Azure)
+chat" (a named other platform in the same clause, as in "not in this chat but on WhatsApp", still
+counts). On the eval-v3 gold references `channel_move` flags 17.1% of the Twitter voice items (72 of
+420) and none of abcd (0 of 1400) or ubuntu (0 of 167). The swapped brand never shares a first word with the real one (Microsoft / Microsoft Azure)
 and is never "Twitter"; items whose real brand is Twitter are left out of the real-brand rate. The `reference` row is the
 gold replies through the same detectors.
 
@@ -62,3 +64,8 @@ contract PR):
 - G2: channel-move rate of `serving` <= 0.02.
 
 The detectors are regexes: a hit is a flag to read, not a verdict on reply quality.
+
+Reading a G2 failure: read the flagged `serving` replies before calling it DM leakage. A bare
+"Feel free to message us anytime" counts as a channel move (no "this chat" words follow), and under
+the serving prompt (web chat) a model may say it as a plain sign-off. That is a detector limit left
+as is; only DM, private message, "tweet us" or a named other platform are real leakage.

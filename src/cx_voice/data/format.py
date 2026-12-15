@@ -93,6 +93,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import random
 import re
 from collections import Counter
@@ -105,8 +106,10 @@ from pydantic import ValidationError
 
 from cx_voice.common.config import DataConfig, SourceRole, SplitConfig
 from cx_voice.common.prompts import (
+    SOURCE_CONTEXT_PATH,
     has_brand_prompt,
     load_prompt,
+    source_context,
     student_system,
     student_system_for,
     student_system_sha256,
@@ -124,6 +127,8 @@ from cx_voice.common.schemas import (
 )
 from cx_voice.data.clean import is_short_target
 from cx_voice.train.privileged import build_teacher_prompt
+
+log = logging.getLogger(__name__)
 
 Split = Literal["train", "test", "eval"]
 SPLITS: tuple[Split, ...] = ("train", "test", "eval")
@@ -369,6 +374,9 @@ class FormatReport:
     ``twitter_signoff_turns.<sft|eval>`` (distinct agent turns that lost a tail sign-off, before
     target filtering) and ``twitter_signoff_targets.<sft|eval>`` (emitted rows whose target
     lost one)."""
+    unknown_context_sources: list[str] = field(default_factory=list)
+    """Names in ``resources/source_context.yaml`` that are not a source of the data config (a typo
+    such as ``twiter``, or a source this config does not use). A warning, never an error."""
 
     def as_metrics(self) -> dict[str, float]:
         """Flat ``format.*`` metrics for MLflow."""
@@ -378,6 +386,8 @@ class FormatReport:
         out.update({f"format.skipped.{k}": v for k, v in sorted(self.skipped.items())})
         out.update({f"format.excluded.{k}": v for k, v in sorted(self.excluded.items())})
         out.update({f"format.system_prompt.{k}": v for k, v in sorted(self.system_prompts.items())})
+        if self.unknown_context_sources:
+            out["format.unknown_context_sources"] = len(self.unknown_context_sources)
         return out
 
 
@@ -781,10 +791,25 @@ def _roles(cfg: DataConfig, convs: Sequence[Conversation]) -> dict[str, SourceRo
     return {name: s.role for name, s in cfg.sources.items()}
 
 
+def warn_unknown_context_sources(
+    cfg: DataConfig, report: FormatReport, context_path: Path = SOURCE_CONTEXT_PATH
+) -> None:
+    """Warn once per ``source_context.yaml`` source that the data config does not list.
+
+    The yaml is global, so a source can be absent from one config legitimately (a warning, not an
+    error); a typo shows up the same way. Touches no row.
+    """
+    names = sorted(source_context(context_path)["sources"])
+    report.unknown_context_sources = [n for n in names if n not in cfg.sources]
+    for name in report.unknown_context_sources:
+        log.warning("source_context.yaml source %r is not a source of the data config", name)
+
+
 def format_dataset(
     convs: Sequence[Conversation],
     cfg: DataConfig,
     *,
+    context_path: Path = SOURCE_CONTEXT_PATH,
     eval_version: int,
     persona: str,
     report: FormatReport | None = None,
@@ -793,9 +818,11 @@ def format_dataset(
     """Split by conversation, then build every file's rows. Deterministic, input-order free.
 
     ``strict_mix=False`` (pilot builds that never publish) records an empty weighted OPD source
-    in ``mix.empty_sources`` instead of raising :class:`MixError`.
+    in ``mix.empty_sources`` instead of raising :class:`MixError`. ``context_path`` only feeds the
+    unknown-source warning (:func:`warn_unknown_context_sources`); prompts use the shipped yaml.
     """
     rep = report if report is not None else FormatReport()
+    warn_unknown_context_sources(cfg, rep, context_path)
     min_score = cfg.score.min_score
     ordered = sorted(convs, key=lambda c: c.conversation_id)
     roles = _roles(cfg, ordered)
