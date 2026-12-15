@@ -24,6 +24,9 @@ Rules (deterministic, standard library only):
 
 ``python -m cx_voice.eval.select_set build --test <sft/test.jsonl> --dataset <label>
 [--n 300] [--seed 42] [--out <dir>]`` prints the manifest as JSON. Exit 3 on a refused input.
+The label is ``<repo>@<40-hex commit> (<tag>)``, the dataset the file was taken from:
+``cxv eval select`` matches it against the candidate's training dataset and refuses a label
+with no commit (task 4.3).
 
 Host code: no swift, vllm, trl or unsloth imports.
 """
@@ -211,7 +214,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build", help="draw the selection set from a dataset's sft/test")
     b.add_argument("--test", type=Path, required=True)
-    b.add_argument("--dataset", required=True, help="dataset label for lineage, e.g. v3")
+    b.add_argument(
+        "--dataset",
+        required=True,
+        help="dataset the file comes from: '<repo>@<40-hex commit> (<tag>)', e.g. "
+        "'acme/cx-voice-data@0584…c048 (v3)' (eval select refuses a label with no commit)",
+    )
     b.add_argument("--n", type=int, default=DEFAULT_N)
     b.add_argument("--seed", type=int, default=DEFAULT_SEED)
     cache = Path(os.environ.get("CXV_CACHE_DIR") or Path.home() / ".cache" / "cx-voice")
