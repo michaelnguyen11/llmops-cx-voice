@@ -121,7 +121,9 @@ class SelectOptions:
     allow_cross_dataset: bool = False
     """Run a candidate trained on another dataset than the selection set was drawn from (its
     prompts may be rendered with another system prompt, so it is tested out of distribution).
-    Refused by default (:func:`rendering_check`); the summary records both sides either way."""
+    Refused by default (:func:`rendering_check`), except an equivalent dataset (same system-prompt
+    hash and the same ``sft/test.jsonl`` as the selection set's source); the summary records both
+    sides either way."""
 
 
 @dataclass
@@ -231,6 +233,19 @@ def _dataset_system_sha(deps: RunDeps, repo: str | None, sha: str | None) -> str
     return str(value) if value else None
 
 
+CANDIDATE_TEST_FILE: Final = "sft/test.jsonl"
+
+
+def _dataset_file_sha(deps: RunDeps, repo: str | None, sha: str | None, path: str) -> str | None:
+    """sha256 of the bytes of ``path`` in the dataset ``repo@sha``; None when unreadable."""
+    if not repo or not sha:
+        return None
+    try:
+        return hashlib.sha256(deps.hub.read_file(repo, "dataset", path, sha)).hexdigest()
+    except Exception:
+        return None
+
+
 def rendering_check(
     deps: RunDeps, cand: Side, manifest: Mapping[str, Any], allow: bool
 ) -> dict[str, Any]:
@@ -241,7 +256,13 @@ def rendering_check(
     trained on. Refused (:class:`Refused`) when the datasets (repo and commit) differ or are not
     recorded, unless ``allow`` (a hash mismatch implies a dataset mismatch; it is reported too).
     Both ``student_system_sha256`` values are read from the dataset manifests on the Hub (None
-    when unreadable) and recorded."""
+    when unreadable) and recorded.
+
+    Another dataset is accepted as *equivalent* (``equivalent``, no problems) when both hashes
+    are known and equal and the candidate dataset's ``sft/test.jsonl`` (its bytes on the Hub)
+    has the selection set's ``source_sha256``: the prompts are rendered the same way, come from
+    the same pool and are outside the candidate's training split (for example v3c, which drops
+    rows from ``sft/train`` only)."""
     label = str(manifest.get("dataset") or "")
     m = _DATASET_LABEL.match(label)
     sel = {
@@ -268,6 +289,8 @@ def rendering_check(
         if same_ds
         else _dataset_system_sha(deps, sel["dataset_repo"], sel["dataset_sha"])
     )
+    sel["source_sha256"] = manifest.get("source_sha256") or None
+    cnd["test_sha256"] = None
     problems: list[str] = []
     if not sel["dataset_sha"]:
         problems.append(f"selection dataset label {label!r} names no repo@commit")
@@ -284,6 +307,25 @@ def rendering_check(
         problems.append(f"student_system_sha256 {a[:12]} (candidate) != {b[:12]} (selection)")
     elif not same_ds and not (a and b):
         problems.append("student_system_sha256 unknown on one side (dataset manifest unreadable)")
+    equivalent = False
+    if not same_ds and sel["dataset_sha"] and cnd["dataset_repo"] and cnd["dataset_sha"]:
+        cnd["test_sha256"] = _dataset_file_sha(
+            deps, cnd["dataset_repo"], cnd["dataset_sha"], CANDIDATE_TEST_FILE
+        )
+        t, src = cnd["test_sha256"], sel["source_sha256"]
+        if not (t and src):
+            problems.append(
+                f"test file sha256 unknown ({CANDIDATE_TEST_FILE} of the candidate dataset "
+                "unreadable, or the selection manifest has no source_sha256)"
+            )
+        elif t != src:
+            problems.append(
+                f"{CANDIDATE_TEST_FILE} sha256 {t[:12]} (candidate dataset) != {src[:12]} "
+                "(selection source)"
+            )
+        elif bool(a and b and a == b):
+            equivalent = True
+            problems = []
     if problems and not allow:
         raise Refused(
             "the candidate was not trained on the selection set's dataset, so its prompts may "
@@ -293,7 +335,8 @@ def rendering_check(
             "--allow-cross-dataset to run it anyway (recorded in the summary)"
         )
     return {
-        "match": not problems,
+        "match": same_ds and not problems,
+        "equivalent": equivalent,
         "overridden": bool(problems) and allow,
         "problems": problems,
         "candidate": cnd,
@@ -584,6 +627,12 @@ def _rendering_text(rendering: Mapping[str, Any]) -> str:
     )
     if rendering["match"]:
         return head + " Same dataset: the candidate sees the prompts it trained on."
+    if rendering.get("equivalent"):
+        return (
+            head + f" Equivalent dataset: same system prompts, and its {CANDIDATE_TEST_FILE} "
+            f"has the selection source's sha256 {sha(s.get('source_sha256'))}, so the prompts "
+            "come from the same pool and were not in its training split."
+        )
     return (
         head + " **MISMATCH, run with --allow-cross-dataset** (the candidate may be tested out of "
         "distribution): " + "; ".join(rendering["problems"]) + "."
@@ -781,8 +830,11 @@ def _create_eval_run(
 
 
 def _rendering_tag(rendering: Mapping[str, Any]) -> str:
-    """``true``, or ``overridden``: a mismatch without the flag is refused before any eval run."""
-    return "true" if rendering["match"] else "overridden"
+    """``true``, ``equivalent`` or ``overridden``: a mismatch without the flag is refused before
+    any eval run."""
+    if rendering["match"]:
+        return "true"
+    return "equivalent" if rendering.get("equivalent") else "overridden"
 
 
 def _rendering_params(rendering: Mapping[str, Any]) -> dict[str, str]:
@@ -791,6 +843,8 @@ def _rendering_params(rendering: Mapping[str, Any]) -> dict[str, str]:
         "candidate_dataset": f"{c['dataset_repo']}@{c['dataset_sha']} ({c['data_tag']})",
         "candidate_student_system_sha256": str(c["student_system_sha256"]),
         "selection_student_system_sha256": str(s["student_system_sha256"]),
+        "candidate_test_sha256": str(c.get("test_sha256") or "not checked (same dataset)"),
+        "selection_source_sha256": str(s.get("source_sha256")),
     }
 
 
