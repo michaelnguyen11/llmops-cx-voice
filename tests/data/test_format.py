@@ -927,11 +927,13 @@ def test_twitter_signoffs_go_from_targets_and_history_and_are_counted() -> None:
         "It ships today and arrives tomorrow.",
     ]
     assert rows[1].messages[2].content == "Sorry about that, checking now."  # history too
-    assert rep.system_prompts["twitter_signoffs_stripped.sft"] == 2
+    assert rep.system_prompts["twitter_signoff_turns.sft"] == 2
+    assert rep.system_prompts["twitter_signoff_targets.sft"] == 2
     items = fmt.voice_eval_items(conv, rep)
     assert items[1].reference == "It ships today and arrives tomorrow."
     assert items[1].context[2].content == "Sorry about that, checking now."
-    assert rep.system_prompts["twitter_signoffs_stripped.eval"] == 2
+    assert rep.system_prompts["twitter_signoff_turns.eval"] == 2
+    assert rep.system_prompts["twitter_signoff_targets.eval"] == 2
 
 
 def test_signoff_only_reply_is_skipped_as_empty_and_other_sources_untouched() -> None:
@@ -952,3 +954,28 @@ def test_signoff_only_reply_is_skipped_as_empty_and_other_sources_untouched() ->
     )
     rows = fmt.opsd_voice_rows(tw, PERSONA, FormatReport())
     assert any("^Madison" in m.content for r in rows for m in r.messages)
+
+
+def test_slop_negative_items_are_neutral_even_if_bitext_gets_an_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conv = mk("b", ("customer", "hello"), ("agent", "Thanks for contacting us."), source="bitext")
+    monkeypatch.setattr(fmt, "student_system_for", lambda *a, **k: "BRAND")
+    items = fmt.slop_eval_items(conv, FormatReport())
+    assert items and items[0].context[0].content == FORMER_NEUTRAL
+
+
+def test_signoff_targets_counted_only_for_emitted_rows() -> None:
+    conv = mk(
+        "c",
+        ("customer", "my order is late"),
+        ("agent", "Sorry about that. ^Madison"),
+        ("customer", "any news on it today?"),
+        ("agent", "^Madison"),
+        source="twitter",
+        meta={"company": "AmazonHelp"},
+    )
+    rep = FormatReport()
+    assert len(fmt.sft_rows(conv, rep)) == 1
+    assert rep.system_prompts["twitter_signoff_turns.sft"] == 2  # both turns changed
+    assert rep.system_prompts["twitter_signoff_targets.sft"] == 1  # one row emitted

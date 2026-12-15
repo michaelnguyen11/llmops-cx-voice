@@ -113,29 +113,46 @@ def _need_str(entry: Mapping[str, Any], key: str, where: str) -> str:
     return value
 
 
+_MAP_KEYS = frozenset({"channel", "brand_from", "brands"})
+_PLAIN_KEYS = frozenset({"channel", "brand"})
+
+
+def _validate_entry(name: str, entry: Any, path: Path) -> None:
+    where = f"{path}: sources.{name}"
+    if not isinstance(entry, dict):
+        raise ValueError(f"{where} must be a mapping")
+    if "brand" in entry and ("brands" in entry or "brand_from" in entry):
+        raise ValueError(f"{where}: 'brand' and 'brands'/'brand_from' are mutually exclusive")
+    keys = _MAP_KEYS if ("brands" in entry or "brand_from" in entry) else _PLAIN_KEYS
+    if set(entry) != keys:
+        raise ValueError(f"{where}: keys {sorted(entry)} != {sorted(keys)}")
+    _need_str(entry, "channel", where)
+    if keys is _PLAIN_KEYS:
+        _need_str(entry, "brand", where)
+        return
+    _need_str(entry, "brand_from", where)
+    brands = entry["brands"]
+    if not isinstance(brands, dict) or not brands:
+        raise ValueError(f"{where}: 'brands' must be a non-empty mapping")
+    for handle, display in brands.items():
+        if not isinstance(handle, str) or not handle.strip():
+            raise ValueError(f"{where}.brands: handle {handle!r} must be a non-empty string")
+        if not isinstance(display, str) or not display.strip():
+            raise ValueError(f"{where}.brands: {handle!r} needs a non-empty string name")
+
+
 def _validate_context(raw: Any, path: Path) -> dict[str, Any]:
     if not isinstance(raw, dict) or set(raw) != {"serving", "sources"}:
         raise ValueError(f"{path}: top level must hold exactly 'serving' and 'sources'")
     serving, sources = raw["serving"], raw["sources"]
     if not isinstance(serving, dict) or not isinstance(sources, dict):
         raise ValueError(f"{path}: 'serving' and 'sources' must be mappings")
+    if set(serving) != {"brand", "channel"}:
+        raise ValueError(f"{path}: serving keys {sorted(serving)} != ['brand', 'channel']")
     for key in ("brand", "channel"):
         _need_str(serving, key, f"{path}: serving")
     for name, entry in sources.items():
-        where = f"{path}: sources.{name}"
-        if not isinstance(entry, dict):
-            raise ValueError(f"{where} must be a mapping")
-        _need_str(entry, "channel", where)
-        if "brands" in entry or "brand_from" in entry:
-            _need_str(entry, "brand_from", where)
-            brands = entry.get("brands")
-            if not isinstance(brands, dict) or not brands:
-                raise ValueError(f"{where}: 'brands' must be a non-empty mapping")
-            for handle, display in brands.items():
-                if not isinstance(handle, str) or not isinstance(display, str) or not display:
-                    raise ValueError(f"{where}.brands: {handle!r} needs a non-empty string name")
-        else:
-            _need_str(entry, "brand", where)
+        _validate_entry(str(name), entry, path)
     return dict(raw)
 
 

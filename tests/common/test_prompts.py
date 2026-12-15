@@ -29,8 +29,9 @@ from cx_voice.common.prompts import (
 )
 
 BRAND = "You are a customer support agent for {brand}, chatting with a customer on {channel}."
+# The bundle hash. Moved from 75d8b9f2... when SW_Help was corrected to South Western Railway.
+BUNDLE_SHA = "15b5f29d49d8c788d7d643a57e1bfe44fd3a0fa0a6ff3f9b722695871ddd9a97"
 # The legacy hash of the neutral text alone (models trained before 2.6).
-BUNDLE_SHA = "75d8b9f24b41f7ec74cedcc03aca24e535c9b48033e2a9d7577dee6b58e9b385"
 NEUTRAL_SHA = "e8e8ea4132f25e02d64446874f79ecdf7f395b5682d2c4dc33276f421f17b1d9"
 
 
@@ -266,3 +267,44 @@ def test_comment_match_stops_at_first_close(tmp_path: Path) -> None:
     f = tmp_path / "p.md"
     f.write_text("<!-- a --> keep me\n<!-- b -->\nHello\n", encoding="utf-8")
     assert load_prompt(f) == "keep me\nHello"
+
+
+def test_sw_help_is_south_western_railway() -> None:
+    # SW_Help is the rail operator (1,318 of 1,869 conversations mention trains), not the airline;
+    # this fix moved the bundle hash.
+    assert source_context()["sources"]["twitter"]["brands"]["SW_Help"] == "South Western Railway"
+
+
+@pytest.mark.parametrize(
+    "body,match",
+    [
+        (
+            "serving: {brand: X, channel: y}\nsources:\n  a: {brand: Z, channel: c, extra: 1}\n",
+            "keys",
+        ),
+        (
+            "serving: {brand: X, channel: y}\nsources:\n"
+            "  a: {brand: Z, channel: c, brand_from: k, brands: {h: N}}\n",
+            "mutually exclusive",
+        ),
+        ("serving: {brand: X, channel: y}\nsources:\n  a: {brand: '', channel: c}\n", "brand"),
+        ("serving: {brand: X, channel: y}\nsources:\n  a: {brand: ' ', channel: c}\n", "brand"),
+        (
+            "serving: {brand: X, channel: y}\nsources:\n"
+            "  a: {channel: c, brand_from: k, brands: {h: ''}}\n",
+            "non-empty",
+        ),
+        (
+            "serving: {brand: X, channel: y}\nsources:\n"
+            "  a: {channel: c, brand_from: k, brands: {'': N}}\n",
+            "non-empty",
+        ),
+        ("serving: {brand: X, channel: y, more: 1}\nsources: {}\n", "serving keys"),
+    ],
+)
+def test_context_validation_rejects(tmp_path: Path, body: str, match: str) -> None:
+    ctx = tmp_path / "c.yaml"
+    ctx.write_text(body)
+    source_context.cache_clear()
+    with pytest.raises(ValueError, match=match):
+        source_context(ctx)

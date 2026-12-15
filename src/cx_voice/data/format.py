@@ -315,23 +315,36 @@ def strip_tail_signoff(text: str) -> str:
     return text
 
 
-def _without_signoffs(conv: Conversation, report: FormatReport, kind: str) -> Conversation:
-    """``conv`` with agent turns' tail sign-offs stripped (twitter only; indices unchanged).
+def _without_signoffs(
+    conv: Conversation, report: FormatReport, kind: str
+) -> tuple[Conversation, frozenset[int]]:
+    """``conv`` with agent turns' tail sign-offs stripped, and the indices that changed.
 
-    Counts changed turns in ``report.system_prompts["twitter_signoffs_stripped.<kind>"]``.
+    Twitter only; turn indices are unchanged. Counts the changed agent turns (distinct, before
+    any target filtering) in ``report.system_prompts["twitter_signoff_turns.<kind>"]``.
     """
     if conv.source != "twitter":
-        return conv
+        return conv, frozenset()
     turns: list[Turn] = []
-    changed = 0
-    for t in conv.turns:
+    changed: set[int] = set()
+    for i, t in enumerate(conv.turns):
         new = strip_tail_signoff(t.text) if t.role == "agent" else t.text
-        changed += new != t.text
+        if new != t.text:
+            changed.add(i)
         turns.append(t.model_copy(update={"text": new}) if new != t.text else t)
     if not changed:
-        return conv
-    report.system_prompts[f"twitter_signoffs_stripped.{kind}"] += changed
-    return conv.model_copy(update={"turns": turns})
+        return conv, frozenset()
+    report.system_prompts[f"twitter_signoff_turns.{kind}"] += len(changed)
+    return conv.model_copy(update={"turns": turns}), frozenset(changed)
+
+
+def _count_signoff_targets(
+    report: FormatReport, kind: str, emitted: Sequence[int], changed: frozenset[int]
+) -> None:
+    """Count emitted rows whose target (reference) lost a sign-off: ``twitter_signoff_targets``."""
+    n = sum(i in changed for i in emitted)
+    if n:
+        report.system_prompts[f"twitter_signoff_targets.{kind}"] += n
 
 
 # --- report ----------------------------------------------------------------------------------
@@ -353,7 +366,9 @@ class FormatReport:
     """Rows by system prompt (spec 2.6): ``<sft|eval>.<source>.<brand|neutral>`` for the plain
     SFT and ``voice`` eval rows, and ``twitter_unknown_brand`` (SFT rows of a twitter
     conversation whose handle is empty or unlisted, so they got the neutral prompt), and
-    ``twitter_signoffs_stripped.<sft|eval>`` (agent turns that lost a tail sign-off)."""
+    ``twitter_signoff_turns.<sft|eval>`` (distinct agent turns that lost a tail sign-off, before
+    target filtering) and ``twitter_signoff_targets.<sft|eval>`` (emitted rows whose target
+    lost one)."""
 
     def as_metrics(self) -> dict[str, float]:
         """Flat ``format.*`` metrics for MLflow."""
@@ -401,15 +416,19 @@ def _voice_contexts(
     min_score: float | None = None,
     *,
     allow_short: bool = False,
+    system: str | None = None,
 ) -> list[tuple[int, list[Message]]]:
     """``(target turn index, student-view history)`` for each usable agent target.
 
     The history ends on a user message or, for a post-action reply (agent, tool, agent), on the
     tool message: the whole assistant run since the last user message is in the row and the
     target is its last reply (``last_round``, see :func:`_starts_round`). ``min_score`` drops
-    targets scored below it (``None``: no score filter, used for eval).
+    targets scored below it (``None``: no score filter, used for eval). ``system`` overrides the
+    per-source system prompt (``None``: :func:`student_system_for`).
     """
     out: list[tuple[int, list[Message]]] = []
+    if system is None:
+        system = student_system_for(conv.source, conv.meta)
     for i, t in enumerate(conv.turns):
         if t.role != "agent":
             continue
@@ -419,7 +438,7 @@ def _voice_contexts(
             if reason == "short_target":
                 report.skipped[f"short_target.{conv.source}"] += 1
             continue
-        ctx = history_messages(conv.turns[:i], system=student_system_for(conv.source, conv.meta))
+        ctx = history_messages(conv.turns[:i], system=system)
         if _starts_round(ctx):
             out.append((i, ctx))
         else:
@@ -444,8 +463,10 @@ def sft_rows(
 
     ``SFTRow.score`` is that turn's ``meta.turn_scores`` entry, ``None`` if unscored.
     """
-    conv = _without_signoffs(conv, report, "sft")
+    conv, changed = _without_signoffs(conv, report, "sft")
     scores = turn_scores(conv)
+    targets = _voice_contexts(conv, report, min_score)
+    _count_signoff_targets(report, "sft", [i for i, _ in targets], changed)
     rows = [
         SFTRow(
             id=f"{conv.conversation_id}#{i}",
@@ -454,7 +475,7 @@ def sft_rows(
             messages=[*ctx, Message(role="assistant", content=conv.turns[i].text.strip())],
             score=scores.get(i),
         )
-        for i, ctx in _voice_contexts(conv, report, min_score)
+        for i, ctx in targets
     ]
     _count_system_prompts(report, "sft", conv, len(rows))
     return rows
@@ -462,7 +483,9 @@ def sft_rows(
 
 def voice_eval_items(conv: Conversation, report: FormatReport) -> list[EvalItem]:
     """One ``voice`` item per agent turn that would be an SFT target at no score threshold."""
-    conv = _without_signoffs(conv, report, "eval")
+    conv, changed = _without_signoffs(conv, report, "eval")
+    targets = _voice_contexts(conv, report)
+    _count_signoff_targets(report, "eval", [i for i, _ in targets], changed)
     items = [
         EvalItem(
             id=f"{conv.conversation_id}#{i}",
@@ -472,7 +495,7 @@ def voice_eval_items(conv: Conversation, report: FormatReport) -> list[EvalItem]
             reference=conv.turns[i].text.strip(),
             kind="voice",
         )
-        for i, ctx in _voice_contexts(conv, report)
+        for i, ctx in targets
     ]
     _count_system_prompts(report, "eval", conv, len(items))
     return items
@@ -682,7 +705,8 @@ def slop_eval_items(conv: Conversation, report: FormatReport) -> list[EvalItem]:
     """Templated Bitext replies as ``slop_negative`` eval items."""
     out: list[EvalItem] = []
     # the templated replies are the slop examples as they are: short ones count too
-    for i, ctx in _voice_contexts(conv, report, allow_short=True):
+    neutral = student_system()  # slop_negative items stay neutral until v4 (spec 2.6)
+    for i, ctx in _voice_contexts(conv, report, allow_short=True, system=neutral):
         out.append(
             EvalItem(
                 id=f"{conv.conversation_id}#{i}",
