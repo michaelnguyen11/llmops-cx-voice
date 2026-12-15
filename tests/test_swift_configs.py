@@ -215,3 +215,20 @@ def test_sft_files_have_no_opsd_metrics(path: Path) -> None:
     cfg = _load(path)
     assert "callbacks" not in cfg
     assert "plugins/cxv_opsd_metrics.py" not in cfg["external_plugins"]
+
+
+@pytest.mark.parametrize("path", RUNNABLE_OPSD, ids=lambda p: p.name)
+def test_opsd_colocate_sets_single_process_dist(path: Path) -> None:
+    """GKD + colocate vLLM needs RANK etc. (swift/arguments/rlhf_args.py:345-346 sets them for
+    GRPO only; swift/rlhf_trainers/rollout_mixin.py:526), so the plugin loads first."""
+    cfg = _load(path)
+    assert cfg["rlhf_type"] == "gkd"
+    if cfg.get("use_vllm") and cfg.get("vllm_mode") == "colocate":
+        assert cfg["external_plugins"][0] == "plugins/single_process_dist.py"
+
+
+def test_single_process_dist_plugin_is_tiny_and_host_free() -> None:
+    """It runs only inside the swift image: no cx_voice import, one swift call."""
+    text = (CONFIG_DIR.parents[1] / "plugins" / "single_process_dist.py").read_text()
+    assert "import cx_voice" not in text and "from cx_voice" not in text
+    assert text.count("set_default_ddp_config()") == 2  # docstring mention + the call

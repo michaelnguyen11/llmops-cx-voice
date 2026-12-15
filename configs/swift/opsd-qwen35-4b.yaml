@@ -58,7 +58,8 @@ gradient_checkpointing: true                # swift/trainers/arguments.py:135
 seed: 42                                    # swift/arguments/base_args/base_args.py:139
 data_seed: 42                               # = the ms-swift default (swift/arguments/base_args/data_args.py:93), stated so --set can replicate data order
 report_to: [mlflow]                         # swift/trainers/arguments.py:150
-external_plugins: [plugins/gb10_conv3d_no_cudnn.py, plugins/cxv_opsd_metrics.py]   # swift/arguments/base_args/base_args.py:128; GB10 cuDNN Conv3d gap (gb10-notes.md); OPSD metrics (roadmap step 1)
+# single-process dist env for colocate vLLM: swift/arguments/rlhf_args.py:345-346 (GRPO only), swift/utils/torch_utils.py:343-352, swift/rlhf_trainers/rollout_mixin.py:526
+external_plugins: [plugins/single_process_dist.py, plugins/gb10_conv3d_no_cudnn.py, plugins/cxv_opsd_metrics.py]   # swift/arguments/base_args/base_args.py:128; GB10 cuDNN Conv3d gap (gb10-notes.md); OPSD metrics (roadmap step 1)
 # Measurement only (roadmap step 1): per-step completion length, markdown/slop share and probe KL to MLflow.
 callbacks: [cxv_opsd_metrics]              # swift/trainers/arguments.py:177; registered by plugins/cxv_opsd_metrics.py in swift/callbacks/mapping.py callbacks_map
 log_completions: true                      # swift/arguments/rlhf_args.py:167; feeds trainer._logs (gkd_trainer.py:259-268) and <output_dir>/completions.jsonl

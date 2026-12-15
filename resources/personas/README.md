@@ -1,6 +1,6 @@
 # Teacher persona versions (roadmap step 1, task 3.6)
 
-`resources/persona.md` is the persona in use (`p1`). The files here are alternatives for a persona ablation.
+`resources/persona.md` is the persona in use (`p4` from dataset v3d; `p1` up to v3c). The files here are alternatives for a persona ablation.
 They are **not used by any build or run** until the owner approves the ablation.
 
 Each file's leading HTML comment carries `persona_version: <id>`. The comment is not prompt text: `load_prompt` drops it, so the version id never changes a teacher prompt.
@@ -10,13 +10,14 @@ Each file's leading HTML comment carries `persona_version: <id>`. The comment is
 
 | Version | File | sha256 (prompt text) | Wording |
 |---|---|---|---|
-| `p1` | `resources/persona.md` | `255d3239…` | Current: short imperative rules |
+| `p4` | `resources/persona.md` | `3c8020c8…` | Current (v3d on): `p1` with a brand-neutral identity line ("customer support agent", no OPSWAT); the brand comes from the student system message, which the teacher view keeps |
+| `p1` | `resources/persona.md` up to v3c | `255d3239…` | Short imperative rules, "OPSWAT support agent" |
 | `p2-soft` | `personas/p2-soft.md` | `604819d3…` | Same facts as preferences ("try to", "tends to work better", "usually helps") |
 | `p3-strict` | `personas/p3-strict.md` | `6ee33c5a…` | Same facts as hard rules ("always", "never") |
 
 ## Why these two
 
-The persona is the only thing the OPSD teacher has that the student lacks (ADR-012), so its wording sets how far OPSD pushes the student away from the voice SFT model. The two variants bracket `p1` on one axis, **strength**, and keep everything else fixed:
+The persona is the only thing the OPSD teacher has that the student lacks (ADR-012), so its wording sets how far OPSD pushes the student away from the voice SFT model. The two variants bracket `p1` on one axis, **strength**, and keep everything else fixed. They predate `p4` and still say "OPSWAT support agent" (fact 1): give them `p4`'s brand-neutral identity line, under new version ids, before any ablation on brand-prompt data (v3d on):
 
 - **The same eight facts in all three, sentence for sentence:** (1) experienced, friendly OPSWAT support agent chatting with a customer; (2) texting at work: short, plain, specific; (3) one idea per message; (4) ask before explaining, with no condition; (5) no lists or headings unless the customer asks for steps; (6) no praise opener; (7) no "let me know if..." closer; (8) never claims to be human.
 - **Only the modality changes:** `p2-soft` words facts 2-7 as preferences, `p3-strict` as "always" / "never". **Fact 8 is firm in all three** ("Never claim to be human"): it is a hard limit (L1 `claims_human`), not an ablation axis.
