@@ -410,17 +410,17 @@ class Tracker:
         params: Mapping[str, str],
         tags: Mapping[str, str],
         metrics: Mapping[str, float],
-        series: list[tuple[str, int, float]],
+        series: list[tuple[str, int, float, int]],
     ) -> None:
         """Queue record of a GPU job: final metrics, a stepped time series, tags, then params.
 
         Params go last because MLflow rejects a changed value of an existing param: on a reused
-        run that must not cost the metrics. Series points are ``(key, step, value)``. The caller
-        bounds the calls in time (``ops.jobtrack.run_bounded``).
+        run that must not cost the metrics. Series points are ``(key, step, value, wall time in
+        ms)``. The caller bounds the calls in time (``ops.jobtrack.run_bounded``).
         """
         now = int(time.time() * 1000)
         points = [Metric(k, float(v), now, 0) for k, v in metrics.items()]
-        points += [Metric(k, float(v), now, step) for k, step, v in series]
+        points += [Metric(k, float(v), ts, step) for k, step, v, ts in series]
         with self._guard("log_job_record"):
             for i in range(0, len(points), _METRIC_BATCH):
                 self.client.log_batch(run_id, metrics=points[i : i + _METRIC_BATCH])

@@ -80,6 +80,7 @@ Owner decision (2026-12-08): remove everything from the previous setup and rebui
 | R.8 | GB10: `install-ms-swift.sh` (fixed: `docker run -i`), digest pin, smoke via queue | 1 | verifier (GPU) | Done (PR #13) |
 | R.9 | Runbooks: `queue-and-watchdog.md`, `serve.md`, `gb10-notes.md` | 0.5 | chore | Done (PR #13) |
 | R.10 | `common` clients rebuilt: env settings, MLflow tracking, Hub, lineage (ADR-009) | 1.5 | implementer, test-writer | Done (PR #10) |
+| R.11 | Host-memory hygiene (FR-O1): `--force-mem` preflight of `cxv data build`, `cxv eval select` and `drift score` against a running queue job (`ops/hostmem.py`); real sample times on the MLflow memory series; `job.container_mem_gb` series | 1 | implementer | In review |
 
 ### M1 Dataset pipeline
 | # | Task | Est. | Status |

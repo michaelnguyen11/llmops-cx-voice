@@ -264,3 +264,15 @@ cxv eval ifeval --run <train run id>             # the run's adapter
 - Output: `$CXV_RUNS_DIR/eval-ifeval/<run id | base-<model>-<rev8>>/<data rev12>-t<max tokens>/` (evalscope under `evalscope/`, report `**/reports/**/ifeval.json`, report schema v2). ms-swift also appends `eval_result.jsonl` to the adapter dir, or for the base model to `result/<model>/` in the mounted repo (gitignored).
 - A finished result is reused (`result.json`, in a sub-directory named by the data revision and token limit); delete it to run again. "Re-run to resume" re-attaches to the queued job; a resubmitted job (after a failure) starts the evaluation from scratch in a new MLflow eval run.
 - **Hang risk.** At ms-swift 93e0f54, `swift eval` waits for its deploy subprocess with `while not is_accessible(port)` and never checks that the subprocess is alive (`swift/pipelines/infer/deploy.py` `run_deploy`). If vLLM dies at startup (out of memory, LoRA rank mismatch), the job hangs: check `cxv queue status <job>` (and `docker logs` of its container), then `cxv queue cancel <job>`.
+
+## `NVRM: ... Out of memory [NV_ERR_NO_MEMORY]` at every vLLM start (checked 2026-12-15)
+
+At each vLLM start (drift and generate `swift infer` jobs; seen 2026-12-15 02:37, 05:55, 11:08,
+11:22) the kernel log shows bursts of `NVRM: nvCheckOkFailedNoLog: Check failed: Out of memory
+[NV_ERR_NO_MEMORY] ... _memdescAllocInternal`: dozens to about 900 lines within a minute. There are
+none during SFT training. The jobs succeed. They come from vLLM's memory profiling and allocation
+probing on unified memory, and are benign.
+
+A real out-of-memory looks different: the job fails or its record says `killed by memory watchdog
+at ... GiB available`, and `MemAvailable` (`free -g`, `host.mem_min_available_gb`) is near
+`CXV_MEM_FLOOR_GB`. NVRM lines alone, with a job that finished `done`, are not a problem.

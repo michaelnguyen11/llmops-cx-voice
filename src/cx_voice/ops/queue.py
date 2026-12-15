@@ -34,10 +34,12 @@ from cx_voice.common.env import Settings, context_tags
 from cx_voice.ops.jobtrack import (
     SAMPLE_INTERVAL_S,
     TRACK_DEADLINE_S,
+    ContainerMemProbe,
     GpuPoller,
     GpuProbe,
     JobSampler,
     JobTracker,
+    SeriesPoint,
     cmd_kind,
     run_bounded,
 )
@@ -93,6 +95,7 @@ class Job:
     peak_used_gb: float | None = None  # MemTotal minus the lowest MemAvailable seen
     min_available_gb: float | None = None
     killed_by_watchdog: bool = False
+    peak_container_gb: float | None = None  # the job container's own peak memory (cgroup)
     start_used_gb: float | None = None  # host memory in use when the watchdog first read it
     track_run_id: str | None = None  # the lightweight ``queue-<job_id>`` MLflow run, if we made it
     run_closed: bool = False  # its MLflow run was ended; reconcile retries when False
@@ -146,6 +149,8 @@ def job_metrics(job: Job) -> dict[str, float]:
         out["host.mem_peak_used_gb"] = job.peak_used_gb
     if job.min_available_gb is not None:
         out["host.mem_min_available_gb"] = round(job.min_available_gb, 2)
+    if job.peak_container_gb is not None:
+        out["job.container_mem_peak_gb"] = round(job.peak_container_gb, 3)
     if job.start_used_gb is not None:
         out["host.mem_used_gb_at_start"] = job.start_used_gb
         if job.peak_used_gb is not None:
@@ -450,9 +455,7 @@ class JobQueue:
             self._add_note(job, f"mlflow job record skipped ({type(exc).__name__})")
 
     @staticmethod
-    def _push(
-        job: Job, tracker: JobTracker, samples: builtins.list[tuple[str, int, float]]
-    ) -> None:
+    def _push(job: Job, tracker: JobTracker, samples: builtins.list[SeriesPoint]) -> None:
         run_id = job.env.get("MLFLOW_RUN_ID")
         own_run = run_id is None
         if run_id is None:
@@ -542,7 +545,15 @@ class JobQueue:
         self._save(job)
         prefix = docker_prefix(deps.base_env)
         gpu = GpuPoller(deps.gpu_probe, deps.sample_interval_s) if deps.gpu_probe else None
-        sampler = self._sampler = JobSampler(interval_s=deps.sample_interval_s, gpu=gpu)
+        ctr = None
+        if job.image is not None:  # only image jobs run in a container
+            ctr = GpuPoller(
+                ContainerMemProbe(prefix, job.job_id, deps.runner),
+                deps.sample_interval_s, name="cxv-ctr-poll",
+            )  # fmt: skip
+        sampler = self._sampler = JobSampler(
+            interval_s=deps.sample_interval_s, gpu=gpu, container=ctr
+        )
         dog = MemoryWatchdog(
             proc.pid,
             floor_gb=deps.settings.cxv_mem_floor_gb,
@@ -554,6 +565,8 @@ class JobQueue:
         )
         if gpu is not None:
             gpu.start()
+        if ctr is not None:
+            ctr.start()
         dog.start()
         try:
             job.exit_code = self._wait(proc, job.job_id, deps.grace_s, job.max_seconds)
@@ -561,12 +574,15 @@ class JobQueue:
             dog.stop()
             if gpu is not None:
                 gpu.stop()
+            if ctr is not None:
+                ctr.stop()
             _signal_group(proc.pid, signal.SIGKILL)  # nothing may outlive its job
             # A docker client that exits (any reason) does not prove its container is gone.
             stopped = self._stopped(job.job_id) or self._timed_out
             if job.image is not None or dog.triggered or dog.error or stopped:
                 kill_job_containers(prefix, job.job_id, deps.runner)
         job.killed_by_watchdog = dog.triggered
+        job.peak_container_gb = ctr.peak if ctr is not None else None
         job.peak_used_gb, job.min_available_gb = dog.peak_used_gb, dog.min_available_gb
         if dog.total_gb is not None and dog.first_available_gb is not None:
             job.start_used_gb = round(dog.total_gb - dog.first_available_gb, 2)

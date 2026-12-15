@@ -179,6 +179,20 @@ mv ~/.cache/cx-voice/queue/jobs/<old_job_id> ~/.cache/cx-voice/queue-archive/
 systemctl --user start cxv-queue
 ```
 
+## Host-heavy commands are memory tenants
+
+Memory is unified, so `cxv data build`, `cxv eval select` and `python -m cx_voice.eval.drift score`
+share the pool with the running GPU job. They now preflight against the running queue job: with a
+job RUNNING and `MemAvailable` minus their budget (data build 16 GiB, the others 3 GiB) below
+`CXV_MEM_FLOOR_GB` they refuse (exit 3) and name the job. `--force-mem` overrides. Before this was
+on main the rule was: no host data builds during a long GPU run. Measured: a build added 13-15 GiB
+transiently next to a 2-epoch SFT job (host plateau 62-75 GiB).
+
+The MLflow record of a job has `host.mem_used_gb` and, for image jobs, `job.container_mem_gb`
+(the container's cgroup `memory.current`, falling back to `docker stats`), each point at its real
+sample time, and the peak `job.container_mem_peak_gb`. The gap between the two is memory used by
+other tenants. The watchdog still acts on host `MemAvailable` only.
+
 ## Checks
 
 - A running job never overlaps serve: `deploy/serve/ctl.sh status` shows no containers during a job.
