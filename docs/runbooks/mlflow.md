@@ -288,7 +288,9 @@ Select two or more runs and press Compare: parameters and metrics side by side (
 
 | Prompt | Source |
 |---|---|
-| `cx-voice-student-system` | `resources/student_system.md` as `common/prompts.py` loads it (comments stripped) |
+| `cx-voice-student-system` | `resources/student_system.md` (the neutral prompt) as `common/prompts.py` loads it (comments stripped) |
+| `cx-voice-student-system-brand` | `resources/student_system_brand.md`, the brand template with `{brand}` and `{channel}` (spec 2.6) |
+| `cx-voice-serving-system` | the template rendered with the `serving` entry of `resources/source_context.yaml` (OPSWAT, web chat) |
 | `cx-voice-judge-turn-score` | `resources/scorer_rubric.md` as `data/score.py` loads it (data scoring rubric) |
 | `cx-voice-teacher-persona` | `resources/persona.md` as `data/format.py` loads it |
 

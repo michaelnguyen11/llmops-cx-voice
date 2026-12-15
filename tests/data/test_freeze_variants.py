@@ -244,3 +244,33 @@ def test_same_content_other_bytes_in_the_build_dir_end_with_one_sha(
     assert man["eval_freeze"]["sha256"] == sha
     assert fz.FreezeIndex(tmp_path / "runs").read_blob(sha) == (out / EVAL_FILE).read_bytes()
     assert first["eval_freeze"]["state"] == "new"
+
+
+def test_grounded_manifest_records_the_neutral_hash_and_rows_are_neutral(tmp_path: Path) -> None:
+    """Grounded rows stay neutral (spec 2.6): the manifest hash is the neutral one, so
+    ``check_student_system`` says "neutral" and a grounded model is served the neutral prompt."""
+    from cx_voice.common.prompts import (
+        check_student_system,
+        neutral_system_sha256,
+        student_system,
+        student_system_sha256,
+    )
+
+    # train-split rows incl. abcd ones (abcd has a brand entry, yet grounded rows stay neutral)
+    res = build([md_conv(f"t{k}", GOOD) for k in range(6)], abcd_pool(6, 6), make_cfg())
+    assert res.sft_train and any(r.source == "abcd" for r in res.sft_train)
+    man = write(res, tmp_path / "a", ctx(tmp_path))
+    assert man["student_system_sha256"] == neutral_system_sha256()
+    assert man["student_system_sha256"] != student_system_sha256()
+    assert check_student_system(man["student_system_sha256"]) == "neutral"
+    rows = [
+        json.loads(ln)
+        for f in (
+            "grounded/sft/train.jsonl",
+            "grounded/sft/test.jsonl",
+            "grounded/opsd/voice.jsonl",
+        )
+        for ln in (tmp_path / "a" / f).read_text().splitlines()
+    ]
+    assert rows
+    assert {r["messages"][0]["content"] for r in rows} == {student_system()}

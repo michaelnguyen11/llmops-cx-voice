@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from cx_voice.common.config import DataConfig, SplitConfig
-from cx_voice.common.prompts import student_system, student_system_sha256
+from cx_voice.common.prompts import student_system, student_system_for, student_system_sha256
 from cx_voice.common.schemas import Conversation, EvalItem, OPSDRow, SFTRow, Turn
 from cx_voice.data import clean as clean_mod
 from cx_voice.data.format import (
@@ -84,6 +84,17 @@ def run(
         convs or load_convs(), cfg or make_cfg(), eval_version=1, persona=PERSONA, report=rep
     )
     return ds, rep
+
+
+BRAND_SYSTEM = {
+    "abcd": "You are a customer support agent for an online clothing retailer, chatting with a "
+    "customer on web chat.",
+    "ubuntu": "You are a customer support agent for the Ubuntu community, chatting with a "
+    "customer on the Ubuntu IRC help channel.",
+}
+
+
+FORMER_NEUTRAL = "You are a customer support agent chatting with a customer."
 
 
 def conv_of(row_id: str) -> str:
@@ -166,7 +177,10 @@ def test_sft_rows_shape() -> None:
     rows = ds.sft_train + ds.sft_test
     assert rows
     for r in rows:
-        assert r.messages[0].role == "system" and r.messages[0].content == student_system()
+        # plain SFT rows carry the per-source brand prompt (spec 2.6); fixture twitter rows have
+        # no meta.company, so they fall back to the neutral prompt
+        want = BRAND_SYSTEM.get(r.source, student_system())
+        assert r.messages[0].role == "system" and r.messages[0].content == want, r.id
         assert r.messages[1].role == "user"
         assert r.messages[-1].role == "assistant" and r.messages[-1].content.strip()
         assert all(m.role != "system" for m in r.messages[1:])
@@ -337,6 +351,9 @@ def test_opsd_voice_has_teacher_prompt_and_no_gold_reply() -> None:
         if gold not in earlier:
             assert gold not in json.dumps(r.model_dump(mode="json"))
         assert PERSONA not in json.dumps([m.model_dump() for m in r.messages])
+        # OPSD voice rows stay on the neutral prompt until v4 (spec 2.6)
+        assert r.messages[0].role == "system" and r.messages[0].content == student_system()
+        assert r.messages[0].content == FORMER_NEUTRAL
 
 
 def test_opsd_base_rows_have_tools_and_no_answers() -> None:
@@ -463,7 +480,11 @@ def test_eval_items_carry_source_license_and_tools() -> None:
 def test_every_eval_context_starts_with_the_student_system_message() -> None:
     ds, _ = run()
     for i in ds.eval_items:
-        assert (i.context[0].role, i.context[0].content) == ("system", student_system()), i.id
+        # voice items: per-source prompt; tool and slop_negative items stay neutral (spec 2.6)
+        want = (
+            BRAND_SYSTEM.get(i.source, student_system()) if i.kind == "voice" else student_system()
+        )
+        assert (i.context[0].role, i.context[0].content) == ("system", want), i.id
     tool = next(i for i in ds.eval_items if i.kind == "tool")
     assert [m.role for m in tool.context] == ["system", "user"]
     # opsd/base rows stay without a system message (spec 2.6)
@@ -660,7 +681,7 @@ def test_sft_tool_row_shape() -> None:
     row = fmt.sft_tool_row(_xlam("t1", "Weather in Paris?"), FormatReport())
     assert row is not None and row.tools and row.tools[0]["function"]["name"] == "weather"
     assert [m.role for m in row.messages] == ["system", "user", "tool_call"]
-    assert row.messages[0].content == student_system()
+    assert row.messages[0].content == student_system() == FORMER_NEUTRAL  # tool rows: neutral
     assert json.loads(row.messages[-1].content) == {
         "arguments": {"city": "Paris"},
         "name": "weather",
@@ -804,3 +825,157 @@ def test_sft_mix_error_names_a_zero_formula() -> None:
     ds = _ds_with(90, set())
     fmt._apply_sft_mix(ds, _with_share(0.1), rows, [])
     assert ds.mix["sft"]["requested"] == 10 and ds.mix["sft"]["actual"] == 3  # shortfall shows
+
+
+# --- per-source brand prompt (spec 2.6) --------------------------------------------------------
+
+
+def _twitter(cid: str, **meta: Any) -> Conversation:
+    return mk(
+        cid,
+        ("customer", "my order is late"),
+        ("agent", "Sorry about that, checking now."),
+        source="twitter",
+        meta=meta,
+    )
+
+
+def test_twitter_prompt_follows_the_company_handle() -> None:
+    known = fmt.sft_rows(_twitter("k", company="AmazonHelp"), FormatReport())
+    unknown = fmt.sft_rows(_twitter("u", company="NoSuchHandle"), FormatReport())
+    empty = fmt.sft_rows(_twitter("e", company=""), FormatReport())
+    absent = fmt.sft_rows(_twitter("a"), FormatReport())
+    assert known[0].messages[0].content == (
+        "You are a customer support agent for Amazon, chatting with a customer on Twitter."
+    )
+    for rows in (unknown, empty, absent):
+        assert rows[0].messages[0].content == FORMER_NEUTRAL
+
+
+def test_report_counts_rows_by_system_prompt() -> None:
+    rep = FormatReport()
+    fmt.sft_rows(_twitter("k", company="AmazonHelp"), rep)
+    fmt.sft_rows(_twitter("u", company="NoSuchHandle"), rep)
+    fmt.voice_eval_items(_twitter("k2", company="AmazonHelp"), rep)
+    assert rep.system_prompts == {
+        "sft.twitter.brand": 1,
+        "sft.twitter.neutral": 1,
+        "twitter_unknown_brand": 1,
+        "eval.twitter.brand": 1,
+    }
+    assert rep.as_metrics()["format.system_prompt.twitter_unknown_brand"] == 1
+
+
+def test_sft_and_voice_eval_rows_carry_the_brand_text_opsd_and_slop_stay_neutral() -> None:
+    ds, rep = run()
+    assert {r.messages[0].content for r in ds.sft_train + ds.sft_test if r.source == "abcd"} == {
+        BRAND_SYSTEM["abcd"]
+    }
+    assert {r.messages[0].content for r in ds.opsd_voice} == {FORMER_NEUTRAL}
+    slop = [i for i in ds.eval_items if i.kind == "slop_negative"]
+    assert slop and {i.context[0].content for i in slop} <= {FORMER_NEUTRAL}
+    assert rep.system_prompts["sft.abcd.brand"] > 0 and rep.system_prompts["eval.abcd.brand"] > 0
+    assert "sft.xlam.neutral" not in rep.system_prompts  # tool rows are built elsewhere
+
+
+def test_student_system_for_matches_the_rows() -> None:
+    assert student_system_for("abcd", None) == BRAND_SYSTEM["abcd"]
+
+
+# --- twitter tail sign-offs (spec 2.6) -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "want"),
+    [
+        ("We can help! ^Madison", "We can help!"),
+        ("Please DM us ASAP. *ValerieP", "Please DM us ASAP."),
+        ("Check the towers. *JonSimmons", "Check the towers."),
+        ("Hi there ^Steph", "Hi there"),
+        ("Sorry! ^AB  ", "Sorry!"),
+        ("Try again. *Sam.", "Try again."),
+        ("Try again. ^AB *CD", "Try again."),
+        ("^Name", ""),
+        ("Thanks *so* much", "Thanks *so* much"),
+        ("Thanks *so", "Thanks *so"),
+        ("it costs 5*3", "it costs 5*3"),
+        ("ok ^^", "ok ^^"),
+        ("Glad to help :)", "Glad to help :)"),
+        ("Sending *hugs*", "Sending *hugs*"),
+        ("Mid ^Name text continues", "Mid ^Name text continues"),
+        ("a*Name", "a*Name"),
+    ],
+)
+def test_strip_tail_signoff(text: str, want: str) -> None:
+    assert fmt.strip_tail_signoff(text) == want
+
+
+def test_twitter_signoffs_go_from_targets_and_history_and_are_counted() -> None:
+    conv = mk(
+        "s",
+        ("customer", "my order is late"),
+        ("agent", "Sorry about that, checking now. ^Madison"),
+        ("customer", "any news on it today?"),
+        ("agent", "It ships today and arrives tomorrow. *ValerieP"),
+        source="twitter",
+        meta={"company": "AmazonHelp"},
+    )
+    rep = FormatReport()
+    rows = fmt.sft_rows(conv, rep)
+    assert [r.messages[-1].content for r in rows] == [
+        "Sorry about that, checking now.",
+        "It ships today and arrives tomorrow.",
+    ]
+    assert rows[1].messages[2].content == "Sorry about that, checking now."  # history too
+    assert rep.system_prompts["twitter_signoff_turns.sft"] == 2
+    assert rep.system_prompts["twitter_signoff_targets.sft"] == 2
+    items = fmt.voice_eval_items(conv, rep)
+    assert items[1].reference == "It ships today and arrives tomorrow."
+    assert items[1].context[2].content == "Sorry about that, checking now."
+    assert rep.system_prompts["twitter_signoff_turns.eval"] == 2
+    assert rep.system_prompts["twitter_signoff_targets.eval"] == 2
+
+
+def test_signoff_only_reply_is_skipped_as_empty_and_other_sources_untouched() -> None:
+    rep = FormatReport()
+    only = mk("o", ("customer", "hello"), ("agent", "^Name"), source="twitter")
+    assert fmt.sft_rows(only, rep) == [] and rep.skipped["empty_target"] == 1
+    abcd = mk("a", ("customer", "hello"), ("agent", "We can help! ^Madison"), source="abcd")
+    row = fmt.sft_rows(abcd, FormatReport())[0]
+    assert row.messages[-1].content == "We can help! ^Madison"
+    # OPSD voice prompts are built from the original turns (byte-identical to before)
+    tw = mk(
+        "t",
+        ("customer", "hello there"),
+        ("agent", "We can help! ^Madison"),
+        ("customer", "thanks, one more thing"),
+        ("agent", "Sure. *Sam"),
+        source="twitter",
+    )
+    rows = fmt.opsd_voice_rows(tw, PERSONA, FormatReport())
+    assert any("^Madison" in m.content for r in rows for m in r.messages)
+
+
+def test_slop_negative_items_are_neutral_even_if_bitext_gets_an_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conv = mk("b", ("customer", "hello"), ("agent", "Thanks for contacting us."), source="bitext")
+    monkeypatch.setattr(fmt, "student_system_for", lambda *a, **k: "BRAND")
+    items = fmt.slop_eval_items(conv, FormatReport())
+    assert items and items[0].context[0].content == FORMER_NEUTRAL
+
+
+def test_signoff_targets_counted_only_for_emitted_rows() -> None:
+    conv = mk(
+        "c",
+        ("customer", "my order is late"),
+        ("agent", "Sorry about that. ^Madison"),
+        ("customer", "any news on it today?"),
+        ("agent", "^Madison"),
+        source="twitter",
+        meta={"company": "AmazonHelp"},
+    )
+    rep = FormatReport()
+    assert len(fmt.sft_rows(conv, rep)) == 1
+    assert rep.system_prompts["twitter_signoff_turns.sft"] == 2  # both turns changed
+    assert rep.system_prompts["twitter_signoff_targets.sft"] == 1  # one row emitted

@@ -68,14 +68,22 @@ def test_alias_rule_and_dirty_skip(tracker: Tracker) -> None:
 
 
 def test_code_prompts_are_the_texts_the_code_loads() -> None:
-    from cx_voice.common.prompts import student_system
+    from cx_voice.common.prompts import brand_template, serving_system, student_system
     from cx_voice.data.score import load_rubric
 
     by_name = {d.name: d.text for d in pr.code_prompts()}
     assert by_name[pr.STUDENT_SYSTEM] == student_system()
     assert by_name[pr.JUDGE_TURN_SCORE] == load_rubric()
     assert "<!--" not in by_name[pr.TEACHER_PERSONA]
-    assert set(by_name) == {pr.STUDENT_SYSTEM, pr.JUDGE_TURN_SCORE, pr.TEACHER_PERSONA}
+    assert by_name[pr.STUDENT_SYSTEM_BRAND] == brand_template()
+    assert by_name[pr.SERVING_SYSTEM] == serving_system()
+    assert set(by_name) == {
+        pr.STUDENT_SYSTEM,
+        pr.STUDENT_SYSTEM_BRAND,
+        pr.SERVING_SYSTEM,
+        pr.JUDGE_TURN_SCORE,
+        pr.TEACHER_PERSONA,
+    }
 
 
 def test_sampling_is_deterministic_and_proportional() -> None:

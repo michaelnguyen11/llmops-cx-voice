@@ -30,7 +30,9 @@ Once eval-v1 is published, changing any of this costs a new eval version.
 
 - **Data (A, 1.6/1.7).** Every eval item carries `source`, `license` and, for tool items, `tools`. `manifest.json` gains `student_system_sha256`, and the `by_source` count of eval files comes from `source` rather than the id prefix. 1.7 must refuse to publish `eval-vE` when the Hub tag exists with a different `sha256`.
 - **Eval (4.x).** Run `swift infer` with `--columns '{"context": "messages"}'`, since ms-swift does not read `context` (`swift/dataset/preprocessor/core.py:745-751`, `:762`). Pass `tools` from the column, score tool calls against `expected_tool_call.calls`, and call `check_student_system(<manifest hash>)` before generating.
-- **Serve and UAT (5.x/6.x).** Send `student_system()` as the system message, log its hash, and refuse on a mismatch with the served model's dataset hash.
+- **Serve and UAT (5.x/6.x).** Send `serving_system_for(<manifest hash>)` as the system message (amended by task 2.6), log its hash, and refuse on a mismatch with the served model's dataset hash.
 - **Train (2.x/3.x).** No change. SFT and OPSD bytes are identical (golden test), and `opsd/base` deliberately has no system message.
 - **Compatibility.** An eval file written before this change no longer validates. None was published.
 - Changing the student prompt text is a `contract:` change that needs a new `vN`, a retrain and a new `E`.
+
+> **Amendment (task 2.6).** The student prompt is now a per-source brand template plus the neutral prompt; `student_system_sha256()` hashes both and `source_context.yaml`, and `check_student_system(expected)` returns `"brand"` or `"neutral"` (legacy models). See spec 2.6.

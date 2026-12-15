@@ -101,7 +101,7 @@ from pathlib import Path
 from typing import Any, Final, cast
 
 from cx_voice.common.config import DataConfig
-from cx_voice.common.prompts import student_system_sha256
+from cx_voice.common.prompts import neutral_system_sha256
 from cx_voice.common.rag_prompt import render_messages, template_info
 from cx_voice.common.schemas import (
     URL_RE,
@@ -1986,7 +1986,7 @@ def write_variants(
     wrote_eval = eval_name in files
     manifest = {
         "eval_version": eval_version,
-        "student_system_sha256": student_system_sha256(),
+        "student_system_sha256": neutral_system_sha256(),  # grounded rows stay neutral (spec 2.6)
         "scored": scored,
         "provisional": (record["provisional"] if record else None) if wrote_eval else None,
         "eval_freeze": record,

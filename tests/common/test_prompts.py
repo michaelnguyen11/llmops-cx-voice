@@ -10,14 +10,30 @@ from pathlib import Path
 import pytest
 
 from cx_voice.common.prompts import (
+    SOURCE_CONTEXT_PATH,
     STUDENT_SYSTEM_PATH,
     PromptMismatchError,
+    brand_template,
     check_student_system,
+    has_brand_prompt,
     load_prompt,
+    neutral_system_sha256,
     prompt_sha256,
+    render_brand,
+    serving_system,
+    serving_system_for,
+    source_context,
     student_system,
+    student_system_for,
     student_system_sha256,
 )
+
+BRAND = "You are a customer support agent for {brand}, chatting with a customer on {channel}."
+# The bundle hash. Moved from 75d8b9f2... when SW_Help was corrected to South Western Railway.
+BUNDLE_SHA = "15b5f29d49d8c788d7d643a57e1bfe44fd3a0fa0a6ff3f9b722695871ddd9a97"
+# The legacy hash of the neutral text alone (models trained before 2.6).
+NEUTRAL_SHA = "e8e8ea4132f25e02d64446874f79ecdf7f395b5682d2c4dc33276f421f17b1d9"
+
 
 # The text format.py used as STUDENT_SYSTEM before it moved to resources/ (unchanged by the move).
 FORMER_STUDENT_SYSTEM = "You are a customer support agent chatting with a customer."
@@ -33,10 +49,9 @@ def test_text_is_unchanged_by_the_move() -> None:
     assert student_system() == FORMER_STUDENT_SYSTEM
 
 
-def test_hash_is_sha256_of_the_prompt_text() -> None:
+def test_neutral_hash_is_sha256_of_the_prompt_text() -> None:
     expected = hashlib.sha256(FORMER_STUDENT_SYSTEM.encode()).hexdigest()
-    assert student_system_sha256() == prompt_sha256(student_system()) == expected
-    assert len(expected) == 64
+    assert neutral_system_sha256() == prompt_sha256(student_system()) == expected == NEUTRAL_SHA
 
 
 def test_student_prompt_is_not_the_persona() -> None:
@@ -53,6 +68,7 @@ def test_comment_lines_do_not_change_the_hash(tmp_path: Path) -> None:
     c = tmp_path / "c.md"
     c.write_text("Be brief!\n")
     assert student_system_sha256(c) != student_system_sha256(a)
+    assert neutral_system_sha256(c) != neutral_system_sha256(a)
 
 
 def _old_line_rule(path: Path) -> str:
@@ -103,12 +119,138 @@ def test_empty_prompt_is_an_error(tmp_path: Path) -> None:
 
 
 def test_check_student_system() -> None:
-    check_student_system(student_system_sha256())
-    check_student_system(prompt_sha256("x"), "x")
-    with pytest.raises(PromptMismatchError, match="sha256"):
-        check_student_system(student_system_sha256(), "You are a helpful assistant.")
-    with pytest.raises(PromptMismatchError):
+    assert check_student_system(student_system_sha256()) == "brand"
+    assert check_student_system(NEUTRAL_SHA) == "neutral"
+    with pytest.raises(PromptMismatchError, match="neither"):
         check_student_system("0" * 64)
+    with pytest.raises(PromptMismatchError):
+        check_student_system(prompt_sha256("You are a helpful assistant."))
+
+
+def test_serving_system_for_follows_the_model_lineage() -> None:
+    assert serving_system_for(student_system_sha256()) == serving_system()
+    assert serving_system_for(NEUTRAL_SHA) == student_system() == FORMER_STUDENT_SYSTEM
+    with pytest.raises(PromptMismatchError):
+        serving_system_for("0" * 64)
+
+
+def test_serving_text_is_exact() -> None:
+    assert serving_system() == (
+        "You are a customer support agent for OPSWAT, chatting with a customer on web chat."
+    )
+
+
+def test_bundle_hash_is_pinned_and_distinct_from_the_neutral_hash() -> None:
+    # Pinned: moves whenever the neutral text, the brand template or source_context.yaml changes
+    # (each such change needs a new dataset vN and eval version E, spec 2.6).
+    assert student_system_sha256() == BUNDLE_SHA
+    assert student_system_sha256() != neutral_system_sha256()
+
+
+@pytest.mark.parametrize(
+    ("source", "meta", "expected"),
+    [
+        ("abcd", None, "an online clothing retailer on web chat"),
+        ("ubuntu", {}, "the Ubuntu community on the Ubuntu IRC help channel"),
+        ("twitter", {"company": "AmazonHelp"}, "Amazon on Twitter"),
+        ("twitter", {"company": "amazonhelp"}, "Amazon on Twitter"),
+        ("twitter", {"company": "sizehelpteam"}, "size? on Twitter"),
+    ],
+)
+def test_student_system_for_brand_sources(
+    source: str, meta: dict[str, str] | None, expected: str
+) -> None:
+    brand, channel = expected.split(" on ", 1)
+    text = student_system_for(source, meta)
+    assert text == render_brand(BRAND, brand, channel)
+    assert has_brand_prompt(source, meta)
+
+
+@pytest.mark.parametrize(
+    "source,meta",
+    [
+        ("twitter", {"company": "NotAHandle"}),
+        ("twitter", {"company": ""}),
+        ("twitter", {"company": None}),
+        ("twitter", {}),
+        ("twitter", None),
+        ("multidoc2dial", {"company": "AmazonHelp"}),
+        ("xlam", None),
+        ("bitext", None),
+    ],
+)
+def test_student_system_for_falls_back_to_neutral(
+    source: str, meta: dict[str, object] | None
+) -> None:
+    assert student_system_for(source, meta) == FORMER_STUDENT_SYSTEM
+    assert not has_brand_prompt(source, meta)
+
+
+def test_render_refuses_unknown_or_missing_placeholders() -> None:
+    with pytest.raises(ValueError, match="placeholders"):
+        render_brand("For {brand}.", "x", "y")
+    with pytest.raises(ValueError, match="placeholders"):
+        render_brand("For {brand} on {channel} {other}.", "x", "y")
+
+
+def test_source_context_yaml_is_valid() -> None:
+    ctx = source_context()
+    brands = ctx["sources"]["twitter"]["brands"]
+    assert len(brands) == 108
+    assert all(isinstance(k, str) and isinstance(v, str) and v.strip() for k, v in brands.items())
+    assert len({k.casefold() for k in brands}) == len(brands)  # case-insensitive lookup is safe
+    assert SOURCE_CONTEXT_PATH.parent == REPO / "resources"
+
+
+def _bundle_copy(tmp_path: Path) -> tuple[Path, Path, Path]:
+    neutral, tmpl, ctx = tmp_path / "n.md", tmp_path / "b.md", tmp_path / "c.yaml"
+    neutral.write_text(FORMER_STUDENT_SYSTEM)
+    tmpl.write_text(BRAND)
+    ctx.write_text(SOURCE_CONTEXT_PATH.read_text())
+    return neutral, tmpl, ctx
+
+
+def _fresh_hash(neutral: Path, tmpl: Path, ctx: Path) -> str:
+    """Hash after dropping the loaders' per-path caches (the tests rewrite the same paths)."""
+    for loader in (student_system, brand_template, source_context):
+        loader.cache_clear()
+    return student_system_sha256(neutral, tmpl, ctx)
+
+
+def test_bundle_hash_moves_with_each_resource(tmp_path: Path) -> None:
+    neutral, tmpl, ctx = _bundle_copy(tmp_path)
+    base = _fresh_hash(neutral, tmpl, ctx)
+    assert base == student_system_sha256()  # the copies are the repo files
+    neutral.write_text(FORMER_STUDENT_SYSTEM + "!")
+    assert _fresh_hash(neutral, tmpl, ctx) != base
+    neutral.write_text(FORMER_STUDENT_SYSTEM)
+    tmpl.write_text(BRAND.replace("chatting", "talking"))
+    assert _fresh_hash(neutral, tmpl, ctx) != base
+    tmpl.write_text(BRAND)
+    ctx.write_text(ctx.read_text().replace("web chat}", "live chat}", 1))
+    assert _fresh_hash(neutral, tmpl, ctx) != base
+
+
+def test_bundle_hash_ignores_yaml_comments_and_order(tmp_path: Path) -> None:
+    neutral, tmpl, ctx = _bundle_copy(tmp_path)
+    base = _fresh_hash(neutral, tmpl, ctx)
+    ctx.write_text("# another note\n" + ctx.read_text())
+    assert _fresh_hash(neutral, tmpl, ctx) == base
+
+
+def test_template_with_bad_placeholders_is_refused(tmp_path: Path) -> None:
+    neutral, tmpl, ctx = _bundle_copy(tmp_path)
+    tmpl.write_text("For {brand} only.")
+    with pytest.raises(ValueError, match="placeholders"):
+        _fresh_hash(neutral, tmpl, ctx)
+
+
+def test_invalid_source_context_is_refused(tmp_path: Path) -> None:
+    ctx = tmp_path / "c.yaml"
+    ctx.write_text("serving: {brand: X, channel: y}\nsources:\n  abcd: {brand: Z}\n")
+    source_context.cache_clear()
+    with pytest.raises(ValueError, match="channel"):
+        source_context(ctx)
 
 
 def test_loader_imports_no_gpu_or_judge_stack() -> None:
@@ -125,3 +267,44 @@ def test_comment_match_stops_at_first_close(tmp_path: Path) -> None:
     f = tmp_path / "p.md"
     f.write_text("<!-- a --> keep me\n<!-- b -->\nHello\n", encoding="utf-8")
     assert load_prompt(f) == "keep me\nHello"
+
+
+def test_sw_help_is_south_western_railway() -> None:
+    # SW_Help is the rail operator (1,318 of 1,869 conversations mention trains), not the airline;
+    # this fix moved the bundle hash.
+    assert source_context()["sources"]["twitter"]["brands"]["SW_Help"] == "South Western Railway"
+
+
+@pytest.mark.parametrize(
+    "body,match",
+    [
+        (
+            "serving: {brand: X, channel: y}\nsources:\n  a: {brand: Z, channel: c, extra: 1}\n",
+            "keys",
+        ),
+        (
+            "serving: {brand: X, channel: y}\nsources:\n"
+            "  a: {brand: Z, channel: c, brand_from: k, brands: {h: N}}\n",
+            "mutually exclusive",
+        ),
+        ("serving: {brand: X, channel: y}\nsources:\n  a: {brand: '', channel: c}\n", "brand"),
+        ("serving: {brand: X, channel: y}\nsources:\n  a: {brand: ' ', channel: c}\n", "brand"),
+        (
+            "serving: {brand: X, channel: y}\nsources:\n"
+            "  a: {channel: c, brand_from: k, brands: {h: ''}}\n",
+            "non-empty",
+        ),
+        (
+            "serving: {brand: X, channel: y}\nsources:\n"
+            "  a: {channel: c, brand_from: k, brands: {'': N}}\n",
+            "non-empty",
+        ),
+        ("serving: {brand: X, channel: y, more: 1}\nsources: {}\n", "serving keys"),
+    ],
+)
+def test_context_validation_rejects(tmp_path: Path, body: str, match: str) -> None:
+    ctx = tmp_path / "c.yaml"
+    ctx.write_text(body)
+    source_context.cache_clear()
+    with pytest.raises(ValueError, match=match):
+        source_context(ctx)
