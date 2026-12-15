@@ -28,7 +28,16 @@ uv run cxv train run configs/swift/opsd-qwen35-4b.yaml --data v1 --adapter runs/
   `resolved.yaml` `dataset` and so `config_hash` differ from the default run; `train_files` and
   `opsd_base` (`on`/`off`) are in the JSON, `train_run.json` and `lineage.json`; both runs carry
   `cxv.train_files` and `cxv.opsd_base`. The `cxv_opsd_metrics` probe already draws from rows with
-  a `teacher_prompt`, so `cxv.probe_sha256` stays comparable with default runs.
+  a `teacher_prompt`, so `cxv.probe_sha256` stays comparable with default runs. Eval runs of
+  `cxv train generate` copy `cxv.opsd_base` from the train run.
+  **Use `--no-base` for plain OPSD at the pinned ms-swift (93e0f54): the default run (with base)
+  crashes at the first micro-batch that mixes voice and base rows.** ms-swift encodes a teacher
+  view for every row of such a batch (`swift/rlhf_trainers/gkd_helpers.py:65-76`), a base row has
+  `teacher_messages=None` (`swift/rl_core/data.py:97-98,117`) and
+  `replace_assistant_response_with_ids` raises (`swift/rlhf_trainers/utils.py:903`); with batch 4
+  and a 70/30 mix almost every batch is mixed. The tiny OPSD smoke's mixed-rows case pins this
+  (`tests/test_smoke_opsd.py`, docs/runbooks/gb10-notes.md "Pre-probe gate"). Tool behaviour is
+  then guarded by the tool-drift hard stop (owner decision, 2026-12-15).
 - `--dry-run`: leaves a run directory with the downloaded inputs (safe to delete); downloads the files, writes `$CXV_RUNS_DIR/<run_id>/resolved.yaml` and
   `lineage.json`; no MLflow run, no job. Check the injected keys and `val_note` in the JSON.
 - Smoke: `--max-steps 20 --no-push` (injects `max_steps`; the parent gets tag `cxv.max_steps`).

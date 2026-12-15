@@ -14,6 +14,7 @@ from cx_voice.train.run import RunDeps
 
 runner = CliRunner()
 SFT = str(REPO / "configs/swift/sft-qwen35-4b.yaml")
+OPSD = str(REPO / "configs/swift/opsd-qwen35-4b.yaml")
 
 
 @pytest.fixture(autouse=True)
@@ -51,3 +52,13 @@ def test_no_wait_then_finish_with_session_env(
     complete_job(deps, deps.settings.cxv_runs_dir / out["run_id"], out["job_id"])
     done = runner.invoke(app, ["train", "finish", out["run_id"]])
     assert done.exit_code == 0 and json.loads(done.stdout)["status"] == "finished"
+
+
+def test_no_base_flag_reaches_the_run() -> None:
+    args = ["train", "run", OPSD, "--data", "v1", "--adapter", "runs/sft-prev", "--dry-run"]
+    on = json.loads(runner.invoke(app, args).stdout)
+    off = json.loads(runner.invoke(app, [*args, "--no-base"]).stdout)
+    assert on["opsd_base"] == "on" and "opsd/base.jsonl" in on["train_files"]
+    assert off["opsd_base"] == "off" and off["train_files"] == ["opsd/voice.jsonl"]
+    refused = runner.invoke(app, ["train", "run", SFT, "--data", "v1", "--no-base", "--dry-run"])
+    assert refused.exit_code == 3
