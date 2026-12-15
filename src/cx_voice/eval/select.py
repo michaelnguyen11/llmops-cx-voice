@@ -253,8 +253,9 @@ def rendering_check(
 
     Selection rows are rendered with their dataset's system prompts (spec 2.6: per-source brand
     prompts from v3b on), so a candidate trained on another dataset may see prompts it never
-    trained on. Refused (:class:`Refused`) when the datasets (repo and commit) differ or are not
-    recorded, unless ``allow`` (a hash mismatch implies a dataset mismatch; it is reported too).
+    trained on. Refused (:class:`Refused`) when the datasets (repo and commit) are not recorded,
+    or differ and are not *equivalent* (below), unless ``allow`` (a hash mismatch implies a
+    dataset mismatch; it is reported too).
     Both ``student_system_sha256`` values are read from the dataset manifests on the Hub (None
     when unreadable) and recorded.
 
@@ -630,8 +631,9 @@ def _rendering_text(rendering: Mapping[str, Any]) -> str:
     if rendering.get("equivalent"):
         return (
             head + f" Equivalent dataset: same system prompts, and its {CANDIDATE_TEST_FILE} "
-            f"has the selection source's sha256 {sha(s.get('source_sha256'))}, so the prompts "
-            "come from the same pool and were not in its training split."
+            f"sha256 {sha(c.get('test_sha256'))} equals the selection source's "
+            f"{sha(s.get('source_sha256'))}, so the prompts come from the same pool and were not "
+            "in its training split."
         )
     return (
         head + " **MISMATCH, run with --allow-cross-dataset** (the candidate may be tested out of "
@@ -838,13 +840,20 @@ def _rendering_tag(rendering: Mapping[str, Any]) -> str:
 
 
 def _rendering_params(rendering: Mapping[str, Any]) -> dict[str, str]:
+    """MLflow params of the check; a value nobody could read is ``unknown`` (as in the summary),
+    and the candidate's test file is ``not checked (same dataset)`` when the datasets match."""
     c, s = rendering["candidate"], rendering["selection"]
+    same = bool(s.get("dataset_sha")) and (c["dataset_repo"], c["dataset_sha"]) == (
+        s.get("dataset_repo"),
+        s.get("dataset_sha"),
+    )
+    test = c.get("test_sha256") or ("not checked (same dataset)" if same else "unknown")
     return {
         "candidate_dataset": f"{c['dataset_repo']}@{c['dataset_sha']} ({c['data_tag']})",
-        "candidate_student_system_sha256": str(c["student_system_sha256"]),
-        "selection_student_system_sha256": str(s["student_system_sha256"]),
-        "candidate_test_sha256": str(c.get("test_sha256") or "not checked (same dataset)"),
-        "selection_source_sha256": str(s.get("source_sha256")),
+        "candidate_student_system_sha256": str(c["student_system_sha256"] or "unknown"),
+        "selection_student_system_sha256": str(s["student_system_sha256"] or "unknown"),
+        "candidate_test_sha256": str(test),
+        "selection_source_sha256": str(s.get("source_sha256") or "unknown"),
     }
 
 
@@ -1101,9 +1110,11 @@ def _run(
         tags |= {f"cxv.judge.{k}": str(v) for k, v in judge_meta.items()}
     tags["cxv.rendering_match"] = _rendering_tag(rendering)
     # An eval run created before the rendering check (resumed now) lacks its params; MLflow
-    # refuses to change a logged param, so a run that already has them keeps them.
-    with suppress(Exception):
-        tracker.log_params(eval_run, _rendering_params(rendering))
+    # refuses to change a logged param, so a run that already has them keeps them. One call per
+    # param: a conflict on one (an old value) does not drop the others.
+    for key, value in _rendering_params(rendering).items():
+        with suppress(Exception):
+            tracker.log_params(eval_run, {key: value})
     if l2_report:
         tags["cxv.l2.position_warning"] = "; ".join(l2_report["position_warnings"]) or "none"
     tracker.set_tags(eval_run, tags)

@@ -990,7 +990,8 @@ def test_equivalent_dataset_runs_and_is_tagged_equivalent(
     digest = hashlib.sha256(src).hexdigest()
     summary = Path(res["summary"]).read_text()
     assert "Equivalent dataset: same system prompts" in summary
-    assert f"`{digest[:12]}`" in summary and "MISMATCH" not in summary
+    assert f"sha256 `{digest[:12]}` equals the selection source's `{digest[:12]}`" in summary
+    assert "MISMATCH" not in summary
     r = tracker.client.get_run(res["mlflow_run_id"])
     assert r.data.tags["cxv.rendering_match"] == "equivalent"
     assert r.data.params["candidate_test_sha256"] == digest
@@ -1050,6 +1051,81 @@ def test_selection_manifest_without_a_source_sha_is_refused(
     _system_shas(deps.hub, {DATA_SHA: "a" * 64, V3C: "a" * 64}, {V3C: _source_bytes(selection)})
     code, out = run(deps, opts(selection, wait=False))
     assert code == 3 and "test file sha256 unknown" in out["error"], out
+    assert jobs(deps) == []
+
+
+def test_equivalent_dataset_with_the_flag_is_still_equivalent(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path, tracker: Tracker
+) -> None:
+    """``--allow-cross-dataset`` overrides nothing on an equivalent dataset."""
+    _retrain(deps, CAND, data_sha=V3C, data_tag="v3c")
+    _system_shas(deps.hub, {DATA_SHA: "a" * 64, V3C: "a" * 64}, {V3C: _source_bytes(selection)})
+    code, out = run(deps, opts(selection, wait=False, allow_cross_dataset=True))
+    assert code == 0, out
+    r = tracker.client.get_run(out["mlflow_run_id"])
+    assert r.data.tags["cxv.rendering_match"] == "equivalent"
+
+
+def test_another_test_file_with_the_flag_runs_overridden_and_says_why(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path, tracker: Tracker
+) -> None:
+    _retrain(deps, CAND, data_sha=V3C, data_tag="v3c")
+    _system_shas(deps.hub, {DATA_SHA: "a" * 64, V3C: "a" * 64}, {V3C: b"another test split"})
+    o = opts(selection, allow_cross_dataset=True)
+    run(deps, dataclasses.replace(o, wait=False))
+    finish(deps, "x")
+    code, res = run(deps, o)
+    assert code == 0 and res["status"] == "finished", res
+    summary = Path(res["summary"]).read_text()
+    assert "**MISMATCH, run with --allow-cross-dataset**" in summary
+    assert "sft/test.jsonl sha256" in summary and "(selection source)" in summary
+    r = tracker.client.get_run(res["mlflow_run_id"])
+    assert r.data.tags["cxv.rendering_match"] == "overridden"
+    other = hashlib.sha256(b"another test split").hexdigest()
+    assert r.data.params["candidate_test_sha256"] == other
+
+
+def test_unreadable_values_on_another_dataset_are_logged_as_unknown(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path, tracker: Tracker
+) -> None:
+    """Not ``None`` and not "same dataset": a cross-dataset run whose Hub reads all failed."""
+    _retrain(deps, CAND, data_sha=V3C, data_tag="v3c")
+    _system_shas(deps.hub, {})
+    code, out = run(deps, opts(selection, wait=False, allow_cross_dataset=True))
+    assert code == 0, out
+    params = tracker.client.get_run(out["mlflow_run_id"]).data.params
+    assert params["candidate_test_sha256"] == "unknown"
+    assert params["candidate_student_system_sha256"] == "unknown"
+    assert params["selection_student_system_sha256"] == "unknown"
+
+
+def test_a_conflicting_old_param_does_not_drop_the_new_ones(
+    deps: RunDeps,
+    runs: tuple[Path, Path],
+    selection: Path,
+    tracker: Tracker,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A run from #128 logged the system hash as ``None`` during a Hub outage; resumed now, that
+    param keeps its value and the test-file params are still added."""
+    params = select._rendering_params
+    monkeypatch.setattr(
+        select,
+        "_rendering_params",
+        lambda r: {"candidate_student_system_sha256": "None"},
+    )
+    _system_shas(deps.hub, {DATA_SHA: "a" * 64})
+    code, out = run(deps, opts(selection, wait=False))
+    assert code == 0, out
+    run_id = out["mlflow_run_id"]
+    monkeypatch.setattr(select, "_rendering_params", params)
+    finish(deps, "x")
+    code, res = run(deps, opts(selection))
+    assert code == 0 and res["mlflow_run_id"] == run_id, res
+    got = tracker.client.get_run(run_id).data.params
+    assert got["candidate_student_system_sha256"] == "None"  # MLflow keeps the first value
+    assert got["candidate_test_sha256"] == "not checked (same dataset)"
+    assert got["selection_source_sha256"] == hashlib.sha256(_source_bytes(selection)).hexdigest()
 
 
 def test_same_dataset_records_the_test_sha_as_not_checked(
