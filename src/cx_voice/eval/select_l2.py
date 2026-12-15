@@ -92,6 +92,12 @@ MAX_REPLY_CHARS: Final = 3000
 BOOTSTRAP_RESAMPLES: Final = 2000
 CI_LEVEL: Final = 0.95
 LEDGER_FILE: Final = "calls.json"
+A_SHARE_WARN: Final = 0.60
+"""Position-bias warning (task 4.3): share of decisive single-order answers that picked slot A.
+Stored comparisons sat at 0.54-0.58; the both-orders rule cancels the lean, but a run above this
+is flagged in the report, summary and MLflow."""
+FLIP_WARN: Final = 0.30
+"""Position-bias warning: flip rate above this (stored comparisons: 0.15-0.27)."""
 MAX_FAILED_PROMPT_SHARE: Final = 0.02
 """A result is ``selection_eligible`` only with no retryable failure and at most this share of
 prompts with a failed verdict (ml-engineer review of 4.2)."""
@@ -139,10 +145,31 @@ def system_sha256(system: str | None = None) -> str:
     return hashlib.sha256((system or load_system()).encode()).hexdigest()
 
 
-def _esc(text: str, limit: int) -> str:
-    """Escape for the tag frame. Clipping is silent: a marker on one reply would tell the judge
-    which one ran long (replies over the limit are rare and counted by L1's length stats)."""
-    return text[:limit].replace("&", "&amp;").replace("<", "&lt;")
+PROMPT_VERSION: Final = 2
+"""Version of the rendered judge prompt (:func:`build_user_text`) for new comparisons.
+
+``1``: replies had ``&`` escaped too, so a gold ``&amp;`` reached the judge as ``&amp;amp;`` (task
+4.3). ``2``: only ``<`` is escaped, as in the conversation, so reply text reaches the judge as
+written. A comparison keeps the version it started with (``select`` pins it in its state), so a
+comparison judged under ``1`` is never re-judged by this change. Stored verdicts are keyed by
+``custom_id`` and checked against the sha256 of the rendered prompt (``JudgeStore.get``,
+``JudgeItem.content_sha``): any change to the rendering, a gold normaliser or the replies misses
+the store and is judged again, never served a verdict given to other text. A pair that renders
+differently under version 2 also gets its own ``custom_id`` (:func:`custom_id`), so its verdict
+never replaces the version-1 one in the store."""
+PROMPT_VERSIONS: Final = (1, 2)
+
+
+def _esc(text: str, limit: int, version: int = PROMPT_VERSION) -> str:
+    """Escape for the tag frame: ``<`` only (it could close a tag); ``&`` too under version 1.
+    Clipping is silent: a marker on one reply would tell the judge which one ran long (replies
+    over the limit are rare and counted by L1's length stats)."""
+    if version not in PROMPT_VERSIONS:
+        raise JudgeError(f"unknown judge prompt version {version}")
+    text = text[:limit]
+    if version == 1:
+        text = text.replace("&", "&amp;")
+    return text.replace("<", "&lt;")
 
 
 _ROLE = {"user": "customer", "assistant": "agent", "tool": "system action"}
@@ -160,18 +187,32 @@ def conversation(context: Sequence[Mapping[str, Any]]) -> str:
     return text.replace("<", "&lt;")
 
 
-def build_user_text(context: Sequence[Mapping[str, Any]], a: str, b: str) -> str:
+def build_user_text(
+    context: Sequence[Mapping[str, Any]], a: str, b: str, *, version: int = PROMPT_VERSION
+) -> str:
     return (
         f"<conversation>\n{conversation(context)}\n</conversation>\n"
-        f"<a>\n{_esc(a, MAX_REPLY_CHARS)}\n</a>\n"
-        f"<b>\n{_esc(b, MAX_REPLY_CHARS)}\n</b>"
+        f"<a>\n{_esc(a, MAX_REPLY_CHARS, version)}\n</a>\n"
+        f"<b>\n{_esc(b, MAX_REPLY_CHARS, version)}\n</b>"
     )
 
 
-def custom_id(item_id: str, candidate: str, reference: str, order: Order) -> str:
-    """``p`` + 40 hex of ``sha256(item id, both replies, order)``: same pair, same verdict."""
-    blob = json.dumps([item_id, candidate, reference, order])
-    return "p" + hashlib.sha256(blob.encode()).hexdigest()[:40]
+def custom_id(item_id: str, candidate: str, reference: str, order: Order, version: int = 1) -> str:
+    """``p`` + 40 hex of ``sha256(item id, both replies, order)``: same pair, same verdict.
+
+    The store keeps one verdict per id (the last one written wins), so a pair that renders
+    differently under another prompt version gets its own id: the version joins the hash when
+    it is not 1 and changes the text (:func:`renders_like_v1`). Ids of version 1, and of pairs
+    rendered identically by every version, are unchanged, so those verdicts are shared."""
+    parts: list[Any] = [item_id, candidate, reference, order]
+    if version != 1 and not renders_like_v1(candidate, reference):
+        parts.append({"prompt_version": version})
+    return "p" + hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:40]
+
+
+def renders_like_v1(*replies: str) -> bool:
+    """Every prompt version renders these replies as version 1 does (only ``&`` differs)."""
+    return not any("&" in r[:MAX_REPLY_CHARS] for r in replies)
 
 
 # --- judge -----------------------------------------------------------------------------------
@@ -329,7 +370,9 @@ class PairResult:
         return {"win": 1.0, "loss": 0.0, "failed": failed_as}.get(self.kind, 0.5)
 
 
-def _items(pairs: Sequence[Pair]) -> list[tuple[Pair, Order, JudgeItem]]:
+def _items(
+    pairs: Sequence[Pair], version: int = PROMPT_VERSION
+) -> list[tuple[Pair, Order, JudgeItem]]:
     out: list[tuple[Pair, Order, JudgeItem]] = []
     for p in pairs:
         if p.identical:
@@ -337,8 +380,8 @@ def _items(pairs: Sequence[Pair]) -> list[tuple[Pair, Order, JudgeItem]]:
         for order in ("ab", "ba"):
             a, b = (p.candidate, p.reference) if order == "ab" else (p.reference, p.candidate)
             item = JudgeItem(
-                custom_id(p.item_id, p.candidate, p.reference, order),
-                build_user_text(p.context, a, b),
+                custom_id(p.item_id, p.candidate, p.reference, order, version),
+                build_user_text(p.context, a, b, version=version),
             )
             out.append((p, order, item))
     return out
@@ -417,6 +460,7 @@ def judge_pairs(
     observer: JudgeObserver,
     item_budget: int = ITEM_BUDGET,
     ceiling: int = CALL_CEILING,
+    prompt_version: int = PROMPT_VERSION,
 ) -> Judging:
     """Both orders of every pair: at most ``item_budget`` items, never more than ``ceiling`` real
     invocations for the ledger key ``candidate`` (the comparison) across runs.
@@ -428,7 +472,9 @@ def judge_pairs(
     login error or a crash gives back what was not used; only a SIGKILL leaves an over-count).
     Items left when the next chunk could pass the ceiling stay unjudged (``reason: ceiling``) and
     the report is incomplete. Refuses before any call when the pairs need more than
-    ``item_budget`` items, or when the ceiling leaves no room for one item.
+    ``item_budget`` items, or when the ceiling leaves no room for one item. ``prompt_version``
+    selects the rendering (:data:`PROMPT_VERSION`); a stored verdict is reused only for the exact
+    rendered text it was given for.
     """
     if len({p.item_id for p in pairs}) != len(pairs):
         raise JudgeError("pair item ids must be unique")
@@ -439,7 +485,7 @@ def judge_pairs(
         raise JudgeError("selection L2 needs batch_size 1 (one call per judge item)")
     store: JudgeStore | None = getattr(scorer, "store", None)
     worst = CLI_MAX_ATTEMPTS if isinstance(scorer, ClaudeCliJudge) else 1
-    plan = _items(pairs)
+    plan = _items(pairs, prompt_version)
     if len(plan) > item_budget:
         raise CapExceeded(
             f"{len(plan)} judge items for {len(pairs)} prompts > item budget {item_budget}"
@@ -542,7 +588,11 @@ def l2_report(
 ) -> dict[str, Any]:
     """Win rate over the scored prompts (a prompt with a failed or unrun verdict is missing, not
     a tie) with a prompt-level bootstrap CI; the range with failures counted as losses / wins over
-    all prompts; W/L, tie kinds, completeness, flip rate, a sign test and the call usage."""
+    all prompts; W/L, tie kinds, completeness, a sign test and the call usage. Position bias
+    (task 4.3): flip rate, both-A / both-B, ``position_a_share`` (share of decisive single-order
+    answers that picked slot A) and ``position_warnings`` (A-share > :data:`A_SHARE_WARN` or
+    flip rate > :data:`FLIP_WARN`). The win/loss rule is order-symmetric, so the lean turns
+    prompts into ties rather than biasing the win rate."""
     n = len(results)
     if n == 0:
         raise ValueError("no pairs")
@@ -565,6 +615,15 @@ def l2_report(
     flips = sum(r.mapped("ab") != r.mapped("ba") for r in valid)
     both_a = sum(r.ab.winner == r.ba.winner == "A" for r in valid)
     both_b = sum(r.ab.winner == r.ba.winner == "B" for r in valid)
+    slots = Counter(a.winner for r in valid for a in (r.ab, r.ba))
+    decisive_answers = slots["A"] + slots["B"]
+    a_share = slots["A"] / decisive_answers if decisive_answers else None
+    flip_rate = flips / len(valid) if valid else None
+    bias_warnings: list[str] = []
+    if a_share is not None and a_share > A_SHARE_WARN:
+        bias_warnings.append(f"A-share {a_share:.2f} > {A_SHARE_WARN:.2f}")
+    if flip_rate is not None and flip_rate > FLIP_WARN:
+        bias_warnings.append(f"flip rate {flip_rate:.2f} > {FLIP_WARN:.2f}")
     decisive = [r for r in valid if r.kind in ("win", "loss")]
     longer_wins = sum((r.len_diff > 0) == (r.kind == "win") for r in decisive if r.len_diff != 0)
     with_diff = sum(r.len_diff != 0 for r in decisive)
@@ -587,10 +646,13 @@ def l2_report(
         "failed_prompts": failed,
         "failed_verdicts_by_reason": dict(sorted(reasons.items())),
         "retryable_failures": retryable,
-        "position_flip_rate": flips / len(valid) if valid else None,
+        "position_flip_rate": flip_rate,
         "position_flip_n": len(valid),
         "both_a": both_a,
         "both_b": both_b,
+        "position_a_share": a_share,
+        "position_decisive_answers": decisive_answers,
+        "position_warnings": bias_warnings,
         "longer_reply_wins_share": longer_wins / with_diff if with_diff else None,
         "usage": dict(usage) if usage is not None else None,
     }
@@ -601,11 +663,13 @@ def l2_metrics(report: Mapping[str, Any], prefix: str = "l2.") -> dict[str, floa
     for key in ("n", "win_rate", "win_rate_failed_as_loss", "win_rate_failed_as_win", "wins",
                 "losses", "ties", "decisive_win_rate", "sign_test_p", "failed_prompts",
                 "retryable_failures", "position_flip_rate", "both_a", "both_b",
-                "longer_reply_wins_share", "n_scored"):  # fmt: skip
+                "position_a_share", "longer_reply_wins_share", "n_scored"):  # fmt: skip
         if report.get(key) is not None:
             out[prefix + key] = float(report[key])
     for key in ("complete", "selection_eligible", "ci_excludes_half"):
         out[prefix + key] = float(bool(report.get(key)))
+    if "position_warnings" in report:
+        out[prefix + "position_warning"] = float(bool(report["position_warnings"]))
     for key, value in (report.get("usage") or {}).items():
         out[f"{prefix}usage.{key}"] = float(value)
     for kind, count in report.get("tie_kinds", {}).items():
@@ -617,7 +681,10 @@ def l2_metrics(report: Mapping[str, Any], prefix: str = "l2.") -> dict[str, floa
 
 
 __all__ = [
+    "A_SHARE_WARN",
     "CALL_CEILING",
+    "FLIP_WARN",
+    "PROMPT_VERSION",
     "ITEM_BUDGET",
     "Judging",
     "CallLedger",
