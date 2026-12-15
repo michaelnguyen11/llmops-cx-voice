@@ -337,9 +337,10 @@ _NOT_A_SURNAME = frozenset(
 )
 """Second word of a two-word closer that is a team or a thing ("Customer Care")."""
 _HONORIFIC_END = re.compile(
-    r"\b(?:Mr|Mrs|Ms|Miss|Mx|Dr)\.?\s+[A-Z][A-Za-z'-]*(?:\s+[A-Z][A-Za-z'-]*)?\s*[.!]?\s*\Z"
+    r"\b(?:Mr|Mrs|Ms|Miss|Mx|Dr)\.?[^\S\n]+[A-Z][A-Za-z'-]*(?:[^\S\n]+[A-Z][A-Za-z'-]*)?"
+    r"[^\S\n]*[.!]?\s*\Z"
 )
-_ABBREVIATIONS = frozenset("st mt ft mr mrs ms dr jr vs no".split())  # noqa: SIM905
+_ABBREVIATIONS = frozenset("st mt ft mr mrs ms dr jr vs".split())  # noqa: SIM905
 """Tokens whose full stop is not a sentence end ("a store in St. Louis")."""
 
 
@@ -367,13 +368,23 @@ def _bare_name_start(text: str) -> int | None:
     return m.start()
 
 
-def _strip_one_bare_name(text: str) -> str:
-    """Remove at most one glued ``-Name`` marker or one bare closing name."""
-    m = _GLUED_MARK.search(text)
-    if m is not None:
-        return text[: m.start()].rstrip() if _is_name(m.group("name")) else text
+def _strip_bare_name_once(text: str) -> str:
     start = _bare_name_start(text)
     return text if start is None else text[:start].rstrip()
+
+
+def _strip_one_bare_name(text: str) -> str:
+    """Remove one sign-off: a glued ``-Name`` marker, then at most one bare closing name.
+
+    "Sorry. Lydia.-JD" loses both (one signature written twice); a reply with no marker loses one
+    bare name only.
+    """
+    m = _GLUED_MARK.search(text)
+    if m is None:
+        return _strip_bare_name_once(text)
+    if not _is_name(m.group("name")):
+        return text
+    return _strip_bare_name_once(text[: m.start()].rstrip())
 
 
 def strip_tail_signoff(text: str, *, bare_names: bool = False) -> str:
@@ -383,7 +394,9 @@ def strip_tail_signoff(text: str, *, bare_names: bool = False) -> str:
     Lydia", "...!\\nLydia", "... Kate B.") or one glued ``-Name`` marker; the train split only
     (:func:`format_dataset`), so the test split stays byte-identical across dataset versions. It
     never cascades ("Okay. Karen. Lydia" loses only "Lydia"), so a reply is not stripped back to
-    a pleasantry.
+    a pleasantry. The bare-name step runs once and is therefore **not idempotent**: "Sorry! Karen.
+    Lydia" gives "Sorry! Karen.", and a second call would remove "Karen.". Callers apply it once
+    per turn. A glued marker and the bare name before it ("Sorry. Lydia.-JD") count as one sign-off.
 
     Applied by the format stage to twitter agent text only (owner decision, spec 2.6), never in
     ``clean``/``redact``: their output feeds the stage-cache and verdict keys.

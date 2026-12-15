@@ -1254,3 +1254,21 @@ def test_bare_names_split_wiring(split: str, monkeypatch: pytest.MonkeyPatch) ->
 )
 def test_strip_tail_signoff_bare_names_negatives(text: str, want: str) -> None:
     assert fmt.strip_tail_signoff(text, bare_names=True) == want
+
+
+@pytest.mark.parametrize(
+    ("text", "want"),
+    [
+        ("No. Lydia", "No."),
+        ("Will do. No. Lydia", "Will do. No."),
+        ("Sorry about that. Lydia.-JD", "Sorry about that."),
+        ("Sorry! Karen. Lydia", "Sorry! Karen."),
+        ("Sorry! Karen. Lydia.-JD", "Sorry! Karen."),
+        ("Sorry about that!-Thanks", "Sorry about that!-Thanks"),
+        ("Thanks Mr Smith\nLydia", "Thanks Mr Smith"),
+        ("Thanks Mr Smith.\nLydia", "Thanks Mr Smith."),
+        ("Thanks Mr Smith", "Thanks Mr Smith"),
+    ],
+)
+def test_strip_tail_signoff_bare_names_review_nits(text: str, want: str) -> None:
+    assert fmt.strip_tail_signoff(text, bare_names=True) == want
