@@ -50,16 +50,19 @@ text are not context. History always starts with a customer message (ms-swift pa
 turns are dropped from it. No reasoning fields (thinking off).
 
 The student system message (spec 2.6) depends on the row kind. Plain SFT rows and ``voice`` eval
-items get a per-source brand prompt, :func:`cx_voice.common.prompts.student_system_for` (template
-``resources/student_system_brand.md`` filled from ``resources/source_context.yaml``). OPSD voice,
-grounded, tool and ``slop_negative`` rows, and sources without an entry (multidoc2dial, xlam,
-bitext, a twitter conversation with an unlisted handle), keep the neutral
+items, and OPSD ``voice`` rows (from dataset v3d, so OPSD trains from the SFT model's own
+prompt), get a per-source brand prompt, :func:`cx_voice.common.prompts.student_system_for`
+(template ``resources/student_system_brand.md`` filled from ``resources/source_context.yaml``).
+Grounded (``variants.py``, grounded OPSD included), tool and ``slop_negative`` rows, and sources
+without an entry (multidoc2dial, xlam, bitext, a twitter conversation with an unlisted handle),
+keep the neutral
 ``resources/student_system.md`` (:func:`~cx_voice.common.prompts.student_system`). The bundle hash
 of all three resources goes to the manifest as ``student_system_sha256``; row counts per prompt
 are in ``FormatReport.system_prompts`` (``format.system_prompt.*`` metrics).
 Twitter agent turns also lose
 a trailing ``^Name`` / ``*Name`` sign-off that ``clean`` misses (:func:`strip_tail_signoff`), in
-plain SFT rows and ``voice`` eval items only, targets and history alike; ``clean`` is untouched
+plain SFT rows, ``voice`` eval items and OPSD ``voice`` prompts, targets and history alike;
+``clean`` is untouched
 because its output feeds the stage-cache and verdict keys. None of them is
 ``resources/persona.md``: that file is the teacher-only hidden prompt (ADR-012); putting it in the
 student view would stop OPSD from moving the voice into the weights.
@@ -361,9 +364,11 @@ class FormatReport:
     """Rows by system prompt (spec 2.6): ``<sft|eval>.<source>.<brand|neutral>`` for the plain
     SFT and ``voice`` eval rows, and ``twitter_unknown_brand`` (SFT rows of a twitter
     conversation whose handle is empty or unlisted, so they got the neutral prompt), and
-    ``twitter_signoff_turns.<sft|eval>`` (distinct agent turns that lost a tail sign-off, before
-    target filtering) and ``twitter_signoff_targets.<sft|eval>`` (emitted rows whose target
-    lost one)."""
+    ``twitter_signoff_turns.<sft|eval|opsd>`` (distinct agent turns that lost a tail sign-off,
+    before target filtering; ``opsd`` counts the train prompt pool, before the mix sample) and
+    ``twitter_signoff_targets.<sft|eval>`` (emitted rows whose target lost one), and
+    ``opsd.<source>.<brand|neutral>`` (written ``opsd/voice.jsonl`` rows, after the mix
+    sample)."""
 
     def as_metrics(self) -> dict[str, float]:
         """Flat ``format.*`` metrics for MLflow."""
@@ -524,7 +529,17 @@ def opsd_voice_rows(
     No prompt when the next agent turn has no text, is a macro, is hard-flagged
     (``meta.hard_flag_turns``), is unscored in a scored conversation (absent from
     ``meta.turn_scores``) or scores below ``min_score``: the rules of :func:`_skip_reason`.
+
+    The student view carries the per-source system prompt (:func:`student_system_for`, spec 2.6,
+    from v3d) and twitter agent history turns lose their tail sign-off, as in :func:`sft_rows`.
+    The skip rules read the original turns: the reply after the prompt is never trained on, so a
+    reply that was only a sign-off still keeps its prompt, and the prompt pool (so the mix
+    sample, ``opsd/base`` and ``sft/base``) is the same as before the strip. The teacher view is
+    the same messages with the last user turn replaced (``teacher_messages``), so it gets the
+    same system prompt.
     """
+    stripped, _ = _without_signoffs(conv, report, "opsd")
+    system = student_system_for(conv.source, conv.meta)
     out: list[OPSDRow] = []
     for i, t in enumerate(conv.turns):
         if t.role != "customer" or not t.text.strip():
@@ -533,7 +548,7 @@ def opsd_voice_rows(
             continue
         if _skip_reason(conv, i + 1, min_score) is not None:
             continue
-        msgs = history_messages(conv.turns[: i + 1])
+        msgs = history_messages(stripped.turns[: i + 1], system=system)
         if not _ends_on_user(msgs):
             report.skipped["prompt_not_user"] += 1
             continue
@@ -860,6 +875,7 @@ def format_dataset(
     if sft_share > 0:
         _apply_sft_mix(ds, cfg, tool_rows, eval_queries, strict=strict_mix)
     ds.licenses = {k: sorted(v) for k, v in sorted(licenses.items())}
+    _count_opsd_prompts(ds.opsd_voice, rep)
     _count_rows(ds, rep)
     return ds
 
@@ -956,6 +972,14 @@ def sft_mix_error_message(share: float, requested: int, built: int, near: int) -
     else:
         why = f"no tool rows are left ({built} built, {near} near-duplicates of eval queries)"
     return f"sft mix: mix.sft.base={share} but {why}; set the share to 0 or fix the source"
+
+
+def _count_opsd_prompts(rows: Sequence[OPSDRow], rep: FormatReport) -> None:
+    """Count written OPSD voice rows by system prompt: ``opsd.<source>.<brand|neutral>``."""
+    neutral = student_system()
+    for r in rows:
+        kind = "neutral" if r.messages[0].content == neutral else "brand"
+        rep.system_prompts[f"opsd.{r.source}.{kind}"] += 1
 
 
 def _count_rows(ds: FormattedDataset, rep: FormatReport) -> None:
