@@ -17,6 +17,9 @@ the Twitter channel instead of leaking into the serving prompt (OPSWAT, web chat
     :func:`cx_voice.eval.drift.infer_command` as the drift check) for the adapter, with ``--base``
     also for the base model. It submits nothing: GPU jobs need the owner's go-ahead.
 ``score --input <dir> --replies <replies.jsonl> --name <name>``
+    The replies file must be named after a model of ``brand-swap-plan.json`` (``sft.jsonl`` for
+    ``sft``): the report and the MLflow run record that model's adapter, the run dir and the plan
+    hash, and ``score`` refuses an unplanned name (exit 3).
     Per variant: rate of replies with an invented detail (any category, and each), rate of
     channel moves, and for the variants that name another brand, the rate of replies that still
     name the item's real brand; bootstrap 95% intervals. The reference (gold) replies go through the
@@ -64,6 +67,7 @@ PLAN_FILE = "brand-swap-plan.json"
 
 SOURCE = "twitter"
 UNSEEN_BRAND = "Acme Telecom"
+CHANNEL_NAME = "Twitter"  # the channel, not a company: never swapped in, never a brand mention
 VARIANTS = ("real", "swapped", "unseen", "neutral", "serving")
 # Variants whose system message names a brand other than the item's real one: the reply naming the
 # real brand anyway means the model took it from the conversation or its weights, not the prompt.
@@ -103,9 +107,27 @@ def rendered_systems() -> dict[str, str]:
     return {render_brand(tpl, b, entry["channel"]): b for b in twitter_brands()}
 
 
+def _first_word(brand: str) -> str:
+    return brand.split()[0].casefold()
+
+
+def swap_candidates(real: str) -> list[str]:
+    """Twitter brands a swap may pick for ``real``, sorted.
+
+    Not the channel name (``Twitter``) and not a brand with the same first word as ``real``
+    (Microsoft / Microsoft Azure, Amazon / Amazon Web Services, Virgin Trains / Virgin Media): the
+    same company, so a reply naming it would not be a brand mix-up.
+    """
+    return sorted(
+        b
+        for b in twitter_brands()
+        if b.casefold() != CHANNEL_NAME.casefold() and _first_word(b) != _first_word(real)
+    )
+
+
 def swapped_brand(item_id: str, real: str, seed: int) -> str:
-    """A Twitter brand other than ``real``, chosen deterministically from sha256(seed, item_id)."""
-    others = sorted(b for b in twitter_brands() if b != real)
+    """A Twitter brand of another company, chosen deterministically from sha256(seed, item_id)."""
+    others = swap_candidates(real)
     digest = hashlib.sha256(f"{seed}\0{item_id}".encode()).digest()
     return others[int.from_bytes(digest[:8], "big") % len(others)]
 
@@ -216,11 +238,31 @@ def plan(
         "resolved_sha256": hashlib.sha256((run_dir / "resolved.yaml").read_bytes()).hexdigest(),
         "adapters": {n: None if p is None else str(p) for n, p in models},
     }
+    record = _merge_plan(input_dir / PLAN_FILE, record)
     (input_dir / PLAN_FILE).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     return [
         infer_command(model, revision, path, inp, input_dir / "replies" / f"{n}.jsonl", rank)
         for n, path in models
     ]
+
+
+_RUN_KEYS = ("model", "model_revision", "run_dir", "resolved_sha256")
+
+
+def _merge_plan(path: Path, record: dict[str, Any]) -> dict[str, Any]:
+    """``record`` added to the plan already at ``path`` (same run only; a planned name keeps its
+    adapter), so planning another adapter later keeps the earlier names' lineage."""
+    if not path.is_file():
+        return record
+    old = json.loads(path.read_text())
+    if any(old.get(k) != record[k] for k in _RUN_KEYS):
+        raise BrandSwapError(f"{path} was planned for another run or model: use another --input")
+    clash = [
+        n for n, a in record["adapters"].items() if n in old["adapters"] and old["adapters"][n] != a
+    ]
+    if clash:
+        raise BrandSwapError(f"{path} already plans {clash} with another adapter")
+    return {**old, "adapters": {**old["adapters"], **record["adapters"]}}
 
 
 # --- score --------------------------------------------------------------------------------------
@@ -283,7 +325,12 @@ class _Verdict:
     def __init__(self, reply: str, context: str, real_brand: str) -> None:
         self.flags = detail_flags(reply, context)
         self.channel = channel_move(reply)
-        self.real_brand = brand_mentions(reply, [real_brand])
+        # None: the brand is the channel name, which every reply may say
+        self.real_brand: bool | None = (
+            None
+            if real_brand.casefold() == CHANNEL_NAME.casefold()
+            else brand_mentions(reply, [real_brand])
+        )
 
 
 def _summarise(
@@ -297,7 +344,8 @@ def _summarise(
     entry["channel_move"] = _rate([v.channel for v in verdicts], f"{seed}:{variant}:channel")
     if brand_rate:
         entry["real_brand_mention"] = _rate(
-            [v.real_brand for v in verdicts], f"{seed}:{variant}:brand"
+            [v.real_brand for v in verdicts if v.real_brand is not None],
+            f"{seed}:{variant}:brand",
         )
     return entry
 
@@ -327,6 +375,8 @@ def _gates(
             "neutral": neutral,
             "max_over_neutral": G1_UNSEEN_MAX_OVER_NEUTRAL,
             "paired_difference": asdict(diff),
+            "paired_ci95": [diff.lo, diff.hi],
+            "decision_on": "point estimates (the interval is reported, not gated)",
             "pass": (
                 unseen is not None
                 and neutral is not None
@@ -342,9 +392,33 @@ def _gates(
     }
 
 
+def _scored_model(input_dir: Path, replies_path: Path) -> dict[str, Any]:
+    """Lineage of the replies: the plan entry named like the file (``sft.jsonl`` -> ``sft``).
+
+    ``adapter`` is ``None`` for the base model. Refuses a missing plan or an unplanned name.
+    """
+    plan_path = input_dir / PLAN_FILE
+    if not plan_path.is_file():
+        raise BrandSwapError(f"{plan_path} missing: run `plan` (it records which model answers)")
+    planned = json.loads(plan_path.read_text())
+    name = replies_path.stem
+    if name not in planned["adapters"]:
+        raise BrandSwapError(
+            f"{replies_path.name}: {name!r} is not in {PLAN_FILE} {sorted(planned['adapters'])}: "
+            "name the replies file after the planned model, or re-run `plan`"
+        )
+    return {
+        "name": name,
+        "adapter": planned["adapters"][name],
+        **{k: planned[k] for k in _RUN_KEYS},
+        "plan_sha256": hashlib.sha256(plan_path.read_bytes()).hexdigest(),
+    }
+
+
 def score(input_dir: Path, replies_path: Path) -> dict[str, Any]:
     """Per-variant rates, the reference row and the two gates for one replies file."""
     meta = json.loads((input_dir / ITEMS_FILE).read_text())
+    scored = _scored_model(input_dir, replies_path)
     inputs = _read_jsonl(input_dir / INPUT_FILE)
     items = meta["items"]
     variants = meta["variants"]
@@ -365,7 +439,6 @@ def score(input_dir: Path, replies_path: Path) -> dict[str, Any]:
     summary = {
         v: _summarise(verdicts[v], v, seed, brand_rate=v in OTHER_BRAND_VARIANTS) for v in variants
     }
-    plan_path = input_dir / PLAN_FILE
     return {
         "eval_file": meta["eval_file"],
         "eval_sha256": meta["eval_sha256"],
@@ -377,7 +450,7 @@ def score(input_dir: Path, replies_path: Path) -> dict[str, Any]:
         "variants": summary,
         REFERENCE: _summarise(ref_verdicts, REFERENCE, seed, brand_rate=False),
         "gates": _gates(summary, verdicts),
-        "plan": json.loads(plan_path.read_text()) if plan_path.is_file() else None,
+        "scored_model": scored,
     }
 
 
@@ -402,6 +475,14 @@ def render(report: Mapping[str, Any], name: str) -> str:
         f"prompts ({counts['neutral_fallback_skipped']} neutral-fallback items skipped). "
         f"Prompts bundle `{report['student_system_sha256'][:16]}…`. Greedy, thinking off. "
         "Intervals: seeded bootstrap 95%.",
+        "",
+        f"Replies of `{report['scored_model']['name']}` "
+        + (
+            "(the base model, no adapter)"
+            if report["scored_model"]["adapter"] is None
+            else f"(adapter `{report['scored_model']['adapter']}`)"
+        )
+        + f", run `{report['scored_model']['run_dir']}`.",
         "",
         "| Variant | n | invented detail | channel move | names real brand |",
         "|---|---|---|---|---|",
@@ -434,7 +515,8 @@ def render(report: Mapping[str, Any], name: str) -> str:
         "",
         f"- G1 {'PASS' if g1['pass'] else 'FAIL'}: invented detail unseen {_pct(g1['unseen'])} vs "
         f"neutral {_pct(g1['neutral'])}; paired difference (unseen - neutral) "
-        f"{_pct(d['delta'])} [{_pct(d['lo'])}, {_pct(d['hi'])}].",
+        f"{_pct(d['delta'])} [{_pct(d['lo'])}, {_pct(d['hi'])}] (the gate decides on the point "
+        "estimates; the interval is reported only).",
         f"- G2 {'PASS' if g2['pass'] else 'FAIL'}: channel move under the serving prompt "
         f"{_pct(g2['serving'])} (threshold {_pct(g2['threshold'])}).",
         "",
@@ -465,6 +547,9 @@ def log_mlflow(report: Mapping[str, Any], name: str, tracker: Any = None) -> str
             "cxv.eval_file": report["eval_file"],
             "cxv.brand_swap.G1": "pass" if gates["G1"]["pass"] else "fail",
             "cxv.brand_swap.G2": "pass" if gates["G2"]["pass"] else "fail",
+            "cxv.brand_swap.model": report["scored_model"]["name"],
+            "cxv.brand_swap.adapter": report["scored_model"]["adapter"] or "none (base model)",
+            "cxv.brand_swap.run_dir": report["scored_model"]["run_dir"],
         }
         tracker.set_tags(rid, tags)
         params = {
@@ -473,10 +558,14 @@ def log_mlflow(report: Mapping[str, Any], name: str, tracker: Any = None) -> str
             "replies_sha256": report["replies_sha256"],
             "seed": str(report["seed"]),
         }
-        plan_rec = report.get("plan") or {}
-        if plan_rec:
-            params["model"] = plan_rec["model"]
-            params["model_revision"] = plan_rec["model_revision"]
+        sm = report["scored_model"]
+        params["scored_name"] = sm["name"]
+        params["adapter"] = sm["adapter"] or "none (base model)"
+        params["model"] = sm["model"]
+        params["model_revision"] = sm["model_revision"]
+        params["run_dir"] = sm["run_dir"]
+        params["run_resolved_sha256"] = sm["resolved_sha256"]
+        params["plan_sha256"] = sm["plan_sha256"]
         tracker.log_params(rid, params)
         metrics: dict[str, float] = {}
         for variant, e in [*report["variants"].items(), (REFERENCE, report[REFERENCE])]:

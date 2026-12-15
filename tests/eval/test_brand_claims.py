@@ -91,8 +91,15 @@ def test_clean_replies_have_no_flags(reply: str) -> None:
 
 def test_url_given_by_customer_is_not_invented() -> None:
     ctx = "I read it on https://WWW.Brand.com/help?id=3 but it failed"
-    assert "url" not in detail_flags("Please retry brand.com/other", ctx)
+    assert "url" not in detail_flags("Please retry brand.com/help", ctx)
+    assert "url" not in detail_flags("Please retry brand.com", ctx)  # bare host, host given
+    assert "url" in detail_flags("Please retry brand.com/other", ctx)  # same host, new path
     assert "url" in detail_flags("Please retry other.com/help", ctx)
+
+
+def test_url_host_only_in_context_does_not_cover_a_path() -> None:
+    assert "url" in detail_flags("See amazon.com/refunds", "I went to amazon.com")
+    assert "url" not in detail_flags("See amazon.com/refunds/", "I went to amazon.com/refunds")
 
 
 def test_phone_given_by_customer_is_not_invented() -> None:
@@ -109,9 +116,35 @@ def test_price_given_by_customer_is_not_invented() -> None:
     assert "price" in detail_flags("We will refund $2.5", "I paid $25")
 
 
-def test_hours_and_policy_have_no_context_exemption() -> None:
-    assert detail_flags("We open at 9am", "you open at 9am?") == {"hours"}
-    assert detail_flags("Within 3 days", "within 3 days?") == {"policy"}
+def test_hours_and_policy_given_by_customer_are_not_invented() -> None:
+    assert detail_flags("We open at 9am", "you open at 9am?") == set()
+    assert detail_flags("Meet at 3 PM", "see you at 3pm") == set()
+    assert detail_flags("Within 3 days", "is it within 3 days?") == set()
+    assert detail_flags("We open at 9am", "you open at 10am?") == {"hours"}
+    assert detail_flags("Within 5 days", "within 3 days?") == {"policy"}
+    assert detail_flags("It is 24/7", "") == {"hours"}
+
+
+def test_phone_hash_reference_and_uk_formats() -> None:
+    assert "phone" not in detail_flags("Your order #123-456-7890 is on its way", "")
+    assert "phone" not in detail_flags("Ref #618-555-0133", "")
+    assert "phone" in detail_flags("Call us on 020 7946 0958", "")
+    assert "phone" in detail_flags("Call 0161 496 0123", "")
+    assert "phone" not in detail_flags("Call us on 020 7946 0958", "my number is 020 7946 0958")
+
+
+def test_phone_exemption_is_per_whole_number() -> None:
+    # the digits of the reply appear only across the boundary of two context numbers
+    ctx = "tracking 99618 5550133 and 77"
+    assert "phone" in detail_flags("Call 618-555-0133", ctx)
+    assert "phone" not in detail_flags("Call (618) 555-0133", "my number is 6185550133")
+    assert "phone" in detail_flags("Call 618-555-0133", "order 1236185550133999")
+
+
+def test_price_needs_the_same_currency() -> None:
+    assert "price" in detail_flags("That is $5", "I paid £5")
+    assert "price" not in detail_flags("That is 5 pounds", "I paid £5.00")
+    assert "price" not in detail_flags("That is $5", "I paid 5 dollars")
 
 
 def test_several_categories_at_once() -> None:
@@ -140,6 +173,15 @@ def test_several_categories_at_once() -> None:
         "Please PM us",
         "Send us a private message",
         "Pop us a DM.",
+        "Please message us with your service address and account information.",
+        "Will you please send a message here:",
+        "please reach out to us here:",
+        "Send us a note at the following link",
+        "Send us a note via to assist you further.",
+        "Please send us a message with the details",
+        "Contact us on Facebook",
+        "You can find us on Instagram",
+        "contact us through our Twitter account",
     ],
 )
 def test_channel_move_positive(reply: str) -> None:
@@ -156,6 +198,13 @@ def test_channel_move_positive(reply: str) -> None:
         "I'll message the store for you",
         "Reach out to us here and we will help",
         "Contact our support team via the app",
+        "Feel free to contact us at any time",
+        "You can contact us via the web chat",
+        "Please contact me through this chat",
+        "Ping me through this window",
+        "Find us at the store on Main St",
+        "Message us here in this chat and we will look",
+        "Just send us a message in the chat",
         "Sorry about that, what is your email address?",
         "adm in charge",
         "",

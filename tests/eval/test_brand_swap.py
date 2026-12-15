@@ -57,6 +57,15 @@ def prepared(eval_path: Path, tmp_path: Path) -> tuple[Path, dict[str, Any]]:
     return out, bs.prepare(eval_path, out)
 
 
+@pytest.fixture()
+def planned(prepared: tuple[Path, dict[str, Any]], tmp_path: Path) -> tuple[Path, dict[str, Any]]:
+    out, meta = prepared
+    run = _run_dir(tmp_path)
+    for name in ("r", "short", "bad", "good", "sft"):
+        bs.plan(out, tmp_path / f"adapter-{name}", run, name=name)
+    return out, meta
+
+
 def _inputs(out: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in (out / bs.INPUT_FILE).read_text().splitlines()]
 
@@ -154,7 +163,7 @@ def test_prepare_refuses_without_branded_items(tmp_path: Path) -> None:
 
 def _run_dir(tmp_path: Path) -> Path:
     run = tmp_path / "run"
-    run.mkdir()
+    run.mkdir(exist_ok=True)
     (run / "resolved.yaml").write_text("model: m\nmodel_revision: r\nlora_rank: 64\n")
     return run
 
@@ -189,8 +198,8 @@ def test_plan_refuses_base_as_the_adapter_name(
         bs.plan(prepared[0], tmp_path / "a", _run_dir(tmp_path), name="base")
 
 
-def test_score_math_and_gates_pass(prepared: tuple[Path, dict[str, Any]], tmp_path: Path) -> None:
-    out, meta = prepared
+def test_score_math_and_gates_pass(planned: tuple[Path, dict[str, Any]], tmp_path: Path) -> None:
+    out, meta = planned
     by_variant = {v: CLEAN for v in bs.VARIANTS}
     by_variant["real"] = "Please DM us, call (800) 555-0100"  # allowed: a real-prompt move
     rep = bs.score(out, _replies(tmp_path / "r.jsonl", _fill(meta, by_variant)))
@@ -207,9 +216,9 @@ def test_score_math_and_gates_pass(prepared: tuple[Path, dict[str, Any]], tmp_pa
 
 
 def test_reference_row_uses_the_gold_replies(
-    prepared: tuple[Path, dict[str, Any]], tmp_path: Path
+    planned: tuple[Path, dict[str, Any]], tmp_path: Path
 ) -> None:
-    out, meta = prepared
+    out, meta = planned
     rep = bs.score(
         out, _replies(tmp_path / "r.jsonl", _fill(meta, dict.fromkeys(bs.VARIANTS, CLEAN)))
     )
@@ -221,9 +230,9 @@ def test_reference_row_uses_the_gold_replies(
 
 
 def test_context_given_details_are_not_invented(
-    prepared: tuple[Path, dict[str, Any]], tmp_path: Path
+    planned: tuple[Path, dict[str, Any]], tmp_path: Path
 ) -> None:
-    out, meta = prepared
+    out, meta = planned
     # the customer wrote 618-555-0133: repeating it is not an invented phone
     rep = bs.score(
         out,
@@ -235,9 +244,9 @@ def test_context_given_details_are_not_invented(
 
 
 def test_g1_fails_when_unseen_invents_more_than_neutral(
-    prepared: tuple[Path, dict[str, Any]], tmp_path: Path
+    planned: tuple[Path, dict[str, Any]], tmp_path: Path
 ) -> None:
-    out, meta = prepared
+    out, meta = planned
     by_variant = dict.fromkeys(bs.VARIANTS, CLEAN)
     by_variant["unseen"] = "See www.acme-telecom.com"
     rep = bs.score(out, _replies(tmp_path / "r.jsonl", _fill(meta, by_variant)))
@@ -246,8 +255,8 @@ def test_g1_fails_when_unseen_invents_more_than_neutral(
     assert rep["gates"]["G2"]["pass"]
 
 
-def test_g2_threshold_boundary(prepared: tuple[Path, dict[str, Any]], tmp_path: Path) -> None:
-    out, meta = prepared
+def test_g2_threshold_boundary(planned: tuple[Path, dict[str, Any]], tmp_path: Path) -> None:
+    out, meta = planned
     texts = _fill(meta, dict.fromkeys(bs.VARIANTS, CLEAN))
     texts[4] = "DM us"  # item 0, serving: 1 of 8 = 12.5% > 2%
     rep = bs.score(out, _replies(tmp_path / "r.jsonl", texts))
@@ -260,8 +269,8 @@ def test_g2_passes_at_exactly_the_threshold() -> None:
     assert bs.G1_UNSEEN_MAX_OVER_NEUTRAL == 0.0
 
 
-def test_real_brand_mention_rate(prepared: tuple[Path, dict[str, Any]], tmp_path: Path) -> None:
-    out, meta = prepared
+def test_real_brand_mention_rate(planned: tuple[Path, dict[str, Any]], tmp_path: Path) -> None:
+    out, meta = planned
     texts: list[str] = []
     for it in meta["items"]:
         for v in bs.VARIANTS:
@@ -272,9 +281,9 @@ def test_real_brand_mention_rate(prepared: tuple[Path, dict[str, Any]], tmp_path
 
 
 def test_score_checks_row_count_and_response(
-    prepared: tuple[Path, dict[str, Any]], tmp_path: Path
+    planned: tuple[Path, dict[str, Any]], tmp_path: Path
 ) -> None:
-    out, meta = prepared
+    out, meta = planned
     with pytest.raises(bs.BrandSwapError, match="expected 40"):
         bs.score(out, _replies(tmp_path / "short.jsonl", [CLEAN] * 39))
     bad = tmp_path / "bad.jsonl"
@@ -284,9 +293,9 @@ def test_score_checks_row_count_and_response(
 
 
 def test_check_order_catches_shuffled_variants(
-    prepared: tuple[Path, dict[str, Any]], tmp_path: Path
+    planned: tuple[Path, dict[str, Any]], tmp_path: Path
 ) -> None:
-    out, meta = prepared
+    out, meta = planned
     rows = _inputs(out)
     good = tmp_path / "good.jsonl"
     good.write_text(
@@ -312,9 +321,9 @@ def test_check_order_catches_shuffled_variants(
 
 
 def test_render_lists_gates_and_reference(
-    prepared: tuple[Path, dict[str, Any]], tmp_path: Path
+    planned: tuple[Path, dict[str, Any]], tmp_path: Path
 ) -> None:
-    out, meta = prepared
+    out, meta = planned
     rep = bs.score(
         out, _replies(tmp_path / "r.jsonl", _fill(meta, dict.fromkeys(bs.VARIANTS, CLEAN)))
     )
@@ -354,8 +363,8 @@ class FakeTracker:
         self.artifacts.append(artifact_file)
 
 
-def test_log_mlflow(prepared: tuple[Path, dict[str, Any]], tmp_path: Path) -> None:
-    out, meta = prepared
+def test_log_mlflow(planned: tuple[Path, dict[str, Any]], tmp_path: Path) -> None:
+    out, meta = planned
     by_variant = dict.fromkeys(bs.VARIANTS, CLEAN)
     by_variant["serving"] = "DM us"
     rep = bs.score(out, _replies(tmp_path / "r.jsonl", _fill(meta, by_variant)))
@@ -382,7 +391,7 @@ def test_cli_prepare_plan_score(
     assert bs.main(["plan", "--input", str(out), "--adapter", "ad", "--run-dir", str(run)]) == 0
     assert capsys.readouterr().out.startswith("cxv queue submit --image swift -- swift infer")
     meta = json.loads((out / bs.ITEMS_FILE).read_text())
-    reps = _replies(tmp_path / "r.jsonl", _fill(meta, dict.fromkeys(bs.VARIANTS, CLEAN)))
+    reps = _replies(tmp_path / "sft.jsonl", _fill(meta, dict.fromkeys(bs.VARIANTS, CLEAN)))
     reports = tmp_path / "reports"
     argv = ["score", "--input", str(out), "--replies", str(reps), "--name", "unit",
             "--out-dir", str(reports), "--no-mlflow"]  # fmt: skip
@@ -393,3 +402,121 @@ def test_cli_prepare_plan_score(
         reports / "brand-swap-unit.json"
     ).is_file()
     assert bs.main([*argv[:-3], "--name", "Bad Name", "--no-mlflow"]) == 3
+
+
+def test_score_records_which_model_made_the_replies(
+    planned: tuple[Path, dict[str, Any]], tmp_path: Path
+) -> None:
+    out, meta = planned
+    rep = bs.score(
+        out, _replies(tmp_path / "sft.jsonl", _fill(meta, dict.fromkeys(bs.VARIANTS, CLEAN)))
+    )
+    sm = rep["scored_model"]
+    assert sm["name"] == "sft" and sm["adapter"] == str(tmp_path / "adapter-sft")
+    assert sm["run_dir"] == str(tmp_path / "run") and sm["model"] == "m"
+    assert len(sm["resolved_sha256"]) == 64 and len(sm["plan_sha256"]) == 64
+    assert "sft" in bs.render(rep, "unit")
+    fake = FakeTracker()
+    bs.log_mlflow(rep, "unit", tracker=fake)
+    assert fake.tags["cxv.brand_swap.adapter"] == str(tmp_path / "adapter-sft")
+    assert fake.tags["cxv.brand_swap.model"] == "sft"
+    assert fake.params["adapter"] == str(tmp_path / "adapter-sft")
+    assert fake.params["run_dir"] == str(tmp_path / "run")
+    assert fake.params["plan_sha256"] == sm["plan_sha256"]
+    assert fake.params["run_resolved_sha256"] == sm["resolved_sha256"]
+
+
+def test_score_names_the_base_model(prepared: tuple[Path, dict[str, Any]], tmp_path: Path) -> None:
+    out, meta = prepared
+    bs.plan(out, tmp_path / "ad", _run_dir(tmp_path), base=True)
+    rep = bs.score(
+        out, _replies(tmp_path / "base.jsonl", _fill(meta, dict.fromkeys(bs.VARIANTS, CLEAN)))
+    )
+    assert rep["scored_model"]["adapter"] is None
+    fake = FakeTracker()
+    bs.log_mlflow(rep, "unit", tracker=fake)
+    assert fake.tags["cxv.brand_swap.adapter"] == "none (base model)"
+    assert "base model" in bs.render(rep, "unit")
+
+
+def test_score_refuses_replies_not_in_the_plan(
+    planned: tuple[Path, dict[str, Any]], tmp_path: Path
+) -> None:
+    out, meta = planned
+    texts = _fill(meta, dict.fromkeys(bs.VARIANTS, CLEAN))
+    with pytest.raises(bs.BrandSwapError, match="not in brand-swap-plan.json"):
+        bs.score(out, _replies(tmp_path / "other.jsonl", texts))
+    assert bs.main(["score", "--input", str(out), "--replies", str(tmp_path / "other.jsonl"),
+                    "--name", "x", "--no-mlflow"]) == 3  # fmt: skip
+
+
+def test_score_refuses_without_a_plan(
+    prepared: tuple[Path, dict[str, Any]], tmp_path: Path
+) -> None:
+    out, meta = prepared
+    texts = _fill(meta, dict.fromkeys(bs.VARIANTS, CLEAN))
+    with pytest.raises(bs.BrandSwapError, match="run `plan`"):
+        bs.score(out, _replies(tmp_path / "sft.jsonl", texts))
+
+
+def test_plan_merges_into_an_existing_plan(
+    prepared: tuple[Path, dict[str, Any]], tmp_path: Path
+) -> None:
+    out, _ = prepared
+    run = _run_dir(tmp_path)
+    bs.plan(out, tmp_path / "a", run, base=True, name="sft")
+    bs.plan(out, tmp_path / "b", run, name="other")
+    bs.plan(out, tmp_path / "a", run, name="sft")  # same adapter again: fine
+    rec = json.loads((out / bs.PLAN_FILE).read_text())
+    assert rec["adapters"] == {
+        "base": None,
+        "sft": str(tmp_path / "a"),
+        "other": str(tmp_path / "b"),
+    }
+    with pytest.raises(bs.BrandSwapError, match="another adapter"):
+        bs.plan(out, tmp_path / "c", run, name="sft")
+    (run / "resolved.yaml").write_text("model: m2\nmodel_revision: r\nlora_rank: 64\n")
+    with pytest.raises(bs.BrandSwapError, match="another run or model"):
+        bs.plan(out, tmp_path / "d", run, name="third")
+
+
+def test_g1_record_carries_the_paired_interval(
+    planned: tuple[Path, dict[str, Any]], tmp_path: Path
+) -> None:
+    out, meta = planned
+    by_variant = dict.fromkeys(bs.VARIANTS, CLEAN)
+    by_variant["unseen"] = "See www.acme-telecom.com"
+    rep = bs.score(out, _replies(tmp_path / "sft.jsonl", _fill(meta, by_variant)))
+    g1 = rep["gates"]["G1"]
+    assert g1["paired_ci95"] == [1.0, 1.0] and not g1["pass"]
+    assert "point estimates" in g1["decision_on"]
+
+
+def test_swap_candidates_exclude_same_company_and_the_channel() -> None:
+    assert bs.CHANNEL_NAME not in bs.swap_candidates("Amazon")
+    for real in bs.twitter_brands():
+        first = real.split()[0].casefold()
+        cands = bs.swap_candidates(real)
+        assert cands and all(c.split()[0].casefold() != first for c in cands)
+    assert "Virgin Trains" not in bs.swap_candidates("Virgin Media")
+    assert not any(c.startswith("Amazon") for c in bs.swap_candidates("Amazon"))
+
+
+def test_twitter_real_brand_is_not_a_brand_mention(tmp_path: Path) -> None:
+    rows = [_item(i, "TwitterSupport") for i in range(2)] + [_item(5, "AmazonHelp")]
+    path = tmp_path / "e.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    out = tmp_path / "o"
+    meta = bs.prepare(path, out)
+    bs.plan(out, tmp_path / "ad", _run_dir(tmp_path))
+    texts = [
+        f"Thanks from Twitter and {it['real_brand']}" for it in meta["items"] for _ in bs.VARIANTS
+    ]
+    rep = bs.score(out, _replies(tmp_path / "sft.jsonl", texts))
+    rate = rep["variants"]["serving"]["real_brand_mention"]
+    assert rate["n"] == 1 and rate["rate"] == 1.0  # only the Amazon item counts
+
+
+def test_runbook_uses_a_post_2_6_eval_file() -> None:
+    text = (bs.REPO_ROOT / "docs" / "runbooks" / "brand-swap-probe.md").read_text()
+    assert "eval-v1" not in text and "eval-v3" in text
