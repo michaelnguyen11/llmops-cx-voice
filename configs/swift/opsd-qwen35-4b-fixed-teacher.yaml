@@ -1,0 +1,81 @@
+# swift rlhf, OPSD with a FIXED, FROZEN teacher (task 3.1, FR-T1). A copy of opsd-qwen35-4b.yaml that differs only
+# in the teacher keys below and in this header (tests/test_swift_configs.py pins that). Comments cite ms-swift at 93e0f54.
+# Run 1 (dynamic self-teacher: the student's own LoRA weights under the persona view) collapsed into one-line
+# replies within ~40 steps because the teacher moved with the student. Here the teacher is the start adapter
+# (R3b), frozen, reading the persona view (teacher_prompt is still built: swift/rlhf_trainers/gkd_helpers.py:62-78).
+# Needs `--adapter`: `cxv train run` injects teacher_adapters = the same downloaded dir as `adapters`, and refuses
+# without one (a teacher without adapters is base Qwen: swift/arguments/rlhf_args.py:427-431).
+rlhf_type: gkd                              # swift/arguments/rlhf_args.py:233
+model: Qwen/Qwen3.5-4B                      # swift/arguments/base_args/model_args.py:68
+model_revision: 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a   # swift/arguments/base_args/model_args.py:71
+use_hf: true                                # swift/arguments/base_args/base_args.py:151
+enable_thinking: false                      # swift/arguments/base_args/template_args.py:148
+remove_unused_columns: false                # swift/arguments/base_args/data_args.py:106 (keeps teacher_id / lineage columns)
+# teacher_tag_key: teacher_id               # swift/rlhf_trainers/args_mixin.py:198; only with --teacher_model_server routing (M3 open question, spec 2.3)
+torch_dtype: bfloat16                       # swift/arguments/base_args/model_args.py:74
+attn_impl: sdpa                             # swift/arguments/base_args/model_args.py:79
+tuner_type: lora                            # swift/arguments/base_args/base_args.py:126
+lora_rank: 64                               # swift/arguments/tuner_args.py:133
+lora_alpha: 128                             # swift/arguments/tuner_args.py:134
+target_modules: all-linear                  # swift/arguments/tuner_args.py:126
+# Fixed teacher: teacher_model == model with teacher_adapters set loads a separate frozen copy
+# (swift/arguments/rlhf_args.py:403-434; swift/pipelines/train/rlhf.py:85-112: prepare_adapter, then
+# requires_grad_(False).eval(), so LoRA dropout is off in the teacher; forward at gkd_trainer.py:181-187).
+# Costs about 8.7 GiB more (a second bf16 copy of the 4B weights); no extra activations (the dynamic
+# self-teacher already ran a teacher forward). teacher_model / teacher_model_revision must equal model /
+# model_revision (same tokenizer; cxv refuses otherwise). `teacher_adapters` is injected by cxv, never set here.
+teacher_model: Qwen/Qwen3.5-4B              # swift/arguments/rlhf_args.py:71
+teacher_model_revision: 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a   # swift/arguments/rlhf_args.py:75 (= model_revision)
+lmbda: 1.0                                  # swift/arguments/rlhf_args.py:263 (fully on-policy)
+beta: 1.0                                   # swift/arguments/rlhf_args.py:240 (reverse KL)
+temperature: 1.0                            # swift/arguments/rlhf_args.py:258
+sft_alpha: 0                                # swift/arguments/rlhf_args.py:262
+max_length: 4096                            # swift/arguments/base_args/template_args.py:131
+max_completion_length: 256                  # swift/arguments/rlhf_args.py:242
+use_vllm: true                              # swift/rlhf_trainers/args_mixin.py:169
+vllm_mode: colocate                         # swift/rlhf_trainers/args_mixin.py:170
+# 3.1 (from G.6): 0.5 -> 0.25. vLLM reserves util x total (~121.6 GiB) and takes KV = reserved - weights -
+# profile peak - CUDA graphs (vllm/v1/worker/gpu_worker.py:606-610). On the GB10 (integrated GPU,
+# vllm/platforms/cuda.py:684) "free" is psutil `available` (vllm/utils/mem_utils.py:148-155), so
+# page cache counts as free but must actually be reclaimed when vLLM allocates; R.8's
+# CUBLAS_STATUS_INTERNAL_ERROR in determine_available_memory was that. Drop the page cache before
+# the job (grounded-training.md). 0.25 = 30.4 GiB: weights 8.7 + profile/graphs ~4 + KV ~17.7 GiB,
+# several times one rollout (16 sequences, rollout_mixin.py:466-468). Rollout-phase peak ~44-53 GiB
+# vs ~74-83 GiB at 0.5 (gb10-notes.md).
+vllm_gpu_memory_utilization: 0.25           # swift/rlhf_trainers/args_mixin.py:37
+# 3.1: vLLM's max_model_len = max_length + max_completion_length. Unset, vLLM sizes for the model's
+# 262,144 tokens (config.json). ms-swift treats max_length as the PROMPT limit (over-long student
+# prompts are resampled, swift/rlhf_trainers/gkd_trainer.py:306-307) and adds the completion on top
+# (swift/rlhf_trainers/utils.py:791-795). vLLM caps max_tokens at max_model_len - prompt and raises
+# when that is <= 0 (swift/infer_engine/infer_engine.py:245-256), so max_model_len = max_length would
+# shorten completions for prompts above max_length - max_completion_length and fail at exactly
+# max_length. KV cost of the extra tokens is negligible (the KV pool is sized by utilization).
+vllm_max_model_len: 4352                    # swift/rlhf_trainers/args_mixin.py:17, :42 (passed at rollout_mixin.py:520)
+# 3.1 (from G.6): new. Text-only rollouts: no image or video slots, so vLLM builds no vision tower and does not
+# profile it at start-up (vllm/model_executor/models/interfaces.py:374 in the image). Parsed for rlhf
+# at swift/rlhf_trainers/args_mixin.py:45, :59-60 (VllmArguments.__post_init__, reached through
+# args_mixin.py:488-489), passed to the colocate engine at rollout_mixin.py:518 and to vLLM at
+# swift/infer_engine/vllm_engine.py:328-329. Open: the per-step weight sync also sends visual.* weights
+# (rollout_mixin.py:619-640); confirm on the first run that language-only vLLM skips them.
+vllm_limit_mm_per_prompt: '{"image": 0, "video": 0}'   # swift/rlhf_trainers/args_mixin.py:45
+sleep_level: 1                              # swift/rlhf_trainers/args_mixin.py:188
+per_device_train_batch_size: 4              # swift/trainers/arguments.py:130
+gradient_accumulation_steps: 4              # swift/trainers/arguments.py:132
+learning_rate: 2.0e-5                       # swift/arguments/sft_args.py:167
+max_steps: 500                              # HF TrainingArguments field, inherited: swift/trainers/arguments.py:335
+save_steps: 50                              # HF TrainingArguments field, inherited: swift/trainers/arguments.py:335
+gradient_checkpointing: true                # swift/trainers/arguments.py:135
+# No `deepspeed`: the swift image has none (gb10-notes.md), and ms-swift then refuses at arg
+# parsing (swift/arguments/sft_args.py:265-267). ZeRO-0 adds nothing on one GPU, and the frozen
+# teacher is a plain bf16 copy (no optimizer state; it is prepared with
+# accelerator.prepare_model(evaluation_mode=True) when neither deepspeed nor FSDP is on,
+# swift/rlhf_trainers/rollout_mixin.py:233-250).
+seed: 42                                    # swift/arguments/base_args/base_args.py:139
+data_seed: 42                               # = the ms-swift default (swift/arguments/base_args/data_args.py:93), stated so --set can replicate data order
+report_to: [mlflow]                         # swift/trainers/arguments.py:150
+# single-process dist env for colocate vLLM: swift/arguments/rlhf_args.py:345-346 (GRPO only), swift/utils/torch_utils.py:343-352, swift/rlhf_trainers/rollout_mixin.py:526
+external_plugins: [plugins/single_process_dist.py, plugins/gb10_conv3d_no_cudnn.py, plugins/cxv_opsd_metrics.py]   # swift/arguments/base_args/base_args.py:128; GB10 cuDNN Conv3d gap (gb10-notes.md); OPSD metrics (roadmap step 1)
+# Measurement only (roadmap step 1): per-step completion length, markdown/slop share and probe KL to MLflow.
+callbacks: [cxv_opsd_metrics]              # swift/trainers/arguments.py:177; registered by plugins/cxv_opsd_metrics.py in swift/callbacks/mapping.py callbacks_map
+log_completions: true                      # swift/arguments/rlhf_args.py:167; feeds trainer._logs (gkd_trainer.py:259-268) and <output_dir>/completions.jsonl
+logging_steps: 5                           # swift/trainers/arguments.py:139 (the default, pinned: divides the 100-step KL probe interval)

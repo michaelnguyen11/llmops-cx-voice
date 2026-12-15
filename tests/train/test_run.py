@@ -23,6 +23,7 @@ SFT = REPO / "configs/swift/sft-qwen35-4b.yaml"
 SFT_G = REPO / "configs/swift/sft-qwen35-4b-grounded.yaml"
 OPSD = REPO / "configs/swift/opsd-qwen35-4b.yaml"
 OPSD_G = REPO / "configs/swift/opsd-qwen35-4b-grounded.yaml"
+OPSD_FT = REPO / "configs/swift/opsd-qwen35-4b-fixed-teacher.yaml"
 
 
 @pytest.fixture(autouse=True)
@@ -1370,3 +1371,168 @@ def test_finish_after_the_queue_ended_the_parent_still_tags_and_stays_ended(
     assert code == 1 and run_status(tracker, sub["parent_run_id"]) == mlflow
     assert tags_of(tracker, sub["parent_run_id"])["cxv.stop_reason"] == "time_limit"
     assert hub.uploads == []
+
+
+# --- fixed, frozen teacher (task 3.1, FR-T1) --------------------------------------------------
+
+
+def test_fixed_teacher_injects_the_start_adapter_dir(deps: RunDeps) -> None:
+    code, out = run(deps, OPSD_FT, dry_run=True, adapter="runs/sft-prev", no_base=True)
+    assert code == 0
+    resolved = yaml.safe_load(Path(out["resolved"]).read_text())
+    adir = deps.settings.cxv_runs_dir / out["run_id"] / "inputs" / "adapter" / "runs/sft-prev"
+    assert resolved["adapters"] == [str(adir)]
+    assert resolved["teacher_adapters"] == resolved["adapters"]
+    assert resolved["teacher_model"] == resolved["model"]
+    assert resolved["teacher_model_revision"] == resolved["model_revision"]
+    assert "teacher_adapters" in out["injected"]
+    assert out["variant"] == "plain" and out["teacher_adapter"]["path"] == "runs/sft-prev"
+
+
+def test_dynamic_opsd_injects_no_teacher_adapters(deps: RunDeps) -> None:
+    _, out = run(deps, OPSD, dry_run=True, adapter="runs/sft-prev")
+    resolved = yaml.safe_load(Path(out["resolved"]).read_text())
+    assert "teacher_adapters" not in resolved and out["teacher_adapter"] is None
+
+
+def test_fixed_teacher_without_adapter_is_refused_before_anything(
+    deps: RunDeps, tracker: Tracker
+) -> None:
+    before = n_runs(tracker)
+    code, out = run(deps, OPSD_FT)
+    assert code == 3 and "--adapter" in out["error"] and "base Qwen" in out["error"]
+    assert n_runs(tracker) == before and deps.queue.list() == []
+    assert not deps.settings.cxv_runs_dir.exists()  # no run dir, so no download either
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("teacher_model", "Qwen/Qwen3.5-0.8B"),
+        ("teacher_model_revision", "0" * 40),
+    ],
+)
+def test_fixed_teacher_must_match_the_student_base(
+    deps: RunDeps, tmp_path: Path, key: str, value: str
+) -> None:
+    cfg = yaml.safe_load(OPSD_FT.read_text())
+    cfg[key] = value
+    bad = tmp_path / "opsd-bad.yaml"
+    bad.write_text(yaml.safe_dump(cfg))
+    code, out = run(deps, bad, adapter="runs/sft-prev", dry_run=True)
+    assert code == 3 and key in out["error"] and "must equal" in out["error"]
+    assert not deps.settings.cxv_runs_dir.exists()
+
+
+def test_fixed_teacher_revision_missing_is_refused(deps: RunDeps, tmp_path: Path) -> None:
+    cfg = yaml.safe_load(OPSD_FT.read_text())
+    del cfg["teacher_model_revision"]
+    bad = tmp_path / "opsd-bad.yaml"
+    bad.write_text(yaml.safe_dump(cfg))
+    code, out = run(deps, bad, adapter="runs/sft-prev", dry_run=True)
+    assert code == 3 and "teacher_model_revision" in out["error"]
+
+
+def test_fixed_teacher_is_plain_only(deps: RunDeps, tmp_path: Path) -> None:
+    cfg = yaml.safe_load(OPSD_G.read_text())
+    cfg["teacher_model"], cfg["teacher_model_revision"] = cfg["model"], cfg["model_revision"]
+    grounded = tmp_path / "opsd-qwen35-4b-grounded.yaml"
+    grounded.write_text(yaml.safe_dump(cfg))
+    code, out = run(deps, grounded, adapter="runs/sft-prev", dry_run=True)
+    assert code == 3 and "plain OPSD" in out["error"]
+    assert not deps.settings.cxv_runs_dir.exists()
+
+
+@pytest.mark.parametrize("key", ["teacher_model", "teacher_model_revision", "teacher_adapters"])
+def test_teacher_keys_are_not_overridable(deps: RunDeps, key: str) -> None:
+    assert key in tr.NO_OVERRIDE
+    code, out = run(deps, OPSD_FT, dry_run=True, adapter="runs/sft-prev", overrides=(f"{key}=x",))
+    assert code == 3 and "not overridable" in out["error"]
+
+
+def test_teacher_adapters_in_a_checked_in_config_is_still_refused(
+    deps: RunDeps, tmp_path: Path
+) -> None:
+    cfg = yaml.safe_load(OPSD_FT.read_text())
+    cfg["teacher_adapters"] = ["/x"]
+    bad = tmp_path / "opsd-bad.yaml"
+    bad.write_text(yaml.safe_dump(cfg))
+    code, out = run(deps, bad, adapter="runs/sft-prev", dry_run=True)
+    assert code == 3 and any("teacher_adapters" in e for e in out["errors"])
+
+
+def test_fixed_teacher_lineage_is_recorded_everywhere(
+    deps: RunDeps, tracker: Tracker, hub: FakeHub
+) -> None:
+    code, out = run(deps, OPSD_FT, adapter="runs/sft-prev", no_base=True)
+    assert code == 0
+    sha = hub.branches["main"]
+    t = tags_of(tracker, out["parent_run_id"])
+    assert t["cxv.teacher_adapter_ref"] == f"runs/sft-prev@{sha}"
+    assert t["cxv.teacher_adapter_repo"] == "acme/cx-voice-qwen35-4b"
+    assert t["cxv.start_adapter_ref"] == t["cxv.teacher_adapter_ref"]
+    want = {
+        "repo": "acme/cx-voice-qwen35-4b",
+        "path": "runs/sft-prev",
+        "revision": "main",
+        "sha": sha,
+    }
+    assert state_of(deps, out["run_id"])["teacher_adapter"] == want
+    run_dir = deps.settings.cxv_runs_dir / out["run_id"]
+    assert json.loads((run_dir / "lineage.json").read_text())["teacher_adapter"] == want
+
+
+def test_dynamic_opsd_has_no_teacher_lineage(deps: RunDeps, tracker: Tracker) -> None:
+    _, out = run(deps, OPSD, adapter="runs/sft-prev")
+    assert "cxv.teacher_adapter_ref" not in tags_of(tracker, out["parent_run_id"])
+    run_dir = deps.settings.cxv_runs_dir / out["run_id"]
+    assert "teacher_adapter" not in json.loads((run_dir / "lineage.json").read_text())
+
+
+def test_fixed_teacher_with_base_is_refused_at_the_broken_pin(
+    deps: RunDeps, tracker: Tracker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fixed teacher is plain OPSD, so #147's mixed-batch refusal applies to it too."""
+    break_mixed_base(monkeypatch)
+    before = n_runs(tracker)
+    for kw in ({}, {"dry_run": True}):
+        code, out = run(deps, OPSD_FT, adapter="runs/sft-prev", **kw)
+        assert code == 3 and "--no-base" in out["error"] and "MSWIFT_PIN" in out["error"]
+    assert n_runs(tracker) == before
+    assert not deps.settings.cxv_runs_dir.exists()
+    code, out = run(deps, OPSD_FT, adapter="runs/sft-prev", dry_run=True, no_base=True)
+    assert code == 0 and out["train_files"] == ["opsd/voice.jsonl"]
+    resolved = yaml.safe_load(Path(out["resolved"]).read_text())
+    assert resolved["teacher_adapters"] == resolved["adapters"]
+
+
+def test_fixed_teacher_with_base_passes_once_the_pin_is_not_broken(
+    deps: RunDeps, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(swift_compat, "MIXED_BASE_BROKEN", frozenset({"0" * 40}))
+    code, out = run(deps, OPSD_FT, adapter="runs/sft-prev", dry_run=True)
+    assert code == 0 and out["opsd_base"] == "on" and out["teacher_adapter"]
+
+
+def test_fixed_teacher_requires_a_gkd_config(deps: RunDeps, tmp_path: Path) -> None:
+    cfg = yaml.safe_load(OPSD_FT.read_text())
+    cfg["rlhf_type"] = "dpo"
+    bad = tmp_path / "opsd-bad.yaml"
+    bad.write_text(yaml.safe_dump(cfg))
+    code, out = run(deps, bad, adapter="runs/sft-prev", dry_run=True)
+    assert code == 3 and "only for OPSD (rlhf_type gkd)" in out["error"]
+    assert not deps.settings.cxv_runs_dir.exists()
+
+
+def test_opsd_teacher_tag_on_both_runs_and_in_state(deps: RunDeps, tracker: Tracker) -> None:
+    _, fixed = run(deps, OPSD_FT, adapter="runs/sft-prev", no_base=True)
+    _, dyn = run(deps, OPSD, adapter="runs/sft-prev", no_base=True)
+    for out, want in ((fixed, "fixed"), (dyn, "dynamic")):
+        for rid in (out["parent_run_id"], out["child_run_id"]):
+            assert tags_of(tracker, rid)["cxv.opsd_teacher"] == want
+        assert state_of(deps, out["run_id"])["opsd_teacher"] == want
+
+
+def test_sft_runs_have_no_opsd_teacher_tag(deps: RunDeps, tracker: Tracker) -> None:
+    _, out = run(deps, SFT)
+    assert "cxv.opsd_teacher" not in tags_of(tracker, out["parent_run_id"])

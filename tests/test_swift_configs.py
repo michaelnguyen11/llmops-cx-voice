@@ -39,6 +39,7 @@ def test_expected_files_exist() -> None:
         "opsd-qwen35-4b.yaml",
         "sft-qwen35-4b-grounded.yaml",
         "opsd-qwen35-4b-grounded.yaml",
+        "opsd-qwen35-4b-fixed-teacher.yaml",
     }
     assert {p.name for p in PLACEHOLDERS} == {"sft-qwen4-35b.yaml", "opsd-qwen4-35b.yaml"}
 
@@ -107,6 +108,8 @@ def test_gb10_plugin_convention(path: Path) -> None:
 
 RUNNABLE_SFT = [p for p in RUNNABLE if p.name.startswith("sft-")]
 RUNNABLE_OPSD = [p for p in RUNNABLE if p.name.startswith("opsd-")]
+FIXED_TEACHER = CONFIG_DIR / "opsd-qwen35-4b-fixed-teacher.yaml"
+DYNAMIC_OPSD = [p for p in RUNNABLE_OPSD if p != FIXED_TEACHER]
 
 
 @pytest.mark.parametrize("path", RUNNABLE_SFT, ids=lambda p: p.name)
@@ -124,7 +127,7 @@ def test_group_by_length_never_with_lazy_tokenize(path: Path) -> None:
         assert cfg.get("lazy_tokenize") is not True
 
 
-@pytest.mark.parametrize("path", RUNNABLE_OPSD, ids=lambda p: p.name)
+@pytest.mark.parametrize("path", DYNAMIC_OPSD, ids=lambda p: p.name)
 def test_opsd_dynamic_self_teacher(path: Path) -> None:
     """OPSD (ADR-012): GKD, fully on-policy reverse KL, student weights as the teacher."""
     cfg = _load(path)
@@ -137,6 +140,22 @@ def test_opsd_dynamic_self_teacher(path: Path) -> None:
     assert cfg["remove_unused_columns"] is False  # keeps teacher_id and the grounded columns
     assert cfg["use_vllm"] is True
     assert cfg["vllm_mode"] == "colocate"
+
+
+FIXED_TEACHER_KEYS = {"teacher_model", "teacher_model_revision"}
+
+
+def test_fixed_teacher_config_differs_only_in_the_teacher_keys() -> None:
+    """Task 3.1: the fixed-teacher file is a copy of the plain OPSD config plus the teacher keys
+    (YAML has no include; comments may differ). `teacher_adapters` is injected by cxv, never set."""
+    plain = _load(CONFIG_DIR / "opsd-qwen35-4b.yaml")
+    fixed = _load(FIXED_TEACHER)
+    changed = {k for k in plain.keys() | fixed.keys() if plain.get(k) != fixed.get(k)}
+    assert changed == FIXED_TEACHER_KEYS
+    assert fixed["teacher_model"] == fixed["model"]
+    assert fixed["teacher_model_revision"] == fixed["model_revision"]
+    assert fixed["use_hf"] is True
+    assert "teacher_adapters" not in fixed
 
 
 # Task G.6: the grounded configs are copies of the plain ones; only these keys may differ.

@@ -151,12 +151,14 @@ def _base_args(work: Path) -> list[str]:
     ]  # fmt: skip
 
 
-def _run(image: str, work: Path, rows: str) -> subprocess.CompletedProcess[str]:
+def _run(
+    image: str, work: Path, rows: str, teacher: str = "dynamic"
+) -> subprocess.CompletedProcess[str]:
     args = [
         *_base_args(work),
         image,
         "python", "scripts/gb10/smoke_opsd_tiny.py",
-        "--mode", "cpu", "--rows", rows, "--work", "/smoke/run",
+        "--mode", "cpu", "--rows", rows, "--teacher", teacher, "--work", "/smoke/run",
     ]  # fmt: skip
     return _docker(args, timeout=TIMEOUT_S)
 
@@ -191,6 +193,15 @@ def test_opsd_smoke_voice_rows(image: str, tmp_path: Path) -> None:
     """2 GKD steps, KL probe at start (~0, checked) and every step, completion metrics logged."""
     r = _run(image, tmp_path, "voice")
     assert r.returncode == 0 and "smoke: PASS" in r.stdout, _report(r)
+
+
+def test_opsd_smoke_fixed_teacher(image: str, tmp_path: Path) -> None:
+    """Task 3.1: gkd with ``teacher_model`` + ``teacher_adapters`` (a separate frozen teacher,
+    swift/pipelines/train/rlhf.py:85-112) for 2 steps on voice rows, CPU. The GPU variant (colocate
+    vLLM, the report of ``smoke: ... peak RSS``) is a queue job, see docs/runbooks/train-run.md."""
+    r = _run(image, tmp_path, "voice", "fixed")
+    assert r.returncode == 0 and "smoke: PASS" in r.stdout, _report(r)
+    assert "peak RSS" in r.stdout, _report(r)
 
 
 MIXED_BATCH_GAP = (

@@ -805,3 +805,11 @@ def test_run_tags_copy_opsd_base_only_when_recorded() -> None:
     plain = gen.run_tags(state, {}, "sft/test.jsonl", "s" * 64, Path("a"))
     off = gen.run_tags({**state, "opsd_base": "off"}, {}, "sft/test.jsonl", "s" * 64, Path("a"))
     assert "cxv.opsd_base" not in plain and off["cxv.opsd_base"] == "off"
+
+
+def test_run_tags_copy_opsd_teacher() -> None:
+    state = {"parent_run_id": "p", "run_id": "r"}
+    args = ("sft/test.jsonl", "s" * 64, Path("a"))
+    fixed = gen.run_tags({**state, "opsd_teacher": "fixed"}, {}, *args)
+    assert fixed["cxv.opsd_teacher"] == "fixed"
+    assert "cxv.opsd_teacher" not in gen.run_tags(state, {}, *args)
