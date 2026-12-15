@@ -142,12 +142,8 @@ def test_opsd_dynamic_self_teacher(path: Path) -> None:
 # Task G.6: the grounded configs are copies of the plain ones; only these keys may differ.
 GROUNDED_CHANGES = {
     "sft-qwen35-4b": {"max_length"},
-    "opsd-qwen35-4b": {
-        "max_completion_length",
-        "vllm_gpu_memory_utilization",
-        "vllm_max_model_len",
-        "vllm_limit_mm_per_prompt",
-    },
+    # 3.1: the plain OPSD config took the grounded vLLM memory keys (one GB10 memory plan).
+    "opsd-qwen35-4b": {"max_completion_length"},
 }
 
 
@@ -178,10 +174,24 @@ def test_grounded_opsd_teacher_view_fits() -> None:
     assert cfg["vllm_max_model_len"] == cfg["max_length"]
 
 
-def test_grounded_opsd_vllm_memory() -> None:
-    cfg = _load(CONFIG_DIR / "opsd-qwen35-4b-grounded.yaml")
+OPSD_FILES = [p for p in RUNNABLE if p.name.startswith("opsd-")]
+
+
+@pytest.mark.parametrize("path", OPSD_FILES, ids=str)
+def test_opsd_vllm_memory(path: Path) -> None:
+    cfg = _load(path)
     assert 0 < cfg["vllm_gpu_memory_utilization"] <= 0.25  # GB10 memory plan (gb10-notes.md)
     assert json.loads(cfg["vllm_limit_mm_per_prompt"]) == {"image": 0, "video": 0}
+    # Unset, vLLM sizes for the model's 262,144 tokens; = max_length, a rollout never yields a
+    # student sequence the trainer cannot encode (swift/infer_engine/infer_engine.py:245-256).
+    assert cfg["vllm_max_model_len"] == cfg["max_length"]
+
+
+@pytest.mark.parametrize("path", FILES, ids=str)
+def test_no_deepspeed(path: Path) -> None:
+    """The swift image has no deepspeed (gb10-notes.md), and ms-swift refuses any `deepspeed` value
+    at arg parsing (swift/arguments/sft_args.py:265-267): the 3.1 OPSD probe died there."""
+    assert "deepspeed" not in _load(path)
 
 
 def test_grounded_sft_rows_fit() -> None:

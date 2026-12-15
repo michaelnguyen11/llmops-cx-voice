@@ -120,7 +120,7 @@ and the smoke run.
 | causal-conv1d | 1.7.0 | built from source (R.8) |
 | triton | 3.8.0 nv26.9 | |
 | flashinfer | 0.6.18.post1 | |
-| deepspeed | not installed | |
+| deepspeed | not installed | No swift config may set `deepspeed` (`tests/test_swift_configs.py::test_no_deepspeed`): ms-swift calls `require_version('deepspeed')` at arg parsing (`swift/arguments/sft_args.py:265-267`), so the job dies before training. ZeRO-0 adds nothing on one GPU. |
 | ms-swift | 4.7.0.dev0 @ `93e0f54f4866bc09569d69e2901989f675ffce25` | `MS_SWIFT_REF` in `docker/swift.Dockerfile` |
 | mlflow-skinny | 3.18.0 | |
 | qwen_vl_utils | 0.0.14 | needed by the Qwen3.5/Qwen4 loaders |

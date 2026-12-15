@@ -68,7 +68,9 @@ learning_rate: 2.0e-5                       # swift/arguments/sft_args.py:167
 max_steps: 500                              # HF TrainingArguments field, inherited: swift/trainers/arguments.py:335
 save_steps: 50                              # HF TrainingArguments field, inherited: swift/trainers/arguments.py:335
 gradient_checkpointing: true                # swift/trainers/arguments.py:135
-deepspeed: zero0                            # HF TrainingArguments field, inherited: swift/trainers/arguments.py:335
+# No `deepspeed`: the swift image has none (gb10-notes.md), and ms-swift then refuses at arg
+# parsing (swift/arguments/sft_args.py:265-267). ZeRO-0 adds nothing on one GPU, and the self-teacher
+# has no separate teacher model to wrap (swift/rlhf_trainers/rollout_mixin.py:233-234).
 seed: 42                                    # swift/arguments/base_args/base_args.py:139
 data_seed: 42                               # = the ms-swift default (swift/arguments/base_args/data_args.py:93), stated so --set can replicate data order
 report_to: [mlflow]                         # swift/trainers/arguments.py:150
