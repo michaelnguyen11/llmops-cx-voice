@@ -36,10 +36,11 @@ uv run cxv train run configs/swift/opsd-qwen35-4b.yaml --data v1 --adapter runs/
   `uv run cxv train run configs/swift/opsd-qwen35-4b-fixed-teacher.yaml --data v3d --adapter runs/<R3b run_id>@<sha> --no-base`.
   The teacher is then the start adapter (R3b) frozen, reading the persona view, instead of the student's
   own moving weights (run 1: mode collapse within about 40 steps). The file is the plain config plus
-  `teacher_model` / `teacher_model_revision` (equal to `model` / `model_revision`); it costs about 8.7 GiB
+  `teacher_model` / `teacher_model_revision` / `teacher_model_type` (equal to `model` / `model_revision` /
+  `model_type`, which the file names as `qwen3_5`); it costs about 8.7 GiB
   more (a second bf16 copy of the 4B). `cxv train run` injects `teacher_adapters` = the `adapters` dir.
   Exit 3, before any run dir, download, MLflow run or job: no `--adapter` (ms-swift would use base Qwen
-  as the teacher, `swift/arguments/rlhf_args.py:427-431`), teacher model or revision not equal to the
+  as the teacher, `swift/arguments/rlhf_args.py:427-431`), teacher model, revision or model_type missing or not equal to the
   student's, a grounded config. `--set teacher_model=...` (or its revision, or `teacher_adapters`) is
   refused. Lineage: parent tags `cxv.teacher_adapter_ref` / `cxv.teacher_adapter_repo`, and
   `teacher_adapter` in the JSON, `train_run.json` and `lineage.json`; every OPSD run carries

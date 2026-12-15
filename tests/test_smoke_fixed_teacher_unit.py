@@ -62,11 +62,14 @@ def test_fixed_smoke_config_carries_the_teacher_and_the_check(tmp_path: Path) ->
         out = smoke.smoke_config(cfg, mode, m, d, o, a)
         assert out["teacher_adapters"] == out["adapters"] == [str(a)]
         assert out["teacher_model"] == out["model"] == str(m)
+        # a local dir: ms-swift cannot infer the teacher's model_type (failed on the GB10 smoke)
+        assert out["teacher_model_type"] == out["model_type"] == "qwen3_5"
         assert "teacher_model_revision" not in out and "model_revision" not in out
         assert smoke.TEACHER_CHECK in out["external_plugins"]
         assert "smoke_teacher_check" in out["callbacks"]
     plain = smoke.smoke_config(yaml.safe_load(smoke.CONFIG.read_text()), "cpu", m, d, o)
     assert "teacher_adapters" not in plain and "teacher_model" not in plain
+    assert "teacher_model_type" not in plain
 
 
 def test_disable_adapter_log_fails_the_fixed_smoke(tmp_path: Path) -> None:

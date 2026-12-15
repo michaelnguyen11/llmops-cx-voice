@@ -403,10 +403,12 @@ NO_OVERRIDE = frozenset(
         "dataset", "val_dataset", "adapters", "output_dir", "run_name", "logging_dir",
         "add_version", "max_steps", "use_hf", "enable_thinking", "model", "model_revision",
         "loss_scale", "rlhf_type", "tuner_type", "remove_unused_columns",
-        "teacher_model", "teacher_model_revision", "teacher_adapters",
+        "teacher_model", "teacher_model_revision", "teacher_model_type", "teacher_adapters",
+        "model_type",
     }
 )  # fmt: skip
 # The fixed-teacher keys (task 3.1) are in NO_OVERRIDE too: `teacher_model*` must equal `model*`
+# (`model_type` too, so a --set cannot split the student's type from the teacher's)
 # (`check_fixed_teacher`) and `teacher_adapters` is injected from `--adapter`.
 # LoRA shape: refused with --adapter (ms-swift loads the start adapter as it is and ignores these;
 # the tags and resolved.yaml would then record a shape that was not trained).
@@ -468,12 +470,16 @@ def check_fixed_teacher(cfg: Mapping[str, Any], adapter: str | None) -> bool:
     and no ``teacher_adapters`` makes the teacher ``disable_adapter()``, i.e. base Qwen, which would
     undo the voice; with ``teacher_adapters`` it loads a separate frozen copy
     (swift/pipelines/train/rlhf.py:85-112). So a start adapter is required, and the teacher must
-    be the student's base (same tokenizer, ms-swift's teacher rule). Raises ``Refused``."""
+    be the student's base (same tokenizer, ms-swift's teacher rule): ``teacher_model``,
+    ``teacher_model_revision`` and ``teacher_model_type`` (rlhf_args.py:71-75) must each be set
+    and equal the student's. ms-swift infers an unset teacher type on its own
+    (pipelines/train/rlhf.py:72-74, :136), which failed for a local dir on the GB10 smoke.
+    Raises ``Refused``."""
     if "teacher_model" not in cfg:
         return False
     if cfg.get("rlhf_type") != "gkd":
         raise Refused("teacher_model is only for OPSD (rlhf_type gkd) configs")
-    for key in ("model", "model_revision"):
+    for key in ("model", "model_revision", "model_type"):
         teacher = cfg.get(f"teacher_{key}")
         if teacher is None or teacher != cfg.get(key):
             raise Refused(

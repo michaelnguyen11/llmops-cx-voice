@@ -1,5 +1,5 @@
 # swift rlhf, OPSD with a FIXED, FROZEN teacher (task 3.1, FR-T1). A copy of opsd-qwen35-4b.yaml that differs only
-# in the teacher keys below and in this header (tests/test_swift_configs.py pins that). Comments cite ms-swift at 93e0f54.
+# in the teacher keys below, model_type and in this header (tests/test_swift_configs.py pins that). Comments cite ms-swift at 93e0f54.
 # Run 1 (dynamic self-teacher: the student's own LoRA weights under the persona view) collapsed into one-line
 # replies within ~40 steps because the teacher moved with the student. Here the teacher is the start adapter
 # (R3b), frozen, reading the persona view (teacher_prompt is still built: swift/rlhf_trainers/gkd_helpers.py:62-78).
@@ -8,6 +8,7 @@
 rlhf_type: gkd                              # swift/arguments/rlhf_args.py:233
 model: Qwen/Qwen3.5-4B                      # swift/arguments/base_args/model_args.py:68
 model_revision: 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a   # swift/arguments/base_args/model_args.py:71
+model_type: qwen3_5                         # what Qwen/Qwen3.5-4B is registered as (swift/model/models/qwen.py:1756); named, like the teacher's
 use_hf: true                                # swift/arguments/base_args/base_args.py:151
 enable_thinking: false                      # swift/arguments/base_args/template_args.py:148
 remove_unused_columns: false                # swift/arguments/base_args/data_args.py:106 (keeps teacher_id / lineage columns)
@@ -22,10 +23,12 @@ target_modules: all-linear                  # swift/arguments/tuner_args.py:126
 # (swift/arguments/rlhf_args.py:403-434; swift/pipelines/train/rlhf.py:85-112: prepare_adapter, then
 # requires_grad_(False).eval(), so LoRA dropout is off in the teacher; forward at gkd_trainer.py:181-187).
 # Costs about 8.7 GiB more (a second bf16 copy of the 4B weights); no extra activations (the dynamic
-# self-teacher already ran a teacher forward). teacher_model / teacher_model_revision must equal model /
-# model_revision (same tokenizer; cxv refuses otherwise). `teacher_adapters` is injected by cxv, never set here.
+# self-teacher already ran a teacher forward). teacher_model / teacher_model_revision / teacher_model_type must
+# equal model / model_revision / model_type (same tokenizer; cxv refuses otherwise). `teacher_adapters` is injected by cxv, never set here.
 teacher_model: Qwen/Qwen3.5-4B              # swift/arguments/rlhf_args.py:71
 teacher_model_revision: 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a   # swift/arguments/rlhf_args.py:75 (= model_revision)
+teacher_model_type: qwen3_5                 # swift/arguments/rlhf_args.py:73 (= model_type). Without it ms-swift infers the
+                                            # teacher's type on its own (swift/pipelines/train/rlhf.py:72-74, :136); a local dir is ambiguous
 lmbda: 1.0                                  # swift/arguments/rlhf_args.py:263 (fully on-policy)
 beta: 1.0                                   # swift/arguments/rlhf_args.py:240 (reverse KL)
 temperature: 1.0                            # swift/arguments/rlhf_args.py:258
