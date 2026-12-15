@@ -21,6 +21,14 @@ uv run cxv train run configs/swift/sft-qwen35-4b.yaml --data v1 --session my-ses
 uv run cxv train run configs/swift/opsd-qwen35-4b.yaml --data v1 --adapter runs/<sft run_id>@<sha>
 ```
 
+- `--no-base` (plain OPSD only; exit 3 for SFT and grounded configs): train on `opsd/voice.jsonl`
+  alone and leave out `opsd/base.jsonl`. Base rows (xLAM tool prompts) have no `teacher_prompt`,
+  so the dynamic self-teacher KL there is about zero (LoRA-dropout noise only) and they cost
+  about 30% of the compute; tool behaviour is guarded by the tool-drift hard stop instead.
+  `resolved.yaml` `dataset` and so `config_hash` differ from the default run; `train_files` and
+  `opsd_base` (`on`/`off`) are in the JSON, `train_run.json` and `lineage.json`; both runs carry
+  `cxv.train_files` and `cxv.opsd_base`. The `cxv_opsd_metrics` probe already draws from rows with
+  a `teacher_prompt`, so `cxv.probe_sha256` stays comparable with default runs.
 - `--dry-run`: leaves a run directory with the downloaded inputs (safe to delete); downloads the files, writes `$CXV_RUNS_DIR/<run_id>/resolved.yaml` and
   `lineage.json`; no MLflow run, no job. Check the injected keys and `val_note` in the JSON.
 - Smoke: `--max-steps 20 --no-push` (injects `max_steps`; the parent gets tag `cxv.max_steps`).
