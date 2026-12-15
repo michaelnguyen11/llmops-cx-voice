@@ -15,6 +15,7 @@ from cx_voice.data.build import STAGES, BuildResult, build_dataset
 from cx_voice.data.format import MixError
 from cx_voice.data.loaders import base as loaders_base
 
+ENV = {"HF_ORG": "acme", "CXV_JUDGE_MODEL": "claude-judge"}
 PERSONA = Path(__file__).resolve().parents[2] / "resources" / "persona.md"
 
 
@@ -178,3 +179,59 @@ def test_base_source_with_weight_zero_is_skipped_by_the_early_check(
             persona_path=PERSONA,
         )
     assert "base source(s)" not in str(exc.value)
+
+
+def _context_yaml(tmp_path: Path, names: list[str]) -> Path:
+    entries = "".join(f"  {n}:\n    brand: Acme\n    channel: web chat\n" for n in names)
+    path = tmp_path / "context.yaml"
+    path.write_text(f"serving:\n  brand: Acme\n  channel: web chat\nsources:\n{entries}")
+    return path
+
+
+def test_unknown_context_source_warns_once_per_name(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    ctx = _context_yaml(tmp_path, ["abcd", "twiter", "multidoc2dial"])
+    with caplog.at_level("WARNING", logger="cx_voice.data.build"):
+        unknown = build_mod.unknown_context_sources(make_cfg(), ctx)
+    assert unknown == ["multidoc2dial", "twiter"]
+    msgs = [r.getMessage() for r in caplog.records if "source_context" in r.getMessage()]
+    assert len(msgs) == 2 and "'twiter'" in msgs[1]
+
+
+def test_shipped_context_matches_both_shipped_configs() -> None:
+    from cx_voice.common.config import load_data_config
+
+    root = Path(__file__).resolve().parents[2]
+    for name in ("phase-minus-1", "grounded-pilot"):
+        cfg = load_data_config(root / f"configs/data/{name}.yaml", env=ENV)
+        assert build_mod.unknown_context_sources(cfg) == [], name
+
+
+def test_build_records_unknown_sources_and_leaves_rows_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = run(tmp_path / "a")
+    ctx = _context_yaml(tmp_path, ["abcd", "twiter"])
+    real = build_mod.unknown_context_sources
+    monkeypatch.setattr(build_mod, "unknown_context_sources", lambda cfg: real(cfg, ctx))
+    other = run(tmp_path / "b")
+    assert other.unknown_context_sources == ["twiter"]
+    a = (tmp_path / "a/out/sft/train.jsonl").read_bytes()
+    assert a == (tmp_path / "b/out/sft/train.jsonl").read_bytes()
+    assert base.manifest["student_system_sha256"] == other.manifest["student_system_sha256"]
+
+
+def test_format_module_bytes_and_stage_key_scope() -> None:
+    """``grounded._code`` hashes format.py into the retrieve cache key: editing it restamps rows.
+
+    Update the pin only for a deliberate format.py change (and expect a retrieve cache miss).
+    """
+    import hashlib
+
+    from cx_voice.data import format as format_mod
+    from cx_voice.data import grounded as g
+
+    pin = "7b91156e63f04f1e2dfde72a79c1d7ba5067dc1252bacb2355a16bcc6a858c4a"
+    assert hashlib.sha256(Path(format_mod.__file__).read_bytes()).hexdigest() == pin
+    assert build_mod.__name__ not in g._code()["files"]

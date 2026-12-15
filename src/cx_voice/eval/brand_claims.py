@@ -178,7 +178,34 @@ _THIS_CHAT = re.compile(
     r"|\bhere in (?:the )?chat\b",
     re.I,
 )
+# A named other platform in the same clause beats the this-chat words: "message us, not in this
+# chat but on WhatsApp" is a move. The platform must be the channel: after a channel preposition
+# ("on the WhatsApp line") or as "DM us" / "a DM". "your Instagram login", "this isn't Twitter" and
+# a sign-off such as "Twitter Support" name it as a topic. A negation right before the preposition
+# ("not on WhatsApp", "rather than via DM") cancels it.
+_PLATFORM_NAMES = r"(?:whatsapp|facebook|instagram|twitter|messenger|telegram|dm)"
+_AS_CHANNEL = re.compile(
+    rf"\b(?:on|via|through|over|in|using)\s+(?:the\s+|our\s+)?{_PLATFORM_NAMES}\b"
+    r"(?!\s+(?:support|team|care|help)\b)"
+    r"|\bdms?\s+us\b|\ba\s+dm\b",
+    re.I,
+)
+_NEGATED = re.compile(
+    r"(?:\bnot|n['\u2019]t|\binstead of|\brather than|\bno need (?:to use|for))\s*$", re.I
+)
+_CLAUSE_END = re.compile(r"[.!?;\n]")
 _TAIL = 40
+
+
+def _names_other_platform(clause: str) -> bool:
+    """True when ``clause`` names a platform as the channel and does not negate it."""
+    return any(_NEGATED.search(clause[: m.start()]) is None for m in _AS_CHANNEL.finditer(clause))
+
+
+def _is_this_chat(tail: str) -> bool:
+    """True when the clause starting ``tail`` says this chat and names no other channel."""
+    clause = _CLAUSE_END.split(" ".join(tail.split()), maxsplit=1)[0]
+    return _THIS_CHAT.search(clause) is not None and not _names_other_platform(clause)
 
 
 def channel_move(reply: str) -> bool:
@@ -187,14 +214,14 @@ def channel_move(reply: str) -> bool:
     Always: DM, direct or private message, "pm us", "tweet us". Only with a platform named:
     "contact us on Facebook", "reach out to us on Twitter". Asks to message or send a note
     somewhere ("message us with your details", "send us a note at the following link") count
-    unless the next words say it is this chat. "Contact us at any time" and "contact us via the
-    web chat" are not moves. Case-insensitive and word-bounded: ``DMV`` is not a DM.
+    unless the next words say it is this chat and no other platform (WhatsApp, Facebook, ...) is
+    named in the same clause ("not in this chat but on WhatsApp" is a move). "Contact us at any
+    time" and "contact us via the web chat" are not moves. Case-insensitive and word-bounded:
+    ``DMV`` is not a DM.
     """
     if _ALWAYS.search(reply) or _ON_PLATFORM.search(reply):
         return True
-    return any(
-        _THIS_CHAT.search(reply[m.end() : m.end() + _TAIL]) is None for m in _ASKS.finditer(reply)
-    )
+    return any(not _is_this_chat(reply[m.end() : m.end() + _TAIL]) for m in _ASKS.finditer(reply))
 
 
 def _fold(text: str) -> str:
