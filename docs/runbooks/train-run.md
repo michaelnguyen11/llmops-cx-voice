@@ -142,6 +142,11 @@ Ctrl-C during the push. Find it in MLflow (experiment `cx-voice`, tag `cxv.kind=
 RUNNING) or in `$CXV_RUNS_DIR/<run_id>/train_run.json`, then run
 `uv run cxv train finish <run_id>`: it resumes where it stopped (metrics and push are not repeated)
 and closes the parent. A failed or cancelled job is ended FAILED or KILLED by the same command.
+The queue worker also ends the parent FAILED or KILLED itself when the job fails or is cancelled
+(job env `CXV_TRAIN_PARENT_RUN_ID`, set only by `train run`), and closes the runs of a job cancelled
+while queued in its next loop; `finish` then still adds the partial metrics. A job that is DONE
+leaves the parent open for `finish`. If MLflow is down the worker notes it on the job and retries
+every 60 s.
 `finish` refuses (exit 3, parent FAILED) when `output/logging.jsonl` has no final ms-swift summary
 record or its `last_model_checkpoint` is missing: it never guesses a checkpoint.
 
