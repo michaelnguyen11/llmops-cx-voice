@@ -181,17 +181,33 @@ systemctl --user start cxv-queue
 
 ## Host-heavy commands are memory tenants
 
-Memory is unified, so `cxv data build`, `cxv eval select` and `python -m cx_voice.eval.drift score`
-share the pool with the running GPU job. They now preflight against the running queue job: with a
-job RUNNING and `MemAvailable` minus their budget (data build 16 GiB, the others 3 GiB) below
-`CXV_MEM_FLOOR_GB` they refuse (exit 3) and name the job. `--force-mem` overrides. Before this was
-on main the rule was: no host data builds during a long GPU run. Measured: a build added 13-15 GiB
-transiently next to a 2-epoch SFT job (host plateau 62-75 GiB).
+Memory is unified, so `cxv data build`, `cxv eval select`, `cxv eval grounded`,
+`python -m cx_voice.eval.drift score` and `python -m cx_voice.eval.brand_swap score` share the pool
+with the running GPU job. Each preflights against the running queue job: with a job RUNNING and
+`MemAvailable` minus the command's budget (data build 16 GiB, the others 3 GiB) below
+`CXV_MEM_FLOOR_GB` it refuses (exit 3) and names the job. `--force-mem` overrides.
 
-The MLflow record of a job has `host.mem_used_gb` and, for image jobs, `job.container_mem_gb`
-(the container's cgroup `memory.current`, falling back to `docker stats`), each point at its real
-sample time, and the peak `job.container_mem_peak_gb`. The gap between the two is memory used by
-other tenants. The watchdog still acts on host `MemAvailable` only.
+What this is: a guard that stops a host command from pushing a running job toward the watchdog
+floor. It prevents kills, not dips. It would NOT have refused the measured R2b incident (about
+50 GiB available - 16 = 34, above the 18 floor): that build was allowed to dip MemAvailable and
+the job was never at risk. Workers started from code older than R.11 do not have the check, so the
+manual rule (no host data builds during a long GPU run) still applies to commands run from such a
+checkout.
+
+Left out on purpose: `cxv train generate --score-only` (its host part is MLflow trace logging).
+
+## Reading a job's memory in MLflow
+
+- `host.mem_used_gb`: whole host, every tenant.
+- `job.container_cpu_mem_gb`: the container's cgroup `memory.current`. It EXCLUDES CUDA allocations
+  on the GB10 (measured 4.3 GB for a job whose GPU memory was 46 GiB). If the cgroup file cannot be
+  found, `docker stats --no-stream` is used at most once a minute; it excludes inactive file cache,
+  so that series is defined slightly differently.
+- `job.gpu_mem_gb`: `nvidia-smi --query-compute-apps` used memory, summed (one GPU, one job).
+- Job total = `job.container_cpu_mem_gb` + `job.gpu_mem_gb`. Only what host used has beyond that
+  total and beyond the pre-job baseline (`host.mem_used_gb_at_start`) belongs to other tenants.
+- Peaks: `job.container_cpu_mem_peak_gb`, `job.gpu_mem_peak_gb`. The watchdog acts on host
+  `MemAvailable` only.
 
 ## Checks
 

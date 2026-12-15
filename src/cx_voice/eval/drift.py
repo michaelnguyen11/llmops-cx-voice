@@ -554,22 +554,11 @@ def _pair(text: str) -> tuple[str, Path]:
 
 
 def _mem_gate(force: bool) -> None:
-    """Host-memory preflight (R.11): ``DriftError`` when a queue job would be starved.
-
-    Settings that cannot be loaded skip the check (scoring must work without a ``.env``).
-    """
-    from cx_voice.common.env import SettingsError, load_settings
+    """Host-memory preflight (R.11): ``DriftError`` when a queue job would be starved."""
     from cx_voice.ops import hostmem
 
     try:
-        settings = load_settings()
-    except SettingsError:
-        return
-    try:
-        hostmem.preflight(
-            "drift score", hostmem.BUDGET_DRIFT_SCORE_GB, settings, force=force,
-            queue_root=settings.cxv_cache_dir, log=lambda m: print(m, file=sys.stderr),
-        )  # fmt: skip
+        hostmem.script_gate("drift score", hostmem.BUDGET_DRIFT_SCORE_GB, force=force)
     except hostmem.HostMemRefused as exc:
         raise DriftError(str(exc)) from exc
 

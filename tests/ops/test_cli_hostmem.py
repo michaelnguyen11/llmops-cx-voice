@@ -21,7 +21,7 @@ runner = CliRunner()
 def pressure(settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
     """A running queue job and 20 GiB available: below the floor for every budget."""
     job = Job(job_id="0007-sft", command=["x"], status=RUNNING)
-    monkeypatch.setattr(hostmem, "running_job", lambda root, alive=None: job)
+    monkeypatch.setattr(hostmem, "running_job", lambda *a, **k: job)
     monkeypatch.setattr(hostmem, "available_gb", lambda: 20.0)
     monkeypatch.setattr(cli, "_settings", lambda: settings)
     monkeypatch.setattr("cx_voice.common.env.load_settings", lambda: settings)
@@ -57,6 +57,7 @@ def test_force_mem_passes_the_gate(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli_ops, "run_build", lambda s, o, e: seen.append(o) or (0, {"ok": 1}))
     res = runner.invoke(cli.app, ["data", "build", "--config", "c.yaml", "--force-mem"])
     assert res.exit_code == 0 and len(seen) == 1
+    assert "memory floor" not in res.output  # past the gate (fails later on the missing eval)
     assert "--force-mem given" in res.stderr
 
 
@@ -71,3 +72,39 @@ def test_drift_score_is_refused_and_forced(
     # forced: gets past the gate and fails later on the missing input (still exit 3, other reason)
     assert drift.main([*argv, "--force-mem"]) == 3
     assert "--force-mem given" in capsys.readouterr().err
+
+
+@pytest.mark.usefixtures("pressure")
+def test_eval_grounded_is_refused_and_force_gets_past_the_gate() -> None:
+    args = ["eval", "grounded", "--eval", "e.jsonl", "--replies", "a=r.jsonl"]
+    res = runner.invoke(cli.app, args)
+    assert res.exit_code == cli.EXIT_REFUSED and "eval grounded" in res.stdout
+    res = runner.invoke(cli.app, [*args, "--force-mem"])
+    assert "memory floor" not in res.output  # past the gate (fails later on the missing eval)
+
+
+@pytest.mark.usefixtures("pressure")
+def test_brand_swap_score_is_refused_and_forced(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from cx_voice.eval import brand_swap
+
+    argv = ["score", "--input", str(tmp_path), "--replies", str(tmp_path / "r.jsonl"),
+            "--name", "t", "--no-mlflow"]  # fmt: skip
+    assert brand_swap.main(argv) == 3
+    assert "refused" in capsys.readouterr().err
+    assert brand_swap.main([*argv, "--force-mem"]) == 3  # past the gate, fails on missing input
+    assert "--force-mem given" in capsys.readouterr().err
+
+
+def test_script_gate_says_so_when_settings_do_not_load(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from cx_voice.common import env
+
+    def boom() -> Settings:
+        raise env.SettingsError("no env")
+
+    monkeypatch.setattr(env, "load_settings", boom)
+    hostmem.script_gate("drift score", 3.0, force=False)
+    assert "memory preflight skipped" in capsys.readouterr().err

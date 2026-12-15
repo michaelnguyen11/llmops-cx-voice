@@ -52,38 +52,6 @@ def test_force_skips_the_refusal_and_says_so(settings: Settings) -> None:
     assert "--force-mem" in lines[0]
 
 
-def test_wait_polls_until_it_fits(settings: Settings) -> None:
-    avail = iter([30.0, 30.0, 40.0])
-    now, slept = [0.0], []
-    lines: list[str] = []
-
-    def sleep(s: float) -> None:
-        slept.append(s)
-        now[0] += s
-
-    preflight(
-        "data build", 16.0, settings, force=False, queue_root=Path("/x"), wait_s=100.0,
-        log=lines.append, read_available=lambda: next(avail), find_job=lambda _r: _job(),
-        sleep=sleep, clock=lambda: now[0], poll_s=10.0,
-    )  # fmt: skip
-    assert slept == [10.0, 10.0] and "waiting" in lines[0]
-
-
-def test_wait_gives_up_after_the_deadline(settings: Settings) -> None:
-    now = [0.0]
-
-    def sleep(s: float) -> None:
-        now[0] += s
-
-    with pytest.raises(HostMemRefused):
-        preflight(
-            "eval select", 3.0, settings, force=False, queue_root=Path("/x"), wait_s=25.0,
-            read_available=lambda: 10.0, find_job=lambda _r: _job(), sleep=sleep,
-            clock=lambda: now[0], poll_s=10.0,
-        )  # fmt: skip
-    assert now[0] == 30.0
-
-
 def _write(root: Path, job: Job) -> Path:
     d = root / "queue" / "jobs" / job.job_id
     d.mkdir(parents=True)
@@ -104,10 +72,33 @@ def test_running_job_reads_job_files_without_creating_anything(tmp_path: Path) -
     assert not (tmp_path / "queue" / "queue.lock").exists()  # no lock taken
 
 
-def test_running_job_ignores_a_dead_worker_record(tmp_path: Path) -> None:
-    _write(tmp_path, _job(RUNNING, "0001-a", pid=4242))
-    assert running_job(tmp_path, alive=lambda _p: False) is None
-    assert running_job(tmp_path, alive=lambda _p: True) is not None
+def test_running_job_checks_proc_start_when_recorded(tmp_path: Path) -> None:
+    job = _job(RUNNING, "0001-a", pid=4242)
+    job.proc_start = "777"
+    _write(tmp_path, job)
+    assert running_job(tmp_path, start_ticks=lambda _p: "777") is not None
+    assert running_job(tmp_path, start_ticks=lambda _p: "888") is None  # pid reused
+    assert running_job(tmp_path, start_ticks=lambda _p: None) is None  # process gone
+
+
+def test_running_job_without_proc_start_falls_back_to_liveness(tmp_path: Path) -> None:
+    _write(tmp_path, _job(RUNNING, "0001-a", pid=os.getpid()))
+    assert running_job(tmp_path) is not None
+    _write(tmp_path, _job(RUNNING, "0002-b", pid=2**22 + 12345))  # no such process
+    found = running_job(tmp_path)
+    assert found is not None and found.job_id == "0001-a"
+
+
+def test_running_job_without_pid_is_trusted_only_briefly(tmp_path: Path) -> None:
+    job = _job(RUNNING, "0001-a")
+    job.started_at = 1000.0
+    _write(tmp_path, job)
+    assert running_job(tmp_path, now=lambda: 1100.0) is not None  # 100 s: still starting
+    assert running_job(tmp_path, now=lambda: 1121.0) is None  # past 120 s: stale
+    old = _job(RUNNING, "0002-b")  # never started: judged by submitted_at
+    old.submitted_at = 1000.0
+    _write(tmp_path, old)
+    assert running_job(tmp_path, now=lambda: 1121.0) is None
 
 
 def test_budgets_are_positive_constants() -> None:

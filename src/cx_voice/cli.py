@@ -20,7 +20,7 @@ import typer
 from cx_voice import __version__
 from cx_voice.common.config import load_serve_config
 from cx_voice.common.env import Settings, SettingsError, load_settings
-from cx_voice.ops.jobtrack import nvidia_smi_util
+from cx_voice.ops.jobtrack import nvidia_smi_gpu_mem_gb, nvidia_smi_util
 from cx_voice.ops.launcher import capture_job_vars
 from cx_voice.ops.queue import Job, JobQueue, WorkerBusy, WorkerDeps
 from cx_voice.ops.serve import ComposeServe
@@ -582,10 +582,16 @@ def eval_grounded(
             help="Accept a provisional, superseded or unregistered eval file (report is marked)",
         ),
     ] = False,
+    force_mem: Annotated[bool, FORCE_MEM] = False,
 ) -> None:
     """Grounded L1 (+ L2) comparison of replies files on one eval set (G.7)."""
     from cx_voice.eval import cli_ops as eval_ops
+    from cx_voice.ops.hostmem import BUDGET_EVAL_GROUNDED_GB, HostMemRefused, script_gate
 
+    try:  # this command works without settings: an unloadable one skips the check
+        script_gate("eval grounded", BUDGET_EVAL_GROUNDED_GB, force=force_mem, quiet=True)
+    except HostMemRefused as exc:
+        _emit({"status": "refused", "error": str(exc)}, EXIT_REFUSED)
     opts = eval_ops.GroundedOptions(
         eval_file,
         replies,
@@ -685,6 +691,7 @@ def _worker_deps(settings: Settings) -> WorkerDeps:
         finish_run=tracker.finish_run_if_running,
         tracker=tracker,
         gpu_probe=nvidia_smi_util,
+        gpu_mem_probe=nvidia_smi_gpu_mem_gb,
     )
 
 

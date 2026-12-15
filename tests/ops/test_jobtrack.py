@@ -600,7 +600,7 @@ def test_sampler_records_wall_time_per_point_and_container_series(meminfo: Path)
     used = [p for p in pts if p[0] == "host.mem_used_gb"]
     assert [p[3] for p in used] == [1_700_000_000_250, 1_700_000_005_250, 1_700_000_010_250]
     assert [p[1] for p in used] == [0, 5, 10]
-    assert [p[2] for p in pts if p[0] == "job.container_mem_gb"] == [3.5, 3.5, 3.5]
+    assert [p[2] for p in pts if p[0] == "job.container_cpu_mem_gb"] == [3.5, 3.5, 3.5]
 
 
 def test_downsampling_keeps_each_points_own_time(
@@ -659,10 +659,17 @@ def test_container_probe_reads_cgroup_and_resolves_the_container_once(tmp_path: 
 
 
 def test_container_probe_falls_back_to_docker_stats(tmp_path: Path) -> None:
-    run = FakeRun("abc123\n", "12.5GiB / 20GiB\n")
-    probe = jobtrack.ContainerMemProbe(["docker"], "job1", run, tmp_path)  # no cgroup file
-    assert probe() == 12.5
+    run = FakeRun("abc123\n", "12.5GiB / 20GiB\n", "13GiB / 20GiB\n")
+    now = [0.0]
+    probe = jobtrack.ContainerMemProbe(["docker"], "job1", run, tmp_path, clock=lambda: now[0])
+    assert probe() == 12.5  # no cgroup file: docker stats
     assert run.calls[1][:3] == ["docker", "stats", "--no-stream"]
+    for t in (5.0, 30.0, 59.0):  # polled every 5 s, but stats runs at most once a minute
+        now[0] = t
+        assert probe() is None
+    assert len(run.calls) == 2  # no further docker call, not even ps
+    now[0] = 61.0
+    assert probe() == 13.0 and len(run.calls) == 3
 
 
 def test_container_probe_tolerates_failures(tmp_path: Path) -> None:
@@ -693,4 +700,66 @@ def test_job_container_probe_failure_does_not_break_a_job(
     job = queue.submit(sh("sleep 0.2"))
     queue.worker(make_deps(sample_interval_s=0.05), once=True)  # no image: no container probe
     assert queue.status(job.job_id).status == DONE
-    assert queue.status(job.job_id).peak_container_gb is None
+    assert queue.status(job.job_id).peak_container_cpu_gb is None
+
+
+def test_parse_gpu_mem_sums_compute_processes_in_gib() -> None:
+    assert jobtrack.parse_gpu_mem_gb("3531863, 40551\n") == round(40551 / 1024, 3)
+    assert jobtrack.parse_gpu_mem_gb("1, 1024\n2, 2048\n") == 3.0
+    assert jobtrack.parse_gpu_mem_gb("") == 0.0  # no compute process
+    assert jobtrack.parse_gpu_mem_gb("1, [N/A]\n") is None
+    assert jobtrack.parse_gpu_mem_gb("garbage") is None
+
+
+def test_gpu_mem_probe_is_best_effort(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_binary(*a: object, **k: object) -> object:
+        raise FileNotFoundError("nvidia-smi")
+
+    monkeypatch.setattr(subprocess, "Popen", no_binary)
+    assert jobtrack.nvidia_smi_gpu_mem_gb() is None
+
+
+def test_sampler_records_gpu_mem_series(meminfo: Path) -> None:
+    gmem = GpuPoller(lambda: 40.0, interval_s=60.0, name="t")
+    gmem.latest = 40.0
+    sampler = JobSampler(interval_s=0.0, gpu_mem=gmem, clock=lambda: 0.0)
+    dog = MemoryWatchdog(1, floor_gb=1.0, meminfo=meminfo)
+    dog.check_once()
+    sampler(dog)
+    assert [p[2] for p in sampler.flat() if p[0] == "job.gpu_mem_gb"] == [40.0]
+
+
+def test_job_records_gpu_mem_peak_and_series(queue: JobQueue, make_deps: MakeDeps) -> None:
+    tr = FakeTracker()
+    queue.submit(sh("sleep 0.4"))
+    queue.worker(
+        make_deps(tracker=tr, sample_interval_s=0.05, gpu_mem_probe=lambda: 46.0), once=True
+    )
+    (rec,) = tr.records
+    assert isinstance(rec["metrics"], dict) and rec["metrics"]["job.gpu_mem_peak_gb"] == 46.0
+    assert isinstance(rec["series"], list)
+    assert any(p[0] == "job.gpu_mem_gb" and p[2] == 46.0 for p in rec["series"])
+
+
+@pytest.mark.parametrize("mode", ["raise", "hang"])
+def test_image_job_survives_a_broken_container_probe(
+    queue: JobQueue, make_deps: MakeDeps, docker_dir: Path, mode: str
+) -> None:
+    (docker_dir / "containers").write_text("leftover1\n")
+    release = threading.Event()
+
+    def runner(argv: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        if "--no-trunc" in argv:  # only the container probe asks for full ids
+            if mode == "raise":
+                raise OSError("docker is sick")
+            release.wait(10)
+        return subprocess.run(argv, **kw)  # type: ignore[call-overload,no-any-return]
+
+    job = queue.submit(["swift", "sft", "x.yaml"], image="swift")
+    start = time.monotonic()
+    queue.worker(make_deps(runner=runner, sample_interval_s=0.05), once=True)
+    elapsed = time.monotonic() - start
+    release.set()
+    assert queue.status(job.job_id).status == DONE
+    assert "leftover1" in (docker_dir / "kills").read_text()  # the cleanup kill still ran
+    assert elapsed < 5.0  # stop() waited at most join_s for the stuck poller thread

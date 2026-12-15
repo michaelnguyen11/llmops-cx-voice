@@ -19,4 +19,4 @@ def _no_live_queue(monkeypatch: pytest.MonkeyPatch) -> None:
     """The host-memory preflight (R.11) never reads the developer's real queue in a test."""
     from cx_voice.ops import hostmem
 
-    monkeypatch.setattr(hostmem, "running_job", lambda root, alive=None: None)
+    monkeypatch.setattr(hostmem, "running_job", lambda *a, **k: None)

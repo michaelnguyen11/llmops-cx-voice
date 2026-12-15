@@ -276,3 +276,10 @@ probing on unified memory, and are benign.
 A real out-of-memory looks different: the job fails or its record says `killed by memory watchdog
 at ... GiB available`, and `MemAvailable` (`free -g`, `host.mem_min_available_gb`) is near
 `CXV_MEM_FLOOR_GB`. NVRM lines alone, with a job that finished `done`, are not a problem.
+
+## The docker `--memory` cap does not bound GPU allocations (checked 2026-12-15)
+
+On the GB10, a job container's cgroup `memory.current` showed 4.3 GB while nvidia-smi showed the
+same job at 46,061 MiB and host used was about 69 GiB: CUDA allocations on unified memory are not
+charged to the container's cgroup. The NFR-4 `--memory` / `--memory-swap` cap therefore does not
+bound GPU allocations, and the MemAvailable watchdog is the real guard.

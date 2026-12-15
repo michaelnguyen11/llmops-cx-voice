@@ -10,8 +10,10 @@ Host side only: no swift, vllm, trl or unsloth. Everything here is best effort a
 
 Each series point carries the wall-clock time it was sampled, which becomes the MLflow metric
 timestamp (otherwise every point would be stamped with the push time and charts collapse).
-``job.container_mem_gb`` is the job's own container memory (``ContainerMemPoller`` probes), so a
-foreign tenant of the unified memory shows up as the gap to ``host.mem_used_gb``.
+``job.container_cpu_mem_gb`` is the job container's cgroup memory and EXCLUDES CUDA allocations
+on the GB10 (measured: 4.3 GB there while nvidia-smi showed 46 GiB for the same job);
+``job.gpu_mem_gb`` is the GPU memory nvidia-smi reports for compute processes. Their sum is the
+job's share of the unified memory.
 
 Memory metrics are HOST-wide (unified memory, ``/proc/meminfo``): other work on the machine is
 included. They are named ``host.mem_*`` for that reason.
@@ -39,6 +41,9 @@ log = logging.getLogger("cx_voice.ops.jobtrack")
 SAMPLE_INTERVAL_S = 5.0
 MAX_POINTS = 5_000  # per series; past this the series is halved (every 2nd point kept)
 TRACK_DEADLINE_S = 60.0
+GPU_MEM_QUERY = [
+    "nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits",
+]  # fmt: skip
 GPU_QUERY = ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"]
 FAST_ENV = {"MLFLOW_HTTP_REQUEST_MAX_RETRIES": "1", "MLFLOW_HTTP_REQUEST_TIMEOUT": "10"}
 
@@ -155,6 +160,48 @@ def nvidia_smi_util(timeout_s: float = 2.0) -> float | None:
         raise GpuUnavailable(f"no utilisation reported: {first!r}") from exc
 
 
+_mem_child: subprocess.Popen[str] | None = None  # the last compute-apps query
+
+
+def parse_gpu_mem_gb(out: str) -> float | None:
+    """GiB from ``pid, used_memory`` CSV lines (MiB, summed over processes; one GPU, one job).
+
+    An empty output is 0.0 (no compute process); ``None`` if any line does not parse
+    (``[N/A]``, garbage).
+    """
+    total = 0.0
+    for line in out.strip().splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        try:
+            total += float(parts[1])
+        except (IndexError, ValueError):
+            return None
+    return round(total / 1024, 3)
+
+
+def nvidia_smi_gpu_mem_gb(timeout_s: float = 2.0) -> float | None:
+    """GPU memory of all compute processes in GiB, queried on the host like ``nvidia_smi_util``.
+
+    ``None`` on a timeout, error, parse failure or while the previous child is alive; never
+    raises and never waits on a hung child.
+    """
+    global _mem_child
+    if _mem_child is not None and _mem_child.poll() is None:
+        return None
+    try:
+        proc = _mem_child = subprocess.Popen(  # noqa: S603 - fixed argv
+            GPU_MEM_QUERY, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            env=clean_env(),
+        )  # fmt: skip
+        out, _ = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        return None
+    except OSError:
+        return None
+    return parse_gpu_mem_gb(out or "")
+
+
 class GpuPoller:
     """Daemon thread that keeps the latest GPU utilisation in ``latest`` (a plain float).
 
@@ -198,6 +245,7 @@ class GpuPoller:
 
 GIB = 1024**3
 DOCKER_TIMEOUT_S = 5.0
+STATS_EVERY_S = 60.0
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 _UNITS = {"b": 1, "kib": 1024, "mib": 1024**2, "gib": GIB, "tib": 1024**4}
 
@@ -223,7 +271,12 @@ def cgroup_candidates(root: Path, cid: str) -> list[Path]:
 
 
 class ContainerMemProbe:
-    """Memory of the job's container in GiB, for ``GpuPoller``; best effort and bounded.
+    """CPU-side memory of the job's container in GiB, for ``GpuPoller``; best effort, bounded.
+
+    This EXCLUDES CUDA allocations on the GB10 (``memory.current`` showed 4.3 GB for a job that
+    nvidia-smi showed at 46 GiB): it is the container's host-side memory only. The ``docker stats``
+    fallback is also cache-adjusted (it excludes inactive file cache), so its series differs
+    slightly from ``memory.current``; it runs at most every ``STATS_EVERY_S`` seconds.
 
     Finds the container once (``docker ps -q --no-trunc`` on the ``cxv.job`` label) and then
     reads cgroup v2 ``memory.current``; if that file is not there, ``docker stats --no-stream``.
@@ -237,10 +290,14 @@ class ContainerMemProbe:
         job_id: str,
         run: Runner = subprocess.run,
         cgroup_root: Path = CGROUP_ROOT,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._prefix, self._job_id, self._run = prefix, job_id, run
         self._root = cgroup_root
+        self._clock = clock
         self._cid: str | None = None
+        self._no_cgroup = False  # the cgroup file is not where we look: use docker stats, slowly
+        self._stats_at: float | None = None
 
     def _docker(self, args: list[str]) -> str | None:
         try:
@@ -266,9 +323,11 @@ class ContainerMemProbe:
                 return int(path.read_text().strip()) / GIB
             except (OSError, ValueError):
                 continue
+        self._no_cgroup = True
         return None
 
     def _from_stats(self, cid: str) -> float | None:
+        self._stats_at = self._clock()
         out = self._docker(["stats", "--no-stream", "--format", "{{.MemUsage}}", cid])
         return parse_mem_usage(out or "")
 
@@ -276,8 +335,11 @@ class ContainerMemProbe:
         cid = self._cid or self._find()
         if cid is None:
             return None
-        value = self._from_cgroup(cid)
+        value = None if self._no_cgroup else self._from_cgroup(cid)
         if value is None:
+            now = self._clock()
+            if self._stats_at is not None and now - self._stats_at < STATS_EVERY_S:
+                return None  # docker stats is slow and heavy: at most once a minute
             value = self._from_stats(cid)
         if value is None:
             self._cid = None  # the container may be gone: look again next time
@@ -312,7 +374,8 @@ class JobSampler:
 
     interval_s: float = SAMPLE_INTERVAL_S
     gpu: GpuPoller | None = None
-    container: GpuPoller | None = None
+    container: GpuPoller | None = None  # cgroup memory: excludes CUDA allocations
+    gpu_mem: GpuPoller | None = None
     clock: Callable[[], float] = time.monotonic
     wall: Callable[[], float] = time.time
     _series: dict[str, _Series] = field(default_factory=dict)
@@ -334,8 +397,10 @@ class JobSampler:
         self._add("host.mem_used_gb", step, used, ts_ms)
         if self.gpu is not None and self.gpu.latest is not None:
             self._add("gpu.util_pct", step, self.gpu.latest, ts_ms)
+        if self.gpu_mem is not None and self.gpu_mem.latest is not None:
+            self._add("job.gpu_mem_gb", step, self.gpu_mem.latest, ts_ms)
         if self.container is not None and self.container.latest is not None:
-            self._add("job.container_mem_gb", step, self.container.latest, ts_ms)
+            self._add("job.container_cpu_mem_gb", step, self.container.latest, ts_ms)
 
     def _add(self, key: str, step: int, value: float, ts_ms: int) -> None:
         self._series.setdefault(key, _Series()).add(step, value, ts_ms)

@@ -589,6 +589,16 @@ def log_mlflow(report: Mapping[str, Any], name: str, tracker: Any = None) -> str
 # --- CLI ----------------------------------------------------------------------------------------
 
 
+def _mem_gate(force: bool) -> None:
+    """Host-memory preflight (R.11): ``BrandSwapError`` when a queue job would be starved."""
+    from cx_voice.ops import hostmem
+
+    try:
+        hostmem.script_gate("brand-swap score", hostmem.BUDGET_BRAND_SWAP_SCORE_GB, force=force)
+    except hostmem.HostMemRefused as exc:
+        raise BrandSwapError(str(exc)) from exc
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m cx_voice.eval.brand_swap", description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -609,8 +619,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--name", required=True)
     p.add_argument("--out-dir", type=Path, default=REPORT_DIR)
     p.add_argument("--no-mlflow", action="store_true")
+    p.add_argument(
+        "--force-mem", action="store_true",
+        help="score even if a running queue job would be pushed under the memory floor",
+    )  # fmt: skip
     args = ap.parse_args(argv)
     try:
+        if args.cmd == "score":
+            _mem_gate(args.force_mem)
         if args.cmd == "prepare":
             meta = prepare(args.eval_path, args.out, limit=args.limit, seed=args.seed)
             print(json.dumps({"counts": meta["counts"], "eval_sha256": meta["eval_sha256"]}))
