@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 
 from cx_voice.common.config import DataConfig, ResplitConfig
 from cx_voice.common.schemas import Conversation
-from cx_voice.data.format import Split, split_key, split_of
+from cx_voice.data.splits import Split, split_key, split_of
 
 TRAIN: Split = "train"
 TEST: Split = "test"

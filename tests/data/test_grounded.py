@@ -133,8 +133,11 @@ def test_stage_key_covers_the_split_code(
     data_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from cx_voice.data import format as format_mod
+    from cx_voice.data import splits as splits_mod
 
-    assert format_mod.__name__ in g._code()["files"]
+    files = g._code()["files"]
+    assert splits_mod.__name__ in files
+    assert format_mod.__name__ not in files  # an unrelated format.py edit must not re-run retrieve
 
 
 def test_report_roundtrips_through_the_stage_cache_json() -> None:

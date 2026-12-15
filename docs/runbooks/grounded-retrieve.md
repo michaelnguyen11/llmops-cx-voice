@@ -7,7 +7,7 @@
 1. Loads the `grounded` source (MultiDoc2Dial) with `cx_voice.data.loaders.multidoc2dial`. The zip (`multidoc2dial.zip`, sha256 pinned) is downloaded once to `$HF_HOME/cx-voice/multidoc2dial/<sha prefix>/`; only the doc file and the train/validation dialogue files are extracted. Text is used as published with whitespace normalised; the voice clean rules (sign-offs, URLs, merging) are not applied.
 2. Assigns each conversation a split with `split_of` (`meta.assigned_split`; the original split stays in `meta.split`).
 3. For every agent turn with a customer message before it, queries the retriever once (`retriever.top_k` chunks). Query = last customer message, plus ` (product: <name>)` when the domain is known (`ssa`, `va`, `dmv`, `studentaid` map to readable names). Result: `meta.retrieval["<turn index>"] = {query, chunk_ids, gold_sections, record}`; `record` is a `RetrievalRecord`.
-4. Output goes to `<build dir>/.stages/retrieve.jsonl` (+ `.meta.json`) and every distinct chunk once to `.stages/retrieve.chunks.jsonl`. Re-runs with the same input, retriever config, split config and code reuse both; nothing is queried again. Training and `format` read the stored chunks only.
+4. Output goes to `<build dir>/.stages/retrieve.jsonl` (+ `.meta.json`) and every distinct chunk once to `.stages/retrieve.chunks.jsonl`. Re-runs with the same input, retriever config, split config and code reuse both; nothing is queried again. The code part of the key hashes `retrieve`, `resplit`, the MultiDoc2Dial loader, `splits` (the split assignment), the schemas, `stage_cache` and `grounded`, not `format.py`, so an unrelated format change does not re-run retrieval. Training and `format` read the stored chunks only.
 
 ## Backends (config only)
 
