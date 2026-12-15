@@ -843,8 +843,13 @@ def real_backend(deps: RunDeps) -> TraceBackend:
             mlflow.set_tracking_uri(deps.settings.mlflow_tracking_uri)
             try:
                 yield MlflowTraceSink(exp_id, run_id)
-                mlflow.flush_trace_async_logging()
             finally:
-                mlflow.set_tracking_uri(previous)
+                # Flush on every exit, including a judge that stops mid-run (usage limit): the
+                # export is asynchronous, and once the URI is restored the queued traces would
+                # go to the default local store instead of the server.
+                try:
+                    mlflow.flush_trace_async_logging()
+                finally:
+                    mlflow.set_tracking_uri(previous)
 
     return backend

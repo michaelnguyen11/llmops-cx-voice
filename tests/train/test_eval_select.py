@@ -443,6 +443,27 @@ def test_real_backend_traces_land_in_the_tracking_store(
     assert len(traces) == 12
 
 
+def test_real_backend_flushes_traces_when_the_judge_stops_mid_run(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A judge that raises (usage limit) still flushes before the tracking URI is restored."""
+    import mlflow
+
+    order: list[str] = []
+    real_set = mlflow.set_tracking_uri
+    monkeypatch.setattr("mlflow.flush_trace_async_logging", lambda *a, **k: order.append("flush"))
+
+    def set_uri(uri: str) -> None:
+        order.append("set")
+        real_set(uri)
+
+    monkeypatch.setattr("mlflow.set_tracking_uri", set_uri)
+    backend = select.real_backend(deps)
+    with pytest.raises(RuntimeError), backend("run-x"):
+        raise RuntimeError("usage limit")
+    assert order == ["set", "flush", "set"]
+
+
 def test_base_reference_runs_the_base_model_with_no_adapter(
     deps: RunDeps, runs: tuple[Path, Path], selection: Path, tracker: Tracker
 ) -> None:
