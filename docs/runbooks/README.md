@@ -14,5 +14,6 @@
 | [eval-grounded.md](eval-grounded.md) | `cxv eval grounded`: plain vs grounded comparison report, hard limits, exit codes (task G.7) |
 | [grounded-training.md](grounded-training.md) | Grounded SFT and OPSD configs: how to run, token lengths, memory, time estimates, train/serve gap (task G.6) |
 | [drift-check.md](drift-check.md) | Tool and policy drift check: L1 tool-call validity on SFT vs every OPSD checkpoint (task 3.7) |
+| [brand-swap-probe.md](brand-swap-probe.md) | Brand-swap and channel-move probe for the brand system prompts: prepare, plan, score, two gates (task 2.6) |
 | [data-build.md](data-build.md) | `cxv data build` and `cxv data approve`: stages, publishing, the eval-vE rule, unscored builds (task 1.7) |
 | [opsd-metrics-report.md](opsd-metrics-report.md) | Fill `reports/train/opsd-metrics.md` from an OPSD run: completion, probe KL, persona and drift (task 3.8) |

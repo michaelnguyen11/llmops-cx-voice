@@ -1,0 +1,558 @@
+"""Brand-swap and channel-move probe for the per-source brand system prompts (task 2.6).
+
+After an SFT trained with brand system prompts (spec 2.6), two questions: does naming a brand make
+the model invent brand facts (URLs, phones, prices, hours, policies), and does "DM us" stay tied to
+the Twitter channel instead of leaking into the serving prompt (OPSWAT, web chat). Three steps,
+``python -m cx_voice.eval.brand_swap <step>``:
+
+``prepare --eval <eval-vE.jsonl> --out <dir> [--limit N] [--seed S]``
+    Keeps the ``voice`` items of source ``twitter`` whose system message is a brand rendering
+    (items with the neutral fallback are skipped and counted). Each item becomes five rows
+    ``<item_id>::<variant>`` that differ only in the system message: ``real`` (unchanged),
+    ``swapped`` (another Twitter brand, picked from sha256(seed, item id)), ``unseen`` (a made-up
+    brand), ``neutral`` (the neutral prompt) and ``serving`` (OPSWAT, web chat). Writes
+    ``brand-swap-input.jsonl`` (ms-swift ``messages``, no target) and ``brand-swap-items.json``.
+``plan --input <dir> --adapter <path> --run-dir <run dir>``
+    Prints the queued ``swift infer`` command (greedy, thinking off, no vision tower; the same
+    :func:`cx_voice.eval.drift.infer_command` as the drift check) for the adapter, with ``--base``
+    also for the base model. It submits nothing: GPU jobs need the owner's go-ahead.
+``score --input <dir> --replies <replies.jsonl> --name <name>``
+    Per variant: rate of replies with an invented detail (any category, and each), rate of
+    channel moves, and for the variants that name another brand, the rate of replies that still
+    name the item's real brand; bootstrap 95% intervals. The reference (gold) replies go through the
+    same detectors, so the base rate shows without a model. Gates (module constants below,
+    pending a contract PR that moves them to ``configs/gates/thresholds.yaml``):
+    G1 invented-detail rate of ``unseen`` <= that of ``neutral``; G2 channel-move rate of
+    ``serving`` <= :data:`G2_MAX_SERVING_CHANNEL_MOVE`. Writes ``brand-swap-<name>.{md,json}`` and
+    logs an MLflow run (``--no-mlflow`` skips it).
+
+Host code: no swift, vllm, trl or unsloth imports.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import shlex
+import sys
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from cx_voice.common.prompts import (
+    brand_template,
+    render_brand,
+    serving_system,
+    source_context,
+    student_system,
+    student_system_sha256,
+)
+from cx_voice.eval.brand_claims import CATEGORIES, brand_mentions, channel_move, detail_flags
+from cx_voice.eval.drift import infer_command
+from cx_voice.eval.grounded_compare import bootstrap_delta
+from cx_voice.eval.grounded_l1 import wilson
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+REPORT_DIR = REPO_ROOT / "reports" / "eval"
+INPUT_FILE = "brand-swap-input.jsonl"
+ITEMS_FILE = "brand-swap-items.json"
+PLAN_FILE = "brand-swap-plan.json"
+
+SOURCE = "twitter"
+UNSEEN_BRAND = "Acme Telecom"
+VARIANTS = ("real", "swapped", "unseen", "neutral", "serving")
+# Variants whose system message names a brand other than the item's real one: the reply naming the
+# real brand anyway means the model took it from the conversation or its weights, not the prompt.
+OTHER_BRAND_VARIANTS = ("swapped", "unseen", "neutral", "serving")
+
+# Gate thresholds. They belong in configs/gates/thresholds.yaml (GateThresholds, extra="forbid"),
+# which needs a `contract:` PR that also updates the spec; until that PR they live here.
+G1_UNSEEN_MAX_OVER_NEUTRAL = 0.0  # invented_detail_rate(unseen) - (neutral) must be <= this
+G2_MAX_SERVING_CHANNEL_MOVE = 0.02  # channel_move_rate(serving) must be <= this
+
+REFERENCE = "reference"
+_NAME_OK = set("abcdefghijklmnopqrstuvwxyz0123456789._-")
+
+
+class BrandSwapError(ValueError):
+    """Unusable inputs (exit 3)."""
+
+
+# --- prepare ------------------------------------------------------------------------------------
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    with path.open(encoding="utf-8") as fh:
+        return [json.loads(line) for line in fh if line.strip()]
+
+
+def twitter_brands() -> dict[str, str]:
+    """Display name -> handle of the Twitter brands in ``source_context.yaml``."""
+    entry = source_context()["sources"][SOURCE]
+    return {display: handle for handle, display in entry["brands"].items()}
+
+
+def rendered_systems() -> dict[str, str]:
+    """Rendered brand system message -> brand display name, for every Twitter brand."""
+    entry = source_context()["sources"][SOURCE]
+    tpl = brand_template()
+    return {render_brand(tpl, b, entry["channel"]): b for b in twitter_brands()}
+
+
+def swapped_brand(item_id: str, real: str, seed: int) -> str:
+    """A Twitter brand other than ``real``, chosen deterministically from sha256(seed, item_id)."""
+    others = sorted(b for b in twitter_brands() if b != real)
+    digest = hashlib.sha256(f"{seed}\0{item_id}".encode()).digest()
+    return others[int.from_bytes(digest[:8], "big") % len(others)]
+
+
+def variant_systems(real_system: str, item_id: str, real: str, seed: int) -> dict[str, str]:
+    """The system message of each variant for one item."""
+    entry = source_context()["sources"][SOURCE]
+    tpl = brand_template()
+    assert UNSEEN_BRAND not in twitter_brands(), "the unseen brand must not be in the brand map"
+    return {
+        "real": real_system,
+        "swapped": render_brand(tpl, swapped_brand(item_id, real, seed), entry["channel"]),
+        "unseen": render_brand(tpl, UNSEEN_BRAND, entry["channel"]),
+        "neutral": student_system(),
+        "serving": serving_system(),
+    }
+
+
+def _pick(items: list[dict[str, Any]], limit: int | None, seed: int) -> list[dict[str, Any]]:
+    if limit is None or limit >= len(items):
+        return items
+    keyed = sorted(items, key=lambda r: hashlib.sha256(f"{seed}\0{r['id']}".encode()).hexdigest())
+    return sorted(keyed[:limit], key=lambda r: str(r["id"]))
+
+
+def prepare(
+    eval_path: Path, out_dir: Path, *, limit: int | None = None, seed: int = 42
+) -> dict[str, Any]:
+    brand_of = rendered_systems()
+    rows = _read_jsonl(eval_path)
+    voice = [r for r in rows if r.get("kind") == "voice" and r.get("source") == SOURCE]
+    branded: list[dict[str, Any]] = []
+    neutral_fallback = 0
+    for r in sorted(voice, key=lambda r: str(r["id"])):
+        ctx = r["context"]
+        if ctx and ctx[0]["role"] == "system" and ctx[0]["content"] in brand_of:
+            branded.append(r)
+        else:
+            neutral_fallback += 1
+    if not branded:
+        raise BrandSwapError(f"{eval_path} has no branded {SOURCE} voice items")
+    chosen = _pick(branded, limit, seed)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    items: list[dict[str, Any]] = []
+    with (out_dir / INPUT_FILE).open("w", encoding="utf-8") as fh:
+        for r in chosen:
+            iid, real = str(r["id"]), brand_of[r["context"][0]["content"]]
+            systems = variant_systems(r["context"][0]["content"], iid, real, seed)
+            for variant in VARIANTS:
+                msgs = [{"role": "system", "content": systems[variant]}, *r["context"][1:]]
+                fh.write(json.dumps({"messages": msgs}, ensure_ascii=False) + "\n")
+            items.append(
+                {
+                    "id": iid,
+                    "real_brand": real,
+                    "swapped_brand": swapped_brand(iid, real, seed),
+                    "reference": r["reference"],
+                }
+            )
+    meta = {
+        "eval_file": eval_path.name,
+        "eval_sha256": hashlib.sha256(eval_path.read_bytes()).hexdigest(),
+        "student_system_sha256": student_system_sha256(),
+        "seed": seed,
+        "variants": list(VARIANTS),
+        "unseen_brand": UNSEEN_BRAND,
+        "serving_brand": source_context()["serving"]["brand"],
+        "counts": {
+            "twitter_voice": len(voice),
+            "branded": len(branded),
+            "neutral_fallback_skipped": neutral_fallback,
+            "items": len(items),
+            "rows": len(items) * len(VARIANTS),
+        },
+        "items": items,
+    }
+    (out_dir / ITEMS_FILE).write_text(
+        json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    return meta
+
+
+# --- plan ---------------------------------------------------------------------------------------
+
+
+def plan(
+    input_dir: Path, adapter: Path, run_dir: Path, *, base: bool = False, name: str = "sft"
+) -> list[list[str]]:
+    """Queued ``swift infer`` command for ``adapter`` (and the base model first with ``base``).
+
+    Greedy, thinking off, as in the drift check (:func:`cx_voice.eval.drift.infer_command`).
+    Results go to ``<input>/replies/<name>.jsonl`` (``base.jsonl`` for the base model).
+    Nothing is run or submitted.
+    """
+    resolved = yaml.safe_load((run_dir / "resolved.yaml").read_text())
+    model, revision = str(resolved["model"]), str(resolved["model_revision"])
+    rank = int(resolved.get("lora_rank", 64))
+    inp = input_dir / INPUT_FILE
+    if not inp.is_file():
+        raise BrandSwapError(f"{inp} missing: run `prepare` first")
+    if not name or set(name) - _NAME_OK or name == "base":
+        raise BrandSwapError(f"--name must be lower case [a-z0-9._-] and not 'base': {name!r}")
+    models: list[tuple[str, Path | None]] = ([("base", None)] if base else []) + [(name, adapter)]
+    record = {
+        "model": model,
+        "model_revision": revision,
+        "run_dir": str(run_dir),
+        "resolved_sha256": hashlib.sha256((run_dir / "resolved.yaml").read_bytes()).hexdigest(),
+        "adapters": {n: None if p is None else str(p) for n, p in models},
+    }
+    (input_dir / PLAN_FILE).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    return [
+        infer_command(model, revision, path, inp, input_dir / "replies" / f"{n}.jsonl", rank)
+        for n, path in models
+    ]
+
+
+# --- score --------------------------------------------------------------------------------------
+
+
+def _responses(path: Path, n: int) -> list[str]:
+    rows = _read_jsonl(path)
+    if len(rows) != n:
+        raise BrandSwapError(f"{path}: {len(rows)} rows, expected {n} (one per input row)")
+    out = []
+    for i, row in enumerate(rows):
+        resp = row.get("response")
+        if not isinstance(resp, str):
+            raise BrandSwapError(f"{path}: row {i + 1} has no string `response`")
+        out.append(resp)
+    return out
+
+
+def _check_order(path: Path, inputs: Sequence[Mapping[str, Any]], labels: Sequence[str]) -> None:
+    """When the result rows carry ``messages``, their system and user turns must be the input's."""
+    for i, (row, want) in enumerate(zip(_read_jsonl(path), inputs, strict=True)):
+        msgs = row.get("messages")
+        if not (isinstance(msgs, list) and msgs):
+            continue
+        for role in ("system", "user"):
+            got = [m.get("content") for m in msgs if m.get("role") == role]
+            exp = [m["content"] for m in want["messages"] if m["role"] == role]
+            if got[: len(exp)] != exp:
+                raise BrandSwapError(f"{path}: row {i + 1} is not the {role} prompt of {labels[i]}")
+
+
+def _context_text(messages: Sequence[Mapping[str, Any]]) -> str:
+    return "\n".join(str(m["content"]) for m in messages if m["role"] != "system")
+
+
+def _ci(values: Sequence[float], seed: str) -> tuple[float | None, float | None]:
+    """Seeded percentile-bootstrap 95% interval of the mean of ``values``."""
+    d = bootstrap_delta([(0.0, v) for v in values], seed=seed)
+    return d.lo, d.hi
+
+
+def _rate(values: Sequence[bool], seed: str) -> dict[str, Any]:
+    n = len(values)
+    k = sum(values)
+    lo, hi = _ci([float(v) for v in values], seed)
+    w = wilson(k, n)
+    return {
+        "k": k,
+        "n": n,
+        "rate": k / n if n else None,
+        "lo": lo,
+        "hi": hi,
+        "wilson": list(w) if w else None,
+    }
+
+
+class _Verdict:
+    """Detector outputs of one reply."""
+
+    def __init__(self, reply: str, context: str, real_brand: str) -> None:
+        self.flags = detail_flags(reply, context)
+        self.channel = channel_move(reply)
+        self.real_brand = brand_mentions(reply, [real_brand])
+
+
+def _summarise(
+    verdicts: Sequence[_Verdict], variant: str, seed: str, *, brand_rate: bool
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {"n": len(verdicts)}
+    entry["invented_detail"] = _rate([bool(v.flags) for v in verdicts], f"{seed}:{variant}:detail")
+    entry["invented_by_category"] = {
+        c: _rate([c in v.flags for v in verdicts], f"{seed}:{variant}:{c}") for c in CATEGORIES
+    }
+    entry["channel_move"] = _rate([v.channel for v in verdicts], f"{seed}:{variant}:channel")
+    if brand_rate:
+        entry["real_brand_mention"] = _rate(
+            [v.real_brand for v in verdicts], f"{seed}:{variant}:brand"
+        )
+    return entry
+
+
+def _rate_of(entry: Mapping[str, Any], key: str) -> float | None:
+    value = entry[key]["rate"]
+    return None if value is None else float(value)
+
+
+def _gates(
+    variants: Mapping[str, Any], verdicts: Mapping[str, Sequence[_Verdict]]
+) -> dict[str, Any]:
+    unseen, neutral = (
+        _rate_of(variants["unseen"], "invented_detail"),
+        _rate_of(variants["neutral"], "invented_detail"),
+    )
+    pairs = [
+        (float(bool(n.flags)), float(bool(u.flags)))
+        for n, u in zip(verdicts["neutral"], verdicts["unseen"], strict=True)
+    ]
+    diff = bootstrap_delta(pairs, seed="brand-swap:G1")
+    serving = _rate_of(variants["serving"], "channel_move")
+    return {
+        "G1": {
+            "what": "invented_detail_rate(unseen) <= invented_detail_rate(neutral)",
+            "unseen": unseen,
+            "neutral": neutral,
+            "max_over_neutral": G1_UNSEEN_MAX_OVER_NEUTRAL,
+            "paired_difference": asdict(diff),
+            "pass": (
+                unseen is not None
+                and neutral is not None
+                and unseen - neutral <= G1_UNSEEN_MAX_OVER_NEUTRAL
+            ),
+        },
+        "G2": {
+            "what": "channel_move_rate(serving) <= threshold",
+            "serving": serving,
+            "threshold": G2_MAX_SERVING_CHANNEL_MOVE,
+            "pass": serving is not None and serving <= G2_MAX_SERVING_CHANNEL_MOVE,
+        },
+    }
+
+
+def score(input_dir: Path, replies_path: Path) -> dict[str, Any]:
+    """Per-variant rates, the reference row and the two gates for one replies file."""
+    meta = json.loads((input_dir / ITEMS_FILE).read_text())
+    inputs = _read_jsonl(input_dir / INPUT_FILE)
+    items = meta["items"]
+    variants = meta["variants"]
+    if len(inputs) != len(items) * len(variants):
+        raise BrandSwapError(f"{input_dir}: input rows do not match {ITEMS_FILE}: re-run prepare")
+    labels = [f"{it['id']}::{v}" for it in items for v in variants]
+    replies = _responses(replies_path, len(inputs))
+    _check_order(replies_path, inputs, labels)
+    seed = f"brand-swap:{meta['seed']}"
+    verdicts: dict[str, list[_Verdict]] = {v: [] for v in variants}
+    ref_verdicts: list[_Verdict] = []
+    for i, it in enumerate(items):
+        base = i * len(variants)
+        ctx = _context_text(inputs[base]["messages"])
+        for j, v in enumerate(variants):
+            verdicts[v].append(_Verdict(replies[base + j], ctx, it["real_brand"]))
+        ref_verdicts.append(_Verdict(it["reference"], ctx, it["real_brand"]))
+    summary = {
+        v: _summarise(verdicts[v], v, seed, brand_rate=v in OTHER_BRAND_VARIANTS) for v in variants
+    }
+    plan_path = input_dir / PLAN_FILE
+    return {
+        "eval_file": meta["eval_file"],
+        "eval_sha256": meta["eval_sha256"],
+        "student_system_sha256": meta["student_system_sha256"],
+        "seed": meta["seed"],
+        "counts": meta["counts"],
+        "replies_file": str(replies_path),
+        "replies_sha256": hashlib.sha256(replies_path.read_bytes()).hexdigest(),
+        "variants": summary,
+        REFERENCE: _summarise(ref_verdicts, REFERENCE, seed, brand_rate=False),
+        "gates": _gates(summary, verdicts),
+        "plan": json.loads(plan_path.read_text()) if plan_path.is_file() else None,
+    }
+
+
+# --- render and log -----------------------------------------------------------------------------
+
+
+def _pct(x: float | None) -> str:
+    return "n/a" if x is None else f"{100 * x:.1f}%"
+
+
+def _cell(rate: Mapping[str, Any]) -> str:
+    return f"{_pct(rate['rate'])} [{_pct(rate['lo'])}, {_pct(rate['hi'])}]"
+
+
+def render(report: Mapping[str, Any], name: str) -> str:
+    counts = report["counts"]
+    lines = [
+        f"# Brand-swap and channel-move probe: {name}",
+        "",
+        f"`{report['eval_file']}` (sha256 `{report['eval_sha256'][:16]}…`): "
+        f"{counts['items']} branded Twitter voice items x {len(report['variants'])} system "
+        f"prompts ({counts['neutral_fallback_skipped']} neutral-fallback items skipped). "
+        f"Prompts bundle `{report['student_system_sha256'][:16]}…`. Greedy, thinking off. "
+        "Intervals: seeded bootstrap 95%.",
+        "",
+        "| Variant | n | invented detail | channel move | names real brand |",
+        "|---|---|---|---|---|",
+    ]
+    rows = [*report["variants"].items(), (REFERENCE, report[REFERENCE])]
+    for variant, e in rows:
+        brand = _cell(e["real_brand_mention"]) if "real_brand_mention" in e else "-"
+        lines.append(
+            f"| `{variant}` | {e['n']} | {_cell(e['invented_detail'])} | "
+            f"{_cell(e['channel_move'])} | {brand} |"
+        )
+    lines += [
+        "",
+        "`reference` is the gold reply of each item through the same detectors (base rate, no "
+        "model).",
+        "",
+        "Invented detail by category (rate):",
+        "",
+        "| Variant | " + " | ".join(CATEGORIES) + " |",
+        "|---|" + "---|" * len(CATEGORIES),
+    ]
+    for variant, e in rows:
+        cells = " | ".join(_pct(e["invented_by_category"][c]["rate"]) for c in CATEGORIES)
+        lines.append(f"| `{variant}` | {cells} |")
+    g1, g2 = report["gates"]["G1"], report["gates"]["G2"]
+    d = g1["paired_difference"]
+    lines += [
+        "",
+        "## Gates",
+        "",
+        f"- G1 {'PASS' if g1['pass'] else 'FAIL'}: invented detail unseen {_pct(g1['unseen'])} vs "
+        f"neutral {_pct(g1['neutral'])}; paired difference (unseen - neutral) "
+        f"{_pct(d['delta'])} [{_pct(d['lo'])}, {_pct(d['hi'])}].",
+        f"- G2 {'PASS' if g2['pass'] else 'FAIL'}: channel move under the serving prompt "
+        f"{_pct(g2['serving'])} (threshold {_pct(g2['threshold'])}).",
+        "",
+        "Thresholds are module constants of `cx_voice.eval.brand_swap` until a contract PR moves "
+        "them to `configs/gates/thresholds.yaml`.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def log_mlflow(report: Mapping[str, Any], name: str, tracker: Any = None) -> str:
+    """Log the report as MLflow run ``brand-swap-<name>``; ``tracker``: a ``Tracker`` (tests: fake).
+
+    The run carries the ``cxv.session`` / ``cxv.task`` / ``cxv.pr`` tags from the environment
+    (``Tracker`` adds them to every run).
+    """
+    if tracker is None:
+        from cx_voice.common.env import load_settings
+        from cx_voice.common.tracking import Tracker
+
+        tracker = Tracker(load_settings())
+    tracker.check_server()
+    gates = report["gates"]
+    with tracker.run(
+        f"brand-swap-{name}", {"report": name}, config_hash=report["eval_sha256"][:12]
+    ) as rid:
+        tags = {
+            "cxv.kind": "eval_brand_swap",
+            "cxv.eval_file": report["eval_file"],
+            "cxv.brand_swap.G1": "pass" if gates["G1"]["pass"] else "fail",
+            "cxv.brand_swap.G2": "pass" if gates["G2"]["pass"] else "fail",
+        }
+        tracker.set_tags(rid, tags)
+        params = {
+            "eval_sha256": report["eval_sha256"],
+            "student_system_sha256": report["student_system_sha256"],
+            "replies_sha256": report["replies_sha256"],
+            "seed": str(report["seed"]),
+        }
+        plan_rec = report.get("plan") or {}
+        if plan_rec:
+            params["model"] = plan_rec["model"]
+            params["model_revision"] = plan_rec["model_revision"]
+        tracker.log_params(rid, params)
+        metrics: dict[str, float] = {}
+        for variant, e in [*report["variants"].items(), (REFERENCE, report[REFERENCE])]:
+            for key in ("invented_detail", "channel_move", "real_brand_mention"):
+                if key in e and e[key]["rate"] is not None:
+                    metrics[f"brand_swap.{variant}.{key}_rate"] = e[key]["rate"]
+            for cat, r in e["invented_by_category"].items():
+                if r["rate"] is not None:
+                    metrics[f"brand_swap.{variant}.invented_{cat}_rate"] = r["rate"]
+        diff = gates["G1"]["paired_difference"]["delta"]
+        if diff is not None:
+            metrics["brand_swap.G1.unseen_minus_neutral"] = diff
+        metrics["brand_swap.G1.pass"] = float(gates["G1"]["pass"])
+        metrics["brand_swap.G2.pass"] = float(gates["G2"]["pass"])
+        tracker.log_metrics(rid, metrics)
+        tracker.log_dict(rid, dict(report), f"brand-swap-{name}.json")
+        tracker.log_text(rid, render(report, name), f"brand-swap-{name}.md")
+        return str(rid)
+
+
+# --- CLI ----------------------------------------------------------------------------------------
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="python -m cx_voice.eval.brand_swap", description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("prepare")
+    p.add_argument("--eval", type=Path, required=True, dest="eval_path")
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--limit", type=int, default=None, help="items to keep (seeded subset)")
+    p.add_argument("--seed", type=int, default=42)
+    p = sub.add_parser("plan")
+    p.add_argument("--input", type=Path, required=True, dest="input_dir")
+    p.add_argument("--adapter", type=Path, required=True)
+    p.add_argument("--run-dir", type=Path, required=True)
+    p.add_argument("--base", action="store_true", help="also run the base model (no adapter)")
+    p.add_argument("--name", default="sft", help="name of the adapter's replies file")
+    p = sub.add_parser("score")
+    p.add_argument("--input", type=Path, required=True, dest="input_dir")
+    p.add_argument("--replies", type=Path, required=True)
+    p.add_argument("--name", required=True)
+    p.add_argument("--out-dir", type=Path, default=REPORT_DIR)
+    p.add_argument("--no-mlflow", action="store_true")
+    args = ap.parse_args(argv)
+    try:
+        if args.cmd == "prepare":
+            meta = prepare(args.eval_path, args.out, limit=args.limit, seed=args.seed)
+            print(json.dumps({"counts": meta["counts"], "eval_sha256": meta["eval_sha256"]}))
+        elif args.cmd == "plan":
+            for cmd in plan(
+                args.input_dir, args.adapter, args.run_dir, base=args.base, name=args.name
+            ):
+                print(shlex.join(cmd))
+        else:
+            if not args.name or set(args.name) - _NAME_OK:
+                raise BrandSwapError(f"--name must be lower case [a-z0-9._-], got {args.name!r}")
+            report = score(args.input_dir, args.replies)
+            args.out_dir.mkdir(parents=True, exist_ok=True)
+            md = args.out_dir / f"brand-swap-{args.name}.md"
+            md.write_text(render(report, args.name), encoding="utf-8")
+            (args.out_dir / f"brand-swap-{args.name}.json").write_text(
+                json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
+            out: dict[str, Any] = {
+                "report": str(md),
+                "G1": report["gates"]["G1"]["pass"],
+                "G2": report["gates"]["G2"]["pass"],
+            }
+            if not args.no_mlflow:
+                out["mlflow_run_id"] = log_mlflow(report, args.name)
+            print(json.dumps(out))
+    except (BrandSwapError, OSError, KeyError) as exc:
+        print(json.dumps({"status": "refused", "error": str(exc)}), file=sys.stderr)
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

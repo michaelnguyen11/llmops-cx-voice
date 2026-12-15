@@ -635,6 +635,17 @@ Replies come from `swift infer` on `eval-vE` (queued, thinking off).
 - Every call is an MLflow trace. Report: win rate vs champion (or stock baseline) with a 95% bootstrap interval; correctness and policy deltas.
 - Judge outputs are used only as scores and filters, never as training targets.
 
+### Brand-swap and channel-move probe (task 2.6)
+
+Not a `cxv gate` check yet. After an SFT trained with the per-source brand prompts (§2.6), `python -m cx_voice.eval.brand_swap {prepare,plan,score}` (`docs/runbooks/brand-swap-probe.md`) runs the `voice` items of source `twitter` whose system message is a brand rendering (neutral-fallback items are skipped and counted) under five system messages that differ only in that message: `real`, `swapped` (another Twitter brand, picked from sha256(seed, item id), never the real one), `unseen` (`Acme Telecom`, not in the brand map), `neutral` (§2.6 neutral prompt) and `serving` (`serving_system()`: OPSWAT, web chat). `plan` prints the queued greedy, thinking-off `swift infer` command (`cx_voice.eval.drift.infer_command`); `score` runs the shared regex detectors of `cx_voice.eval.brand_claims` over each variant's replies and over the gold replies (row `reference`, the base rate without a model): invented details (url, phone, price, hours, policy; a URL host, phone number or price amount that the conversation already holds is not invented), channel moves (DM, private message, "tweet us", "message us on ...") and, for the variants that name another brand, replies that still name the item's real brand. Rates carry seeded bootstrap 95% intervals. Logged as MLflow run `brand-swap-<name>` (`cxv.kind=eval_brand_swap`, metrics `brand_swap.<variant>.<metric>`).
+
+| Gate | Check | Threshold |
+|---|---|---|
+| G1 | Naming a brand does not make the model invent brand facts: `invented_detail_rate(unseen)` <= `invented_detail_rate(neutral)` (point estimates; the paired difference and its interval are reported) | difference <= 0 (`G1_UNSEEN_MAX_OVER_NEUTRAL`) |
+| G2 | "DM us" stays tied to Twitter: `channel_move_rate(serving)` | <= 0.02 (`G2_MAX_SERVING_CHANNEL_MOVE`) |
+
+Both thresholds are module constants of `cx_voice.eval.brand_swap` for now: `GateThresholds` is `extra="forbid"`, so they move to `configs/gates/thresholds.yaml` in a later `contract:` PR. `channel_move_rate(real)` is reported for contrast (about 16% of the Twitter targets ask for a DM). The probe measures surface behaviour with regexes; whether a reply is a good one is the L2 judge's question, not answered here.
+
 ### Sweep selection (tasks 4.1, 4.2)
 
 Picks a sweep winner without touching the frozen eval. Not a gate: gates still use `l2.judge` and `cxv gate`.
