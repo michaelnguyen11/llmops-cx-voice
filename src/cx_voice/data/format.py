@@ -28,6 +28,9 @@ train one target per conversation, while per-turn rows train every target with t
 as context. Targets skipped (the turns stay as context): ``meta.macro_turns``, empty text
 (action-only turns, counted ``empty_target``), agent turns of fewer than 2 words
 (``clean.is_short_target``; counted ``short_target`` and ``short_target.<source>``),
+(train split only, checked after every other reason) Twitter targets that are channel moves
+(``eval.brand_claims.channel_move``; counted ``channel_move_target`` and
+``channel_move_target.twitter``),
 ``meta.hard_flag_turns`` (``claims_human`` or
 ``unsafe`` per the scorer; counted ``hard_flag_target``, at any ``min_score`` including 0.0) and
 turns scored below ``score.min_score`` in ``meta.turn_scores`` (``{"<turn index>": float}``,
@@ -126,6 +129,7 @@ from cx_voice.data.clean import is_short_target
 from cx_voice.data.splits import Split as Split  # re-exported: importers keep using format
 from cx_voice.data.splits import split_key as split_key
 from cx_voice.data.splits import split_of as split_of
+from cx_voice.eval.brand_claims import channel_move
 from cx_voice.train.privileged import build_teacher_prompt
 
 SPLITS: tuple[Split, ...] = ("train", "test", "eval")
@@ -252,6 +256,12 @@ def turn_scores(conv: Conversation) -> dict[int, float]:
     """``meta.turn_scores`` (``{"<turn index>": float}``, string keys from JSON) as int keys."""
     raw = (conv.meta or {}).get("turn_scores") or {}
     return {int(k): float(v) for k, v in raw.items()}
+
+
+# Sources whose SFT targets that ask to DM or move channel are dropped (task 2.6, v3c). Twitter
+# only: the v3b model learned "Twitter agent = ask for a DM"; abcd/ubuntu hits of ``channel_move``
+# were false positives such as "I will send a message to our website team".
+CHANNEL_MOVE_FILTER_SOURCES = frozenset({"twitter"})
 
 
 def _skip_reason(
@@ -402,6 +412,7 @@ def _voice_contexts(
     *,
     allow_short: bool = False,
     system: str | None = None,
+    drop_channel_move: bool = False,
 ) -> list[tuple[int, list[Message]]]:
     """``(target turn index, student-view history)`` for each usable agent target.
 
@@ -409,7 +420,10 @@ def _voice_contexts(
     tool message: the whole assistant run since the last user message is in the row and the
     target is its last reply (``last_round``, see :func:`_starts_round`). ``min_score`` drops
     targets scored below it (``None``: no score filter, used for eval). ``system`` overrides the
-    per-source system prompt (``None``: :func:`student_system_for`).
+    per-source system prompt (``None``: :func:`student_system_for`). ``drop_channel_move`` drops a
+    target of a :data:`CHANNEL_MOVE_FILTER_SOURCES` source that is a channel move (checked last,
+    counted ``channel_move_target`` and ``channel_move_target.<source>``; earlier turns stay
+    context).
     """
     out: list[tuple[int, list[Message]]] = []
     if system is None:
@@ -424,10 +438,17 @@ def _voice_contexts(
                 report.skipped[f"short_target.{conv.source}"] += 1
             continue
         ctx = history_messages(conv.turns[:i], system=system)
-        if _starts_round(ctx):
-            out.append((i, ctx))
-        else:
+        if not _starts_round(ctx):
             report.skipped["history_not_round_start"] += 1
+        elif (
+            drop_channel_move
+            and conv.source in CHANNEL_MOVE_FILTER_SOURCES
+            and channel_move(conv.turns[i].text.strip())
+        ):
+            report.skipped["channel_move_target"] += 1
+            report.skipped[f"channel_move_target.{conv.source}"] += 1
+        else:
+            out.append((i, ctx))
     return out
 
 
@@ -442,15 +463,21 @@ def _count_system_prompts(report: FormatReport, kind: str, conv: Conversation, n
 
 
 def sft_rows(
-    conv: Conversation, report: FormatReport, min_score: float | None = None
+    conv: Conversation,
+    report: FormatReport,
+    min_score: float | None = None,
+    *,
+    drop_channel_move: bool = False,
 ) -> list[SFTRow]:
     """One SFT row per usable agent turn of a voice conversation.
 
     ``SFTRow.score`` is that turn's ``meta.turn_scores`` entry, ``None`` if unscored.
+    ``drop_channel_move`` (train split only, see :func:`format_dataset`) drops Twitter targets
+    that are channel moves; the test split keeps them so it stays comparable across versions.
     """
     conv, changed = _without_signoffs(conv, report, "sft")
     scores = turn_scores(conv)
-    targets = _voice_contexts(conv, report, min_score)
+    targets = _voice_contexts(conv, report, min_score, drop_channel_move=drop_channel_move)
     _count_signoff_targets(report, "sft", [i for i, _ in targets], changed)
     rows = [
         SFTRow(
@@ -803,7 +830,7 @@ def format_dataset(
         role = roles[conv.source]
         if role == "voice":
             if split == "train":
-                ds.sft_train += sft_rows(conv, rep, min_score)
+                ds.sft_train += sft_rows(conv, rep, min_score, drop_channel_move=True)
                 voice_prompts += opsd_voice_rows(conv, persona, rep, min_score)
             elif split == "test":
                 ds.sft_test += sft_rows(conv, rep, min_score)
