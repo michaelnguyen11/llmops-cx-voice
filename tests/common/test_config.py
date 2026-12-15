@@ -607,10 +607,10 @@ def test_plain_v1_config_hashes_and_store_keys_are_unchanged() -> None:
     # 178277d0926f when split.dev became split.test; data_config_hash above has the legacy shim
     assert config_hash(cfg) == "a758d4026c78"
     # the sample key also hashes the score.py and schemas.py sources (task 1.7 added
-    # StoredOnlyJudge, task 3.2 the SFT tool rows); the sample stage is never cached (the key is
-    # only recorded), so a new value reuses nothing
+    # StoredOnlyJudge, task 3.2 the SFT tool rows, G.11 the splits.py source); the sample stage
+    # is never cached (the key is only recorded), so a new value reuses nothing
     assert _sample_key("a" * 64, cfg) == (
-        "b50327daa969ed8efe2e39d4c8e3006e851d25872ea90e9c7157345ef8ce6ac6"
+        "1ac2604778a369ffff968a49ebef736fb2374cc87ea459dc1539357c1f60dfb1"
     )
     assert score_run_name(cfg) == "judge-d4828ac42a866e8a"
     assert legacy_score_run_name(cfg) == "aff1052e54b2"
