@@ -81,6 +81,7 @@ Owner decision (2026-12-08): remove everything from the previous setup and rebui
 | R.9 | Runbooks: `queue-and-watchdog.md`, `serve.md`, `gb10-notes.md` | 0.5 | chore | Done (PR #13) |
 | R.10 | `common` clients rebuilt: env settings, MLflow tracking, Hub, lineage (ADR-009) | 1.5 | implementer, test-writer | Done (PR #10) |
 | R.11 | Host-memory hygiene (FR-O1): `--force-mem` preflight of `cxv data build`, `cxv eval select` and `drift score` against a running queue job (`ops/hostmem.py`); real sample times on the MLflow memory series; `job.container_mem_gb` series | 1 | implementer | In review |
+| R.12 | Worker code lineage (FR-O1, FR-O2): the worker stamps `worker_git_sha`, `worker_git_dirty`, `worker_git_untracked_code` on each job, tags the MLflow runs, passes `CXV_WORKER_GIT_SHA` | 0.25 | implementer | In review |
 
 ### M1 Dataset pipeline
 | # | Task | Est. | Status |

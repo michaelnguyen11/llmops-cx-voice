@@ -40,7 +40,12 @@ CONTAINER_HF = "/hf-cache"
 HOST_CONTAINER_CACHE_SUBDIR = "container"  # <CXV_CACHE_DIR>/container, not the queue spool
 
 # Non-secret per-job variables captured from the submitter's environment (stored in the job).
-JOB_PASSTHROUGH = ("CXV_PARENT_RUN_ID", "MLFLOW_RUN_ID", "CXV_SESSION", "CXV_TASK", "CXV_PR")
+WORKER_SHA_ENV = "CXV_WORKER_GIT_SHA"
+"""Set by the worker (never taken from the submitter): the worker repo's HEAD sha, so the job can
+record which code it ran. Allowlisted here; ``capture_job_vars`` does not capture it."""
+JOB_PASSTHROUGH = (
+    "CXV_PARENT_RUN_ID", "MLFLOW_RUN_ID", "CXV_SESSION", "CXV_TASK", "CXV_PR", WORKER_SHA_ENV,
+)  # fmt: skip
 """Captured at submit (run ids, run context tags) and set in the job's environment."""
 # Needed by any host process (python, docker clients); no credentials among them.
 HOST_BASE_ENV = (
@@ -133,7 +138,7 @@ def job_env(
 
 def capture_job_vars(environ: Mapping[str, str]) -> dict[str, str]:
     """Per-job variables stored at submit time (run ids of the submitting ``cxv`` command)."""
-    return {n: environ[n] for n in JOB_PASSTHROUGH if environ.get(n)}
+    return {n: environ[n] for n in JOB_PASSTHROUGH if n != WORKER_SHA_ENV and environ.get(n)}
 
 
 EVAL_ONLY_COMMAND = ["swift", "eval"]
@@ -180,9 +185,14 @@ def hf_cache_dir(base: Mapping[str, str]) -> Path:
     return Path(base.get("HF_HOME") or "~/.cache/huggingface").expanduser()
 
 
-def _git(repo: Path, run: Runner, *args: str) -> str:
+def _git(repo: Path, run: Runner, *args: str, read_only: bool = False) -> str:
+    """``read_only``: ``GIT_OPTIONAL_LOCKS=0`` so ``git status`` never refreshes the index of the
+    live checkout (no lock file, no race with a git command running there)."""
     argv = ["git", "-C", str(repo), *args]
-    return run(argv, capture_output=True, text=True, check=True, timeout=30, env=clean_env()).stdout
+    env = clean_env()
+    if read_only:
+        env["GIT_OPTIONAL_LOCKS"] = "0"
+    return run(argv, capture_output=True, text=True, check=True, timeout=30, env=env).stdout
 
 
 def git_state(repo: Path, run: Runner = subprocess.run) -> tuple[str, bool]:
@@ -193,6 +203,46 @@ def git_state(repo: Path, run: Runner = subprocess.run) -> tuple[str, bool]:
     except (OSError, subprocess.SubprocessError):
         return "unknown", True
     return commit or "unknown", dirty
+
+
+UNTRACKED_CODE_PATHS = ("plugins", "configs", "scripts", "src")  # src: mounted cx_voice code
+UNKNOWN_SHA = "unknown"
+
+
+@dataclass(frozen=True)
+class WorkerGit:
+    """Code lineage of the repo the worker mounts as ``/workspace``. ``dirty`` and
+    ``untracked_code`` are ``None`` when git could not answer."""
+
+    sha: str
+    dirty: bool | None
+    untracked_code: bool | None
+    error: str = ""
+
+
+def worker_git_state(repo: Path, run: Runner = subprocess.run) -> WorkerGit:
+    """HEAD sha, dirty flag and untracked-code flag of the worker's own repo. Never raises.
+
+    ``dirty`` is ``git status --porcelain --untracked-files=no``: modified or staged tracked files.
+    Untracked files are left out of it on purpose (scratch notes, logs and build output are
+    everywhere in a worktree and would make every job dirty); the one place an untracked file does
+    change behaviour is code the job loads, so ``untracked_code`` reports untracked, non-ignored
+    files under ``UNTRACKED_CODE_PATHS`` (a mounted plugin, config or ``src/`` module is used
+    as is).
+    """
+    try:
+        sha = _git(repo, run, "rev-parse", "HEAD", read_only=True).strip()
+        status = _git(repo, run, "status", "--porcelain", "--untracked-files=no", read_only=True)
+        dirty = bool(status.strip())
+        others = _git(
+            repo, run, "ls-files", "--others", "--exclude-standard", "--",
+            *UNTRACKED_CODE_PATHS, read_only=True,
+        )  # fmt: skip
+    except Exception as exc:  # noqa: BLE001 - a lineage stamp must never block a job
+        return WorkerGit(UNKNOWN_SHA, None, None, type(exc).__name__)
+    if not sha:
+        return WorkerGit(UNKNOWN_SHA, None, None, "empty HEAD")
+    return WorkerGit(sha, dirty, bool(others.strip()))
 
 
 def container_env(

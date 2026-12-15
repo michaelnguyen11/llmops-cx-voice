@@ -718,6 +718,7 @@ def _worker_deps(settings: Settings) -> WorkerDeps:
         fail_run=tracker.fail_run_if_running,
         kill_run=tracker.kill_run_if_running,
         finish_run=tracker.finish_run_if_running,
+        tag_run=tracker.set_tags,
         tracker=tracker,
         gpu_probe=nvidia_smi_util,
         gpu_mem_probe=nvidia_smi_gpu_mem_gb,
