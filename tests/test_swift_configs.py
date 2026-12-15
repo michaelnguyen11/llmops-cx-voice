@@ -207,7 +207,7 @@ def test_opsd_files_log_step_metrics(path: Path) -> None:
     assert "plugins/cxv_opsd_metrics.py" in cfg["external_plugins"]
     assert cfg["callbacks"] == ["cxv_opsd_metrics"]
     assert cfg["log_completions"] is True
-    assert 50 % cfg["logging_steps"] == 0
+    assert 100 % cfg["logging_steps"] == 0
 
 
 @pytest.mark.parametrize("path", [p for p in FILES if p.name.startswith("sft-")], ids=str)

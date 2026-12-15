@@ -132,9 +132,10 @@ def _flush(trainer: Any) -> dict[str, list[float]]:
 def test_repo_settings_load() -> None:
     m = _load()
     s, sha = m.load_metrics_settings()
-    assert s.kl_every == 50 and s.probe_n == 200 and s.kl_at_start is True
+    assert s.kl_every == 100 and s.probe_n == 200 and s.kl_at_start is True
     assert s.probe_file is None and (REPO / s.slop_phrases).is_file()
     assert len(sha) == 64
+    assert s.len_flag_ratio == 0.6 and s.len_flag_logs == 2
 
 
 @pytest.mark.parametrize(
@@ -145,6 +146,12 @@ def test_repo_settings_load() -> None:
         ("probe_n: '200'\n", "wrong type"),
         ("probe_file: 3\n", "wrong type"),
         ("gen_batch: 0\n", "required"),
+        ("len_flag_ratio: 1.5\n", "required"),
+        ("len_flag_ratio: -0.1\n", "required"),
+        ("len_flag_logs: 0\n", "required"),
+        ("len_flag_ratio: 'x'\n", "wrong type"),
+        ("len_flag_logs: 2.5\n", "wrong type"),
+        ("len_flag_ratio: true\n", "wrong type"),
         ("- a\n", "mapping"),
     ],
 )
@@ -370,6 +377,7 @@ def test_probe_kl_end_to_end(swift_stub: dict[str, Any], tmp_path: Path) -> None
     assert len(cb._prompts) == 3
     info = json.loads((tmp_path / "out" / "cxv_probe.json").read_text())
     assert info["probe_n"] == 3 and info["kl_step0"] == pytest.approx(0.0, abs=1e-6)
+    assert info["probe_len_step0"] >= 1 and cb._len0 == info["probe_len_step0"]
     start = cb._probe_kl()
     assert start and start["probe_kl"] == pytest.approx(0.0, abs=1e-6)
     assert model.training  # train mode restored
@@ -385,6 +393,83 @@ def test_probe_kl_end_to_end(swift_stub: dict[str, Any], tmp_path: Path) -> None
     assert logged["cxv/probe_kl_seq"][0] >= logged["cxv/probe_kl"][0]
     assert logged["cxv/probe_len_mean"][0] >= 1
     assert torch.equal(model.lm_head.weight, trained)  # the reference swap was undone
+
+
+# --- reply-length collapse flag ------------------------------------------------------------------
+
+
+def _len_log(cb: Any, trainer: Any, words: int, step: int) -> dict[str, list[float]]:
+    trainer._logs["completion"].extend([" ".join(["w"] * words)] * 2)
+    cb.on_step_end(cb.args, SimpleNamespace(global_step=step), SimpleNamespace(should_log=True))
+    out = _flush(trainer)
+    cb.on_log(cb.args, None, None)
+    trainer._logs["completion"].clear()
+    return out
+
+
+def _len_cb(
+    swift_stub: dict[str, Any], tmp_path: Path, len0: float | None, **kw: Any
+) -> tuple[Any, Any]:
+    cb, trainer = _callback(swift_stub, tmp_path, kl_every=0, **kw)
+    cb._len0 = len0
+    return cb, trainer
+
+
+def test_length_flag_helper() -> None:
+    m = _load()
+    assert m.length_flag(50, None, 0.6, 2, 1) == ({}, 1)
+    assert m.length_flag(50, 0, 0.6, 2, 1) == ({}, 1)
+    out, n = m.length_flag(30, 100, 0.6, 2, 0)
+    assert out == {"completion_len_ratio": 0.3, "len_collapse_flag": 0.0} and n == 1
+
+
+def test_len_ratio_and_flag_after_consecutive_low_logs(
+    swift_stub: dict[str, Any], tmp_path: Path
+) -> None:
+    cb, trainer = _len_cb(swift_stub, tmp_path, 10.0)
+    first = _len_log(cb, trainer, 5, 5)  # ratio 0.5 < 0.6: one low log
+    assert first["cxv/completion_len_ratio"] == [0.5] and first["cxv/len_collapse_flag"] == [0.0]
+    second = _len_log(cb, trainer, 4, 10)  # second consecutive low log
+    assert second["cxv/completion_len_ratio"] == [0.4] and second["cxv/len_collapse_flag"] == [1.0]
+    assert _len_log(cb, trainer, 3, 15)["cxv/len_collapse_flag"] == [1.0]  # stays set while low
+
+
+def test_len_flag_resets_when_ratio_recovers(swift_stub: dict[str, Any], tmp_path: Path) -> None:
+    cb, trainer = _len_cb(swift_stub, tmp_path, 10.0)
+    assert _len_log(cb, trainer, 5, 5)["cxv/len_collapse_flag"] == [0.0]
+    ok = _len_log(cb, trainer, 8, 10)  # 0.8: recovered, count back to 0
+    assert ok["cxv/completion_len_ratio"] == [0.8] and ok["cxv/len_collapse_flag"] == [0.0]
+    assert _len_log(cb, trainer, 5, 15)["cxv/len_collapse_flag"] == [0.0]  # one low log again
+    assert _len_log(cb, trainer, 5, 20)["cxv/len_collapse_flag"] == [1.0]
+    assert _len_log(cb, trainer, 10, 25)["cxv/len_collapse_flag"] == [0.0]  # ratio 1.0 clears it
+
+
+def test_len_flag_disabled_still_reports_ratio(swift_stub: dict[str, Any], tmp_path: Path) -> None:
+    cb, trainer = _len_cb(swift_stub, tmp_path, 10.0, len_flag_ratio=0)
+    for step in (5, 10, 15):
+        out = _len_log(cb, trainer, 1, step)
+        assert out["cxv/completion_len_ratio"] == [0.1] and out["cxv/len_collapse_flag"] == [0.0]
+
+
+@pytest.mark.parametrize("len0", [None, 0.0])
+def test_no_step0_length_logs_neither_key(
+    swift_stub: dict[str, Any], tmp_path: Path, len0: float | None
+) -> None:
+    cb, trainer = _len_cb(swift_stub, tmp_path, len0)
+    out = _len_log(cb, trainer, 1, 5)
+    assert "cxv/completion_len_mean" in out
+    assert "cxv/completion_len_ratio" not in out and "cxv/len_collapse_flag" not in out
+
+
+def test_no_probe_warns_once(
+    swift_stub: dict[str, Any], tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    cb, trainer = _callback(swift_stub, tmp_path, kl_every=0)
+    with caplog.at_level("WARNING", logger="cxv_opsd_metrics"):
+        cb.on_train_begin(cb.args, None, None)
+        _len_log(cb, trainer, 1, 5)
+        _len_log(cb, trainer, 1, 10)
+    assert sum("no step-0 probe length" in r.message for r in caplog.records) == 1
 
 
 # --- Qwen3.5 under ms-swift's post-encode hook (the 3.1 probe crash) ----------------------------

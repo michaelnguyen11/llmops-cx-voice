@@ -487,7 +487,7 @@ report_to: [mlflow]
 external_plugins: [plugins/gb10_conv3d_no_cudnn.py, plugins/cxv_opsd_metrics.py]   # GB10 Conv3d; OPSD metrics
 callbacks: [cxv_opsd_metrics]   # per-step OPSD metrics (below); registered by the plugin in swift.callbacks.callbacks_map
 log_completions: true           # the callback reads the on-policy completions ms-swift keeps for this
-logging_steps: 5                # ms-swift default, pinned: divides the 50-step KL probe interval
+logging_steps: 5                # ms-swift default, pinned: divides the 100-step KL probe interval
 
 # OPSD per-step metrics (roadmap step 1; measurement only, both OPSD configs, never SFT). plugins/cxv_opsd_metrics.py puts
 # values in trainer.custom_metrics, which ms-swift's SwiftMixin.log merges into each log (swift/trainers/mixin.py:1120),
@@ -496,12 +496,17 @@ logging_steps: 5                # ms-swift default, pinned: divides the 50-step 
 #     on-policy completions of each log interval; lengths in tokens, from re-tokenizing the decoded text (approximate
 #     by a token or two, so truncated_share is too); markdown and slop use cx_voice.eval.reply_checks (the L1
 #     definitions of section 5).
-#   cxv/probe_kl (per completion token), cxv/probe_kl_seq (per completion), cxv/probe_len_mean: every 50 steps on a
+#   cxv/probe_kl (per completion token), cxv/probe_kl_seq (per completion), cxv/probe_len_mean: every 100 steps on a
 #     fixed probe of 200 prompts (cx_voice.eval.probe: student view of the OPSD voice rows, the 200 lowest content
 #     hashes; tag cxv.probe_sha256; comparable only between runs with the same digest). The policy samples one
 #     completion per prompt (temperature 1, fixed seed); KL(policy || start weights) is the exact full-vocabulary KL of
 #     the next-token distributions. With --adapter <voice> the start weights are the voice SFT LoRA (a resumed run
 #     turns the probe off). cxv/probe_kl_step0 (expected ~0, MLflow step 0) checks the set-up.
+#   cxv/completion_len_ratio (completion_len_mean / the step-0 probe length, also cxv/probe_len_mean_step0 and probe_len_step0
+#     in cxv_probe.json) and cxv/len_collapse_flag (1.0 when the ratio was < len_flag_ratio, 0.6, for len_flag_logs, 2,
+#     consecutive completion logs; ratio 0 turns the flag off): logged with each completion log when the step-0 probe was
+#     measured, else neither (one warning). Report only, never stops training; the orchestrator's MLflow watcher alerts on
+#     len_collapse_flag == 1.
 #   Report: python -m cx_voice.eval.opsd_report --run-id <parent or train.swift child> [--drift <drift json>] fills
 #     reports/train/opsd-metrics.md from reports/train/opsd-metrics.template.md (task 3.8; read-only, no thresholds).
 #   Settings: configs/train/opsd-metrics.yaml (kl_every, probe_n, seed, ...; tag cxv.opsd_metrics_config_sha256);

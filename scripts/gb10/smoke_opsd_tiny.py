@@ -53,6 +53,8 @@ STEPS = 2
 # uses the worker's checkout as /workspace).
 PROBE_SETTINGS = """\
 kl_every: 1
+len_flag_ratio: 0.6
+len_flag_logs: 2
 kl_at_start: true
 probe_n: 2
 probe_file: null
@@ -238,7 +240,13 @@ def check(out: Path) -> list[str]:
     problems = []
     if not any(r.get("global_step/max_steps", "").startswith(f"{STEPS}/") for r in logs):
         problems.append(f"no log line for step {STEPS}/{STEPS}")
-    wanted = ("cxv/probe_kl", "cxv/probe_len_mean", "cxv/completion_n", "cxv/completion_len_mean")
+    wanted = (
+        "cxv/probe_kl",
+        "cxv/probe_len_mean",
+        "cxv/completion_n",
+        "cxv/completion_len_mean",
+        "cxv/completion_len_ratio",
+    )
     for key in wanted:
         if not any(key in r for r in steps):
             problems.append(f"{key} never logged")

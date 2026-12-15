@@ -1,11 +1,13 @@
 # OPSD per-step metrics (roadmap step 1, task 3.5), read by plugins/cxv_opsd_metrics.py inside the swift
 # container (configs/ is mounted read-only there). Its sha256 is the MLflow tag cxv.opsd_metrics_config_sha256.
 # Turn the whole callback off by removing `callbacks: [cxv_opsd_metrics]` from the OPSD config; turn only the
-# KL probe off with kl_every: 0.
-kl_every: 50            # steps between probe KL measurements; 0 = no probe
+# KL probe off with kl_every: 0 (that also drops the length ratio/flag, which need the step-0 probe).
+kl_every: 100           # steps between probe KL measurements (3.5: 100, was 50); 0 = no probe
 kl_at_start: true       # probe once before the first step (cxv/probe_kl_step0, logged at MLflow step 0; ~0 expected)
 probe_n: 200            # probe prompts (cx_voice.eval.probe)
 probe_file: null        # repo-relative JSONL of rows with `messages` to select the probe from; null = the training rows
 gen_batch: 8            # probe prompts per generate() call
 seed: 1234              # probe sampling seed (the training RNG state is restored afterwards)
 slop_phrases: resources/slop_phrases.txt
+len_flag_ratio: 0.6     # cxv/len_collapse_flag = 1 when completion_len_mean / step-0 probe length < this ...
+len_flag_logs: 2        # ... for this many consecutive completion logs; ratio 0 = flag off (report only, never stops training)

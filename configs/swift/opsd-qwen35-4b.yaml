@@ -63,4 +63,4 @@ external_plugins: [plugins/single_process_dist.py, plugins/gb10_conv3d_no_cudnn.
 # Measurement only (roadmap step 1): per-step completion length, markdown/slop share and probe KL to MLflow.
 callbacks: [cxv_opsd_metrics]              # swift/trainers/arguments.py:177; registered by plugins/cxv_opsd_metrics.py in swift/callbacks/mapping.py callbacks_map
 log_completions: true                      # swift/arguments/rlhf_args.py:167; feeds trainer._logs (gkd_trainer.py:259-268) and <output_dir>/completions.jsonl
-logging_steps: 5                           # swift/trainers/arguments.py:139 (the default, pinned: divides the 50-step KL probe interval)
+logging_steps: 5                           # swift/trainers/arguments.py:139 (the default, pinned: divides the 100-step KL probe interval)
