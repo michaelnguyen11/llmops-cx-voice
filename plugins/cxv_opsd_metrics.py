@@ -7,8 +7,12 @@ Enable in an OPSD config (``configs/swift/opsd-*.yaml``)::
     log_completions: true
 
 Settings come from ``configs/train/opsd-metrics.yaml`` (the queue mounts ``configs/`` read-only in
-the swift container; environment variables do not reach it). Off switches: remove the
-``callbacks`` line (no metrics at all) or set ``kl_every: 0`` there (no probe).
+the swift container). The queue passes only an allowlist of variables into a job container
+(``ops/launcher.py``: ``container_env``, ``settings_env`` and ``JOB_PASSTHROUGH``), which does not
+include ``CXV_OPSD_METRICS_SETTINGS`` (guarded by ``tests/ops/test_launcher.py``); only the
+smoke (``scripts/gb10/smoke_opsd_tiny.py``) sets it, to its own small probe settings. Off
+switches: remove the ``callbacks`` line (no metrics at all) or set ``kl_every: 0`` there (no
+probe).
 
 How it uses ms-swift (pinned commit 93e0f54):
 
@@ -49,9 +53,23 @@ Metrics (``cxv/`` prefix):
   full-vocabulary KL of the next-token distributions is averaged over completion tokens
   (``cxv/probe_kl``) and summed per completion (``cxv/probe_kl_seq``, mean over prompts).
   ``cxv/probe_len_mean`` is the mean probe completion length. ``cxv/probe_kl_step0`` (~0
-  expected) checks the set-up and is logged at MLflow step 0. The reference forward swaps the
+  expected) checks the set-up and is logged at MLflow step 0; the same value is written to
+  ``<output_dir>/cxv_probe.json`` as ``kl_step0`` (``null`` when not measured), where the smoke
+  checks it. The reference forward swaps the
   start weights in and back (exact copies in the parameter dtype); scoring keeps only the
-  completion positions' logits (``logits_to_keep``) for 4 sequences at a time. ``probe_kl`` is
+  completion positions' logits (``logits_to_keep``) for 4 sequences at a time. Each scoring
+  forward gets the inputs the GKD trainer gives its own forwards: the template's data collator
+  in the trainer's template context (``gkd_trainer.py:282-286``) minus ``labels`` (``:142``). For
+  Qwen3.5 that is the M-RoPE ``position_ids`` (``swift/template/templates/qwen.py:547-562``); a
+  bare ``input_ids`` call crashed in ``apply_rotary_pos_emb`` (see :func:`completion_logits`).
+  One difference is removed: for a batch of one sequence the collator also adds packed-sequence
+  keys (``cu_seq_lens_*``, ``max_length_*``; ``qwen.py:559-561``,
+  ``swift/utils/transformers_utils.py:358-374``) that the trainer's batches
+  (``per_device_train_batch_size`` > 1) never get; with them the GPU would run fla's varlen
+  kernel in the linear-attention layers (``modeling_qwen3_5.py:518,531`` pass ``cu_seq_lens_q``
+  on). The probe drops them (:data:`PACKED_KEYS`): one sequence ``[0, T]`` is the same
+  computation, and the probe then runs the trainer's kernels.
+  ``probe_kl`` is
   comparable only between runs with the same ``cxv.probe_sha256`` (the probe is drawn from the
   training rows of the dataset version).
 
@@ -67,6 +85,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import sys
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -89,6 +108,14 @@ from cx_voice.eval.reply_checks import load_slop_patterns, reply_stats  # noqa: 
 CALLBACK_NAME = "cxv_opsd_metrics"
 PREFIX = "cxv/"
 SETTINGS_PATH = _REPO / "configs" / "train" / "opsd-metrics.yaml"
+# Smoke only: scripts/gb10/smoke_opsd_tiny.py points this at its own small probe settings. The
+# queue passes only an allowlist into a job container (ops/launcher.py container_env,
+# settings_env, JOB_PASSTHROUGH) that excludes it, so queued runs always read SETTINGS_PATH; the
+# settings sha is tagged either way.
+SETTINGS_ENV = "CXV_OPSD_METRICS_SETTINGS"
+# Packed-sequence keys the Qwen-VL collator adds for a one-sequence batch (qwen.py:559-561); the
+# trainer's multi-sequence batches never carry them, so the probe drops them (module docstring).
+PACKED_KEYS = frozenset({"cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"})
 SCORE_BATCH = 4  # sequences whose completion logits are held at once while scoring
 MAX_REF_PARAMS = 1_000_000_000  # a LoRA is far below; full fine-tuning would copy the model
 
@@ -107,6 +134,12 @@ class MetricsSettings:
     gen_batch: int = 8
     seed: int = 1234
     slop_phrases: str = "resources/slop_phrases.txt"
+
+
+def settings_path(environ: Mapping[str, str] | None = None) -> Path:
+    """``$CXV_OPSD_METRICS_SETTINGS`` when set (the smoke), else :data:`SETTINGS_PATH`."""
+    env = os.environ if environ is None else environ
+    return Path(env.get(SETTINGS_ENV) or SETTINGS_PATH)
 
 
 def load_metrics_settings(path: Path = SETTINGS_PATH) -> tuple[MetricsSettings, str]:
@@ -179,17 +212,47 @@ def completion_length(tokens: Sequence[int], stop_ids: set[int], pad_id: int | N
     return n
 
 
-def completion_logits(model: Any, ids: Any, n_completion: int) -> Any:
-    """Logits predicting each of the last ``n_completion`` tokens of the 1-D ``ids``.
+def completion_logits(model: Any, inputs: Mapping[str, Any], n_completion: int) -> Any:
+    """Logits predicting each of the last ``n_completion`` tokens of the one sequence in ``inputs``.
+
+    ``inputs`` are the model's forward kwargs for one sequence, built the way the GKD trainer
+    builds them (``OpsdMetricsCallback._forward_inputs``), not a bare ``input_ids``. With
+    Qwen3.5 under ms-swift a bare call crashes: the template's post-encode hook
+    (``swift/template/base.py:1872-1888``, registered on the PEFT model in training,
+    ``swift/trainers/mixin.py:1071``) swaps ``input_ids`` for ``inputs_embeds``
+    (``swift/template/templates/qwen.py:479-493``), so transformers builds the M-RoPE positions
+    from ``model.rope_deltas`` (``modeling_qwen3_5.py:1491-1501``), which the probe's
+    ``generate`` left at shape ``[gen_batch, 1]`` (``:1828-1832``);
+    ``repeat_interleave(1 // gen_batch)`` gives a batch of 0 and ``apply_rotary_pos_emb`` fails.
+    Explicit ``position_ids`` skip that branch (``:1551``).
 
     Asks the model for the last ``n_completion + 1`` positions only (``logits_to_keep``), so the
     full ``[T, vocab]`` tensor is never built; the result is a copy, not a view.
     """
     try:
-        out = model(input_ids=ids[None], use_cache=False, logits_to_keep=n_completion + 1)
+        out = model(**inputs, use_cache=False, logits_to_keep=n_completion + 1)
     except TypeError:  # a model without logits_to_keep
-        out = model(input_ids=ids[None], use_cache=False)
+        out = model(**inputs, use_cache=False)
     return out.logits[0, -n_completion - 1 : -1].clone()
+
+
+@contextmanager
+def kept_rope_deltas(model: Any) -> Iterator[None]:
+    """Restore every module's ``rope_deltas`` on exit.
+
+    HF ``generate`` on an M-RoPE model sets ``model.model.rope_deltas`` to a ``[batch, 1]``
+    tensor (``modeling_qwen3_5.py:1828-1832``); the training forwards never call ``generate``
+    (rollouts are vLLM), so the probe puts back what was there (``None``) and leaves no stale
+    per-batch state behind. Only modules that hold the attribute themselves (``vars``) are saved:
+    ``hasattr`` also matches a PEFT wrapper whose ``__getattr__`` forwards to the base model, and
+    setting the value back there would leave a stale shadowing copy on the wrapper.
+    """
+    saved = [(m, m.rope_deltas) for m in model.modules() if "rope_deltas" in vars(m)]
+    try:
+        yield
+    finally:
+        for m, value in saved:
+            m.rope_deltas = value
 
 
 def sequence_kl(policy: Any, ref: Any) -> tuple[float, int]:
@@ -213,7 +276,7 @@ def _build_callback() -> type | None:
     class OpsdMetricsCallback(TrainerCallback):  # type: ignore[misc,valid-type]
         def __init__(self, args: Any, trainer: Any) -> None:
             super().__init__(args, trainer)
-            self.settings, self.settings_sha = load_metrics_settings(SETTINGS_PATH)
+            self.settings, self.settings_sha = load_metrics_settings(settings_path())
             self.patterns = load_slop_patterns(_REPO / self.settings.slop_phrases)
             self.max_len = getattr(args, "max_completion_length", None)
             self.kl_every = self.settings.kl_every
@@ -253,6 +316,23 @@ def _build_callback() -> type | None:
                 enc = template.encode(TemplateInputs.from_dict({"messages": messages}))
             return list(enc["input_ids"])
 
+        def _forward_inputs(self, ids: list[int], device: Any) -> dict[str, Any]:
+            """One probe sequence as the GKD trainer feeds the model: collated by the template in
+            the trainer's template context (``gkd_trainer.py:282-286``), without ``labels``
+            (``gkd_trainer.py:142``). For Qwen3.5 this adds the M-RoPE ``position_ids``,
+            ``text_position_ids`` and ``attention_mask``
+            (``swift/template/templates/qwen.py:547-562``). The packed-sequence keys of a
+            one-sequence batch (:data:`PACKED_KEYS`) are dropped: the trainer's batches never
+            have them."""
+            template = self.trainer.template
+            with self.trainer._template_context(template):
+                batch = template.data_collator([{"input_ids": ids}])
+            return {
+                k: v.to(device) if hasattr(v, "to") else v
+                for k, v in batch.items()
+                if k != "labels" and k not in PACKED_KEYS
+            }
+
         def _mlflow(self, tags: dict[str, str], metrics: dict[str, float] | None = None) -> None:
             try:
                 import mlflow
@@ -283,12 +363,21 @@ def _build_callback() -> type | None:
             probe = select_probe(self._probe_rows(), self.settings.probe_n)
             self._prompts = [self._encode(m) for m in probe]
             digest = probe_digest(probe)
-            info = {"probe_sha256": digest, "probe_n": len(probe), "kl_every": self.kl_every}
-            Path(args.output_dir).mkdir(parents=True, exist_ok=True)
-            (Path(args.output_dir) / "cxv_probe.json").write_text(json.dumps(info, indent=2))
+            info: dict[str, Any] = {
+                "probe_sha256": digest,
+                "probe_n": len(probe),
+                "kl_every": self.kl_every,
+                "kl_step0": None,
+            }
+            probe_json = Path(args.output_dir) / "cxv_probe.json"
+            probe_json.parent.mkdir(parents=True, exist_ok=True)
+            probe_json.write_text(json.dumps(info, indent=2))
             tags.update({"cxv.probe_sha256": digest, "cxv.probe_n": str(len(probe))})
             log.info("cxv_opsd_metrics: probe %s (%d prompts)", digest[:12], len(probe))
             step0 = self._probe_kl() if self.settings.kl_at_start else {}
+            if "probe_kl" in step0:  # also on disk: the smoke logs to no tracker and reads it here
+                info["kl_step0"] = step0["probe_kl"]
+                probe_json.write_text(json.dumps(info, indent=2))
             self._mlflow(tags, {f"{PREFIX}{k}_step0": v for k, v in step0.items()})
 
         def on_step_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> None:
@@ -372,17 +461,18 @@ def _build_callback() -> type | None:
                     disable_gradient_checkpointing(model, gc),
                 ):
                     torch.manual_seed(self.settings.seed)
-                    seqs = self._generate(model)
+                    with kept_rope_deltas(model):
+                        seqs = self._generate(model)
                     for i in range(0, len(seqs), SCORE_BATCH):
                         chunk = seqs[i : i + SCORE_BATCH]
-                        full = [torch.tensor(p + c, device=device) for p, c in chunk]
+                        full = [self._forward_inputs(p + c, device) for p, c in chunk]
                         pol = [
-                            completion_logits(model, ids, len(c))
-                            for ids, (_, c) in zip(full, chunk, strict=True)
+                            completion_logits(model, inputs, len(c))
+                            for inputs, (_, c) in zip(full, chunk, strict=True)
                         ]
                         with swapped(self._params, self._ref):
-                            for ids, (_, c), lp in zip(full, chunk, pol, strict=True):
-                                s, k = sequence_kl(lp, completion_logits(model, ids, len(c)))
+                            for inputs, (_, c), lp in zip(full, chunk, pol, strict=True):
+                                s, k = sequence_kl(lp, completion_logits(model, inputs, len(c)))
                                 total, tokens = total + s, tokens + k
                                 per_seq.append(s)
                         del pol
@@ -405,11 +495,14 @@ OpsdMetricsCallback = _build_callback()
 
 __all__ = [
     "CALLBACK_NAME",
+    "PACKED_KEYS",
     "MetricsSettings",
     "OpsdMetricsCallback",
     "completion_length",
     "completion_logits",
+    "kept_rope_deltas",
     "load_metrics_settings",
+    "settings_path",
     "sequence_kl",
     "snapshot",
     "swapped",
