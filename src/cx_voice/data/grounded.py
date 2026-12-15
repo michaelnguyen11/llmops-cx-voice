@@ -2,7 +2,7 @@
 
 Runs after the split, only when ``data.grounded`` is set. It reads the ``grounded``-role source
 (MultiDoc2Dial) through its loader, assigns each conversation its split with the same
-:func:`~cx_voice.data.splits.split_of` the plain build uses (``meta.assigned_split``), and for each
+:func:`~cx_voice.data.format.split_of` the plain build uses (``meta.assigned_split``), and for each
 agent turn that has a customer message before it queries the retriever once:
 
 ``meta["retrieval"]["<turn index>"] = {"query", "chunk_ids", "gold_sections", "record"}``
