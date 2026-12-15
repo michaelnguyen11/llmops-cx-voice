@@ -215,7 +215,7 @@ def _cli(files: dict[str, Path], out: Path, *extra: str, provisional: bool = Tru
 def test_cli_ok_writes_report(files: dict[str, Path], tmp_path: Path) -> None:
     res = _cli(files, tmp_path / "out", "--replies", f"good={files['good']}")
     assert res.exit_code == 0, res.output
-    payload = json.loads(res.output)
+    payload = json.loads(res.stdout)
     assert payload["status"] == "ok" and payload["failed_models"] == []
     md = (tmp_path / "out" / "grounded-compare-t.md").read_text()
     assert "All models pass the hard limits." in md
@@ -231,7 +231,7 @@ def test_cli_ok_writes_report(files: dict[str, Path], tmp_path: Path) -> None:
 def test_cli_hard_limit_exit_2(files: dict[str, Path], tmp_path: Path) -> None:
     res = _cli(files, tmp_path / "out", "--replies", f"bad={files['bad']}")
     assert res.exit_code == 2, res.output
-    assert json.loads(res.output)["failed_models"] == ["bad"]
+    assert json.loads(res.stdout)["failed_models"] == ["bad"]
     md = (tmp_path / "out" / "grounded-compare-t.md").read_text()
     assert "**HARD LIMIT FAILED: `bad`**" in md
 
@@ -249,7 +249,7 @@ def test_cli_hard_limit_exit_2(files: dict[str, Path], tmp_path: Path) -> None:
 def test_cli_preconditions_exit_3(files: dict[str, Path], tmp_path: Path, extra: list[str]) -> None:
     res = _cli(files, tmp_path / "out", *extra)
     assert res.exit_code == 3, res.output
-    assert json.loads(res.output)["status"] == "refused"
+    assert json.loads(res.stdout)["status"] == "refused"
 
 
 def test_cli_eval_without_grounded_items_exit_3(files: dict[str, Path], tmp_path: Path) -> None:
@@ -274,7 +274,7 @@ def test_cli_judge_without_model_exit_3(
     monkeypatch.chdir(tmp_path)
     res = _cli(files, tmp_path / "out", "--judge")
     assert res.exit_code == 3, res.output
-    assert "CXV_JUDGE_MODEL" in json.loads(res.output)["error"]
+    assert "CXV_JUDGE_MODEL" in json.loads(res.stdout)["error"]
 
 
 def _settings(tmp_path: Path) -> Settings:
@@ -406,7 +406,7 @@ def test_unregistered_eval_is_refused_without_the_flag(
 ) -> None:
     res = _cli(files, tmp_path / "out", provisional=False)
     assert res.exit_code == 3, res.output
-    err = json.loads(res.output)["error"]
+    err = json.loads(res.stdout)["error"]
     assert "unregistered" in err and "--allow-provisional" in err
     assert not (tmp_path / "out").exists()  # nothing was read further or written
 
@@ -448,7 +448,7 @@ def test_provisional_eval_needs_the_flag_and_gets_the_banner(
     _register(tmp_path, named, scored=False)
     files["eval"] = named
     res = _cli(files, tmp_path / "out", provisional=False)
-    assert res.exit_code == 3 and "provisional" in json.loads(res.output)["error"]
+    assert res.exit_code == 3 and "provisional" in json.loads(res.stdout)["error"]
     res = _cli(files, tmp_path / "out")
     assert res.exit_code == 0, res.output
     data = json.loads((tmp_path / "out" / "grounded-compare-t.json").read_text())
@@ -463,10 +463,10 @@ def test_status_is_per_key_and_per_file_name(files: dict[str, Path], tmp_path: P
     _register(tmp_path, registered, scored=True)
     files["eval"] = _named(files, tmp_path, "eval-grounded-v2.jsonl")
     res = _cli(files, tmp_path / "out", provisional=False)
-    assert res.exit_code == 3 and "unregistered" in json.loads(res.output)["error"]
+    assert res.exit_code == 3 and "unregistered" in json.loads(res.stdout)["error"]
     files["eval"] = _named(files, tmp_path, "renamed.jsonl")  # same bytes, not the key's name
     res = _cli(files, tmp_path / "out", provisional=False)
-    assert res.exit_code == 3 and "unregistered" in json.loads(res.output)["error"]
+    assert res.exit_code == 3 and "unregistered" in json.loads(res.stdout)["error"]
 
 
 def test_superseded_eval_is_not_final(files: dict[str, Path], tmp_path: Path) -> None:
@@ -484,7 +484,7 @@ def test_superseded_eval_is_not_final(files: dict[str, Path], tmp_path: Path) ->
         tx.commit(plan)
     files["eval"] = named
     res = _cli(files, tmp_path / "out", provisional=False)
-    assert res.exit_code == 3 and "superseded" in json.loads(res.output)["error"]
+    assert res.exit_code == 3 and "superseded" in json.loads(res.stdout)["error"]
 
 
 def test_unreadable_index_always_refuses_even_with_the_flag(
@@ -495,5 +495,5 @@ def test_unreadable_index_always_refuses_even_with_the_flag(
     idx.key_path("tmpl-1", 1).write_text("{")
     files["eval"] = named
     res = _cli(files, tmp_path / "out")  # --allow-provisional given
-    assert res.exit_code == 3 and "freeze key file" in json.loads(res.output)["error"]
+    assert res.exit_code == 3 and "freeze key file" in json.loads(res.stdout)["error"]
     assert not (tmp_path / "out").exists()

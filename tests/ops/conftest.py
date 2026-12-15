@@ -19,6 +19,7 @@ def _isolate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(jobtrack, "_inflight", None)  # an abandoned call of an earlier test
     monkeypatch.setattr(jobtrack, "_child", None)
+    monkeypatch.setattr(jobtrack, "_mem_child", None)
     for var in ("CXV_ENV_FILE", "CXV_PARENT_RUN_ID", "MLFLOW_RUN_ID", "CXV_DOCKER_CMD"):
         monkeypatch.delenv(var, raising=False)
 

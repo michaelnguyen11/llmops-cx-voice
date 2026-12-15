@@ -20,7 +20,7 @@ import typer
 from cx_voice import __version__
 from cx_voice.common.config import load_serve_config
 from cx_voice.common.env import Settings, SettingsError, load_settings
-from cx_voice.ops.jobtrack import nvidia_smi_util
+from cx_voice.ops.jobtrack import nvidia_smi_gpu_mem_gb, nvidia_smi_util
 from cx_voice.ops.launcher import capture_job_vars
 from cx_voice.ops.queue import Job, JobQueue, WorkerBusy, WorkerDeps
 from cx_voice.ops.serve import ComposeServe
@@ -175,11 +175,14 @@ def data_build(
             help="Line under the dataset card's banner (repeatable; no other effect)",
         ),
     ] = None,
+    force_mem: Annotated[bool, FORCE_MEM] = False,
 ) -> None:
     """Load, clean, redact, de-macro, score, format, split, publish (Hub tag vN)."""
     from cx_voice.data import cli_ops
+    from cx_voice.ops.hostmem import BUDGET_DATA_BUILD_GB
 
     settings = _settings()
+    _mem_gate(settings, "data build", BUDGET_DATA_BUILD_GB, force_mem)
     opts = cli_ops.BuildOptions(
         config,
         eval_version,
@@ -210,6 +213,23 @@ def data_build(
 
 def _err(message: str) -> None:
     typer.echo(message, err=True)
+
+
+FORCE_MEM = typer.Option(
+    "--force-mem", help="Start even if a running queue job would be pushed under the memory floor"
+)
+
+
+def _mem_gate(settings: Settings, name: str, budget_gb: float, force: bool) -> None:
+    """Host-memory preflight of a host-heavy command (R.11); exit 3 when it would starve a job."""
+    from cx_voice.ops import hostmem
+
+    try:
+        hostmem.preflight(
+            name, budget_gb, settings, force=force, queue_root=settings.cxv_cache_dir, log=_err
+        )
+    except hostmem.HostMemRefused as exc:
+        _emit({"status": "refused", "error": str(exc)}, EXIT_REFUSED)
 
 
 @data_app.command("approve")
@@ -484,6 +504,7 @@ def eval_select(
             "prompts may carry a system prompt it never trained on); refused by default",
         ),
     ] = False,
+    force_mem: Annotated[bool, FORCE_MEM] = False,
 ) -> None:
     """Sweep selection: candidate vs reference on the selection set (L1, drift, L2 pairwise).
 
@@ -493,7 +514,9 @@ def eval_select(
     run plus a markdown summary. Re-run the same command to resume.
     """
     from cx_voice.eval import select
+    from cx_voice.ops.hostmem import BUDGET_EVAL_SELECT_GB
 
+    _mem_gate(_settings(), "eval select", BUDGET_EVAL_SELECT_GB, force_mem)
     opts = select.SelectOptions(
         candidate,
         reference,
@@ -559,10 +582,16 @@ def eval_grounded(
             help="Accept a provisional, superseded or unregistered eval file (report is marked)",
         ),
     ] = False,
+    force_mem: Annotated[bool, FORCE_MEM] = False,
 ) -> None:
     """Grounded L1 (+ L2) comparison of replies files on one eval set (G.7)."""
     from cx_voice.eval import cli_ops as eval_ops
+    from cx_voice.ops.hostmem import BUDGET_EVAL_GROUNDED_GB, HostMemRefused, script_gate
 
+    try:  # this command works without settings: an unloadable one skips the check
+        script_gate("eval grounded", BUDGET_EVAL_GROUNDED_GB, force=force_mem, quiet=True)
+    except HostMemRefused as exc:
+        _emit({"status": "refused", "error": str(exc)}, EXIT_REFUSED)
     opts = eval_ops.GroundedOptions(
         eval_file,
         replies,
@@ -662,6 +691,7 @@ def _worker_deps(settings: Settings) -> WorkerDeps:
         finish_run=tracker.finish_run_if_running,
         tracker=tracker,
         gpu_probe=nvidia_smi_util,
+        gpu_mem_probe=nvidia_smi_gpu_mem_gb,
     )
 
 
