@@ -73,6 +73,45 @@ def test_refuses_missing_approved_tag(deps: RunDeps, hub: FakeHub) -> None:
     assert code == 3 and "v1-approved" in out["error"]
 
 
+def _add_variant(hub: FakeHub, tracker: Tracker, *, approved_tag: str | None) -> str:
+    """``v3`` and ``v3b`` on different commits, each with a build run tagged approved."""
+    sha3, sha3b = "3" * 40, "b" * 40
+    hub.tags.update({"v3": sha3, "v3-approved": sha3, "v3b": sha3b})
+    if approved_tag:
+        hub.tags[approved_tag] = sha3b
+    for v in ("v3", "v3b"):
+        rid = tracker.create_child_run(f"build-{v}", tags={"dataset_version": v})
+        tracker.set_tags(rid, {"approved": "true"})
+        tracker.finish_run(rid)
+    return sha3b
+
+
+def test_variant_tag_resolves_its_own_commit_and_records_it(
+    deps: RunDeps, hub: FakeHub, tracker: Tracker
+) -> None:
+    sha3b = _add_variant(hub, tracker, approved_tag="v3b-approved")
+    code, out = tr.run_train(deps, RunOptions(SFT, "v3b", wait=False), lambda _m: None)
+    assert code == 0 and out["dataset_sha"] == sha3b != "3" * 40
+    ptags = tags_of(tracker, out["parent_run_id"])
+    assert ptags["cxv.dataset_version"] == "v3b" and ptags["cxv.dataset_approved"] == "true"
+
+
+def test_variant_approval_is_exact(deps: RunDeps, hub: FakeHub, tracker: Tracker) -> None:
+    _add_variant(hub, tracker, approved_tag=None)  # v3-approved exists, v3b-approved does not
+    code, out = tr.run_train(deps, RunOptions(SFT, "v3b", wait=False), lambda _m: None)
+    assert code == 3 and "v3b-approved" in out["error"]
+    del hub.tags["v3-approved"]  # and the other way round
+    hub.tags["v3b-approved"] = hub.tags["v3b"]
+    code, out = tr.run_train(deps, RunOptions(SFT, "v3", wait=False), lambda _m: None)
+    assert code == 3 and "v3-approved" in out["error"]
+
+
+@pytest.mark.parametrize("bad", ["v3B", "v3bb", "v3-b", "vb", "3b", "eval-v3b", "v3b-approved"])
+def test_malformed_dataset_version_refused(deps: RunDeps, bad: str) -> None:
+    code, out = tr.run_train(deps, RunOptions(SFT, bad, wait=False), lambda _m: None)
+    assert code == 3 and "not a dataset version" in out["error"]
+
+
 def test_refuses_sha_mismatch(deps: RunDeps, hub: FakeHub) -> None:
     hub.tags["v1-approved"] = "e" * 40
     code, out = run(deps)

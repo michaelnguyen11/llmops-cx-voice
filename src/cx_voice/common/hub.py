@@ -9,7 +9,7 @@ from typing import Literal
 from huggingface_hub import CommitOperationAdd, CommitOperationDelete, HfApi, snapshot_download
 
 RepoType = Literal["dataset", "model"]
-_TAG = re.compile(r"^(v\d+|v\d+-approved|eval-v\d+|eval-grounded-v\d+)$")
+_TAG = re.compile(r"^(v\d+[a-z]?|v\d+[a-z]?-approved|eval-v\d+|eval-grounded-v\d+)$")
 
 
 def check_tag(tag: str) -> str:

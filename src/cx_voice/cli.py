@@ -89,7 +89,10 @@ def main(
 def data_build(
     config: Annotated[Path, typer.Option(help="configs/data/*.yaml")],
     eval_version: Annotated[int, typer.Option(help="Eval set version E (tag eval-vE)")] = 1,
-    version: Annotated[str | None, typer.Option(help="Dataset tag vN (default: next free)")] = None,
+    version: Annotated[
+        str | None,
+        typer.Option(help="Dataset tag vN or vN<letter>, e.g. v3b (default: next free vN)"),
+    ] = None,
     no_score: Annotated[
         bool, typer.Option("--no-score", help="Build WITHOUT quality scores (scored=false)")
     ] = False,

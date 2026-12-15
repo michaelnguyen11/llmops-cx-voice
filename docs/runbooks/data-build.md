@@ -69,7 +69,7 @@ just before redaction (not on a cache hit) and logs the available GB. Workers ru
 | `--eval-version E` | Eval set `eval-vE` (default 1) |
 | `--redact-workers N` | Redaction processes (default `CXV_REDACT_WORKERS` or `min(8, cpus - 2)`; 1 = serial). Capped so free memory stays above `CXV_MEM_FLOOR_GB` (~2 GB per worker) |
 | `--no-stage-cache` | Recompute every stage instead of reusing `<build dir>/.stages` (the fresh output is saved) |
-| `--version vN` | Dataset tag (default: next free `vN` in the Hub repo) |
+| `--version vN` | Dataset tag (default: next free `vN` in the Hub repo; `vN` plus one lowercase letter, e.g. `v3b`, is allowed for an experiment variant: the default never counts it, and its approval tag is `v3b-approved`) |
 | `--no-score` | Build **without** quality scores (spec 1). Logged as a warning; `scored=false` in the manifest, card and MLflow tag. All targets are kept. Needs no `ANTHROPIC_API_KEY` or `CXV_JUDGE_MODEL` |
 | `--no-publish` | Write the files only (no Hub push). The build still has an MLflow run (params, live metrics, traces, review table); if MLflow is unreachable it warns once and continues without it. See `docs/runbooks/mlflow.md` (Observing CX Voice in MLflow) |
 | `--limit N` | Rows per source; only with `--no-publish` (a sample is never published) |

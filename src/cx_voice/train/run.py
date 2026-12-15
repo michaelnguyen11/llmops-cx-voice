@@ -69,7 +69,7 @@ Kind = Literal["sft", "rlhf"]
 UNRECORDED = "unrecorded"  # a dataset manifest from before task 3.6 has no `persona`
 Result = tuple[int, dict[str, Any]]
 Log = Callable[[str], None]
-_VERSION = re.compile(r"^v\d+$")
+_VERSION = re.compile(r"^v\d+[a-z]?$")  # vN, or vN plus a letter (experiment variant)
 _RUN_ID = re.compile(r"^(sft|rlhf)-\d{8}T\d{6}Z-[0-9a-f]{6}$")
 _MS_SWIFT_REF = re.compile(r"^ARG MS_SWIFT_REF=(\S+)\s*$", re.MULTILINE)
 _NUMBER = re.compile(r"^\s*([0-9]*\.?[0-9]+)\s*(GiB|GB|MiB|MB)?\s*$", re.IGNORECASE)
