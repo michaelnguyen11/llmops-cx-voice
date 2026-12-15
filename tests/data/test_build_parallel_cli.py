@@ -118,3 +118,50 @@ def test_empty_base_source_fails_with_exit_1(
     )
     code, payload = cli_ops.run_build(settings, opts, lambda m: None, analyzer=lambda t: [])
     assert code == 1 and "base" in payload["error"] and "no rows" in payload["error"]
+
+
+def _hide(monkeypatch: pytest.MonkeyPatch, *names: str) -> None:
+    import importlib.util
+
+    real = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util, "find_spec", lambda n, *a, **k: None if n in names else real(n, *a, **k)
+    )
+
+
+def test_missing_data_extra_refuses_before_any_stage(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    patch_loaders(monkeypatch)
+    _hide(monkeypatch, "presidio_analyzer")
+    out_dir = tmp_path / "build"
+    logs: list[str] = []
+    opts = cli_ops.BuildOptions(
+        write_config(tmp_path), no_publish=True, no_score=True, out_dir=out_dir
+    )
+    code, out = cli_ops.run_build(settings, opts, logs.append)  # no analyzer: the real path
+    assert code == 3 and out["status"] == "refused"
+    assert (
+        "presidio_analyzer" in out["error"] and "uv sync --extra dev --extra data" in out["error"]
+    )
+    assert not any(m.startswith("stage:") for m in logs)
+    assert not out_dir.exists()
+
+
+def test_extra_guard_passes_when_modules_present_or_analyzer_injected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from build_helpers import make_cfg
+
+    cfg = make_cfg()
+    import importlib.util
+
+    monkeypatch.setattr(importlib.util, "find_spec", lambda n, *a, **k: object())
+    assert cli_ops.extra_guard(cfg, analyzer_injected=False) is None
+    monkeypatch.undo()
+    _hide(monkeypatch, "presidio_analyzer", "en_core_web_lg")
+    assert cli_ops.extra_guard(cfg, analyzer_injected=True) is None  # fake analyzer: no presidio
+    assert cli_ops.missing_modules(cfg, analyzer_injected=False) == [
+        "presidio_analyzer",
+        "en_core_web_lg",
+    ]

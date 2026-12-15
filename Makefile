@@ -1,7 +1,10 @@
-.PHONY: setup lint test swift-image data sft opsd gate publish serve serve-up serve-down serve-logs uat mlflow-up mlflow-down mlflow-logs mlflow-backup
+.PHONY: setup setup-data lint test swift-image data sft opsd gate publish serve serve-up serve-down serve-logs uat mlflow-up mlflow-down mlflow-logs mlflow-backup
 
 setup:            ## Create the host dev environment (no ms-swift on the host)
 	uv sync --extra dev
+
+setup-data:       ## setup + the data extra (Presidio, spaCy model, lingua...) that `cxv data build` needs
+	uv sync --extra dev --extra data
 
 lint:             ## Ruff + mypy
 	uv run ruff check src tests plugins scripts

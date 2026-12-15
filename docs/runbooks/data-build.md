@@ -11,7 +11,7 @@ uv run cxv data build --config configs/data/phase-minus-1.yaml --no-publish --li
 uv run cxv data approve v1
 ```
 
-Needs the `data` extra (`uv sync --extra dev --extra data`). Output is one JSON object; exit codes
+Needs the `data` extra (`make setup-data`, i.e. `uv sync --extra dev --extra data`; `make setup` omits it). A build whose modules are missing (Presidio, the spaCy model, lingua, faker) is refused at once with exit 3 and the missing names, before any stage or MLflow run. Output is one JSON object; exit codes
 0 ok, 1 error, 3 refused (nothing was pushed).
 
 ## Stages

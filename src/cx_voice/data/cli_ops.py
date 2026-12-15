@@ -7,6 +7,7 @@ commands, and so tests can inject the Hub, MLflow, judge and PII analyzer.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -329,6 +330,37 @@ def label_guard(cfg: DataConfig, opts: BuildOptions) -> str | None:
     return None
 
 
+# The ``data``-extra modules each stage imports lazily. They live here, not in the stage files:
+# the stage cache keys hash the clean.py / redact.py sources, so editing those would invalidate
+# every saved stage (and the sample key) of existing builds.
+LANGUAGE_MODULES = ("lingua",)  # clean: voice-source language filter (clean._detector)
+PRESIDIO_MODULES = ("presidio_analyzer", "en_core_web_lg")  # redact.presidio_analyzer + spaCy model
+SURROGATE_MODULES = ("faker",)  # redact: surrogates (data.redact.surrogates)
+
+
+def missing_modules(cfg: DataConfig, *, analyzer_injected: bool) -> list[str]:
+    """Modules the configured stages import that this environment lacks (find_spec: no import)."""
+    needed: list[str] = []
+    if any(src.role == "voice" for src in cfg.sources.values()):
+        needed += LANGUAGE_MODULES
+    if not analyzer_injected:  # an injected analyzer replaces Presidio and its spaCy model
+        needed += PRESIDIO_MODULES
+    if cfg.redact.surrogates:
+        needed += SURROGATE_MODULES
+    return [m for m in dict.fromkeys(needed) if importlib.util.find_spec(m) is None]
+
+
+def extra_guard(cfg: DataConfig, *, analyzer_injected: bool) -> str | None:
+    """Refusal text when the ``data`` extra is not synced, before any stage or MLflow run."""
+    missing = missing_modules(cfg, analyzer_injected=analyzer_injected)
+    if not missing:
+        return None
+    return (
+        f"the build needs modules that are not installed: {', '.join(missing)}. "
+        "Run `uv sync --extra dev --extra data` (or `make setup-data`) and retry"
+    )
+
+
 def make_labeller(
     cfg: DataConfig,
     settings: Settings,
@@ -576,6 +608,9 @@ def _execute(
                 info = scorer.check_ready()
                 log(f"judge: claude_cli {info.version}, subscription login (no API key used)")
         git = git_state(REPO_ROOT)
+        refusal = extra_guard(cfg, analyzer_injected=analyzer is not None)
+        if refusal:  # after the other preflight refusals, before the MLflow run and any stage
+            return _fail(EXIT_REFUSED, refusal)
         rec.begin(
             settings, tracker, cfg, cfg_hash, run_params(cfg, opts, None), git,
             publish=not opts.no_publish, ledger=attempt_ledger(settings, cfg, cfg_hash, opts),
