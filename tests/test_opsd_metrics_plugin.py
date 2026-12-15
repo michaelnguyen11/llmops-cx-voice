@@ -3,12 +3,16 @@
 The settings loader and the callback's bookkeeping run everywhere (ms-swift is stubbed, torch is
 not needed with the probe off). The torch helpers and the probe end to end (a tiny Llama built
 from a config, CPU) skip without torch / transformers: run them with
-``uv run --with torch --with transformers pytest tests/test_opsd_metrics_plugin.py``.
+``uv run --with torch --with transformers pytest tests/test_opsd_metrics_plugin.py``. The smoke
+gate runs this whole file inside the swift image, where nothing may skip
+(``tests/test_smoke_opsd.py::test_plugin_tests_in_image``): keep it free of host-only imports
+(it runs there with ``--noconftest`` and without ``src`` on the path).
 """
 
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 import types
 from collections import defaultdict, deque
@@ -47,8 +51,14 @@ def _no_gc(model: Any, kwargs: Any = None) -> Iterator[None]:
     yield
 
 
+SETTINGS_ENV = "CXV_OPSD_METRICS_SETTINGS"  # the plugin's override (checked below)
+
+
 @pytest.fixture
 def swift_stub(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    # Every callback test goes through here. The tests that set m.SETTINGS_PATH rely on the
+    # override being unset (a developer shell or the smoke container may have it).
+    monkeypatch.delenv(SETTINGS_ENV, raising=False)
     cmap: dict[str, Any] = {}
     mods = {
         "swift": types.ModuleType("swift"),
@@ -199,6 +209,48 @@ def test_resume_turns_probe_off(swift_stub: dict[str, Any], tmp_path: Path) -> N
     assert cb.kl_every == 0
 
 
+def test_settings_env_override(
+    swift_stub: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``CXV_OPSD_METRICS_SETTINGS`` (the smoke's probe settings) wins over ``SETTINGS_PATH``;
+    unset or empty, the repo file is read. The queue never passes it
+    (``tests/ops/test_launcher.py::test_opsd_settings_override_never_reaches_a_job``)."""
+    m = _load("cxv_opsd_metrics_cb")
+    assert m.SETTINGS_ENV == SETTINGS_ENV
+    assert m.settings_path({}) == m.SETTINGS_PATH
+    assert m.settings_path({SETTINGS_ENV: ""}) == m.SETTINGS_PATH
+    smoke = _settings(tmp_path, kl_every=7, probe_n=2)
+    assert m.settings_path({SETTINGS_ENV: str(smoke)}) == smoke
+    m.SETTINGS_PATH = tmp_path / "missing.yaml"  # must not be read
+    monkeypatch.setenv(SETTINGS_ENV, str(smoke))
+    cb = m.OpsdMetricsCallback(_args(tmp_path), _trainer())
+    assert cb.kl_every == 7 and cb.settings.probe_n == 2
+    assert cb.settings_sha == m.load_metrics_settings(smoke)[1]
+
+
+def test_forward_inputs_drop_labels_and_packed_keys(
+    swift_stub: dict[str, Any], tmp_path: Path
+) -> None:
+    """A one-sequence collate adds packed-sequence keys (qwen.py:559-561) that the trainer's
+    batches never carry; the probe forward gets neither them nor ``labels``."""
+    cb, trainer = _callback(swift_stub, tmp_path, kl_every=0)
+
+    @contextmanager
+    def ctx(template: Any, mode: str | None = None) -> Iterator[None]:
+        yield
+
+    def collate(batch: list[dict[str, list[int]]]) -> dict[str, Any]:
+        ids = batch[0]["input_ids"]
+        packed = {"cu_seq_lens_q": [0, 3], "cu_seq_lens_k": [0, 3], "max_length_q": 3,
+                  "max_length_k": 3}  # fmt: skip
+        return {"input_ids": ids, "labels": ids, "position_ids": [0, 1, 2], **packed}
+
+    trainer.template.data_collator = collate
+    trainer._template_context = ctx
+    got = cb._forward_inputs([5, 6, 7], "cpu")
+    assert got == {"input_ids": [5, 6, 7], "position_ids": [0, 1, 2]}
+
+
 def test_no_swift_means_no_callback() -> None:
     m = _load()
     assert m.CALLBACK_NAME == "cxv_opsd_metrics"
@@ -271,20 +323,28 @@ def _tiny_trainer(torch: Any, transformers: Any) -> SimpleNamespace:
         for i in range(5)
     ]
 
+    modes: list[str | None] = []
+
     @contextmanager
     def ctx(template: Any, mode: str | None = None) -> Iterator[None]:
-        assert mode == "transformers"
+        modes.append(mode)  # encode: "transformers"; scoring: the trainer's own mode (None)
         yield
 
     def encode(inputs: Any) -> dict[str, list[int]]:
+        assert modes[-1] == "transformers"
         text = inputs["messages"][-1]["content"]
         return {"input_ids": [2 + (ord(c) % 20) for c in text] + [3]}
+
+    def data_collator(batch: list[dict[str, list[int]]]) -> dict[str, Any]:
+        assert modes[-1] is None and len(batch) == 1  # like gkd_trainer.py:282-286, one sequence
+        ids = torch.tensor([batch[0]["input_ids"]])
+        return {"input_ids": ids, "attention_mask": torch.ones_like(ids), "labels": ids}
 
     tok = _Tok()
     return SimpleNamespace(
         custom_metrics={"train": defaultdict(_Mean)},
         _logs={"prompt": deque(), "completion": deque()},
-        template=SimpleNamespace(tokenizer=tok, encode=encode),
+        template=SimpleNamespace(tokenizer=tok, encode=encode, data_collator=data_collator),
         model=model,
         accelerator=SimpleNamespace(unwrap_model=lambda m: m),
         train_dataset=SimpleNamespace(
@@ -307,7 +367,9 @@ def test_probe_kl_end_to_end(swift_stub: dict[str, Any], tmp_path: Path) -> None
     rng = torch.random.get_rng_state()
     cb.on_train_begin(cb.args, None, None)
     assert torch.equal(torch.random.get_rng_state(), rng)  # probe sampling left training RNG alone
-    assert len(cb._prompts) == 3 and (tmp_path / "out" / "cxv_probe.json").is_file()
+    assert len(cb._prompts) == 3
+    info = json.loads((tmp_path / "out" / "cxv_probe.json").read_text())
+    assert info["probe_n"] == 3 and info["kl_step0"] == pytest.approx(0.0, abs=1e-6)
     start = cb._probe_kl()
     assert start and start["probe_kl"] == pytest.approx(0.0, abs=1e-6)
     assert model.training  # train mode restored
@@ -323,3 +385,134 @@ def test_probe_kl_end_to_end(swift_stub: dict[str, Any], tmp_path: Path) -> None
     assert logged["cxv/probe_kl_seq"][0] >= logged["cxv/probe_kl"][0]
     assert logged["cxv/probe_len_mean"][0] >= 1
     assert torch.equal(model.lm_head.weight, trained)  # the reference swap was undone
+
+
+# --- Qwen3.5 under ms-swift's post-encode hook (the 3.1 probe crash) ----------------------------
+
+
+def _tiny_qwen35(torch: Any, transformers: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+    modeling = "transformers.models.qwen3_5.modeling_qwen3_5"
+    if not torch.cuda.is_available() and modeling not in sys.modules:
+        # The swift image has the CUDA-only causal_conv1d / fla kernels; transformers picks them
+        # when they import (scripts/gb10/smoke_cpu_kernels.py). On CPU use the torch paths.
+        for name in ("causal_conv1d", "fla"):
+            monkeypatch.setitem(sys.modules, name, None)
+    if not hasattr(transformers, "Qwen3_5ForConditionalGeneration"):
+        pytest.skip("transformers without Qwen3.5")
+    text = {
+        "vocab_size": 64,
+        "hidden_size": 128,
+        "intermediate_size": 256,
+        "num_hidden_layers": 2,
+        "layer_types": ["linear_attention", "full_attention"],
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 64,
+        "linear_key_head_dim": 64,
+        "linear_value_head_dim": 64,
+        "linear_num_key_heads": 1,
+        "linear_num_value_heads": 2,
+        "pad_token_id": 0,
+        "eos_token_id": 1,
+        "rope_parameters": {
+            "rope_type": "default",
+            "rope_theta": 10_000_000,
+            "partial_rotary_factor": 0.25,
+            "mrope_interleaved": True,
+            "mrope_section": [3, 3, 2],
+        },
+    }
+    vision = {"depth": 1, "hidden_size": 64, "intermediate_size": 128, "num_heads": 2,
+              "out_hidden_size": 128}  # fmt: skip
+    cfg = transformers.Qwen3_5Config(text_config=text, vision_config=vision)
+    torch.manual_seed(0)
+    return transformers.Qwen3_5ForConditionalGeneration(cfg).eval()
+
+
+class _HookedWrapper:
+    """Stands in for the PEFT model that ms-swift hooks: ``generate`` reaches the inner model
+    without the hook (as ``PeftModel.generate`` does); a call goes through the hook."""
+
+    def __init__(self, torch: Any, inner: Any) -> None:
+        class Wrapper(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.inner = inner
+
+            def forward(self, **kwargs: Any) -> Any:
+                return self.inner(**kwargs)
+
+        def post_encode_hook(module: Any, args: Any, kwargs: dict[str, Any]) -> Any:
+            # swift/template/base.py:1872-1888 with Qwen2VLTemplate._post_encode in training
+            # (swift/template/templates/qwen.py:479-493): input_ids -> inputs_embeds, and only
+            # whitelisted keys survive.
+            keep = {"attention_mask", "position_ids", "logits_to_keep", "mm_token_type_ids"}
+            embed = inner.model.language_model.embed_tokens
+            new = {"inputs_embeds": embed(kwargs["input_ids"])}
+            new.update({k: v for k, v in kwargs.items() if k in keep})
+            return args, new
+
+        self.module = Wrapper()
+        self.module.register_forward_pre_hook(post_encode_hook, with_kwargs=True)
+
+
+def test_completion_logits_qwen35_after_generate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The 3.1 probe crash: after ``generate`` (batch > 1) a bare ``input_ids`` call through the
+    hook builds M-RoPE positions from the stale ``rope_deltas`` and fails in
+    ``apply_rotary_pos_emb``; the trainer-shaped inputs (explicit M-RoPE ``position_ids``, as the
+    Qwen3.5 template's collator adds them) score correctly."""
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    m = _load()
+    inner = _tiny_qwen35(torch, transformers, monkeypatch)
+    model = _HookedWrapper(torch, inner).module
+    prompts = torch.tensor([[5, 6, 7, 8], [9, 10, 11, 12]])
+    with torch.no_grad(), m.kept_rope_deltas(inner):
+        inner.generate(input_ids=prompts, attention_mask=torch.ones_like(prompts),
+                       do_sample=False, max_new_tokens=3, pad_token_id=0)  # fmt: skip
+        assert inner.model.rope_deltas.shape == (2, 1)
+        ids = torch.tensor([[5, 6, 7, 8, 20, 21, 22]])
+        with pytest.raises(RuntimeError, match="must match"):  # the probe's old call
+            model(input_ids=ids, use_cache=False, logits_to_keep=4)
+        t = ids.shape[1]
+        inputs = {
+            "input_ids": ids,
+            "attention_mask": torch.ones_like(ids),
+            "position_ids": torch.arange(t).view(1, 1, t).expand(3, 1, t),
+        }
+        got = m.completion_logits(model, inputs, 3)
+        want = inner(input_ids=ids, use_cache=False).logits[0, -4:-1]
+    assert inner.model.rope_deltas is None  # kept_rope_deltas put back the start value
+    assert got.shape == (3, 64)
+    assert torch.allclose(got, want, atol=1e-5)
+
+
+def test_kept_rope_deltas_restores_only_owners() -> None:
+    """Only modules that hold ``rope_deltas`` themselves are restored. A PEFT-style wrapper whose
+    ``__getattr__`` forwards to the base model must not get its own (shadowing) copy."""
+    torch = pytest.importorskip("torch")
+    m = _load()
+
+    class Inner(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.rope_deltas: Any = None
+
+    class Forwarding(torch.nn.Module):  # PeftModel / LoraModel forward unknown attributes
+        def __init__(self, base: Any) -> None:
+            super().__init__()
+            self.base_model = base
+
+        def __getattr__(self, name: str) -> Any:
+            try:
+                return super().__getattr__(name)
+            except AttributeError:
+                return getattr(self.base_model, name)
+
+    inner = Inner()
+    wrapper = Forwarding(inner)
+    assert hasattr(wrapper, "rope_deltas") and "rope_deltas" not in vars(wrapper)
+    with m.kept_rope_deltas(wrapper):
+        inner.rope_deltas = torch.zeros(8, 1)  # what generate leaves behind
+    assert inner.rope_deltas is None
+    assert "rope_deltas" not in vars(wrapper)
