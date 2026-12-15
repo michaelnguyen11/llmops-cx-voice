@@ -25,6 +25,9 @@ from cx_voice.ops.queue import FAILED
 from cx_voice.train.run import RunDeps
 
 CAND = "sft-20261214T084545Z-00000b"
+DATA_SHA = "d" * 40
+DATASET = f"acme/data@{DATA_SHA} (v3)"
+"""The selection set's dataset label; every fake train run records this dataset."""
 REF = "sft-20261211T104452Z-00000a"
 
 
@@ -47,7 +50,7 @@ def selection(tmp_path: Path) -> Path:
     test = tmp_path / "data" / "sft" / "test.jsonl"
     test.parent.mkdir(parents=True)
     test.write_text("".join(json.dumps(conv(i)) + "\n" for i in range(12)))
-    manifest = select_set.build(test, tmp_path / "sel", "acme/data@v3", n=6, seed=1)
+    manifest = select_set.build(test, tmp_path / "sel", DATASET, n=6, seed=1)
     return tmp_path / "sel" / str(manifest["file"])
 
 
@@ -65,6 +68,9 @@ def make_run(deps: RunDeps, tracker: Tracker, run_id: str) -> Path:
         "finished": True,
         "model_repo": "acme/cx-voice-qwen35-4b",
         "adapter_ref": f"runs/{run_id}@{'f' * 40}",
+        "dataset_repo": "acme/data",
+        "data_sha": DATA_SHA,
+        "data_tag": "v3",
     }
     (run_dir / "train_run.json").write_text(json.dumps(state))
     return run_dir
@@ -499,18 +505,18 @@ def test_human_reference_uses_the_gold_replies_with_no_job(
     assert judge.calls == 12
     assert all("Let me check order" in t for t in texts)  # the gold assistant turn is judged
     summary = Path(res["summary"]).read_text()
-    assert "reference: the human agent's gold reply (`acme/data@v3/" in summary
+    assert f"reference: the human agent's gold reply (`{DATASET}/" in summary
     assert "| | candidate | human (informative) |" in summary
     assert "informative only, never a gate" in summary
     assert "Gold normalisation `v1`" in summary and "judge prompt version 2" in summary
     assert res["summary"].endswith(f"select-{CAND}-vs-human@gold-v1.md")
     calls = json.loads((deps.settings.cxv_runs_dir / "eval-select" / "calls.json").read_text())
-    (key,) = [k for k in calls if k.endswith(" vs human:acme/data@v3/test.jsonl@gold-v1")]
+    (key,) = [k for k in calls if k.endswith(f" vs human:{DATASET}/test.jsonl@gold-v1")]
     assert calls[key]["calls"] == 12
     r = tracker.client.get_run(res["mlflow_run_id"])
     assert r.data.tags["cxv.reference.run_id"] == "human"
     assert "cxv.reference.infer_job" not in r.data.tags
-    assert r.data.params["reference_adapter"] == "human:acme/data@v3/test.jsonl@gold-v1"
+    assert r.data.params["reference_adapter"] == f"human:{DATASET}/test.jsonl@gold-v1"
     assert r.data.params["gold_norm"] == "v1" and r.data.params["judge_prompt_version"] == "2"
     assert r.data.tags["cxv.gold_norm"] == "v1" and r.data.tags["cxv.judge_prompt"] == "2"
     assert r.data.metrics["l2.gold_norm.excluded"] == 0.0
@@ -703,7 +709,7 @@ def test_ledger_calls_on_the_raw_gold_keep_it(
 ) -> None:
     root = deps.settings.cxv_runs_dir / "eval-select"
     root.mkdir(parents=True, exist_ok=True)
-    key = f"acme/cx-voice-qwen35-4b/runs/{CAND}@{'f' * 40} vs human:acme/data@v3/test.jsonl"
+    key = f"acme/cx-voice-qwen35-4b/runs/{CAND}@{'f' * 40} vs human:{DATASET}/test.jsonl"
     (root / "calls.json").write_text(json.dumps({key: {"calls": 4, "judges": []}}))
     o = dataclasses.replace(opts(selection), reference=select.HUMAN_REFERENCE, wait=False)
     code, out = run(deps, o)
@@ -741,7 +747,7 @@ def test_a_report_from_before_4_3_still_renders(
     code, res = run(deps, o)
     assert code == 0, res
     report = tracker.load_json_artifact(res["mlflow_run_id"], "select/report.json")
-    for key in ("judge_prompt", "gold_norm"):
+    for key in ("judge_prompt", "gold_norm", "rendering"):
         del report[key]
     for key in ("position_a_share", "position_decisive_answers", "position_warnings"):
         del report["l2"][key]
@@ -749,3 +755,156 @@ def test_a_report_from_before_4_3_still_renders(
     md = select.summary_md(report)
     assert "judge prompt version 1" in md and "slot A takes n/a" in md
     assert "Gold normalisation" not in md and "position-bias warning" not in md
+    assert "Prompt rendering" not in md
+
+
+# --- prompt rendering: candidate dataset vs selection set (4.3) -------------------------------
+
+
+def _retrain(deps: RunDeps, run_id: str, **state: Any) -> None:
+    """Rewrite the fake train run's dataset fields (``None`` removes one)."""
+    path = deps.settings.cxv_runs_dir / run_id / "train_run.json"
+    doc = json.loads(path.read_text())
+    for k, v in state.items():
+        if v is None:
+            doc.pop(k, None)
+        else:
+            doc[k] = v
+    path.write_text(json.dumps(doc))
+
+
+def _system_shas(hub: Any, by_sha: dict[str, str]) -> None:
+    """Dataset manifests whose ``student_system_sha256`` depends on the revision read."""
+    plain = hub.read_file
+
+    def read_file(repo_id: str, repo_type: str, path: str, revision: str) -> bytes:
+        if repo_type == "dataset" and path == "manifest.json":
+            if revision not in by_sha:
+                raise FileNotFoundError(revision)
+            return json.dumps({"student_system_sha256": by_sha[revision]}).encode()
+        return plain(repo_id, repo_type, path, revision)
+
+    hub.read_file = read_file
+
+
+def test_same_dataset_runs_and_records_both_system_prompt_hashes(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path, tracker: Tracker
+) -> None:
+    _system_shas(deps.hub, {DATA_SHA: "a" * 64})
+    run(deps, opts(selection, wait=False))
+    finish(deps, "x")
+    code, res = run(deps, opts(selection))
+    assert code == 0 and res["status"] == "finished", res
+    summary = Path(res["summary"]).read_text()
+    assert (
+        f"candidate trained on acme/data@{'d' * 12} (v3), student_system_sha256 `{'a' * 12}`"
+        in summary
+    )
+    assert "Same dataset: the candidate sees the prompts it trained on." in summary
+    r = tracker.client.get_run(res["mlflow_run_id"])
+    assert r.data.tags["cxv.rendering_match"] == "true"
+    assert r.data.params["candidate_student_system_sha256"] == "a" * 64
+    assert r.data.params["selection_student_system_sha256"] == "a" * 64
+    assert r.data.params["candidate_dataset"] == f"acme/data@{DATA_SHA} (v3)"
+    report = tracker.load_json_artifact(res["mlflow_run_id"], "select/report.json")
+    assert report["rendering"]["match"] is True and report["rendering"]["problems"] == []
+
+
+def test_candidate_from_another_dataset_is_refused_before_any_job(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path
+) -> None:
+    other = "e" * 40
+    _retrain(deps, CAND, data_sha=other, data_tag="v3b")
+    _system_shas(deps.hub, {DATA_SHA: "a" * 64, other: "b" * 64})
+    code, out = run(deps, opts(selection, wait=False))
+    assert code == 3, out
+    assert f"candidate trained on acme/data@{'e' * 12} (v3b)" in out["error"]
+    assert f"student_system_sha256 {'b' * 12} (candidate) != {'a' * 12} (selection)" in out["error"]
+    assert "--allow-cross-dataset" in out["error"]
+    assert jobs(deps) == []  # nothing queued, no eval run state written
+    assert not list((deps.settings.cxv_runs_dir / "eval-select").glob("sel-*/select-*.json"))
+
+
+def test_unreadable_manifest_on_another_dataset_is_still_refused(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path
+) -> None:
+    _retrain(deps, CAND, data_sha="e" * 40)
+    _system_shas(deps.hub, {})
+    code, out = run(deps, opts(selection, wait=False))
+    assert code == 3 and "student_system_sha256 unknown" in out["error"], out
+
+
+def test_candidate_without_a_recorded_dataset_is_refused(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path
+) -> None:
+    _retrain(deps, CAND, data_sha=None, dataset_repo=None)
+    code, out = run(deps, opts(selection, wait=False))
+    assert code == 3 and f"candidate {CAND} records no training dataset" in out["error"], out
+
+
+def test_selection_label_without_a_commit_is_refused(
+    deps: RunDeps, runs: tuple[Path, Path], tmp_path: Path
+) -> None:
+    test = tmp_path / "data2" / "sft" / "test.jsonl"
+    test.parent.mkdir(parents=True)
+    test.write_text("".join(json.dumps(conv(i)) + "\n" for i in range(12)))
+    manifest = select_set.build(test, tmp_path / "sel2", "acme/data@v3", n=6, seed=1)
+    code, out = run(deps, opts(tmp_path / "sel2" / str(manifest["file"]), wait=False))
+    assert code == 3 and "names no repo@commit" in out["error"], out
+
+
+def test_allow_cross_dataset_runs_and_flags_the_mismatch(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path, tracker: Tracker
+) -> None:
+    other = "e" * 40
+    _retrain(deps, CAND, data_sha=other, data_tag="v3b")
+    _system_shas(deps.hub, {DATA_SHA: "a" * 64, other: "b" * 64})
+    o = opts(selection, allow_cross_dataset=True)
+    run(deps, dataclasses.replace(o, wait=False))
+    finish(deps, "x")
+    code, res = run(deps, o)
+    assert code == 0 and res["status"] == "finished", res
+    summary = Path(res["summary"]).read_text()
+    assert "**MISMATCH, run with --allow-cross-dataset**" in summary
+    assert (
+        f"selection set from acme/data@{'d' * 12} (v3), student_system_sha256 `{'a' * 12}`"
+        in summary
+    )
+    r = tracker.client.get_run(res["mlflow_run_id"])
+    assert r.data.tags["cxv.rendering_match"] == "overridden"
+    assert r.data.params["candidate_student_system_sha256"] == "b" * 64
+
+
+def test_reference_from_another_dataset_is_not_refused(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path
+) -> None:
+    """Only the candidate is checked: past comparisons against pilot A (trained on v1) on a v3
+    set stay runnable."""
+    _retrain(deps, REF, data_sha="e" * 40, data_tag="v1")
+    code, out = run(deps, opts(selection, wait=False))
+    assert code == 0 and out["status"] == "submitted", out
+
+
+def test_rendering_line_says_unknown_for_an_unreadable_hash() -> None:
+    from cx_voice.eval.select import _rendering_text
+
+    line = _rendering_text(
+        {
+            "match": True,
+            "overridden": False,
+            "problems": [],
+            "candidate": {
+                "dataset_repo": "r",
+                "dataset_sha": "s",
+                "data_tag": "v3",
+                "student_system_sha256": None,
+            },
+            "selection": {
+                "dataset_repo": "r",
+                "dataset_sha": "s",
+                "data_tag": "v3",
+                "student_system_sha256": None,
+            },
+        }
+    )
+    assert "student_system_sha256 unknown" in line and "Same dataset" in line
