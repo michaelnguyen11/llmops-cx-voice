@@ -48,6 +48,7 @@ from cx_voice.ops.jobtrack import (
 from cx_voice.ops.launcher import (
     IMAGES,
     JOB_LABEL,
+    WORKER_SHA_ENV,
     LaunchError,
     Runner,
     check_image_command,
@@ -55,6 +56,7 @@ from cx_voice.ops.launcher import (
     docker_argv,
     docker_prefix,
     launch_spec,
+    worker_git_state,
 )
 from cx_voice.ops.serve import COMPOSE_PROJECT, ServeControl
 from cx_voice.ops.watchdog import MEMINFO, MemoryWatchdog
@@ -113,6 +115,11 @@ class Job:
     proc_start: str | None = None
     max_seconds: float | None = None  # run-time limit; the worker stops the job when it is reached
     timed_out: bool = False
+    # Code lineage of the worker checkout the container mounts, stamped when the worker claims the
+    # job. "" = never stamped (old record); "unknown" = git failed; None flags = not known.
+    worker_git_sha: str = ""
+    worker_git_dirty: bool | None = None  # tracked files modified (untracked files ignored)
+    worker_git_untracked_code: bool | None = None  # untracked files under plugins/configs/scripts
 
     @classmethod
     def from_json(cls, raw: str) -> Job:
@@ -177,6 +184,16 @@ def job_tags(job: Job) -> dict[str, str]:
         tags["cxv.watchdog"] = "killed"
     if job.timed_out:
         tags["cxv.queue.timed_out"] = "true"
+    return {**tags, **worker_git_tags(job)}
+
+
+def worker_git_tags(job: Job) -> dict[str, str]:
+    """``cxv.worker_git_sha`` / ``cxv.worker_git_dirty`` (omitted for an unstamped old job)."""
+    if not job.worker_git_sha:
+        return {}
+    tags = {"cxv.worker_git_sha": job.worker_git_sha}
+    if job.worker_git_dirty is not None:
+        tags["cxv.worker_git_dirty"] = str(job.worker_git_dirty).lower()
     return tags
 
 
@@ -229,6 +246,7 @@ class WorkerDeps:
     tracker: JobTracker | None = None
     kill_run: Callable[[str], object] | None = None  # Tracker.kill_run_if_running (cancelled)
     finish_run: Callable[[str], object] | None = None  # Tracker.finish_run_if_running (done)
+    tag_run: Callable[[str, Mapping[str, str]], object] | None = None  # Tracker.set_tags
     track_deadline_s: float = TRACK_DEADLINE_S  # overall bound of each MLflow step
     gpu_probe: GpuProbe | None = None  # nvidia-smi utilisation; None disables the GPU series
     gpu_mem_probe: GpuProbe | None = None  # nvidia-smi compute-apps memory (GiB); None disables
@@ -446,6 +464,7 @@ class JobQueue:
         if claimed is None:
             return None
         self._sampler = None
+        claimed = self._stamp_worker_git(claimed, deps)
         try:
             deps.serve.stop()
         except Exception as exc:  # noqa: BLE001 - refuse rather than overlap with serve
@@ -462,6 +481,44 @@ class JobQueue:
         finally:
             self._restore_serve(claimed, deps)
         return self.status(claimed.job_id)
+
+    def _stamp_worker_git(self, job: Job, deps: WorkerDeps) -> Job:
+        """Record the worker repo's git state in job.json and tag the job's MLflow runs with it.
+        Before serve stops and the container starts. Never raises, never blocks the job: a git
+        failure records ``unknown`` and a note; MLflow is bounded and best effort. The MLflow
+        run of the queue record (``queue-<job_id>``, or ``MLFLOW_RUN_ID``) gets the same tags
+        again when the job record is pushed (``job_tags``)."""
+        state = worker_git_state(deps.repo, deps.runner)
+        job.worker_git_sha = state.sha
+        job.worker_git_dirty = state.dirty
+        job.worker_git_untracked_code = state.untracked_code
+        if state.error:
+            why = f"worker git state unknown ({state.error})"
+            job.note = "; ".join(p for p in (job.note, why) if p)
+        self._save(job)
+        self._tag_runs(job, deps)
+        return job
+
+    def _tag_runs(self, job: Job, deps: WorkerDeps) -> None:
+        """Tag the job's own run (``MLFLOW_RUN_ID``: eval, train child) and the train parent."""
+        tag = deps.tag_run
+        tags = worker_git_tags(job)
+        found = {job.env.get("MLFLOW_RUN_ID") or "", job.env.get(TRAIN_PARENT_ENV) or ""}
+        ids = sorted(found - {""})
+        if tag is None or not ids:
+            return
+
+        def tag_all(fn: Callable[[str, Mapping[str, str]], object]) -> None:
+            for rid in ids:
+                fn(rid, tags)
+
+        try:  # one deadline for both runs: a down MLflow costs one wait
+            run_bounded(lambda: tag_all(tag), deps.track_deadline_s)
+        except Exception as exc:  # noqa: BLE001 - tracking must not touch the job
+            log.warning("worker git tags for %s skipped (%s)", job.job_id, type(exc).__name__)
+            why = f"worker git tags not set ({type(exc).__name__})"
+            job.note = "; ".join(p for p in (job.note, why) if p)  # the worker keeps using `job`
+            self._save(job)
 
     def _refuse(self, job: Job, why: str, deps: WorkerDeps | None = None) -> Job:
         job.exit_code = EXIT_REFUSED
@@ -579,7 +636,8 @@ class JobQueue:
             spec = launch_spec(
                 settings=deps.settings, base=deps.base_env, image=job.image,
                 command=job.command, job_id=job.job_id, repo=deps.repo,
-                extra=job.env, run=deps.runner,
+                extra={**job.env, WORKER_SHA_ENV: job.worker_git_sha or "unknown"},
+                run=deps.runner,
             )  # fmt: skip
         except LaunchError as exc:
             self._refuse(job, str(exc))

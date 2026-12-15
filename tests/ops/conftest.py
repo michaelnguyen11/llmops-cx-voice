@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import stat
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -74,8 +75,20 @@ def queue(settings: Settings) -> JobQueue:
 
 
 @pytest.fixture
+def worker_repo(tmp_path: Path) -> Path:
+    """The worker's own checkout: a real, clean git repo (the queue stamps its sha on each job)."""
+    path = tmp_path / "repo"
+    path.mkdir()
+    ident = ["-c", "user.email=t@t", "-c", "user.name=t"]
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    subprocess.run(["git", "-C", str(path), *ident, "commit", "-q", "--allow-empty", "-m", "i"],
+                   check=True)  # fmt: skip
+    return path
+
+
+@pytest.fixture
 def make_deps(
-    settings: Settings, serve: FakeServe, meminfo: Path, docker_bin: Path, tmp_path: Path
+    settings: Settings, serve: FakeServe, meminfo: Path, docker_bin: Path, worker_repo: Path
 ):  # type: ignore[no-untyped-def]
     def build(uat: bool | Exception = True, **kw: object) -> WorkerDeps:
         def uat_exists() -> bool:
@@ -91,7 +104,7 @@ def make_deps(
         }
         deps = WorkerDeps(
             settings=settings, base_env=base, serve=serve, uat_exists=uat_exists,
-            repo=tmp_path / "repo", meminfo=meminfo, poll_ms=20, grace_s=2.0,
+            repo=worker_repo, meminfo=meminfo, poll_ms=20, grace_s=2.0,
         )  # fmt: skip
         for k, v in kw.items():
             setattr(deps, k, v)

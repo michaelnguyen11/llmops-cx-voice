@@ -109,10 +109,30 @@ Plain jobs (no `--image`) run on the host. If such a job starts its own containe
 ~/.cache/cx-voice/queue/
   queue.lock          short lock around state changes
   worker.lock         one worker at a time
-  jobs/<job_id>/job.json     state, exit code, note, image id, memory peak
+  jobs/<job_id>/job.json     state, exit code, note, image id, memory peak,
+                             worker_git_sha / _dirty / _untracked_code
   jobs/<job_id>/output.log   stdout and stderr of the job
   jobs/<job_id>/cancel       cancel marker (only while running)
 ```
+
+### Which code did a job run
+
+The container mounts the worker's own checkout as `/workspace`, not the submitter's, so a job runs
+whatever that checkout holds. When the worker claims a job it records, from the repo of the running
+`cxv` (before serve stops and the container starts):
+
+- `worker_git_sha`: `git rev-parse HEAD`; `unknown` if git fails (the job still runs, with a note).
+- `worker_git_dirty`: tracked files modified or staged (`git status --porcelain --untracked-files=no`).
+  Untracked files are ignored here because every worktree has scratch files; `null` if git failed.
+- `worker_git_untracked_code`: untracked, non-ignored files under `plugins/`, `configs/` or
+  `scripts/`. A mounted untracked plugin or config changes behaviour, so a candidate run should have
+  `worker_git_dirty: false` and `worker_git_untracked_code: false`.
+
+The same sha reaches the job as `CXV_WORKER_GIT_SHA` and is tagged `cxv.worker_git_sha` /
+`cxv.worker_git_dirty` on the job's MLflow run (`MLFLOW_RUN_ID`), on the train parent run
+(`CXV_TRAIN_PARENT_RUN_ID`) and on the `queue-<job_id>` run. Tagging is bounded and best effort: a
+down MLflow adds a note ("worker git tags not set") and never fails the job; job.json is the source of
+truth. Jobs queued before R.12 have an empty sha.
 
 Job ids start with a nanosecond timestamp, so sorting them gives FIFO order.
 
