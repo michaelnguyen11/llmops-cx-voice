@@ -42,8 +42,21 @@ Metrics (``cxv/`` prefix):
   of the log interval. Lengths re-tokenize the decoded text with the training tokenizer, so they
   (and ``truncated_share``, length >= ``max_completion_length``) can be off by a token or two.
   Markdown and slop use ``cx_voice.eval.reply_checks``, the same code as L1.
+- ``cxv/completion_len_ratio``: ``completion_len_mean`` / the step-0 probe length
+  (``cxv/probe_len_mean_step0``, also ``probe_len_step0`` in ``cxv_probe.json``), logged with every
+  completion log once the step-0 length is known and > 0. ``cxv/len_collapse_flag``: 1.0 when the
+  ratio has been below ``len_flag_ratio`` (0.6) for ``len_flag_logs`` (2) consecutive completion
+  logs, else 0.0 (``len_flag_ratio: 0`` disables it). It only reports and never stops training; the
+  orchestrator's MLflow watcher alerts on ``cxv/len_collapse_flag == 1``. Without a step-0 probe
+  (``kl_at_start: false``, ``kl_every: 0``, a resumed run, no probe rows) neither key is logged and
+  a warning is written once. The two sides are measured differently: the numerator is the
+  re-tokenized reply text above (no end-of-turn token); the denominator counts the probe's generated
+  ids up to and including the stop token. So the ratio reads about L/(L+1) low, 1-2% at CX reply
+  lengths: negligible against the 0.6 threshold. The flag does not latch: it drops back to 0.0 when
+  the ratio recovers, so alert on any 1.0. A missing key after the first log means not measured,
+  not healthy.
 - ``cxv/probe_kl``: KL(policy || reference) per completion token on a fixed probe
-  (``cx_voice.eval.probe``, 200 prompts), every ``kl_every`` (50) steps. The reference is the
+  (``cx_voice.eval.probe``, 200 prompts), every ``kl_every`` (100) steps. The reference is the
   trainable weights at the start of training: with ``cxv train run --adapter <voice>`` that is the
   voice SFT LoRA (``adapters`` resumes it as trainable, ``swift/pipelines/train/tuner.py:395-401``);
   with no adapter it is the base model. A run resumed with ``resume_from_checkpoint`` would start
@@ -127,13 +140,15 @@ log = logging.getLogger("cxv_opsd_metrics")
 
 @dataclass(frozen=True)
 class MetricsSettings:
-    kl_every: int = 50
+    kl_every: int = 100
     kl_at_start: bool = True
     probe_n: int = PROBE_N
     probe_file: str | None = None
     gen_batch: int = 8
     seed: int = 1234
     slop_phrases: str = "resources/slop_phrases.txt"
+    len_flag_ratio: float = 0.6
+    len_flag_logs: int = 2
 
 
 def settings_path(environ: Mapping[str, str] | None = None) -> Path:
@@ -155,15 +170,35 @@ def load_metrics_settings(path: Path = SETTINGS_PATH) -> tuple[MetricsSettings, 
     if unknown:
         raise ValueError(f"{path}: unknown keys {unknown}")
     for key, value in raw.items():
-        want = {"int": int, "bool": bool, "str": str, "str | None": (str, type(None))}[
-            str(known[key].type)
-        ]
-        if isinstance(value, bool) and want is int or not isinstance(value, want):
+        want = {
+            "int": int,
+            "bool": bool,
+            "str": str,
+            "float": (int, float),
+            "str | None": (str, type(None)),
+        }[str(known[key].type)]
+        if isinstance(value, bool) and want is not bool or not isinstance(value, want):
             raise ValueError(f"{path}: {key} has the wrong type ({value!r})")
     s = MetricsSettings(**raw)
     if s.kl_every < 0 or s.probe_n < 1 or s.gen_batch < 1:
         raise ValueError(f"{path}: kl_every >= 0, probe_n >= 1 and gen_batch >= 1 are required")
+    if not 0 <= s.len_flag_ratio < 1 or s.len_flag_logs < 1:
+        raise ValueError(f"{path}: 0 <= len_flag_ratio < 1 and len_flag_logs >= 1 are required")
     return s, hashlib.sha256(raw_bytes).hexdigest()
+
+
+def length_flag(
+    mean_len: float, len0: float | None, threshold: float, need: int, low_logs: int
+) -> tuple[dict[str, float], int]:
+    """Metrics ``completion_len_ratio`` / ``len_collapse_flag`` for one completion log, and the new
+    count of consecutive low logs. No step-0 length (None or <= 0): no metrics, count unchanged.
+    ``threshold`` 0 disables the flag (the ratio is still reported)."""
+    if len0 is None or len0 <= 0:
+        return {}, low_logs
+    ratio = mean_len / len0
+    low_logs = low_logs + 1 if threshold > 0 and ratio < threshold else 0
+    flag = 1.0 if threshold > 0 and low_logs >= need else 0.0
+    return {"completion_len_ratio": ratio, "len_collapse_flag": flag}, low_logs
 
 
 # --- torch helpers (CPU-tested) ----------------------------------------------------------------
@@ -284,6 +319,8 @@ def _build_callback() -> type | None:
                 log.warning("cxv_opsd_metrics: resumed run, the start weights are not the SFT")
                 self.kl_every = 0
             self._cursor = 0
+            self._len0: float | None = None  # step-0 probe length (the flag's baseline)
+            self._low_logs = 0
             self._pending: list[tuple[str, int]] = []
             self._params: list[Any] = []
             self._ref: list[Any] = []
@@ -302,6 +339,13 @@ def _build_callback() -> type | None:
 
         def _put(self, key: str, value: float) -> None:
             self.trainer.custom_metrics["train"][PREFIX + key].update(value)
+
+        def _warn_no_len0(self) -> None:
+            if not self._len0 or self._len0 <= 0:
+                log.warning(
+                    "cxv_opsd_metrics: no step-0 probe length; cxv/completion_len_ratio and "
+                    "cxv/len_collapse_flag are not logged"
+                )
 
         def _probe_rows(self) -> list[dict[str, Any]]:
             if self.settings.probe_file:
@@ -350,6 +394,7 @@ def _build_callback() -> type | None:
         def on_train_begin(self, args: Any, state: Any, control: Any, **kwargs: Any) -> None:
             tags = {"cxv.opsd_metrics_config_sha256": self.settings_sha}
             if self.kl_every <= 0:
+                self._warn_no_len0()
                 self._mlflow(tags)
                 return
             self._params = [p for p in self._model.parameters() if p.requires_grad]
@@ -357,6 +402,7 @@ def _build_callback() -> type | None:
             if numel > MAX_REF_PARAMS:
                 log.warning("cxv_opsd_metrics: %d trainable parameters; KL probe off", numel)
                 self.kl_every, self._params = 0, []
+                self._warn_no_len0()
                 self._mlflow(tags)
                 return
             self._ref = snapshot(self._params)
@@ -368,6 +414,7 @@ def _build_callback() -> type | None:
                 "probe_n": len(probe),
                 "kl_every": self.kl_every,
                 "kl_step0": None,
+                "probe_len_step0": None,
             }
             probe_json = Path(args.output_dir) / "cxv_probe.json"
             probe_json.parent.mkdir(parents=True, exist_ok=True)
@@ -377,7 +424,10 @@ def _build_callback() -> type | None:
             step0 = self._probe_kl() if self.settings.kl_at_start else {}
             if "probe_kl" in step0:  # also on disk: the smoke logs to no tracker and reads it here
                 info["kl_step0"] = step0["probe_kl"]
+                info["probe_len_step0"] = step0.get("probe_len_mean")
                 probe_json.write_text(json.dumps(info, indent=2))
+                self._len0 = step0.get("probe_len_mean")
+            self._warn_no_len0()
             self._mlflow(tags, {f"{PREFIX}{k}_step0": v for k, v in step0.items()})
 
         def on_step_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> None:
@@ -394,7 +444,17 @@ def _build_callback() -> type | None:
             if control.should_log and self._pending:
                 stats = reply_stats(self._pending, self.patterns, self.max_len)
                 if stats is not None:
-                    for key, value in stats.as_metrics("completion_").items():
+                    metrics = stats.as_metrics("completion_")
+                    for key, value in metrics.items():
+                        self._put(key, value)
+                    extra, self._low_logs = length_flag(
+                        metrics["completion_len_mean"],
+                        self._len0,
+                        self.settings.len_flag_ratio,
+                        self.settings.len_flag_logs,
+                        self._low_logs,
+                    )
+                    for key, value in extra.items():
                         self._put(key, value)
                 self._pending = []
             step = state.global_step
@@ -501,6 +561,7 @@ __all__ = [
     "completion_length",
     "completion_logits",
     "kept_rope_deltas",
+    "length_flag",
     "load_metrics_settings",
     "settings_path",
     "sequence_kl",
