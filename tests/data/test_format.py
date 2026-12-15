@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +12,7 @@ import pytest
 
 from cx_voice.common.config import DataConfig, SplitConfig
 from cx_voice.common.prompts import student_system, student_system_for, student_system_sha256
-from cx_voice.common.schemas import Conversation, EvalItem, OPSDRow, SFTRow, Turn
+from cx_voice.common.schemas import Conversation, EvalItem, Message, OPSDRow, SFTRow, Turn
 from cx_voice.data import clean as clean_mod
 from cx_voice.data.format import (
     FormatReport,
@@ -351,9 +352,9 @@ def test_opsd_voice_has_teacher_prompt_and_no_gold_reply() -> None:
         if gold not in earlier:
             assert gold not in json.dumps(r.model_dump(mode="json"))
         assert PERSONA not in json.dumps([m.model_dump() for m in r.messages])
-        # OPSD voice rows stay on the neutral prompt until v4 (spec 2.6)
-        assert r.messages[0].role == "system" and r.messages[0].content == student_system()
-        assert r.messages[0].content == FORMER_NEUTRAL
+        # OPSD voice rows carry the same per-source prompt as plain SFT (spec 2.6, v3d)
+        assert r.messages[0].role == "system"
+        assert r.messages[0].content == student_system_for(conv.source, conv.meta)
 
 
 def test_opsd_base_rows_have_tools_and_no_answers() -> None:
@@ -866,12 +867,19 @@ def test_report_counts_rows_by_system_prompt() -> None:
     assert rep.as_metrics()["format.system_prompt.twitter_unknown_brand"] == 1
 
 
-def test_sft_and_voice_eval_rows_carry_the_brand_text_opsd_and_slop_stay_neutral() -> None:
+def test_sft_voice_eval_and_opsd_rows_carry_the_brand_text_slop_stays_neutral() -> None:
     ds, rep = run()
     assert {r.messages[0].content for r in ds.sft_train + ds.sft_test if r.source == "abcd"} == {
         BRAND_SYSTEM["abcd"]
     }
-    assert {r.messages[0].content for r in ds.opsd_voice} == {FORMER_NEUTRAL}
+    assert {r.messages[0].content for r in ds.opsd_voice if r.source == "abcd"} == {
+        BRAND_SYSTEM["abcd"]
+    }
+    want: Counter[str] = Counter()
+    for r in ds.opsd_voice:
+        kind = "neutral" if r.messages[0].content == FORMER_NEUTRAL else "brand"
+        want[f"opsd.{r.source}.{kind}"] += 1
+    assert want and {k: v for k, v in rep.system_prompts.items() if k.startswith("opsd.")} == want
     slop = [i for i in ds.eval_items if i.kind == "slop_negative"]
     assert slop and {i.context[0].content for i in slop} <= {FORMER_NEUTRAL}
     assert rep.system_prompts["sft.abcd.brand"] > 0 and rep.system_prompts["eval.abcd.brand"] > 0
@@ -943,17 +951,61 @@ def test_signoff_only_reply_is_skipped_as_empty_and_other_sources_untouched() ->
     abcd = mk("a", ("customer", "hello"), ("agent", "We can help! ^Madison"), source="abcd")
     row = fmt.sft_rows(abcd, FormatReport())[0]
     assert row.messages[-1].content == "We can help! ^Madison"
-    # OPSD voice prompts are built from the original turns (byte-identical to before)
+
+
+def test_opsd_voice_rows_get_brand_prompt_and_lose_twitter_signoffs() -> None:
     tw = mk(
         "t",
         ("customer", "hello there"),
         ("agent", "We can help! ^Madison"),
         ("customer", "thanks, one more thing"),
-        ("agent", "Sure. *Sam"),
+        ("agent", "Sure thing, on it. *Sam"),
         source="twitter",
+        meta={"company": "AmazonHelp"},
     )
-    rows = fmt.opsd_voice_rows(tw, PERSONA, FormatReport())
-    assert any("^Madison" in m.content for r in rows for m in r.messages)
+    rep = FormatReport()
+    rows = fmt.opsd_voice_rows(tw, PERSONA, rep)
+    assert [r.id.split("#")[1] for r in rows] == ["0", "2"]
+    brand = "You are a customer support agent for Amazon, chatting with a customer on Twitter."
+    for r in rows:
+        assert r.messages[0] == Message(role="system", content=brand)
+        assert not any("^Madison" in m.content or "*Sam" in m.content for m in r.messages)
+        # teacher view = same messages, last user replaced: it keeps the brand system message
+        assert r.teacher_prompt is not None and PERSONA in r.teacher_prompt
+        assert brand not in r.teacher_prompt
+    assert rows[1].messages[2].content == "We can help!"  # history lost its sign-off
+    assert rep.system_prompts["twitter_signoff_turns.opsd"] == 2
+    # unknown handle: neutral; other sources keep their text (no sign-off strip)
+    unk = fmt.opsd_voice_rows(tw.model_copy(update={"meta": {}}), PERSONA, FormatReport())
+    assert {r.messages[0].content for r in unk} == {FORMER_NEUTRAL}
+    ab = mk(
+        "a",
+        ("customer", "hello"),
+        ("agent", "We can help! ^Madison"),
+        ("customer", "and then what?"),
+        ("agent", "Then it ships."),
+        source="abcd",
+    )
+    abr = fmt.opsd_voice_rows(ab, PERSONA, FormatReport())
+    assert abr[0].messages[0].content == BRAND_SYSTEM["abcd"]
+    assert abr[1].messages[2].content == "We can help! ^Madison"
+
+
+def test_opsd_prompt_whose_reply_was_only_a_signoff_is_kept() -> None:
+    # skip rules read the original reply, so the prompt pool does not move (v3d: only the
+    # system message and history text change in opsd/voice.jsonl)
+    tw = mk("o", ("customer", "hello there"), ("agent", "^Name"), source="twitter")
+    plain = mk("o", ("customer", "hello there"), ("agent", "^Name"), source="abcd")
+    assert len(fmt.opsd_voice_rows(tw, PERSONA, FormatReport())) == len(
+        fmt.opsd_voice_rows(plain, PERSONA, FormatReport())
+    )
+
+
+def test_grounded_and_tool_rows_stay_neutral_after_opsd_change() -> None:
+    from cx_voice.data import variants
+
+    assert variants.history_messages is fmt.history_messages
+    assert fmt.history_messages([])[0].content == FORMER_NEUTRAL  # variants' default call
 
 
 def test_slop_negative_items_are_neutral_even_if_bitext_gets_an_entry(

@@ -42,7 +42,7 @@ def test_manifest_records_persona_and_only_teacher_prompts_change(tmp_path: Path
     assert (
         a.manifest["persona"]
         == persona_record(P1)
-        == {"version": "p1", "sha256": a.manifest["persona"]["sha256"]}
+        == {"version": "p4", "sha256": a.manifest["persona"]["sha256"]}
     )
     assert b.manifest["persona"]["version"] == "p3-strict"
     assert a.manifest["persona"]["sha256"] != b.manifest["persona"]["sha256"]
