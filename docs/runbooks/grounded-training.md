@@ -149,11 +149,13 @@ max 2,266 (teacher view 2,357).
 **Chosen.**
 
 - **The binding length is the OPSD teacher view, not the student prompt.** ms-swift resamples a
-  student prompt that is over `max_length` (`swift/rlhf_trainers/gkd_trainer.py:306-307`), but
-  encodes the teacher view (+ the rollout) with truncation `raise` and no resample
-  (`swift/rlhf_trainers/gkd_helpers.py:46`): one over-long teacher view stops the run. Invariant,
-  pinned in `tests/test_swift_configs.py`: measured teacher-view max (1,630) +
-  `max_completion_length` ≤ `max_length`.
+  student prompt that is over `max_length` (`swift/rlhf_trainers/gkd_trainer.py:306-307`), but not
+  the teacher view. At 93e0f54 the trainer encodes both views under `_template_context` with
+  `max_length` None (`swift/rlhf_trainers/rollout_mixin.py:1776-1783`, called from
+  `gkd_trainer.py:282`, `:288`), so an over-long teacher view does not raise (3.1 review
+  correction): its memory has no cap. Invariant, kept as a memory bound and pinned in
+  `tests/test_swift_configs.py`: measured teacher-view max (1,630) + `max_completion_length` ≤
+  `max_length`.
 - OPSD `max_length: 4096` (unchanged from the plain config; owner decision). Measured need is
   1,630 + 128 = 1,758, and ABCD-native `not_covered` rows (MultiDoc2Dial chunks on ABCD histories,
   max 860) are estimated up to ~2k. With G.4's docs cap (being lowered) the theoretical bound is
@@ -166,8 +168,11 @@ max 2,266 (teacher view 2,357).
   all but 0.07%. Rollouts stop at EOS, so this only cuts runaway replies and halves the worst-case
   rollout and KL tensors against 256.
 - `vllm_max_model_len: 4224` (= `max_length` 4096 + `max_completion_length` 128; was 4096 before 3.1): the default (None) lets vLLM use the model's 262,144 tokens.
-  Equal to `max_length`, ms-swift caps each rollout at `max_model_len - prompt` tokens
-  (`swift/infer_engine/infer_engine.py:245-256`), so the student sequence always fits the trainer.
+  `max_length` limits the prompt (over-long student prompts are resampled,
+  `swift/rlhf_trainers/gkd_trainer.py:306-307`) and the completion comes on top
+  (`swift/rlhf_trainers/utils.py:791-795`); vLLM caps max_tokens at `max_model_len - prompt` and
+  raises when that is ≤ 0 (`swift/infer_engine/infer_engine.py:245-256`). So the cap is
+  `max_length + max_completion_length`, never `max_length`.
 - `vllm_limit_mm_per_prompt: '{"image": 0, "video": 0}'`: rollouts are text only, so vLLM builds
   no vision tower and does not profile it at start-up. Supported for rlhf colocate at ms-swift
   `93e0f54` (`swift/rlhf_trainers/args_mixin.py:45`, parsed at `:59-60`, passed at
