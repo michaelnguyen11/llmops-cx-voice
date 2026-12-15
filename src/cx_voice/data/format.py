@@ -99,11 +99,11 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Final, Literal
+from typing import Any, Final
 
 from pydantic import ValidationError
 
-from cx_voice.common.config import DataConfig, SourceRole, SplitConfig
+from cx_voice.common.config import DataConfig, SourceRole
 from cx_voice.common.prompts import (
     has_brand_prompt,
     load_prompt,
@@ -123,9 +123,11 @@ from cx_voice.common.schemas import (
     jsonl_dict,
 )
 from cx_voice.data.clean import is_short_target
+from cx_voice.data.splits import Split as Split  # re-exported: importers keep using format
+from cx_voice.data.splits import split_key as split_key
+from cx_voice.data.splits import split_of as split_of
 from cx_voice.train.privileged import build_teacher_prompt
 
-Split = Literal["train", "test", "eval"]
 SPLITS: tuple[Split, ...] = ("train", "test", "eval")
 
 LEGACY_SPLIT_NAMES: Final = {"test": "dev"}
@@ -191,24 +193,7 @@ class FrozenEvalError(RuntimeError):
     """
 
 
-# --- split -----------------------------------------------------------------------------------
-
-
-def split_key(conv: Conversation) -> str:
-    """Grouping key: conversations sharing a ``dialogue_key`` are one unit."""
-    dk = (conv.meta or {}).get("dialogue_key")
-    return f"{conv.source}:dialogue:{dk}" if dk is not None else conv.conversation_id
-
-
-def split_of(conv: Conversation, cfg: SplitConfig) -> Split:
-    """Deterministic split of one conversation (see module docstring)."""
-    digest = hashlib.sha256(f"{cfg.seed}:{split_key(conv)}".encode()).digest()
-    u = int.from_bytes(digest[:8], "big") / 2**64
-    if u < cfg.eval:
-        return "eval"
-    if u < cfg.eval + cfg.test:
-        return "test"
-    return "train"
+# --- split: code in ``splits.py`` (the retrieve stage-cache key hashes that module) ---------------
 
 
 # --- message building ------------------------------------------------------------------------

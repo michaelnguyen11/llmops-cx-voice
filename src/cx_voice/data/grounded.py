@@ -32,14 +32,13 @@ from typing import Any
 from cx_voice.common import schemas as schemas_mod
 from cx_voice.common.config import DataConfig
 from cx_voice.common.schemas import Conversation, RagChunk, RetrievalRecord
-from cx_voice.data import format as format_mod
 from cx_voice.data import label as label_mod
 from cx_voice.data import resplit as resplit_mod
 from cx_voice.data import retrieve as retrieve_mod
+from cx_voice.data import splits as splits_mod
 from cx_voice.data import stage_cache as sc
 from cx_voice.data import variants as variants_mod
 from cx_voice.data.eval_freeze import FreezeContext
-from cx_voice.data.format import split_of
 from cx_voice.data.label import LabelReport
 from cx_voice.data.loaders import load_source
 from cx_voice.data.loaders import multidoc2dial as md2d
@@ -51,6 +50,7 @@ from cx_voice.data.retrieve import (
     make_retriever,
     product_hint,
 )
+from cx_voice.data.splits import split_of
 from cx_voice.data.stage_cache import StageCache
 
 STAGE = "retrieve"
@@ -324,7 +324,7 @@ def _stage_config(cfg: DataConfig, index_version: str | None) -> dict[str, Any]:
 
 def _code() -> dict[str, Any]:
     return sc.code_version(
-        [retrieve_mod, resplit_mod, md2d, format_mod, schemas_mod, sc, sys.modules[__name__]]
+        [retrieve_mod, resplit_mod, md2d, splits_mod, schemas_mod, sc, sys.modules[__name__]]
     )
 
 

@@ -222,16 +222,36 @@ def test_build_records_unknown_sources_and_leaves_rows_alone(
     assert base.manifest["student_system_sha256"] == other.manifest["student_system_sha256"]
 
 
-def test_format_module_bytes_and_stage_key_scope() -> None:
-    """``grounded._code`` hashes format.py into the retrieve cache key: editing it restamps rows.
-
-    Update the pin only for a deliberate format.py change (and expect a retrieve cache miss).
-    """
-    import hashlib
-
+def test_retrieve_key_hashes_split_code_not_format_or_build() -> None:
+    """``grounded._code`` hashes the small ``splits`` module, not format.py or build.py."""
     from cx_voice.data import format as format_mod
     from cx_voice.data import grounded as g
+    from cx_voice.data import splits as splits_mod
 
-    pin = "7b91156e63f04f1e2dfde72a79c1d7ba5067dc1252bacb2355a16bcc6a858c4a"
-    assert hashlib.sha256(Path(format_mod.__file__).read_bytes()).hexdigest() == pin
-    assert build_mod.__name__ not in g._code()["files"]
+    files = g._code()["files"]
+    assert splits_mod.__name__ in files
+    assert format_mod.__name__ not in files
+    assert build_mod.__name__ not in files
+
+
+def test_split_of_unchanged_and_reexported() -> None:
+    """Moving the split code must not move any conversation (pinned over a fixed id set)."""
+    import hashlib
+
+    from cx_voice.common.config import SplitConfig
+    from cx_voice.common.schemas import Conversation
+    from cx_voice.data import format as format_mod
+    from cx_voice.data import splits as splits_mod
+
+    assert format_mod.split_of is splits_mod.split_of
+    assert format_mod.split_key is splits_mod.split_key
+    cfg = SplitConfig(seed=7, eval=0.2, test=0.2)
+    out = []
+    for i in range(200):
+        conv = Conversation.model_construct(
+            conversation_id=f"x:{i}", source="x", meta={"dialogue_key": i // 3} if i % 2 else {}
+        )
+        out.append(format_mod.split_of(conv, cfg))
+    assert hashlib.sha256(",".join(out).encode()).hexdigest() == (
+        "bc1ac740d624bac88b11920fa9eb2e0bdce4b90e1bd8a24d4fc5fdccc4065f80"
+    )
