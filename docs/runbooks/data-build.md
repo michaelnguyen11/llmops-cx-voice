@@ -267,12 +267,16 @@ The bare trailing agent-name strip (spec 2.6, task 1.2) lives in `format`, train
 To build v3e with only Twitter `sft/train` and `opsd` history changed and `sft/test` byte-identical:
 
 1. Use the same config file and the same `--eval-version` as the v3d build (so `eval-vE` is unchanged).
-2. Hard-link the v3d build's stage cache into the new out dir (`ln <v3d dir>/.stages/* <new dir>/.stages/`).
-3. Build with `--version v3e` (and `--stored-only` if v3d was a stored-only build).
+2. Start the stage cache: `mkdir -p <new dir>/.stages && ln <v3d dir>/.stages/* <new dir>/.stages/`.
+   `<new dir>` must be a new directory: the default build dir name does not include `--version`, so
+   building without `--out-dir` would overwrite the older default build.
+3. Build with `--version v3e --out-dir <new dir>` (add `--stored-only` if v3d was a stored-only build).
 4. Compare before approving: `sha256sum sft/test.jsonl` of v3d and v3e must be equal, and
    `diff <(jq -r .id v3d/sft/test.jsonl) <(jq -r .id v3e/sft/test.jsonl)` empty. Only twitter rows of
-   `sft/train.jsonl` and `opsd/voice.jsonl` should differ; `format.system_prompts.twitter_signoff_turns.*`
-   counts them.
+   `sft/train.jsonl` and `opsd/voice.jsonl` should differ. `format.system_prompts.twitter_signoff_turns.*`
+   also counts the `^Name` strip, so the names removed are the increase over v3d's value of each counter.
+5. `sft/base` is sized from `len(sft_train)`: any `short_target` drop in train shifts it in configs with
+   `mix.sft.base > 0`. That does not apply to v3d.
 
 ## Approve
 

@@ -1212,3 +1212,45 @@ def test_bare_names_split_wiring(split: str, monkeypatch: pytest.MonkeyPatch) ->
         assert ds.sft_test[0].messages[-1].content.endswith("now. Lydia")
     else:
         assert str(ds.eval_items[0].reference).endswith("now. Lydia")
+
+
+@pytest.mark.parametrize(
+    ("text", "want"),
+    [
+        # abbreviations are not sentence ends (item 2)
+        ("We have a store in St. Louis", "We have a store in St. Louis"),
+        ("The hike is on Mt. Rainier", "The hike is on Mt. Rainier"),
+        ("Have a great day Ms. Kelly Smith", "Have a great day Ms. Kelly Smith"),
+        ("Please ask Dr. Anna Jones!", "Please ask Dr. Anna Jones!"),
+        ("Hi Mrs. Brown Smith", "Hi Mrs. Brown Smith"),
+        ("Speak to Dr. Jones. Lydia", "Speak to Dr. Jones."),
+        # a list or an introduction is not a signature (item 3)
+        ("Your options are:\nUsing Internet", "Your options are:\nUsing Internet"),
+        ("The choices:\n\nUsing Internet Explorer", "The choices:\n\nUsing Internet Explorer"),
+        # at most one name per call, no cascade (item 4)
+        ("Sorry! Karen. Lydia", "Sorry! Karen."),
+        ("Okay. Karen. Lydia", "Okay. Karen."),
+        # glued markers obey the stop list (item 5)
+        ("Sorry about that!-Thanks", "Sorry about that!-Thanks"),
+        ("Please reach out.-DM", "Please reach out.-DM"),
+        ("Ask the store!/Help", "Ask the store!/Help"),
+        # interjections (item 6)
+        ("It shipped today. Yay", "It shipped today. Yay"),
+        ("Fixed already! Wow", "Fixed already! Wow"),
+        ("Glad it works. Nice", "Glad it works. Nice"),
+        ("We will look at it. Lovely", "We will look at it. Lovely"),
+        ("Right. Brilliant", "Right. Brilliant"),
+        ("That is right. Agreed", "That is right. Agreed"),
+        ("It is that. Indeed", "It is that. Indeed"),
+        ("It is that. Exactly", "It is that. Exactly"),
+        ("Did it go through? Yep", "Did it go through? Yep"),
+        ("Did it go through? Yup", "Did it go through? Yup"),
+        ("Did it go through? Nope", "Did it go through? Nope"),
+        ("It broke again. Oops", "It broke again. Oops"),
+        ("We will fix it. Promise", "We will fix it. Promise"),
+        ("It is in hand. Gotcha", "It is in hand. Gotcha"),
+        ("It is in hand. Np", "It is in hand. Np"),
+    ],
+)
+def test_strip_tail_signoff_bare_names_negatives(text: str, want: str) -> None:
+    assert fmt.strip_tail_signoff(text, bare_names=True) == want

@@ -310,7 +310,8 @@ _BARE_NAME = re.compile(
 """A bare personal name closing a reply: one capitalised word, ``First Last`` or ``First I(.)``,
 after ``.``, ``!``, ``?`` or a newline, optionally followed by one ``.`` or ``!``."""
 _GLUED_MARK = re.compile(
-    rf"(?<=[.!?])[-\u2013\u2014~^*/]\s?(?:{_NAME_WORD}(?:\s[A-Z]\.?)?|[A-Z]{{2,3}})[.!]?\s*\Z"
+    rf"(?<=[.!?])[-\u2013\u2014~^*/]\s?(?P<name>{_NAME_WORD}(?:\s[A-Z]\.?)?|[A-Z]{{2,3}})"
+    rf"[.!]?\s*\Z"
 )
 """A marker glued to the sentence end ("...inconvenience.-Deborah", "?^Clarissa"); the spaced forms
 are handled by ``clean`` and :data:`_TAIL_SIGNOFF`."""
@@ -327,6 +328,7 @@ _NOT_A_BARE_NAME = frozenset(
     amazon apple spotify uber delta xbox playstation twitter facebook instagram google netflix
     paypal microsoft samsung windows android ios iphone ipad youtube snapchat whatsapp tesco
     ubuntu linux chrome firefox
+    yay wow nice lovely brilliant agreed indeed exactly yep yup nope oops promise gotcha np
     """.split()  # noqa: SIM905
 )
 """Closers that are not a personal name: pleasantries, fillers, brands, days and months."""
@@ -334,30 +336,54 @@ _NOT_A_SURNAME = frozenset(
     "care service services support team help desk store music pay buy prime video play".split()  # noqa: SIM905
 )
 """Second word of a two-word closer that is a team or a thing ("Customer Care")."""
-_HONORIFIC_END = re.compile(r"\b(?:Mr|Mrs|Ms|Miss|Mx|Dr)\.?\s+\S+\s*[.!]?\s*\Z")
+_HONORIFIC_END = re.compile(
+    r"\b(?:Mr|Mrs|Ms|Miss|Mx|Dr)\.?\s+[A-Z][A-Za-z'-]*(?:\s+[A-Z][A-Za-z'-]*)?\s*[.!]?\s*\Z"
+)
+_ABBREVIATIONS = frozenset("st mt ft mr mrs ms dr jr vs no".split())  # noqa: SIM905
+"""Tokens whose full stop is not a sentence end ("a store in St. Louis")."""
+
+
+def _is_name(name: str) -> bool:
+    """False for a stop-list closer or a team/thing second word; ``name`` is one to two words."""
+    words = name.split()
+    if words[0].lower() in _NOT_A_BARE_NAME:
+        return False
+    return not (len(words) == 2 and words[1].lower() in _NOT_A_SURNAME | _NOT_A_BARE_NAME)
 
 
 def _bare_name_start(text: str) -> int | None:
     """Index where a closing bare personal name (with its separator) starts, else ``None``."""
     m = _BARE_NAME.search(text)
-    if m is None:
+    if m is None or not _is_name(m.group("name")):
         return None
-    words = m.group("name").split()
-    if words[0].lower() in _NOT_A_BARE_NAME:
+    before = text[: m.start()].rstrip()
+    if before.endswith(":"):  # "your options are:\nUsing Internet" is a list, not a signature
         return None
-    if len(words) == 2 and words[1].lower() in _NOT_A_SURNAME | _NOT_A_BARE_NAME:
+    last = before.split()[-1].rstrip(".").lower() if before.split() else ""
+    if before.endswith(".") and last in _ABBREVIATIONS:  # "in St. Louis", "Ms. Kelly Smith"
         return None
     if _HONORIFIC_END.search(text):  # "Ms. Kelly" addresses the customer
         return None
     return m.start()
 
 
+def _strip_one_bare_name(text: str) -> str:
+    """Remove at most one glued ``-Name`` marker or one bare closing name."""
+    m = _GLUED_MARK.search(text)
+    if m is not None:
+        return text[: m.start()].rstrip() if _is_name(m.group("name")) else text
+    start = _bare_name_start(text)
+    return text if start is None else text[:start].rstrip()
+
+
 def strip_tail_signoff(text: str, *, bare_names: bool = False) -> str:
     """Remove trailing ``^Name`` / ``*Name`` sign-offs (stacked ones too) that clean misses.
 
-    ``bare_names`` also removes a bare personal name that closes the reply ("... this. Lydia",
-    "...!\\nLydia", "... Kate B."); the train split only (:func:`format_dataset`), so the test
-    split stays byte-identical across dataset versions.
+    ``bare_names`` also removes **one** bare personal name that closes the reply ("... this.
+    Lydia", "...!\\nLydia", "... Kate B.") or one glued ``-Name`` marker; the train split only
+    (:func:`format_dataset`), so the test split stays byte-identical across dataset versions. It
+    never cascades ("Okay. Karen. Lydia" loses only "Lydia"), so a reply is not stripped back to
+    a pleasantry.
 
     Applied by the format stage to twitter agent text only (owner decision, spec 2.6), never in
     ``clean``/``redact``: their output feeds the stage-cache and verdict keys.
@@ -369,11 +395,7 @@ def strip_tail_signoff(text: str, *, bare_names: bool = False) -> str:
     while prev != text:
         prev = text
         text = _TAIL_SIGNOFF.sub("", text).rstrip()
-        if bare_names:
-            text = _GLUED_MARK.sub("", text).rstrip()
-            if (start := _bare_name_start(text)) is not None:
-                text = text[:start].rstrip()
-    return text
+    return _strip_one_bare_name(text) if bare_names else text
 
 
 def _without_signoffs(
