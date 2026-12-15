@@ -21,7 +21,30 @@ max_length: 4096                            # swift/arguments/base_args/template
 max_completion_length: 256                  # swift/arguments/rlhf_args.py:242
 use_vllm: true                              # swift/rlhf_trainers/args_mixin.py:169
 vllm_mode: colocate                         # swift/rlhf_trainers/args_mixin.py:170
-vllm_gpu_memory_utilization: 0.5            # swift/rlhf_trainers/args_mixin.py:37
+# 3.1 (from G.6): 0.5 -> 0.25. vLLM reserves util x total (~121.6 GiB) and takes KV = reserved - weights -
+# profile peak - CUDA graphs (vllm/v1/worker/gpu_worker.py:606-610). On the GB10 (integrated GPU,
+# vllm/platforms/cuda.py:684) "free" is psutil `available` (vllm/utils/mem_utils.py:148-155), so
+# page cache counts as free but must actually be reclaimed when vLLM allocates; R.8's
+# CUBLAS_STATUS_INTERNAL_ERROR in determine_available_memory was that. Drop the page cache before
+# the job (grounded-training.md). 0.25 = 30.4 GiB: weights 8.7 + profile/graphs ~4 + KV ~17.7 GiB,
+# several times one rollout (16 sequences, rollout_mixin.py:466-468). Rollout-phase peak ~44-53 GiB
+# vs ~74-83 GiB at 0.5 (gb10-notes.md).
+vllm_gpu_memory_utilization: 0.25           # swift/rlhf_trainers/args_mixin.py:37
+# 3.1: vLLM's max_model_len = max_length + max_completion_length. Unset, vLLM sizes for the model's
+# 262,144 tokens (config.json). ms-swift treats max_length as the PROMPT limit (over-long student
+# prompts are resampled, swift/rlhf_trainers/gkd_trainer.py:306-307) and adds the completion on top
+# (swift/rlhf_trainers/utils.py:791-795). vLLM caps max_tokens at max_model_len - prompt and raises
+# when that is <= 0 (swift/infer_engine/infer_engine.py:245-256), so max_model_len = max_length would
+# shorten completions for prompts above max_length - max_completion_length and fail at exactly
+# max_length. KV cost of the extra tokens is negligible (the KV pool is sized by utilization).
+vllm_max_model_len: 4352                    # swift/rlhf_trainers/args_mixin.py:17, :42 (passed at rollout_mixin.py:520)
+# 3.1 (from G.6): new. Text-only rollouts: no image or video slots, so vLLM builds no vision tower and does not
+# profile it at start-up (vllm/model_executor/models/interfaces.py:374 in the image). Parsed for rlhf
+# at swift/rlhf_trainers/args_mixin.py:45, :59-60 (VllmArguments.__post_init__, reached through
+# args_mixin.py:488-489), passed to the colocate engine at rollout_mixin.py:518 and to vLLM at
+# swift/infer_engine/vllm_engine.py:328-329. Open: the per-step weight sync also sends visual.* weights
+# (rollout_mixin.py:619-640); confirm on the first run that language-only vLLM skips them.
+vllm_limit_mm_per_prompt: '{"image": 0, "video": 0}'   # swift/rlhf_trainers/args_mixin.py:45
 sleep_level: 1                              # swift/rlhf_trainers/args_mixin.py:188
 per_device_train_batch_size: 4              # swift/trainers/arguments.py:130
 gradient_accumulation_steps: 4              # swift/trainers/arguments.py:132
@@ -29,7 +52,9 @@ learning_rate: 2.0e-5                       # swift/arguments/sft_args.py:167
 max_steps: 500                              # HF TrainingArguments field, inherited: swift/trainers/arguments.py:335
 save_steps: 50                              # HF TrainingArguments field, inherited: swift/trainers/arguments.py:335
 gradient_checkpointing: true                # swift/trainers/arguments.py:135
-deepspeed: zero0                            # HF TrainingArguments field, inherited: swift/trainers/arguments.py:335
+# No `deepspeed`: the swift image has none (gb10-notes.md), and ms-swift then refuses at arg
+# parsing (swift/arguments/sft_args.py:265-267). ZeRO-0 adds nothing on one GPU, and the self-teacher
+# has no separate teacher model to wrap (swift/rlhf_trainers/rollout_mixin.py:233-234).
 seed: 42                                    # swift/arguments/base_args/base_args.py:139
 data_seed: 42                               # = the ms-swift default (swift/arguments/base_args/data_args.py:93), stated so --set can replicate data order
 report_to: [mlflow]                         # swift/trainers/arguments.py:150

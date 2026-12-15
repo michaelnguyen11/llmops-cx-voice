@@ -1215,9 +1215,9 @@ def test_opsd_may_lower_vllm_memory(deps: RunDeps) -> None:
         OPSD,
         dry_run=True,
         adapter="runs/sft-prev",
-        overrides=("vllm_gpu_memory_utilization=0.4",),
+        overrides=("vllm_gpu_memory_utilization=0.2",),
     )
-    assert code == 0 and out["overrides"] == {"vllm_gpu_memory_utilization": 0.4}
+    assert code == 0 and out["overrides"] == {"vllm_gpu_memory_utilization": 0.2}
 
 
 def test_lora_shape_with_a_start_adapter_is_refused(deps: RunDeps) -> None:

@@ -41,10 +41,10 @@ swift rlhf --rlhf_type gkd \
   --tuner_type lora --lora_rank 64 --lora_alpha 128 --target_modules all-linear \
   --dataset data/work/phase-minus-1/opsd/voice.jsonl \
   --lmbda 1.0 --beta 1.0 --temperature 1.0 --sft_alpha 0 \
-  --use_vllm true --vllm_mode colocate --vllm_gpu_memory_utilization 0.5 --sleep_level 1 \
+  --use_vllm true --vllm_mode colocate --vllm_gpu_memory_utilization 0.25 --vllm_max_model_len 4352 --sleep_level 1 \
   --max_length 4096 --max_completion_length 256 \
   --per_device_train_batch_size 4 --gradient_accumulation_steps 4 --learning_rate 2e-5 \
-  --max_steps 100 --save_steps 50 --gradient_checkpointing true --deepspeed zero0 \
+  --max_steps 100 --save_steps 50 --gradient_checkpointing true \
   --torch_dtype bfloat16 --attn_impl sdpa --report_to mlflow --output_dir $CXV_RUNS_DIR/opsd-voice
 ```
 

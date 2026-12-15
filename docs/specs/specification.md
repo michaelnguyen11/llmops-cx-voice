@@ -468,7 +468,9 @@ max_length: 4096
 max_completion_length: 256
 use_vllm: true
 vllm_mode: colocate
-vllm_gpu_memory_utilization: 0.5
+vllm_gpu_memory_utilization: 0.25   # GB10 memory plan (gb10-notes.md), as the grounded config
+vllm_max_model_len: 4352            # = max_length (prompt limit) + max_completion_length; unset, vLLM sizes for 262,144 tokens
+vllm_limit_mm_per_prompt: '{"image": 0, "video": 0}'   # text-only rollouts: no vision tower
 sleep_level: 1
 per_device_train_batch_size: 4
 gradient_accumulation_steps: 4
@@ -476,7 +478,7 @@ learning_rate: 2.0e-5
 max_steps: 500
 save_steps: 50
 gradient_checkpointing: true
-deepspeed: zero0
+# no deepspeed: not in the swift image, and ms-swift refuses it at arg parsing (sft_args.py:265-267)
 seed: 42
 data_seed: 42
 report_to: [mlflow]
@@ -508,7 +510,7 @@ logging_steps: 5                # ms-swift default, pinned: divides the 50-step 
 # files of vN (grounded/sft/{train,test}.jsonl, grounded/opsd/voice.jsonl). Only these differ, from token measurements and
 # the GB10 memory plan (docs/runbooks/grounded-training.md): SFT max_length 3072; OPSD keeps max_length 4096 (the binding
 # length is the teacher view: measured max + max_completion_length <= max_length) and sets max_completion_length 128,
-# vllm_gpu_memory_utilization 0.25, vllm_max_model_len 4096, vllm_limit_mm_per_prompt {"image": 0, "video": 0}.
+# vllm_gpu_memory_utilization 0.25, vllm_max_model_len 4224, vllm_limit_mm_per_prompt {"image": 0, "video": 0}.
 # tests/test_swift_configs.py pins the difference.
 
 # configs/swift/placeholders/*-qwen4-35b.yaml (not matched by configs/swift/*.yaml, so not runnable): same keys; model Qwen/Qwen4-35B-A3B, FP8 or 4-bit base,

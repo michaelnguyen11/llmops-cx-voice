@@ -120,7 +120,7 @@ and the smoke run.
 | causal-conv1d | 1.7.0 | built from source (R.8) |
 | triton | 3.8.0 nv26.9 | |
 | flashinfer | 0.6.18.post1 | |
-| deepspeed | not installed | |
+| deepspeed | not installed | No swift config may set `deepspeed` (`tests/test_swift_configs.py::test_no_deepspeed`): ms-swift calls `require_version('deepspeed')` at arg parsing (`swift/arguments/sft_args.py:265-267`), so the job dies before training. ZeRO-0 adds nothing on one GPU. |
 | ms-swift | 4.7.0.dev0 @ `93e0f54f4866bc09569d69e2901989f675ffce25` | `MS_SWIFT_REF` in `docker/swift.Dockerfile` |
 | mlflow-skinny | 3.18.0 | |
 | qwen_vl_utils | 0.0.14 | needed by the Qwen3.5/Qwen4 loaders |
@@ -176,8 +176,13 @@ serving set `enable_thinking` to false.
 ## Grounded OPSD memory plan (G.6, 2026-12-09; derived, not yet measured)
 
 For `configs/swift/opsd-qwen35-4b-grounded.yaml` (colocate vLLM, `sleep_level: 1`, batch 4 × GA 4,
-`max_length` 4096, `max_completion_length` 128, `vllm_max_model_len` 4096, no image/video slots).
+`max_length` 4096, `max_completion_length` 128, `vllm_max_model_len` 4224, no image/video slots).
 Arithmetic only; replace with the queue's `host.mem_peak_delta_gb` after the first run.
+
+**Plain OPSD (3.1)** uses the same plan (`configs/swift/opsd-qwen35-4b.yaml`: utilization 0.25, no
+image/video slots) with `max_completion_length` 256 and `vllm_max_model_len` 4352: the "Logits + KL" row
+roughly doubles (4 × 257 × 248,320, ~5 GiB instead of ~2.5), so the trainer peak is ~25 GiB and the
+rollout phase ~44–56 GiB. Both OPSD configs set `vllm_max_model_len = max_length + max_completion_length`.
 
 vLLM source: line numbers below were checked against the upstream vLLM 0.29.0 sdist (architect
 review) and read again in the installed source of the `cx-voice-swift` image
@@ -233,7 +238,7 @@ Phase peaks: **rollout ~44 GiB** (trainer weights, LoRA, context 13.6 + vLLM 30.
 with the pinned backup; **training ~32 GiB** (trainer 22.5 + sleeping vLLM 9.7). At 0.5 the rollout
 phase would be ~74–83 GiB. With ~100 GiB `MemAvailable` before the job, 0.25 leaves ≥ 47 GiB, above
 the 18 GB watchdog floor and under the 100 GB job cap. Below ~0.2 the KV left after weights and
-profiling gets close to the need. `vllm_max_model_len: 4096` keeps vLLM from sizing for a
+profiling gets close to the need. `vllm_max_model_len: 4224` keeps vLLM from sizing for a
 262,144-token request.
 
 Grounded SFT for comparison (no vLLM, `max_length` 3072): worst case 4 × 3072 is ~48 GiB, because
