@@ -266,6 +266,9 @@ def smoke_config(
         out_cfg["adapters"] = [str(adapter)]
         out_cfg["teacher_adapters"] = [str(adapter)]
         out_cfg["teacher_model"] = str(model)
+        # ms-swift infers the teacher's model_type separately (pipelines/train/rlhf.py:72-74,
+        # :136): a local dir is ambiguous (qwen3_5, ovis_ocr2, ...), so name it like the student's.
+        out_cfg["teacher_model_type"] = overrides["model_type"]
         out_cfg["external_plugins"] = [*out_cfg["external_plugins"], TEACHER_CHECK]
         out_cfg["callbacks"] = [*out_cfg["callbacks"], "smoke_teacher_check"]
     if mode == "cpu":
