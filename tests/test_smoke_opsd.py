@@ -1,12 +1,12 @@
 """Pre-probe gate (task 3.1): the tiny OPSD smoke, ``swift rlhf`` GKD in the swift image.
 
 ``uv run pytest -m smoke tests/test_smoke_opsd.py`` runs ``scripts/gb10/smoke_opsd_tiny.py`` in
-``cx-voice-swift:latest`` with THIS checkout mounted at ``/workspace`` (not the queue worker's), the
-HF cache read-only, no network and the repo's env files masked (as the queue does). The OPSD metrics
-settings are replaced by a small probe (``kl_every: 1``, ``probe_n: 2``, ``gen_batch: 2``) mounted
-over ``configs/train/opsd-metrics.yaml``. CPU by default (``use_vllm`` off); ``CXV_SMOKE_GPU=1``
-runs the config's colocate vLLM on the GPU (a GPU job: only with the queue idle and
-``cx-voice-serve`` stopped; docs/runbooks/gb10-notes.md "Pre-probe gate"). Docker comes from
+``cx-voice-swift:latest`` with THIS checkout mounted at ``/workspace`` (not the queue worker's),
+the HF cache read-only, no network and the repo's env files masked (as the queue does). The
+script runs a small KL probe (``kl_every: 1``, ``probe_n: 2``, ``gen_batch: 2``) through
+``CXV_OPSD_METRICS_SETTINGS``, so nothing under ``configs/`` is replaced. CPU only (``use_vllm``
+off). The GPU variant (colocate vLLM) is a ``cxv queue`` job, never a direct
+``docker run --gpus`` here (docs/runbooks/gb10-notes.md "Pre-probe gate"). Docker comes from
 ``CXV_DOCKER_CMD`` (``sg docker -c`` without the docker group). Skipped without docker or the image.
 """
 
@@ -31,18 +31,8 @@ pytestmark = pytest.mark.smoke
 
 REPO = Path(__file__).resolve().parents[1]
 IMAGE = IMAGES["swift"]
-GPU = os.environ.get("CXV_SMOKE_GPU") == "1"
-MEM_LIMIT = "48g" if GPU else "16g"  # unified memory: a runaway smoke must not hang the GB10
+MEM_LIMIT = "16g"  # unified memory: a runaway smoke must not hang the GB10
 TIMEOUT_S = 1800
-SETTINGS = """\
-kl_every: 1
-kl_at_start: true
-probe_n: 2
-probe_file: null
-gen_batch: 2
-seed: 1234
-slop_phrases: resources/slop_phrases.txt
-"""
 
 
 def _docker(args: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
@@ -62,31 +52,27 @@ def image() -> str:
 
 
 def _run(image: str, work: Path, rows: str) -> subprocess.CompletedProcess[str]:
-    settings = work / "opsd-metrics.yaml"
-    settings.write_text(SETTINGS)
     (work / "home").mkdir()
     masks = [
         a
         for p in hidden_env_files(REPO, os.environ)
         for a in mask_mount(f"/workspace/{p.relative_to(REPO.resolve())}")
     ]
-    gpu = ["--gpus", "all", "--ipc=host"] if GPU else []
     args = [
-        "run", "--rm", "--network", "none", *gpu,
+        "run", "--rm", "--network", "none",
         "--user", f"{os.getuid()}:{os.getgid()}",
         "--memory", MEM_LIMIT, "--memory-swap", MEM_LIMIT,
         "-e", "HF_HOME=/hf-cache", "-e", "HF_HUB_OFFLINE=1", "-e", "USE_HF=1",
         "-e", "HOME=/smoke/home", "-e", "PYTHONDONTWRITEBYTECODE=1",
         "-v", f"{REPO}:/workspace",
         "-v", f"{REPO / 'configs'}:/workspace/configs:ro",
-        "-v", f"{settings}:/workspace/configs/train/opsd-metrics.yaml:ro",
         "-v", f"{hf_cache_dir(os.environ)}:/hf-cache:ro",
         "-v", f"{work}:/smoke",
         *masks,
         "-w", "/workspace",
         image,
         "python", "scripts/gb10/smoke_opsd_tiny.py",
-        "--mode", "gpu" if GPU else "cpu", "--rows", rows, "--work", "/smoke/run",
+        "--mode", "cpu", "--rows", rows, "--work", "/smoke/run",
     ]  # fmt: skip
     return _docker(args, timeout=TIMEOUT_S)
 

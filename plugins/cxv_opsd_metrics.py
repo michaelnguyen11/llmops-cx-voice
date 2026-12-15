@@ -7,7 +7,9 @@ Enable in an OPSD config (``configs/swift/opsd-*.yaml``)::
     log_completions: true
 
 Settings come from ``configs/train/opsd-metrics.yaml`` (the queue mounts ``configs/`` read-only in
-the swift container; environment variables do not reach it). Off switches: remove the
+the swift container; the queue passes no environment into it). The smoke
+(``scripts/gb10/smoke_opsd_tiny.py``) alone sets ``CXV_OPSD_METRICS_SETTINGS`` to its own small
+probe settings. Off switches: remove the
 ``callbacks`` line (no metrics at all) or set ``kl_every: 0`` there (no probe).
 
 How it uses ms-swift (pinned commit 93e0f54):
@@ -72,6 +74,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import sys
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -94,6 +97,10 @@ from cx_voice.eval.reply_checks import load_slop_patterns, reply_stats  # noqa: 
 CALLBACK_NAME = "cxv_opsd_metrics"
 PREFIX = "cxv/"
 SETTINGS_PATH = _REPO / "configs" / "train" / "opsd-metrics.yaml"
+# Smoke only: scripts/gb10/smoke_opsd_tiny.py points this at its own small probe settings. The
+# queue passes no such variable into the container (ops/launcher.py JOB_PASSTHROUGH), so real
+# runs always read SETTINGS_PATH; the settings sha is tagged either way.
+SETTINGS_ENV = "CXV_OPSD_METRICS_SETTINGS"
 SCORE_BATCH = 4  # sequences whose completion logits are held at once while scoring
 MAX_REF_PARAMS = 1_000_000_000  # a LoRA is far below; full fine-tuning would copy the model
 
@@ -246,7 +253,8 @@ def _build_callback() -> type | None:
     class OpsdMetricsCallback(TrainerCallback):  # type: ignore[misc,valid-type]
         def __init__(self, args: Any, trainer: Any) -> None:
             super().__init__(args, trainer)
-            self.settings, self.settings_sha = load_metrics_settings(SETTINGS_PATH)
+            path = Path(os.environ.get(SETTINGS_ENV) or SETTINGS_PATH)
+            self.settings, self.settings_sha = load_metrics_settings(path)
             self.patterns = load_slop_patterns(_REPO / self.settings.slop_phrases)
             self.max_len = getattr(args, "max_completion_length", None)
             self.kl_every = self.settings.kl_every

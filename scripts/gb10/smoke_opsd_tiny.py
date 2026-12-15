@@ -45,6 +45,18 @@ TOKENIZER_FILES = [
     "vocab.json",
 ]
 STEPS = 2
+# Small KL probe for the smoke (every step, 2 prompts), passed to the metrics plugin through
+# CXV_OPSD_METRICS_SETTINGS so nothing under configs/ is mounted over or edited (a queued run
+# uses the worker's checkout as /workspace).
+PROBE_SETTINGS = """\
+kl_every: 1
+kl_at_start: true
+probe_n: 2
+probe_file: null
+gen_batch: 2
+seed: 1234
+slop_phrases: resources/slop_phrases.txt
+"""
 PROBE_N = 2  # probe prompts; gen_batch 2 -> rope_deltas [2, 1] after generate, scoring batch 1
 MAX_COMPLETION = 16
 MAX_LENGTH = 512
@@ -215,7 +227,10 @@ def main() -> int:
     smoke_yaml = work / "opsd-smoke.yaml"
     smoke_yaml.write_text(yaml.safe_dump(smoke_config(cfg, a.mode, model, data, out)))
     argv = ["swift", "rlhf", str(smoke_yaml)]
+    settings = work / "opsd-metrics.yaml"
+    settings.write_text(PROBE_SETTINGS)
     env = dict(os.environ)
+    env["CXV_OPSD_METRICS_SETTINGS"] = str(settings)
     if a.mode == "cpu":
         env["CUDA_VISIBLE_DEVICES"] = ""
     print("smoke:", " ".join(argv), flush=True)
