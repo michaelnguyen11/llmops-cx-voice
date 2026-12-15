@@ -29,6 +29,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
@@ -117,6 +118,10 @@ class SelectOptions:
     (default): ``v1`` for a new comparison, ``off`` for one already judged against the raw gold
     (its state file or ledger entry exists), so it is never re-judged. A normalised gold is its
     own reference: ``human@gold-v1`` (eval run, state, call ceiling)."""
+    allow_cross_dataset: bool = False
+    """Run a candidate trained on another dataset than the selection set was drawn from (its
+    prompts may be rendered with another system prompt, so it is tested out of distribution).
+    Refused by default (:func:`rendering_check`); the summary records both sides either way."""
 
 
 @dataclass
@@ -209,6 +214,91 @@ def _human_side(manifest: Mapping[str, Any], root: Path) -> Side:
     return Side(
         "reference", HUMAN_REFERENCE, {"human_ref": ref}, root / HUMAN_REFERENCE, human=True
     )
+
+
+_DATASET_LABEL = re.compile(r"^(?P<repo>[^@\s]+)@(?P<sha>[0-9a-f]{40})(?:\s+\((?P<tag>[^)]*)\))?$")
+
+
+def _dataset_system_sha(deps: RunDeps, repo: str | None, sha: str | None) -> str | None:
+    """``student_system_sha256`` of the dataset manifest at ``repo@sha``; None when unreadable."""
+    if not repo or not sha:
+        return None
+    try:
+        manifest = json.loads(deps.hub.read_file(repo, "dataset", "manifest.json", sha))
+    except Exception:
+        return None
+    value = manifest.get("student_system_sha256") if isinstance(manifest, dict) else None
+    return str(value) if value else None
+
+
+def rendering_check(
+    deps: RunDeps, cand: Side, manifest: Mapping[str, Any], allow: bool
+) -> dict[str, Any]:
+    """The candidate's training dataset against the dataset the selection set was drawn from.
+
+    Selection rows are rendered with their dataset's system prompts (spec 2.6: per-source brand
+    prompts from v3b on), so a candidate trained on another dataset may see prompts it never
+    trained on. Refused (:class:`Refused`) when the datasets (repo and commit) differ, which also
+    covers a different ``student_system_sha256``, or cannot be read, unless ``allow``. Both
+    ``student_system_sha256`` values are read from the dataset manifests on the Hub (None when
+    unreadable) and recorded."""
+    label = str(manifest.get("dataset") or "")
+    m = _DATASET_LABEL.match(label)
+    sel = {
+        "dataset_repo": m["repo"] if m else None,
+        "dataset_sha": m["sha"] if m else None,
+        "data_tag": (m["tag"] or None) if m else None,
+        "label": label,
+    }
+    st = cand.state
+    cnd = {
+        "dataset_repo": st.get("dataset_repo"),
+        "dataset_sha": st.get("data_sha"),
+        "data_tag": st.get("data_tag"),
+    }
+    cnd["student_system_sha256"] = _dataset_system_sha(
+        deps, cnd["dataset_repo"], cnd["dataset_sha"]
+    )
+    same_ds = bool(sel["dataset_sha"]) and (cnd["dataset_repo"], cnd["dataset_sha"]) == (
+        sel["dataset_repo"],
+        sel["dataset_sha"],
+    )
+    sel["student_system_sha256"] = (
+        cnd["student_system_sha256"]
+        if same_ds
+        else _dataset_system_sha(deps, sel["dataset_repo"], sel["dataset_sha"])
+    )
+    problems: list[str] = []
+    if not sel["dataset_sha"]:
+        problems.append(f"selection dataset label {label!r} names no repo@commit")
+    if not cnd["dataset_repo"] or not cnd["dataset_sha"]:
+        problems.append(f"candidate {cand.run_id} records no training dataset")
+    if not problems and not same_ds:
+        problems.append(
+            f"candidate trained on {cnd['dataset_repo']}@{str(cnd['dataset_sha'])[:12]} "
+            f"({cnd['data_tag']}), selection set drawn from {sel['dataset_repo']}@"
+            f"{str(sel['dataset_sha'])[:12]} ({sel['data_tag']})"
+        )
+    a, b = cnd["student_system_sha256"], sel["student_system_sha256"]
+    if a and b and a != b:
+        problems.append(f"student_system_sha256 {a[:12]} (candidate) != {b[:12]} (selection)")
+    elif not same_ds and not (a and b):
+        problems.append("student_system_sha256 unknown on one side (dataset manifest unreadable)")
+    if problems and not allow:
+        raise Refused(
+            "the candidate was not trained on the selection set's dataset, so its prompts may "
+            "be rendered with a system prompt it never saw: "
+            + "; ".join(problems)
+            + ". Use the selection set built from the candidate's dataset, or "
+            "--allow-cross-dataset to run it anyway (recorded in the summary)"
+        )
+    return {
+        "match": not problems,
+        "overridden": bool(problems) and allow,
+        "problems": problems,
+        "candidate": cnd,
+        "selection": sel,
+    }
 
 
 def resolve_gold_norm(
@@ -477,6 +567,29 @@ def _gold_norm_text(g: Mapping[str, Any]) -> str:
     )
 
 
+def _rendering_text(rendering: Mapping[str, Any]) -> str:
+    """One line: the candidate's training dataset and system-prompt hash against the selection
+    set's (absent in reports from before the check)."""
+    c, s = rendering["candidate"], rendering["selection"]
+
+    def sha(v: object) -> str:
+        return f"`{str(v)[:12]}`" if v else "unknown"
+
+    head = (
+        f"- Prompt rendering: candidate trained on {c['dataset_repo']}@"
+        f"{str(c['dataset_sha'])[:12]} ({c['data_tag']}), student_system_sha256 "
+        f"{sha(c['student_system_sha256'])}; selection set from {s['dataset_repo']}@"
+        f"{str(s['dataset_sha'])[:12]} ({s['data_tag']}), student_system_sha256 "
+        f"{sha(s['student_system_sha256'])}."
+    )
+    if rendering["match"]:
+        return head + " Same dataset: the candidate sees the prompts it trained on."
+    return (
+        head + " **MISMATCH, run with --allow-cross-dataset** (the candidate may be tested out of "
+        "distribution): " + "; ".join(rendering["problems"]) + "."
+    )
+
+
 def summary_md(report: Mapping[str, Any]) -> str:
     c, r = report["candidate"], report["reference"]
     l1c, l1r = report["l1"]["candidate"], report["l1"]["reference"]
@@ -501,6 +614,8 @@ def summary_md(report: Mapping[str, Any]) -> str:
         "- The selection set comes from `sft/test`, which is also the training val_dataset: "
         "absolute numbers are optimistic; compare candidates on the same set only.",
     ]
+    if report.get("rendering"):
+        lines.append(_rendering_text(report["rendering"]))
     if report.get("gold_norm"):
         lines.append(_gold_norm_text(report["gold_norm"]))
     if report.get("sweep") or report.get("variant"):
@@ -623,6 +738,7 @@ def _create_eval_run(
     ref: Side,
     manifest: Mapping[str, Any],
     prompt_version: int,
+    rendering: Mapping[str, Any],
 ) -> str:
     tags = {
         **context_tags(),
@@ -635,6 +751,7 @@ def _create_eval_run(
     tags.setdefault("cxv.task", TASK)
     tags["cxv.decoding"] = cand.decoding.tag or "greedy"
     tags["cxv.judge_prompt"] = str(prompt_version)
+    tags["cxv.rendering_match"] = _rendering_tag(rendering)
     if ref.human:
         tags["cxv.gold_norm"] = ref.gold_norm or gold_norm.OFF
     for tag, value in (("cxv.sweep", opts.sweep), ("cxv.variant", opts.variant)):
@@ -657,9 +774,23 @@ def _create_eval_run(
             "candidate_decoding": cand.decoding.tag or "greedy",
             "judge_prompt_version": str(prompt_version),
             **({"gold_norm": ref.gold_norm or gold_norm.OFF} if ref.human else {}),
+            **_rendering_params(rendering),
         },
     )
     return run
+
+
+def _rendering_tag(rendering: Mapping[str, Any]) -> str:
+    return "true" if rendering["match"] else ("overridden" if rendering["overridden"] else "false")
+
+
+def _rendering_params(rendering: Mapping[str, Any]) -> dict[str, str]:
+    c, s = rendering["candidate"], rendering["selection"]
+    return {
+        "candidate_dataset": f"{c['dataset_repo']}@{c['dataset_sha']} ({c['data_tag']})",
+        "candidate_student_system_sha256": str(c["student_system_sha256"]),
+        "selection_student_system_sha256": str(s["student_system_sha256"]),
+    }
 
 
 def _save_run_state(path: Path, data: Mapping[str, Any]) -> None:
@@ -752,6 +883,9 @@ def _run(
     _, manifest = select_set.load(opts.selection)
     root = sel_dir(deps.settings.cxv_runs_dir, manifest)
     cand = _side(deps, "candidate", opts.candidate, root, opts.decoding)
+    rendering = rendering_check(deps, cand, manifest, opts.allow_cross_dataset)
+    if rendering["overridden"]:
+        log("warning: --allow-cross-dataset: " + "; ".join(rendering["problems"]))
     if opts.reference == BASE_REFERENCE:
         ref = _base_side(deps, cand, root)
     elif opts.reference == HUMAN_REFERENCE:
@@ -799,7 +933,7 @@ def _run(
     eval_run = prior.get("mlflow_run_id")
     root.mkdir(parents=True, exist_ok=True)
     if not eval_run:
-        eval_run = _create_eval_run(tracker, opts, cand, ref, manifest, prompt_version)
+        eval_run = _create_eval_run(tracker, opts, cand, ref, manifest, prompt_version, rendering)
         prior = {**prior, "mlflow_run_id": eval_run, "request": request}
         _save_run_state(run_path, prior)
     with _submit_lock(root):
@@ -870,6 +1004,7 @@ def _run(
         "l2": l2_report,
         "judge": judge_meta,
         "judge_prompt": {"version": prompt_version},
+        "rendering": rendering,
         "gold_norm": (norm.doc() if norm else {"version": gold_norm.OFF}) if ref.human else None,
         "notes": list(opts.notes),
         "mlflow_run_id": eval_run,
@@ -909,6 +1044,7 @@ def _run(
         tags["cxv.drift.report_sha256"] = drift["report_sha256"]
     if judge_meta:
         tags |= {f"cxv.judge.{k}": str(v) for k, v in judge_meta.items()}
+    tags["cxv.rendering_match"] = _rendering_tag(rendering)
     if l2_report:
         tags["cxv.l2.position_warning"] = "; ".join(l2_report["position_warnings"]) or "none"
     tracker.set_tags(eval_run, tags)

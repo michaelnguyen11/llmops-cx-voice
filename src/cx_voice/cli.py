@@ -476,6 +476,14 @@ def eval_select(
             "a candidate starts a separate comparison vs human@gold-v1 (new judge calls)"
         ),
     ] = None,
+    allow_cross_dataset: Annotated[
+        bool,
+        typer.Option(
+            "--allow-cross-dataset",
+            help="Run a candidate trained on another dataset than the selection set's (its "
+            "prompts may carry a system prompt it never trained on); refused by default",
+        ),
+    ] = False,
 ) -> None:
     """Sweep selection: candidate vs reference on the selection set (L1, drift, L2 pairwise).
 
@@ -500,6 +508,7 @@ def eval_select(
         notes=tuple(note or ()),
         decoding=_decoding(temperature, top_p, seed),
         gold_norm=gold_norm,
+        allow_cross_dataset=allow_cross_dataset,
     )
     code, payload = select.run_select(_train_deps(_settings()), opts, _err)
     _emit(payload, code)
