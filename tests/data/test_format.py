@@ -979,3 +979,60 @@ def test_signoff_targets_counted_only_for_emitted_rows() -> None:
     assert len(fmt.sft_rows(conv, rep)) == 1
     assert rep.system_prompts["twitter_signoff_turns.sft"] == 2  # both turns changed
     assert rep.system_prompts["twitter_signoff_targets.sft"] == 1  # one row emitted
+
+
+# --- twitter channel-move filter (task 2.6, v3c) ---------------------------------------------
+
+_DM_CONV = (
+    ("customer", "My order never came."),
+    ("agent", "Please DM us your order number."),
+    ("customer", "It is 12345."),
+    ("agent", "Thanks, we are checking that for you now."),
+)
+
+
+def _dm_conv(source: str = "twitter") -> Conversation:
+    return mk("dm", *_DM_CONV, source=source)
+
+
+def _targets(rows: list[SFTRow]) -> list[str]:
+    return [r.messages[-1].content for r in rows]
+
+
+def test_channel_move_filter_drops_twitter_train_target() -> None:
+    rep = FormatReport()
+    rows = sft_rows(_dm_conv(), rep, drop_channel_move=True)
+    assert _targets(rows) == ["Thanks, we are checking that for you now."]
+    assert any("DM us" in m.content for m in rows[0].messages)  # DM turn stays as context
+    assert rep.skipped["channel_move_target"] == 1
+    assert rep.skipped["channel_move_target.twitter"] == 1
+
+
+def test_channel_move_kept_without_flag_other_sources_and_in_test() -> None:
+    rep = FormatReport()
+    assert len(sft_rows(_dm_conv(), rep)) == 2  # test split: flag off
+    assert len(sft_rows(_dm_conv("abcd"), rep, drop_channel_move=True)) == 2
+    assert not rep.skipped["channel_move_target"]
+
+
+@pytest.mark.parametrize("split", ["train", "test", "eval"])
+def test_channel_move_filter_split_wiring(split: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    import cx_voice.data.format as fmt
+
+    monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: split)
+    rep = FormatReport()
+    ds = format_dataset(
+        [_dm_conv()], make_cfg(), eval_version=1, persona=PERSONA, report=rep, strict_mix=False
+    )
+    if split == "train":
+        assert len(ds.sft_train) == 1
+        # OPSD rows do not use the filter
+        assert len(opsd_voice_rows(_dm_conv(), PERSONA, FormatReport())) == 2
+        assert rep.skipped["channel_move_target.twitter"] == 1
+    elif split == "test":
+        assert len(ds.sft_test) == 2  # test split keeps the channel-move target
+        assert not rep.skipped["channel_move_target"]
+    else:
+        assert len(ds.eval_items) == 2  # eval items keep the DM-target item
+        assert any("DM us" in str(i.reference) for i in ds.eval_items)
+        assert not rep.skipped["channel_move_target"]
