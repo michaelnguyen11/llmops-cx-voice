@@ -10,6 +10,7 @@ from cx_voice.common.env import Settings
 from cx_voice.common.tracking import Tracker
 from cx_voice.data.cli_ops import DEFAULT_CONFIG
 from cx_voice.ops.queue import JobQueue
+from cx_voice.train import swift_compat
 from cx_voice.train.run import RunDeps
 
 CONTEXT_VARS = ("CXV_SESSION", "CXV_TASK", "CXV_PR")
@@ -68,3 +69,10 @@ def deps(settings: Settings, tracker: Tracker, hub: FakeHub) -> RunDeps:
         git=lambda _repo: ("g" * 40, False),
         image_id=lambda: "sha256:img",
     )
+
+
+@pytest.fixture
+def base_rows_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pretend the pinned ms-swift handles micro-batches that mix voice and base rows, so tests
+    of plain OPSD with ``opsd/base.jsonl`` run. Refusal tests re-break it (``break_mixed_base``)."""
+    monkeypatch.setattr(swift_compat, "MIXED_BASE_BROKEN", frozenset())

@@ -61,6 +61,7 @@ from cx_voice.ops.queue import (
     JobQueue,
     fmt_seconds,
 )
+from cx_voice.train import swift_compat
 
 EXIT_OK, EXIT_ERROR, EXIT_REFUSED = 0, 1, 3
 DATASET_VERSION_TAG = "cxv.dataset_version"  # not `dataset_version`: `cxv data approve` searches it
@@ -284,6 +285,17 @@ def kind_of(cfg: Mapping[str, Any]) -> Kind:
 
 def variant_of(swift_yaml: Path) -> str:
     return "grounded" if swift_yaml.stem.endswith("-grounded") else "plain"
+
+
+MIXED_BASE_MESSAGE = (
+    "plain OPSD with opsd/base.jsonl crashes at the first micro-batch that mixes voice and base "
+    f"rows at the pinned ms-swift ({swift_compat.MSWIFT_PIN[:7]}): the GKD helper encodes a "
+    "teacher view for every row (swift/rlhf_trainers/gkd_helpers.py:65-76), base rows have "
+    "teacher_messages=None (swift/rl_core/data.py:97-98,117) and "
+    "swift/rlhf_trainers/utils.py:903 raises. Use --no-base. The refusal lifts when the pin is "
+    "bumped to an ms-swift where tests/test_smoke_opsd.py::test_opsd_smoke_mixed_rows passes: "
+    "remove the pin from MIXED_BASE_BROKEN (src/cx_voice/train/swift_compat.py)"
+)
 
 
 def file_plan(kind: Kind, variant: str, no_base: bool = False) -> FilePlan:
@@ -656,6 +668,8 @@ def prepare(
             f"-grounded); this is a {variant} {kind} run"
         )
     plan = file_plan(kind, variant, opts.no_base)
+    if "opsd/base.jsonl" in plan.dataset and swift_compat.mixed_base_broken():
+        raise Refused(MIXED_BASE_MESSAGE)
     adapter = resolve_adapter(deps, opts.adapter) if opts.adapter else None
     prov = provenance(status, opts.allow_unapproved, adapter)
     run_id = new_run_id(deps, kind)
