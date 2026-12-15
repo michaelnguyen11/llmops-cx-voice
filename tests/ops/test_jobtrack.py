@@ -10,10 +10,10 @@ from collections.abc import Callable, Iterator, Mapping, MutableMapping
 from pathlib import Path
 
 import pytest
-from fakes import write_meminfo
+from fakes import FakeServe, write_meminfo
 
 from cx_voice.common.env import Settings
-from cx_voice.common.tracking import Tracker
+from cx_voice.common.tracking import Tracker, TrackingError
 from cx_voice.ops import jobtrack, launcher
 from cx_voice.ops import queue as queue_mod
 from cx_voice.ops.jobtrack import GpuPoller, GpuUnavailable, JobSampler, cmd_kind
@@ -451,7 +451,7 @@ def test_reconcile_stops_after_the_first_failing_close(
 
     def down(run_id: str) -> None:
         calls.append(run_id)
-        raise RuntimeError("down")
+        raise TimeoutError("down")
 
     for n in range(3):
         job = queue.submit(["true"], env={"MLFLOW_RUN_ID": f"r{n}"})
@@ -775,3 +775,289 @@ def test_image_job_survives_a_broken_container_probe(
     assert queue.status(job.job_id).status == DONE
     assert "leftover1" in (docker_dir / "kills").read_text()  # the cleanup kill still ran
     assert elapsed < 5.0  # stop() waited at most join_s for the stuck poller thread
+
+
+# --- R.7: train parent and queued-cancel runs are closed by the worker ---
+TRAIN_ENV = {"MLFLOW_RUN_ID": "child", "CXV_PARENT_RUN_ID": "par", "CXV_TRAIN_PARENT_RUN_ID": "par"}
+
+
+class Ended:
+    def __init__(self) -> None:
+        self.finished: list[str] = []
+        self.failed: list[str] = []
+        self.killed: list[str] = []
+
+    def deps(self, make_deps: MakeDeps) -> WorkerDeps:
+        return make_deps(
+            finish_run=self.finished.append,
+            fail_run=self.failed.append,
+            kill_run=self.killed.append,
+        )
+
+
+def test_failed_train_job_ends_child_and_marked_parent_failed(
+    queue: JobQueue, make_deps: MakeDeps
+) -> None:
+    ended = Ended()
+    job = queue.submit(sh("exit 2"), env=TRAIN_ENV)
+    queue.run_next(ended.deps(make_deps))
+    assert queue.status(job.job_id).status == FAILED
+    assert sorted(ended.failed) == ["child", "par"] and not ended.killed and not ended.finished
+    assert queue.status(job.job_id).run_closed
+
+
+def test_cancelled_running_train_job_ends_parent_killed(
+    queue: JobQueue, make_deps: MakeDeps
+) -> None:
+    ended = Ended()
+    job = queue.submit(sh("sleep 30"), env=TRAIN_ENV)
+    thread = threading.Thread(target=lambda: queue.run_next(ended.deps(make_deps)))
+    thread.start()
+    for _ in range(100):
+        if queue.status(job.job_id).pid:
+            break
+        time.sleep(0.05)
+    queue.cancel(job.job_id)
+    thread.join(timeout=15)
+    assert queue.status(job.job_id).status == CANCELLED
+    assert sorted(ended.killed) == ["child", "par"] and not ended.failed
+
+
+def test_done_train_job_leaves_the_parent_open(queue: JobQueue, make_deps: MakeDeps) -> None:
+    ended = Ended()
+    job = queue.submit(["true"], env=TRAIN_ENV)
+    queue.run_next(ended.deps(make_deps))
+    assert queue.status(job.job_id).status == DONE
+    assert ended.finished == ["child"] and not ended.failed and not ended.killed
+    queue.reconcile(ended.deps(make_deps))
+    assert ended.finished == ["child"]  # nor does reconcile end it
+
+
+def test_unmarked_parent_run_id_is_never_closed(queue: JobQueue, make_deps: MakeDeps) -> None:
+    """generate/drift nest under an eval run they own: CXV_PARENT_RUN_ID alone is not closed."""
+    ended = Ended()
+    job = queue.submit(sh("exit 2"), env={"MLFLOW_RUN_ID": "child", "CXV_PARENT_RUN_ID": "eval"})
+    queue.run_next(ended.deps(make_deps))
+    assert queue.status(job.job_id).status == FAILED
+    assert ended.failed == ["child"]
+
+
+def test_marker_does_not_reach_the_job_environment(settings: Settings) -> None:
+    env = launcher.job_env(settings, {"PATH": "/usr/bin"}, "j1", TRAIN_ENV)
+    assert env["CXV_PARENT_RUN_ID"] == "par" and "CXV_TRAIN_PARENT_RUN_ID" not in env
+
+
+def test_reconcile_closes_the_parent_of_a_dead_worker(queue: JobQueue, make_deps: MakeDeps) -> None:
+    ended = Ended()
+    job = queue.submit(["true"], env=TRAIN_ENV)
+    job.status = RUNNING
+    queue._save(job)
+    queue.reconcile(ended.deps(make_deps))
+    assert sorted(ended.failed) == ["child", "par"]
+
+
+def test_queued_cancel_is_closed_by_the_running_worker_loop(
+    queue: JobQueue, make_deps: MakeDeps
+) -> None:
+    ended = Ended()
+    deps = ended.deps(make_deps)
+    queue.worker(deps, once=True)  # empty queue: the loop has started and returned
+    queued = queue.submit(["true"], env=TRAIN_ENV)
+    queue.cancel(queued.job_id)
+    queue._close_finished(deps)  # what the next loop iteration does, no worker restart
+    assert sorted(ended.killed) == ["child", "par"]
+    assert queue.status(queued.job_id).run_closed
+    queue._close_finished(deps)
+    assert len(ended.killed) == 2  # closed once
+
+
+def test_mlflow_down_is_noted_once_and_not_retried_every_poll(
+    queue: JobQueue, make_deps: MakeDeps
+) -> None:
+    calls: list[str] = []
+
+    def down(run_id: str) -> None:
+        calls.append(run_id)
+        raise TimeoutError("down")
+
+    for n in range(3):
+        queue.cancel(queue.submit(["true"], env={"MLFLOW_RUN_ID": f"r{n}"}).job_id)
+    deps = make_deps(kill_run=down)
+    for _ in range(5):
+        queue._close_finished(deps)
+    assert len(calls) == 1  # one deadline, then the retry window
+    assert all(not j.run_closed for j in queue.list())
+    notes = [j.note for j in queue.list() if "not closed" in j.note]
+    assert len(notes) == 1
+    queue._close_retry_at = 0.0
+    queue._close_finished(deps)
+    assert calls == ["r0", "r1"]  # the next scan resumes after r0 (round-robin)
+    queue._close_retry_at = 0.0
+    queue._close_finished(deps)
+    assert calls[2:] == ["r2"]
+    queue._close_retry_at = 0.0
+    queue._close_finished(deps)
+    assert calls[3:] == ["r0"]  # r0 again: still one note per job, no growth
+    assert [j.note.count("not closed") for j in queue.list()] == [1, 1, 1]
+
+
+def test_worker_loop_closes_a_job_cancelled_while_another_runs(
+    queue: JobQueue, make_deps: MakeDeps, serve: FakeServe
+) -> None:
+    """reconcile() has already run when the cancel happens: only the loop can close it."""
+    ended = Ended()
+    first = queue.submit(["true"])
+    second = queue.submit(["true"], env=TRAIN_ENV)
+    stop = serve.stop
+
+    def stop_and_cancel() -> None:
+        stop()
+        queue.cancel(second.job_id)
+
+    serve.stop = stop_and_cancel  # type: ignore[method-assign]
+    queue.worker(ended.deps(make_deps), once=True)
+    assert queue.status(first.job_id).status == DONE
+    assert queue.status(second.job_id).status == CANCELLED
+    assert sorted(ended.killed) == ["child", "par"]
+    assert queue.status(second.job_id).run_closed
+
+
+def test_failed_reconcile_close_starts_the_retry_window(
+    queue: JobQueue, make_deps: MakeDeps
+) -> None:
+    calls: list[str] = []
+
+    def down(run_id: str) -> None:
+        calls.append(run_id)
+        raise TimeoutError
+
+    queue.cancel(queue.submit(["true"], env={"MLFLOW_RUN_ID": "a"}).job_id)
+    deps = make_deps(kill_run=down)
+    queue.worker(deps, once=True)  # reconcile fails, then the loop must not retry at once
+    assert calls == ["a"]
+
+
+def test_failed_close_after_a_job_starts_the_retry_window(
+    queue: JobQueue, make_deps: MakeDeps
+) -> None:
+    calls: list[str] = []
+
+    def down(run_id: str) -> None:
+        calls.append(run_id)
+        raise TimeoutError
+
+    queue.submit(sh("exit 1"), env={"MLFLOW_RUN_ID": "a"})
+    queue.submit(sh("exit 1"), env={"MLFLOW_RUN_ID": "b"})
+    queue.worker(make_deps(fail_run=down), once=True)
+    assert calls == ["a", "b"]  # one close per job at its end, never a poll retry
+
+
+def test_a_job_that_always_fails_to_close_does_not_block_newer_jobs(
+    queue: JobQueue, make_deps: MakeDeps
+) -> None:
+    ended = Ended()
+
+    def bad(run_id: str) -> None:
+        if run_id == "bad":
+            raise ValueError("run deleted")
+        ended.killed.append(run_id)
+
+    for rid in ("bad", "good"):
+        queue.cancel(queue.submit(["true"], env={"MLFLOW_RUN_ID": rid}).job_id)
+    queue._close_finished(make_deps(kill_run=bad))
+    jobs = {j.env["MLFLOW_RUN_ID"]: j for j in queue.list()}
+    assert ended.killed == ["good"] and jobs["good"].run_closed
+    assert not jobs["bad"].run_closed and "not closed (ValueError)" in jobs["bad"].note
+
+
+def test_busy_tracking_stops_the_scan(queue: JobQueue, make_deps: MakeDeps) -> None:
+    calls: list[str] = []
+
+    def busy(run_id: str) -> None:
+        calls.append(run_id)
+        raise jobtrack.TrackingBusy("busy")
+
+    for n in range(2):
+        queue.cancel(queue.submit(["true"], env={"MLFLOW_RUN_ID": f"r{n}"}).job_id)
+    queue._close_finished(make_deps(kill_run=busy))
+    assert len(calls) == 1
+
+
+def test_not_closed_note_is_cleared_once_a_retry_succeeds(
+    queue: JobQueue, make_deps: MakeDeps
+) -> None:
+    fail = [True]
+    killed: list[str] = []
+
+    def kill(run_id: str) -> None:
+        if fail[0]:
+            raise TimeoutError
+        killed.append(run_id)
+
+    job = queue.submit(["true"], env={"MLFLOW_RUN_ID": "a"})
+    queue.cancel(job.job_id)
+    deps = make_deps(kill_run=kill)
+    queue._close_finished(deps)
+    assert "not closed" in queue.status(job.job_id).note
+    fail[0] = False
+    queue._close_retry_at = 0.0
+    queue._close_finished(deps)
+    done = queue.status(job.job_id)
+    assert killed == ["a"] and done.run_closed and "not closed" not in done.note
+
+
+def test_scan_stops_after_the_time_budget_and_resumes_round_robin(
+    queue: JobQueue, make_deps: MakeDeps
+) -> None:
+    """Slow tracking errors (a hung server) end the scan through the budget, not early."""
+    now = [1000.0]
+    calls: list[str] = []
+
+    def hung(run_id: str) -> None:
+        calls.append(run_id)
+        now[0] += 4.0  # each failing call "takes" 4 s on the injected clock
+        raise TrackingError("timed out")
+
+    queue._clock = lambda: now[0]
+    for n in range(5):
+        queue.cancel(queue.submit(["true"], env={"MLFLOW_RUN_ID": f"r{n}"}).job_id)
+    deps = make_deps(kill_run=hung, track_deadline_s=10.0)
+    queue._close_finished(deps)
+    assert calls == ["r0", "r1", "r2"]  # 12 s used >= 10 s budget
+    now[0] += queue_mod.CLOSE_RETRY_S
+    queue._close_finished(deps)
+    assert calls[3:] == ["r3", "r4", "r0"]  # resumes after r2, wraps round
+
+
+def test_fast_tracking_errors_do_not_stop_the_scan(queue: JobQueue, make_deps: MakeDeps) -> None:
+    """Connection refused or a server-side refusal fails at once: every job is tried."""
+    calls: list[str] = []
+
+    def refused(run_id: str) -> None:
+        calls.append(run_id)
+        raise TrackingError("refused")
+
+    for n in range(4):
+        queue.cancel(queue.submit(["true"], env={"MLFLOW_RUN_ID": f"r{n}"}).job_id)
+    queue._close_finished(make_deps(kill_run=refused))
+    assert calls == ["r0", "r1", "r2", "r3"]
+
+
+def test_a_job_mlflow_always_refuses_never_blocks_a_newer_one(
+    queue: JobQueue, make_deps: MakeDeps
+) -> None:
+    killed: list[str] = []
+
+    def kill(run_id: str) -> None:
+        if run_id == "bad":
+            raise TrackingError("403")
+        killed.append(run_id)
+
+    for rid in ("bad", "new"):
+        queue.cancel(queue.submit(["true"], env={"MLFLOW_RUN_ID": rid}).job_id)
+    deps = make_deps(kill_run=kill)
+    for _ in range(3):
+        queue._close_retry_at = 0.0
+        queue._close_finished(deps)
+    jobs = {j.env["MLFLOW_RUN_ID"]: j for j in queue.list()}
+    assert killed == ["new"] and jobs["new"].run_closed and not jobs["bad"].run_closed

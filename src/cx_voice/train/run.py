@@ -56,6 +56,7 @@ from cx_voice.ops.queue import (
     FAILED,
     QUEUED,
     RUNNING,
+    TRAIN_PARENT_ENV,
     Job,
     JobQueue,
     fmt_seconds,
@@ -1028,6 +1029,7 @@ def _start(deps: RunDeps, opts: RunOptions, prep: Prepared) -> dict[str, str]:
             {
                 "MLFLOW_RUN_ID": child,
                 "CXV_PARENT_RUN_ID": parent,
+                TRAIN_PARENT_ENV: parent,  # the queue ends it if the job fails or is cancelled
                 **job_context_env(prep.tags),
             },
             max_seconds=opts.max_seconds,
