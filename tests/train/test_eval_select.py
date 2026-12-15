@@ -6,6 +6,7 @@ Lives next to the train tests to reuse their fakes (queue on disk, sqlite MLflow
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import re
 from collections.abc import Iterator, Sequence
@@ -773,15 +774,23 @@ def _retrain(deps: RunDeps, run_id: str, **state: Any) -> None:
     path.write_text(json.dumps(doc))
 
 
-def _system_shas(hub: Any, by_sha: dict[str, str]) -> None:
-    """Dataset manifests whose ``student_system_sha256`` depends on the revision read."""
+def _system_shas(
+    hub: Any, by_sha: dict[str, str], test_files: dict[str, bytes] | None = None
+) -> None:
+    """Dataset manifests whose ``student_system_sha256`` depends on the revision read, and the
+    ``sft/test.jsonl`` bytes of each revision in ``test_files`` (others unreadable)."""
     plain = hub.read_file
+    tests = test_files or {}
 
     def read_file(repo_id: str, repo_type: str, path: str, revision: str) -> bytes:
         if repo_type == "dataset" and path == "manifest.json":
             if revision not in by_sha:
                 raise FileNotFoundError(revision)
             return json.dumps({"student_system_sha256": by_sha[revision]}).encode()
+        if repo_type == "dataset" and path == "sft/test.jsonl":
+            if revision not in tests:
+                raise FileNotFoundError(revision)
+            return tests[revision]
         return plain(repo_id, repo_type, path, revision)
 
     hub.read_file = read_file
@@ -955,3 +964,100 @@ def test_resumed_eval_run_from_before_the_check_gets_the_rendering_params(
     got = tracker.client.get_run(run_id).data.params
     assert got["candidate_student_system_sha256"] == "a" * 64
     assert got["candidate_dataset"] == DATASET
+
+
+# --- equivalent dataset (v3c on a v3b set) ----------------------------------------------------
+
+V3C = "c" * 40
+
+
+def _source_bytes(selection: Path) -> bytes:
+    """The test file the ``selection`` fixture was built from."""
+    return (selection.parent.parent / "data" / "sft" / "test.jsonl").read_bytes()
+
+
+def test_equivalent_dataset_runs_and_is_tagged_equivalent(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path, tracker: Tracker
+) -> None:
+    """Same system prompts and a byte-identical sft/test.jsonl: accepted without the flag."""
+    src = _source_bytes(selection)
+    _retrain(deps, CAND, data_sha=V3C, data_tag="v3c")
+    _system_shas(deps.hub, {DATA_SHA: "a" * 64, V3C: "a" * 64}, {V3C: src})
+    run(deps, opts(selection, wait=False))
+    finish(deps, "x")
+    code, res = run(deps, opts(selection))
+    assert code == 0 and res["status"] == "finished", res
+    digest = hashlib.sha256(src).hexdigest()
+    summary = Path(res["summary"]).read_text()
+    assert "Equivalent dataset: same system prompts" in summary
+    assert f"`{digest[:12]}`" in summary and "MISMATCH" not in summary
+    r = tracker.client.get_run(res["mlflow_run_id"])
+    assert r.data.tags["cxv.rendering_match"] == "equivalent"
+    assert r.data.params["candidate_test_sha256"] == digest
+    assert r.data.params["selection_source_sha256"] == digest
+    report = tracker.load_json_artifact(res["mlflow_run_id"], "select/report.json")
+    rendering = report["rendering"]
+    assert rendering["equivalent"] is True and rendering["match"] is False
+    assert rendering["overridden"] is False and rendering["problems"] == []
+
+
+def test_equivalent_hashes_but_another_test_file_is_refused(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path
+) -> None:
+    _retrain(deps, CAND, data_sha=V3C, data_tag="v3c")
+    _system_shas(deps.hub, {DATA_SHA: "a" * 64, V3C: "a" * 64}, {V3C: b"another test split"})
+    code, out = run(deps, opts(selection, wait=False))
+    assert code == 3, out
+    assert "sft/test.jsonl sha256" in out["error"] and "(selection source)" in out["error"]
+    assert jobs(deps) == []
+
+
+def test_same_test_file_but_another_system_hash_is_refused(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path
+) -> None:
+    _retrain(deps, CAND, data_sha=V3C, data_tag="v3c")
+    _system_shas(deps.hub, {DATA_SHA: "a" * 64, V3C: "b" * 64}, {V3C: _source_bytes(selection)})
+    code, out = run(deps, opts(selection, wait=False))
+    assert code == 3, out
+    assert f"student_system_sha256 {'b' * 12} (candidate) != {'a' * 12}" in out["error"]
+    assert jobs(deps) == []
+
+
+@pytest.mark.parametrize("unknown", ["system_hash", "test_file"])
+def test_unknown_hash_or_test_file_is_refused(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path, unknown: str
+) -> None:
+    _retrain(deps, CAND, data_sha=V3C, data_tag="v3c")
+    if unknown == "system_hash":  # the candidate manifest is unreadable, the test file matches
+        _system_shas(deps.hub, {DATA_SHA: "a" * 64}, {V3C: _source_bytes(selection)})
+        expected = "student_system_sha256 unknown"
+    else:  # hashes match, the candidate's test file is unreadable
+        _system_shas(deps.hub, {DATA_SHA: "a" * 64, V3C: "a" * 64})
+        expected = "test file sha256 unknown"
+    code, out = run(deps, opts(selection, wait=False))
+    assert code == 3 and expected in out["error"], out
+    assert jobs(deps) == []
+
+
+def test_selection_manifest_without_a_source_sha_is_refused(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path
+) -> None:
+    manifest_path = selection.with_suffix(".json")
+    doc = json.loads(manifest_path.read_text())
+    doc.pop("source_sha256")
+    manifest_path.write_text(json.dumps(doc))
+    _retrain(deps, CAND, data_sha=V3C, data_tag="v3c")
+    _system_shas(deps.hub, {DATA_SHA: "a" * 64, V3C: "a" * 64}, {V3C: _source_bytes(selection)})
+    code, out = run(deps, opts(selection, wait=False))
+    assert code == 3 and "test file sha256 unknown" in out["error"], out
+
+
+def test_same_dataset_records_the_test_sha_as_not_checked(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path, tracker: Tracker
+) -> None:
+    _system_shas(deps.hub, {DATA_SHA: "a" * 64})
+    code, out = run(deps, opts(selection, wait=False))
+    assert code == 0, out
+    params = tracker.client.get_run(out["mlflow_run_id"]).data.params
+    assert params["candidate_test_sha256"] == "not checked (same dataset)"
+    assert params["selection_source_sha256"] == hashlib.sha256(_source_bytes(selection)).hexdigest()
