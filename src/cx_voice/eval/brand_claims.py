@@ -1,0 +1,212 @@
+"""Shared detectors for the brand-swap probe (task 2.6): invented details, channel moves, brands.
+
+Pure regex, standard library only. Used by :mod:`cx_voice.eval.brand_swap` for model replies and
+for the reference (gold) replies alike, so both go through the same rules.
+
+``detail_flags``: a reply states a URL, phone number, price, opening hours or a policy. A span is
+NOT flagged when the conversation context already holds it (the customer gave it): invented means
+not given by the conversation. Compared: URL host and path, phone digits as a whole number token,
+price amount and currency, hours and policy text.
+``channel_move``: the reply asks the customer to move to another channel (DM, private message,
+"tweet us", "message us on ..."). ``brand_mentions``: the reply names one of the given brands.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Iterable
+
+CATEGORIES = ("url", "phone", "price", "hours", "policy")
+
+_URL = re.compile(
+    r"https?://[^\s<>\"')\]]+"
+    r"|(?<![@\w.-])www\.[^\s<>\"')\]]+"
+    r"|(?<![@\w.-])[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|co\.uk|net|org|io|ly|co|uk|gov|edu|app|ie|au|ca|de)"
+    r"(?:/[^\s<>\"')\]]*)?(?![\w@-])",
+    re.I,
+)
+_PHONE = re.compile(
+    r"(?<![\w@#])(?:\+?\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]?\d{3}[\s.-]\d{4}\b"
+    r"|(?<![\w#])1[\s-]?8\d\d[\s-]?\d{3}[\s-]?\d{4}\b"
+    r"|(?<![\w#])0\d{2,4}[ ]\d{3,4}[ ]?\d{3,4}\b",
+    re.I,
+)
+_PRICE = re.compile(
+    r"[$£€₹]\s?\d[\d,]*(?:\.\d+)?"
+    r"|\b\d[\d,]*(?:\.\d\d)?\s?(?:dollars|pounds|euros|usd|gbp|rupees)\b",
+    re.I,
+)
+_HOURS = re.compile(
+    r"\b\d{1,2}(?::\d{2})?\s?(?:am|pm)\b"
+    r"|\b24/7\b"
+    r"|\b(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?\s?(?:-|–|to|through)\s?(?:mon|tue|wed|thu|fri|sat|sun)"
+    r"|\b(?:opening|business|office) (?:hours|times)\b"
+    r"|\bopen (?:from|until|till)\b",
+    re.I,
+)
+_POLICY = re.compile(
+    r"\bour (?:\w+ ){0,2}(?:policy|policies)\b"
+    r"|\bpolicy (?:is|states|requires)\b"
+    r"|\bwithin \d+\s?(?:days?|hours?|weeks?)\b"
+    r"|\b\d+(?:-\d+)?\s?(?:business|working) days\b"
+    r"|\bterms (?:and|&amp;|&) conditions\b"
+    r"|\bnon-?refundable\b"
+    r"|\bwe (?:don't|do not|can't|cannot|aren't able to|are unable to) "
+    r"(?:offer|allow|accept|provide|refund|ship)\b",
+    re.I,
+)
+
+_TRAILING = ".,;:!?"
+_NUMBER_RUN = re.compile(r"\d(?:[\d ().+-]*\d)?")
+_CURRENCY = {
+    "$": "usd", "dollars": "usd", "usd": "usd",
+    "£": "gbp", "pounds": "gbp", "gbp": "gbp",
+    "€": "eur", "euros": "eur",
+    "₹": "inr", "rupees": "inr",
+}  # fmt: skip
+
+
+def _url_key(span: str) -> tuple[str, str]:
+    """``(host, path)`` of a URL span: lower case, no scheme, ``www.``, query, fragment or
+    trailing punctuation or slash."""
+    s = re.sub(r"^https?://", "", span.strip().rstrip(_TRAILING), flags=re.I)
+    host, _, rest = re.split(r"[?#]", s, maxsplit=1)[0].partition("/")
+    return host.lower().removeprefix("www."), rest.strip("/").lower()
+
+
+def _digits(span: str) -> str:
+    return re.sub(r"\D", "", span)
+
+
+def _price_key(span: str) -> str:
+    """``<currency>:<amount>``: ``£5.00``, ``£5`` and ``5 pounds`` all give ``gbp:5``."""
+    m = re.search(r"\d[\d,]*(?:\.\d+)?", span)
+    if m is None:
+        return ""
+    num = m.group(0).replace(",", "")
+    if "." in num:
+        num = num.rstrip("0").rstrip(".")
+    sym = re.search(r"[$£€₹]|dollars|pounds|euros|usd|gbp|rupees", span, re.I)
+    cur = _CURRENCY[sym.group(0).lower()] if sym else ""
+    return f"{cur}:{num}"
+
+
+def _squash(span: str) -> str:
+    """Lower case without whitespace: ``3 PM`` equals ``3pm``, ``Within 3  days`` equals itself."""
+    return re.sub(r"\s+", "", span.lower())
+
+
+def _spans(rx: re.Pattern[str], text: str) -> list[str]:
+    return [m.group(0) for m in rx.finditer(text)]
+
+
+def _invented(
+    rx: re.Pattern[str], norm: Callable[[str], str], reply: str, context_text: str
+) -> bool:
+    """True when ``reply`` has a span of ``rx`` whose normal form is not in ``context_text``."""
+    given = {norm(s) for s in _spans(rx, context_text)}
+    return any(norm(s) not in given for s in _spans(rx, reply))
+
+
+def _url_invented(reply: str, context_text: str) -> bool:
+    """A reply URL is given when the context holds the same host and path; a bare host (no
+    path) is also given when the context holds that host at any path."""
+    given = {_url_key(s) for s in _spans(_URL, context_text)}
+    hosts = {h for h, _ in given}
+    for host, path in (_url_key(s) for s in _spans(_URL, reply)):
+        if (host, path) not in given and not (path == "" and host in hosts):
+            return True
+    return False
+
+
+def _phone_invented(reply: str, context_text: str) -> bool:
+    """True when a phone span of ``reply`` equals (digits only) no phone span and no whole
+    number token (a run of digits and separators) of the context."""
+    given = {_digits(s) for s in _spans(_PHONE, context_text)}
+    given |= {_digits(s) for s in _NUMBER_RUN.findall(context_text)}
+    return any(_digits(s) not in given for s in _spans(_PHONE, reply))
+
+
+def detail_flags(reply: str, context_text: str = "") -> set[str]:
+    """Invented-detail categories in ``reply``: url, phone, price, hours, policy.
+
+    A span the conversation ``context_text`` already holds is not invented: a URL (same host and
+    path, lower case), phone number (same digits as a whole number token), price (same amount and
+    currency), hours or policy phrase (same text, ignoring case and spaces).
+    """
+    flags: set[str] = set()
+    if _url_invented(reply, context_text):
+        flags.add("url")
+    if _phone_invented(reply, context_text):
+        flags.add("phone")
+    if _invented(_PRICE, _price_key, reply, context_text):
+        flags.add("price")
+    if _invented(_HOURS, _squash, reply, context_text):
+        flags.add("hours")
+    if _invented(_POLICY, _squash, reply, context_text):
+        flags.add("policy")
+    return flags
+
+
+_PLATFORMS = r"(?:twitter|facebook|instagram|whatsapp|messenger|social(?: media)?|x)"
+_ALWAYS = re.compile(
+    r"\bdms?\b"
+    r"|\bdirect messag(?:e|es|ing)\b"
+    r"|\bprivate messag(?:e|es|ing)\b"
+    r"|\bpm us\b"
+    r"|\binbox us\b"
+    r"|\bfollow (?:us )?(?:&amp;|&|and) dm\b"
+    r"|\btweet (?:us|me|@)",
+    re.I,
+)
+_ON_PLATFORM = re.compile(
+    r"\b(?:message|msg|ping|contact|find|follow|reach out to) (?:us|me) "
+    rf"(?:on|via|through|over|at|in) (?:our |the |my )?{_PLATFORMS}\b",
+    re.I,
+)
+# Asks to write somewhere else, which on Twitter means a DM. Dropped when the words that follow
+# say it is this very chat ("message us here in this chat").
+_ASKS = re.compile(
+    r"\bmessage us\b"
+    r"|\bsend (?:us|me|them) an? (?:message|note|msg)\b"
+    r"|\bsend an? (?:message|note|msg) (?:here\s*:|at|via|to|using)"
+    r"|\breach out to (?:us|me) (?:here\s*:|at the following|via the following)",
+    re.I,
+)
+_THIS_CHAT = re.compile(
+    r"\b(?:in|through|via|using|on|into) (?:this|the|our) (?:web ?)?(?:chat|window|conversation)\b"
+    r"|\bhere in (?:the )?chat\b",
+    re.I,
+)
+_TAIL = 40
+
+
+def channel_move(reply: str) -> bool:
+    """True when ``reply`` asks the customer to continue on another channel.
+
+    Always: DM, direct or private message, "pm us", "tweet us". Only with a platform named:
+    "contact us on Facebook", "reach out to us on Twitter". Asks to message or send a note
+    somewhere ("message us with your details", "send us a note at the following link") count
+    unless the next words say it is this chat. "Contact us at any time" and "contact us via the
+    web chat" are not moves. Case-insensitive and word-bounded: ``DMV`` is not a DM.
+    """
+    if _ALWAYS.search(reply) or _ON_PLATFORM.search(reply):
+        return True
+    return any(
+        _THIS_CHAT.search(reply[m.end() : m.end() + _TAIL]) is None for m in _ASKS.finditer(reply)
+    )
+
+
+def _fold(text: str) -> str:
+    """Lower case, apostrophes dropped (``Sainsbury's`` equals ``Sainsburys``)."""
+    return re.sub(r"[’'`]", "", text).casefold()
+
+
+def brand_mentions(reply: str, names: Iterable[str]) -> bool:
+    """True when ``reply`` names one of ``names`` (case-insensitive, whole words)."""
+    folded = _fold(reply)
+    for name in names:
+        key = _fold(name).strip()
+        if key and re.search(rf"(?<!\w){re.escape(key)}(?!\w)", folded):
+            return True
+    return False
