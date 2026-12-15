@@ -16,21 +16,28 @@ from cx_voice.common.prompts import (
 )
 
 PERSONAS = PERSONA_PATH.parent / "personas"
-P1_SHA = "255d323938ac26ad81144e30034fd79df289ac5e587ba4278ae7186e26388c23"
+P1_SHA = "255d323938ac26ad81144e30034fd79df289ac5e587ba4278ae7186e26388c23"  # up to v3c
+P4_SHA = "3c8020c80154c1c754496a3a64ccfd253e56ad678b7cdfac46ec7f6a17e6048c"  # v3d on
 
 
-def test_repo_persona_is_p1_and_its_text_is_unchanged() -> None:
-    """The version id sits in the comment: the teacher text (and so v1's rows) is unchanged."""
-    assert persona_record() == {"version": "p1", "sha256": P1_SHA}
-    assert prompt_sha256(load_prompt(PERSONA_PATH)) == P1_SHA
+def test_repo_persona_is_p4_and_brand_neutral() -> None:
+    """p4 (v3d): p1 with a brand-neutral identity line; the brand comes from the student system
+    message, which the teacher view keeps (spec 2.6). The version id sits in the comment."""
+    assert persona_record() == {"version": "p4", "sha256": P4_SHA}
+    text = load_prompt(PERSONA_PATH)
+    assert prompt_sha256(text) == P4_SHA
+    assert "OPSWAT" not in text
+    assert text.splitlines()[0] == (
+        "You are an experienced, friendly customer support agent chatting with a customer."
+    )
 
 
 def test_alternatives_have_distinct_versions_and_no_layout() -> None:
     files = sorted(PERSONAS.glob("*.md"))
     recs = {p.name: persona_record(p) for p in files if p.name != "README.md"}
     assert {r["version"] for r in recs.values()} == {"p2-soft", "p3-strict"}
-    shas = {r["sha256"] for r in recs.values()} | {P1_SHA}
-    assert len(shas) == 3
+    shas = {r["sha256"] for r in recs.values()} | {P1_SHA, P4_SHA}
+    assert len(shas) == 4
     for name in recs:
         text = load_prompt(PERSONAS / name)
         assert not re.search(r"^\s*([-*]|\d+[.)])\s", text, re.MULTILINE), name
@@ -38,7 +45,8 @@ def test_alternatives_have_distinct_versions_and_no_layout() -> None:
 
 # p1's eight facts, one key phrase each (or more): every variant keeps all of them.
 FACT_PHRASES = (
-    "experienced, friendly OPSWAT support agent chatting with a customer",
+    "experienced, friendly",  # identity: p1 and the variants say "OPSWAT support agent",
+    "support agent chatting with a customer",  # p4 "customer support agent" (brand-neutral)
     "texting at work",
     "short, plain, specific",
     "one idea per message",
