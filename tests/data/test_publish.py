@@ -174,6 +174,51 @@ def test_next_version_and_taken_version(tracker: Tracker, built: BuildResult) ->
         run_publish(hub, tracker, built, "v3")
 
 
+def test_next_version_ignores_variant_tags() -> None:
+    assert pub.next_version(["v1", "v2", "v3", "v3b"]) == "v4"
+    assert pub.next_version(["v3b"]) == "v1"
+
+
+@pytest.mark.parametrize("bad", ["v3B", "v3bb", "v3-b", "vb", "3b", "eval-v3b", "v3b-approved"])
+def test_publish_refuses_malformed_version(tracker: Tracker, built: BuildResult, bad: str) -> None:
+    hub = FakeHub()
+    with pytest.raises((ValueError, PublishRefused), match="invalid tag|not a free"):
+        run_publish(hub, tracker, built, bad)
+    assert hub.uploads == [] and hub.tags == {}
+
+
+def test_publish_variant_version_free_or_taken(tracker: Tracker, built: BuildResult) -> None:
+    hub = FakeHub()
+    hub.tags = {"v3": "3" * 40, "v3b": "b" * 40}
+    with pytest.raises(PublishRefused, match="not a free"):
+        run_publish(hub, tracker, built, "v3b")
+    del hub.tags["v3b"]
+    done = run_publish(hub, tracker, built, "v3b")
+    assert done.version == "v3b" and hub.tags["v3b"] == done.revision
+    assert hub.tags["v3"] == "3" * 40
+    assert tracker.get_run_tags(done.run_id)["dataset_version"] == "v3b"
+
+
+def test_approve_variant_uses_its_own_tag(tracker: Tracker, built: BuildResult) -> None:
+    hub = FakeHub()
+    done = run_publish(hub, tracker, built, "v3b")
+    hub.tags["v3-approved"] = "3" * 40  # another version's approval does not count
+    out = pub.approve(hub, tracker, REPO, "v3b")  # type: ignore[arg-type]
+    assert not out.already and hub.tags["v3b-approved"] == done.revision
+    assert hub.tags["v3-approved"] == "3" * 40
+    assert pub.approve(hub, tracker, REPO, "v3b").already  # type: ignore[arg-type]
+
+
+def test_approve_base_is_not_satisfied_by_variant_approval(
+    tracker: Tracker, built: BuildResult
+) -> None:
+    hub = FakeHub()
+    done = run_publish(hub, tracker, built, "v3")
+    hub.tags["v3b-approved"] = done.revision
+    out = pub.approve(hub, tracker, REPO, "v3")  # type: ignore[arg-type]
+    assert not out.already and hub.tags["v3-approved"] == done.revision
+
+
 def test_grounded_build_with_prompt_v2_is_published(tracker: Tracker, built: BuildResult) -> None:
     """G.5: target rule 3 exists, so the N6 guard is removed and a grounded build publishes."""
     from cx_voice.common.rag_prompt import TEMPLATE_ID

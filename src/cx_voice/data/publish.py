@@ -52,7 +52,8 @@ these are ever pruned by a publish; ``README.md``, ``.gitattributes``, ``manifes
 anything else at the root are never deleted."""
 RUN_NAME_PREFIX = "data-build"
 VERSION_TAG = "dataset_version"
-_VERSION = re.compile(r"^v(\d+)$")
+_VERSION = re.compile(r"^v\d+[a-z]?$")  # vN, or vN plus a letter: an experiment variant
+_INT_VERSION = re.compile(r"^v(\d+)$")  # next_version counts only these
 EvalState = Literal["new", "identical", "skipped", "untagged_provisional"]
 """``skipped``: a partial build; ``eval-vE`` is neither checked nor created.
 ``untagged_provisional``: the grounded eval is provisional, so neither eval tag is created."""
@@ -87,7 +88,7 @@ class Published:
 
 
 def next_version(tags: list[str]) -> str:
-    nums = [int(m.group(1)) for t in tags if (m := _VERSION.fullmatch(t))]
+    nums = [int(m.group(1)) for t in tags if (m := _INT_VERSION.fullmatch(t))]
     return f"v{max(nums, default=0) + 1}"
 
 

@@ -19,6 +19,23 @@ def test_check_tag() -> None:
             check_tag(bad)
 
 
+def test_check_tag_variant_suffix() -> None:
+    assert check_tag("v3b") == "v3b"
+    assert check_tag("v3b-approved") == "v3b-approved"
+    for bad in (
+        "v3B",
+        "v3bb",
+        "v3-b",
+        "vb",
+        "3b",
+        "eval-v3b",
+        "eval-grounded-v3b",
+        "v3b-approved-x",
+    ):
+        with pytest.raises(ValueError):
+            check_tag(bad)
+
+
 def test_ensure_repo_private_exist_ok() -> None:
     api = MagicMock()
     HubClient("tok", api).ensure_repo("acme/x", "model")

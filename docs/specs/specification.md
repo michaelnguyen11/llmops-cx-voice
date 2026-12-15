@@ -574,7 +574,7 @@ Validation rules carried over from ADR-010: unknown keys fail; `thinking: true` 
 
 | Thing | Pattern | Example |
 |---|---|---|
-| Dataset repo / version | `<hf-org>/cx-voice-data` / tag `vN`; approved = `vN-approved` + MLflow tag | `v3` |
+| Dataset repo / version | `<hf-org>/cx-voice-data` / tag `vN`, or `vN` plus one lowercase letter for an experiment variant of N (`v3b`); `next_version` counts only the integer tags (`v1`, `v2`, `v3`, `v3b` give `v4`); approved = `<tag>-approved` (exact: `v3-approved` never approves `v3b`) + MLflow tag. Model tags `vK` take no suffix | `v3`, `v3b` |
 | Eval set | tag `eval-vE` in the dataset repo; frozen once tagged, a changed eval file needs a new `E` (§2.4) | `eval-v1` |
 | Grounded eval set | file `grounded/eval/eval-grounded-vE.jsonl`, tag `eval-grounded-vE` in the dataset repo, created only for a final (scored) freeze; key (template id, `E`) in the local freeze index `$CXV_RUNS_DIR/freeze/` (§2.4 Grounded eval freeze) | `eval-grounded-v2` (provisional, not tagged) |
 | Model repo | `<hf-org>/cx-voice-<base>` | `cx-voice-qwen35-4b` |
