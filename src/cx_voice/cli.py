@@ -346,6 +346,14 @@ def train_run(
     sweep_arm: Annotated[
         str | None, typer.Option("--sweep-arm", help="Tag cxv.sweep_arm on both runs")
     ] = None,
+    no_base: Annotated[
+        bool,
+        typer.Option(
+            "--no-base",
+            help="Plain OPSD only: train on opsd/voice.jsonl alone, leave out opsd/base.jsonl "
+            "(tagged cxv.opsd_base=off); refused for SFT and grounded runs",
+        ),
+    ] = False,
 ) -> None:
     """Inject run keys, open the MLflow parent run, queue `swift sft|rlhf`, push the adapter.
 
@@ -357,7 +365,7 @@ def train_run(
     opts = train.RunOptions(
         swift_yaml, data, adapter, dry_run, max_steps, push, wait,
         allow_unapproved_dataset, session, task, pr, val_subset, max_seconds,
-        tuple(set_ or ()), sweep, sweep_arm,
+        tuple(set_ or ()), sweep, sweep_arm, no_base,
     )  # fmt: skip
     code, payload = train.run_train(_train_deps(_settings()), opts, _err)
     _emit(payload, code)

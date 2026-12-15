@@ -1082,6 +1082,53 @@ def test_train_files_tag_on_both_runs(deps: RunDeps, tracker: Tracker, hub: Fake
         assert tags_of(tracker, rid)["cxv.train_files"] == "sft/train.jsonl,sft/base.jsonl"
 
 
+# --- --no-base: plain OPSD without opsd/base.jsonl (task 3.1) ---------------------------------
+
+
+def test_no_base_drops_opsd_base_and_is_recorded(deps: RunDeps, tracker: Tracker) -> None:
+    code, dry = run(deps, OPSD, dry_run=True, no_base=True)
+    assert code == 0 and dry["train_files"] == ["opsd/voice.jsonl"] and dry["opsd_base"] == "off"
+    resolved = yaml.safe_load(Path(dry["resolved"]).read_text())
+    data = deps.settings.cxv_runs_dir / dry["run_id"] / "inputs" / "data"
+    assert resolved["dataset"] == [str(data / "opsd/voice.jsonl")]
+    lineage = json.loads((deps.settings.cxv_runs_dir / dry["run_id"] / "lineage.json").read_text())
+    assert lineage["train_files"] == ["opsd/voice.jsonl"] and lineage["opsd_base"] == "off"
+    _, default = run(deps, OPSD, dry_run=True)
+    assert default["train_files"] == ["opsd/voice.jsonl", "opsd/base.jsonl"]
+    assert default["opsd_base"] == "on"
+    assert default["config_hash"] != dry["config_hash"]  # distinguishable by hash
+    _, out = run(deps, OPSD, no_base=True)
+    assert state_of(deps, out["run_id"])["train_files"] == ["opsd/voice.jsonl"]
+    assert state_of(deps, out["run_id"])["opsd_base"] == "off"
+    for rid in (out["parent_run_id"], out["child_run_id"]):
+        tags = tags_of(tracker, rid)
+        assert tags["cxv.train_files"] == "opsd/voice.jsonl" and tags["cxv.opsd_base"] == "off"
+
+
+def test_default_opsd_run_tags_base_on(deps: RunDeps, tracker: Tracker) -> None:
+    _, out = run(deps, OPSD)
+    tags = tags_of(tracker, out["parent_run_id"])
+    assert tags["cxv.train_files"] == "opsd/voice.jsonl,opsd/base.jsonl"
+    assert tags["cxv.opsd_base"] == "on"
+    assert state_of(deps, out["run_id"])["opsd_base"] == "on"
+
+
+@pytest.mark.parametrize("swift", [SFT, SFT_G, OPSD_G])
+def test_no_base_refused_outside_plain_opsd(deps: RunDeps, swift: Path, tracker: Tracker) -> None:
+    before = n_runs(tracker)
+    code, out = run(deps, swift, no_base=True)
+    assert code == 3 and out["status"] == "refused" and "--no-base" in out["error"]
+    assert n_runs(tracker) == before
+    assert not deps.settings.cxv_runs_dir.exists()  # refused before any run dir
+
+
+def test_non_opsd_runs_have_no_opsd_base_tag(deps: RunDeps, tracker: Tracker) -> None:
+    _, out = run(deps, SFT)
+    assert "cxv.opsd_base" not in tags_of(tracker, out["parent_run_id"])
+    _, g = run(deps, OPSD_G)
+    assert "cxv.opsd_base" not in tags_of(tracker, g["parent_run_id"])
+
+
 # --- --max-seconds: hard stop enforced by the queue worker ------------------------------------
 
 

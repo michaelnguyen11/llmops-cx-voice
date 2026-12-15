@@ -798,3 +798,10 @@ def test_recorded_adapter_matches_through_a_symlinked_runs_dir(
     assert gen.gen_dir_of_adapter(opsd_run, ckpt) == opsd_run / "generate-checkpoint-10"
     code, err = gen.generate(deps, gen_opts(adapter=ckpt), lambda _m: None)
     assert code == 3 and "already records" in err["error"] and out["job_id"]
+
+
+def test_run_tags_copy_opsd_base_only_when_recorded() -> None:
+    state = {"parent_run_id": "p", "run_id": "r"}
+    plain = gen.run_tags(state, {}, "sft/test.jsonl", "s" * 64, Path("a"))
+    off = gen.run_tags({**state, "opsd_base": "off"}, {}, "sft/test.jsonl", "s" * 64, Path("a"))
+    assert "cxv.opsd_base" not in plain and off["cxv.opsd_base"] == "off"

@@ -433,6 +433,7 @@ def run_tags(
         ("cxv.data_tag", "data_tag"),
         ("cxv.data_sha", "data_sha"),
         ("cxv.config_hash", "config_hash"),
+        ("cxv.opsd_base", "opsd_base"),  # plain OPSD: on/off, to compare runs with and without base
     ):
         if state.get(key):
             tags[tag] = str(state[key])

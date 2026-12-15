@@ -33,7 +33,7 @@ import re
 import secrets
 import shutil
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -163,6 +163,8 @@ class RunOptions:
     """Tag ``cxv.sweep`` on both runs (e.g. ``r1``)."""
     sweep_arm: str | None = None
     """Tag ``cxv.sweep_arm`` on both runs (the arm within the sweep, e.g. ``r1a``)."""
+    no_base: bool = False
+    """Leave ``opsd/base.jsonl`` out of a plain OPSD run (3.1); refused for SFT, grounded."""
 
 
 @dataclass
@@ -284,8 +286,10 @@ def variant_of(swift_yaml: Path) -> str:
     return "grounded" if swift_yaml.stem.endswith("-grounded") else "plain"
 
 
-def file_plan(kind: Kind, variant: str) -> FilePlan:
-    """Dataset files to inject (spec 3.3); ``variant`` is ``grounded`` or ``plain``."""
+def file_plan(kind: Kind, variant: str, no_base: bool = False) -> FilePlan:
+    """Dataset files to inject (spec 3.3); ``variant`` is ``grounded`` or ``plain``.
+
+    ``no_base`` (plain OPSD only; ``--no-base``) leaves ``opsd/base.jsonl`` out."""
     pre = "grounded/" if variant == "grounded" else ""
     if kind == "sft":
         # grounded SFT has no tool file (the grounded build writes none under grounded/)
@@ -295,7 +299,16 @@ def file_plan(kind: Kind, variant: str) -> FilePlan:
         )
     if variant == "grounded":
         return FilePlan(("grounded/opsd/voice.jsonl",), None)
+    if no_base:
+        return FilePlan(("opsd/voice.jsonl",), None)
     return FilePlan(("opsd/voice.jsonl", "opsd/base.jsonl"), None)
+
+
+def opsd_base_state(kind: Kind, variant: str, train_files: Sequence[str]) -> str | None:
+    """``on`` / ``off`` for a plain OPSD run (is ``opsd/base.jsonl`` trained on); else ``None``."""
+    if kind != "rlhf" or variant != "plain":
+        return None
+    return "on" if "opsd/base.jsonl" in train_files else "off"
 
 
 def has_rows(path: Path) -> bool:
@@ -637,7 +650,12 @@ def prepare(
         if errors:
             raise Refused("--set makes the ms-swift config invalid", errors)
     kind, variant = kind_of(cfg), variant_of(opts.swift_yaml)
-    plan = file_plan(kind, variant)
+    if opts.no_base and (kind != "rlhf" or variant != "plain"):
+        raise Refused(
+            "--no-base is only for plain OPSD runs (rlhf_type set, file stem not ending "
+            f"-grounded); this is a {variant} {kind} run"
+        )
+    plan = file_plan(kind, variant, opts.no_base)
     adapter = resolve_adapter(deps, opts.adapter) if opts.adapter else None
     prov = provenance(status, opts.allow_unapproved, adapter)
     run_id = new_run_id(deps, kind)
@@ -801,6 +819,9 @@ def lineage_json(prep: Prepared) -> dict[str, Any]:
         out["start_adapter"] = prep.start_adapter
     out["val_file"] = prep.val_file
     out["val_legacy_split"] = prep.val_legacy
+    out["train_files"] = prep.train_files
+    if (base := opsd_base_state(prep.kind, prep.variant, prep.train_files)) is not None:
+        out["opsd_base"] = base
     if prep.val_subset:
         out["val_subset"] = {
             k: prep.val_subset[k] for k in ("n", "seed", "source_file", "rows_total", "sha256")
@@ -844,6 +865,8 @@ def run_tags(opts: RunOptions, prep: Prepared) -> dict[str, str]:
     if prov.partial is not None:
         tags["cxv.dataset_partial"] = "true" if prov.partial else "false"
     tags["cxv.train_files"] = ",".join(prep.train_files)
+    if (base := opsd_base_state(prep.kind, prep.variant, prep.train_files)) is not None:
+        tags["cxv.opsd_base"] = base
     if opts.sweep:
         tags["cxv.sweep"] = opts.sweep
     if opts.sweep_arm:
@@ -912,6 +935,7 @@ def _base_payload(prep: Prepared) -> dict[str, Any]:
     return {
         **note,
         "train_files": prep.train_files,
+        "opsd_base": opsd_base_state(prep.kind, prep.variant, prep.train_files),
         "run_id": prep.run_id,
         "kind": prep.kind,
         "variant": prep.variant,
@@ -1045,6 +1069,8 @@ def _initial_state(
         "max_steps": opts.max_steps,
         "max_seconds": opts.max_seconds,
         "overrides": prep.overrides,
+        "train_files": prep.train_files,
+        "opsd_base": opsd_base_state(prep.kind, prep.variant, prep.train_files),
         "val_subset": prep.val_subset,
         "val_file": prep.val_file,
         "val_legacy_split": prep.val_legacy,
