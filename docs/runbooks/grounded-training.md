@@ -7,7 +7,7 @@ ms-swift line it relies on (commit `93e0f54`).
 | Config | Command | Data (dataset `vN`) | Changes from the plain config |
 |---|---|---|---|
 | `configs/swift/sft-qwen35-4b-grounded.yaml` | `swift sft` | `grounded/sft/train.jsonl`, `grounded/sft/test.jsonl` | `max_length` 4096 → 3072 |
-| `configs/swift/opsd-qwen35-4b-grounded.yaml` | `swift rlhf --rlhf_type gkd` | `grounded/opsd/voice.jsonl`; `--adapter` = the grounded SFT LoRA | `max_completion_length` 256 → 128, `vllm_gpu_memory_utilization` 0.5 → 0.25, new `vllm_max_model_len: 4096`, new `vllm_limit_mm_per_prompt: '{"image": 0, "video": 0}'` (`max_length` stays 4096) |
+| `configs/swift/opsd-qwen35-4b-grounded.yaml` | `swift rlhf --rlhf_type gkd` | `grounded/opsd/voice.jsonl`; `--adapter` = the grounded SFT LoRA | `max_completion_length` 256 → 128, `vllm_gpu_memory_utilization` 0.5 → 0.25, new `vllm_max_model_len: 4224` (= max_length + max_completion_length, 3.1), new `vllm_limit_mm_per_prompt: '{"image": 0, "video": 0}'` (`max_length` stays 4096) |
 
 Everything else is unchanged and fixed by the owner: LoRA r64/α128 on all linear layers,
 `loss_scale: last_round` (SFT), `use_hf: true`, `enable_thinking: false`, the GB10 Conv3d plugin,
@@ -165,7 +165,7 @@ max 2,266 (teacher view 2,357).
 - `max_completion_length: 128` (OPSD): p99 of grounded targets with markers is 73–78; 128 covers
   all but 0.07%. Rollouts stop at EOS, so this only cuts runaway replies and halves the worst-case
   rollout and KL tensors against 256.
-- `vllm_max_model_len: 4096`: the default (None) lets vLLM use the model's 262,144 tokens.
+- `vllm_max_model_len: 4224` (= `max_length` 4096 + `max_completion_length` 128; was 4096 before 3.1): the default (None) lets vLLM use the model's 262,144 tokens.
   Equal to `max_length`, ms-swift caps each rollout at `max_model_len - prompt` tokens
   (`swift/infer_engine/infer_engine.py:245-256`), so the student sequence always fits the trainer.
 - `vllm_limit_mm_per_prompt: '{"image": 0, "video": 0}'`: rollouts are text only, so vLLM builds

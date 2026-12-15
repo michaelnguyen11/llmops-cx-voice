@@ -143,7 +143,7 @@ def test_opsd_dynamic_self_teacher(path: Path) -> None:
 GROUNDED_CHANGES = {
     "sft-qwen35-4b": {"max_length"},
     # 3.1: the plain OPSD config took the grounded vLLM memory keys (one GB10 memory plan).
-    "opsd-qwen35-4b": {"max_completion_length"},
+    "opsd-qwen35-4b": {"max_completion_length", "vllm_max_model_len"},
 }
 
 
@@ -166,28 +166,29 @@ MEASURED_GROUNDED_SFT_ROW_MAX = 1541
 
 
 def test_grounded_opsd_teacher_view_fits() -> None:
-    """The binding OPSD length is the TEACHER view: ms-swift encodes it with truncation 'raise'
-    and no resample (swift/rlhf_trainers/gkd_helpers.py:46), so an overflow stops the run."""
+    """Memory bound on the TEACHER view. Over-long student prompts are resampled
+    (swift/rlhf_trainers/gkd_trainer.py:306-307), the teacher view is not; at 93e0f54 the trainer
+    encodes with max_length None (swift/rlhf_trainers/rollout_mixin.py:1776-1783), so an over-long
+    teacher view does not raise but grows memory without a cap."""
     cfg = _load(CONFIG_DIR / "opsd-qwen35-4b-grounded.yaml")
     assert MEASURED_TEACHER_VIEW_MAX + cfg["max_completion_length"] <= cfg["max_length"]
-    # vLLM never yields a student sequence the trainer cannot encode
-    assert cfg["vllm_max_model_len"] == cfg["max_length"]
 
 
-OPSD_FILES = [p for p in RUNNABLE if p.name.startswith("opsd-")]
-
-
-@pytest.mark.parametrize("path", OPSD_FILES, ids=str)
+@pytest.mark.parametrize("path", RUNNABLE_OPSD, ids=lambda p: p.name)
 def test_opsd_vllm_memory(path: Path) -> None:
     cfg = _load(path)
     assert 0 < cfg["vllm_gpu_memory_utilization"] <= 0.25  # GB10 memory plan (gb10-notes.md)
     assert json.loads(cfg["vllm_limit_mm_per_prompt"]) == {"image": 0, "video": 0}
-    # Unset, vLLM sizes for the model's 262,144 tokens; = max_length, a rollout never yields a
-    # student sequence the trainer cannot encode (swift/infer_engine/infer_engine.py:245-256).
-    assert cfg["vllm_max_model_len"] == cfg["max_length"]
+    # max_length bounds the prompt and the completion comes on top (swift/rlhf_trainers/utils.py:
+    # 791-795); vLLM raises when max_model_len - prompt <= 0 (swift/infer_engine/infer_engine.py:
+    # 245-256). Unset, vLLM sizes for the model's 262,144 tokens.
+    assert cfg["vllm_max_model_len"] == cfg["max_length"] + cfg["max_completion_length"]
 
 
-@pytest.mark.parametrize("path", FILES, ids=str)
+SMOKE = sorted((CONFIG_DIR / "smoke").glob("*.yaml"))
+
+
+@pytest.mark.parametrize("path", FILES + SMOKE, ids=lambda p: p.name)
 def test_no_deepspeed(path: Path) -> None:
     """The swift image has no deepspeed (gb10-notes.md), and ms-swift refuses any `deepspeed` value
     at arg parsing (swift/arguments/sft_args.py:265-267): the 3.1 OPSD probe died there."""

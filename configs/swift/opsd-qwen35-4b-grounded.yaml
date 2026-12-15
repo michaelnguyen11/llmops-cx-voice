@@ -35,6 +35,9 @@ sft_alpha: 0                                # swift/arguments/rlhf_args.py:262
 # With G.4's docs cap the theoretical bound is ~3.1k, so 3072 had no margin. Invariant (tested):
 # measured teacher-view max + max_completion_length <= max_length. A pre-flight token-length check in
 # `cxv train run` (2.1) is an open M2 item.
+# Correction (3.1 review): at 93e0f54 the HF GKD trainer encodes under _template_context with
+# max_length None (swift/rlhf_trainers/rollout_mixin.py:1776-1783), so an over-long teacher view does
+# not raise; it is unbounded memory. The invariant above stays, as a memory bound.
 max_length: 4096                            # swift/arguments/base_args/template_args.py:131
 # G.6: 256 -> 128. Grounded targets with [n] markers: p99 73-78 tokens (incl. <|im_end|>), 0.07%
 # over 128. Rollouts stop at EOS, so this only cuts runaway replies.
@@ -50,10 +53,14 @@ vllm_mode: colocate                         # swift/rlhf_trainers/args_mixin.py:
 # several times one rollout (16 sequences, rollout_mixin.py:466-468). Rollout-phase peak ~44-53 GiB
 # vs ~74-83 GiB at 0.5 (gb10-notes.md).
 vllm_gpu_memory_utilization: 0.25           # swift/rlhf_trainers/args_mixin.py:37
-# G.6: new. Default None makes vLLM use the model's 262,144 tokens (config.json) and size the KV
-# cache for one such request. = max_length, so a rollout never yields a student sequence the trainer
-# cannot encode: max_tokens is capped at max_model_len - prompt (swift/infer_engine/infer_engine.py:245-256).
-vllm_max_model_len: 4096                    # swift/rlhf_trainers/args_mixin.py:42 (passed at rollout_mixin.py:520)
+# 3.1: vLLM's max_model_len = max_length + max_completion_length. Unset, vLLM sizes for the model's
+# 262,144 tokens (config.json). ms-swift treats max_length as the PROMPT limit (over-long student
+# prompts are resampled, swift/rlhf_trainers/gkd_trainer.py:306-307) and adds the completion on top
+# (swift/rlhf_trainers/utils.py:791-795). vLLM caps max_tokens at max_model_len - prompt and raises
+# when that is <= 0 (swift/infer_engine/infer_engine.py:245-256), so max_model_len = max_length would
+# shorten completions for prompts above max_length - max_completion_length and fail at exactly
+# max_length. KV cost of the extra tokens is negligible (the KV pool is sized by utilization).
+vllm_max_model_len: 4224                    # swift/rlhf_trainers/args_mixin.py:17, :42 (passed at rollout_mixin.py:520)
 # G.6: new. Text-only rollouts: no image or video slots, so vLLM builds no vision tower and does not
 # profile it at start-up (vllm/model_executor/models/interfaces.py:374 in the image). Parsed for rlhf
 # at swift/rlhf_trainers/args_mixin.py:45, :59-60 (VllmArguments.__post_init__, reached through
