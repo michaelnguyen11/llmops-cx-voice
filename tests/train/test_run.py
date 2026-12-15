@@ -16,6 +16,7 @@ from cx_voice.common.tracking import Tracker
 from cx_voice.data.cli_ops import DEFAULT_CONFIG
 from cx_voice.ops.queue import CANCELLED, FAILED
 from cx_voice.train import run as tr
+from cx_voice.train import swift_compat
 from cx_voice.train.run import RunDeps, RunOptions
 
 SFT = REPO / "configs/swift/sft-qwen35-4b.yaml"
@@ -23,6 +24,15 @@ SFT_G = REPO / "configs/swift/sft-qwen35-4b-grounded.yaml"
 OPSD = REPO / "configs/swift/opsd-qwen35-4b.yaml"
 OPSD_G = REPO / "configs/swift/opsd-qwen35-4b-grounded.yaml"
 OPSD_FT = REPO / "configs/swift/opsd-qwen35-4b-fixed-teacher.yaml"
+
+
+@pytest.fixture(autouse=True)
+def _base_ok(base_rows_allowed: None) -> None:
+    """Most tests here are not about base rows: let the default plain OPSD run through."""
+
+
+def break_mixed_base(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(swift_compat, "MIXED_BASE_BROKEN", frozenset({swift_compat.MSWIFT_PIN}))
 
 
 def run(deps: RunDeps, swift: Path = SFT, **kw: Any) -> tuple[int, dict[str, Any]]:
@@ -1114,6 +1124,46 @@ def test_default_opsd_run_tags_base_on(deps: RunDeps, tracker: Tracker) -> None:
     assert state_of(deps, out["run_id"])["opsd_base"] == "on"
 
 
+def test_plain_opsd_with_base_refused_at_the_broken_pin(
+    deps: RunDeps, tracker: Tracker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    break_mixed_base(monkeypatch)
+    before = n_runs(tracker)
+    for kw in ({}, {"dry_run": True}):
+        code, out = run(deps, OPSD, **kw)
+        assert code == 3 and out["status"] == "refused"
+        for want in (
+            "--no-base",
+            "gkd_helpers.py:65-76",
+            "data.py:97-98,117",
+            "utils.py:903",
+            "test_opsd_smoke_mixed_rows",
+            "MSWIFT_PIN",
+        ):
+            assert want in out["error"]
+    assert n_runs(tracker) == before
+    assert not deps.settings.cxv_runs_dir.exists()  # no run dir, nothing downloaded
+
+
+def test_no_base_and_unaffected_runs_pass_at_the_broken_pin(
+    deps: RunDeps, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    break_mixed_base(monkeypatch)
+    for swift, kw in ((OPSD, {"no_base": True}), (OPSD_G, {}), (SFT, {}), (SFT_G, {})):
+        code, out = run(deps, swift, dry_run=True, **kw)
+        assert code == 0 and "opsd/base.jsonl" not in out["train_files"]
+
+
+def test_default_plain_opsd_allowed_once_the_pin_is_not_broken(
+    deps: RunDeps, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    break_mixed_base(monkeypatch)
+    assert run(deps, OPSD, dry_run=True)[0] == 3
+    monkeypatch.setattr(swift_compat, "MIXED_BASE_BROKEN", frozenset({"0" * 40}))
+    code, out = run(deps, OPSD, dry_run=True)
+    assert code == 0 and out["opsd_base"] == "on"
+
+
 @pytest.mark.parametrize("swift", [SFT, SFT_G, OPSD_G])
 def test_no_base_refused_outside_plain_opsd(deps: RunDeps, swift: Path, tracker: Tracker) -> None:
     before = n_runs(tracker)
@@ -1437,3 +1487,28 @@ def test_dynamic_opsd_has_no_teacher_lineage(deps: RunDeps, tracker: Tracker) ->
     assert "cxv.teacher_adapter_ref" not in tags_of(tracker, out["parent_run_id"])
     run_dir = deps.settings.cxv_runs_dir / out["run_id"]
     assert "teacher_adapter" not in json.loads((run_dir / "lineage.json").read_text())
+
+
+def test_fixed_teacher_with_base_is_refused_at_the_broken_pin(
+    deps: RunDeps, tracker: Tracker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fixed teacher is plain OPSD, so #147's mixed-batch refusal applies to it too."""
+    break_mixed_base(monkeypatch)
+    before = n_runs(tracker)
+    for kw in ({}, {"dry_run": True}):
+        code, out = run(deps, OPSD_FT, adapter="runs/sft-prev", **kw)
+        assert code == 3 and "--no-base" in out["error"] and "MSWIFT_PIN" in out["error"]
+    assert n_runs(tracker) == before
+    assert not deps.settings.cxv_runs_dir.exists()
+    code, out = run(deps, OPSD_FT, adapter="runs/sft-prev", dry_run=True, no_base=True)
+    assert code == 0 and out["train_files"] == ["opsd/voice.jsonl"]
+    resolved = yaml.safe_load(Path(out["resolved"]).read_text())
+    assert resolved["teacher_adapters"] == resolved["adapters"]
+
+
+def test_fixed_teacher_with_base_passes_once_the_pin_is_not_broken(
+    deps: RunDeps, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(swift_compat, "MIXED_BASE_BROKEN", frozenset({"0" * 40}))
+    code, out = run(deps, OPSD_FT, adapter="runs/sft-prev", dry_run=True)
+    assert code == 0 and out["opsd_base"] == "on" and out["teacher_adapter"]

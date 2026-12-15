@@ -209,7 +209,7 @@ MIXED_BATCH_GAP = (
     "view for every sample (swift/rlhf_trainers/gkd_helpers.py:65-76); the base row has "
     "teacher_messages=None (swift/rl_core/data.py:97-98,117) and "
     "replace_assistant_response_with_ids fails (swift/rlhf_trainers/utils.py:903). The plain OPSD "
-    "run feeds opsd/base.jsonl too (cx_voice/train/run.py:304)."
+    "run feeds opsd/base.jsonl too (cx_voice/train/run.py file_plan)."
 )
 
 
@@ -228,5 +228,8 @@ def test_opsd_smoke_mixed_rows(image: str, tmp_path: Path) -> None:
         and ("'NoneType' object is not reversible" in out)
     ):
         pytest.xfail(MIXED_BATCH_GAP)
-    assert r.returncode != 0, "mixed rows now pass: drop the known-gap expectation (gb10-notes.md)"
+    assert r.returncode != 0, (
+        "mixed rows now pass: drop the known-gap expectation (gb10-notes.md); bumping MSWIFT_PIN "
+        "then lifts the MIXED_BASE_BROKEN refusal in cx_voice/train/swift_compat.py"
+    )
     pytest.fail("mixed rows failed for another reason than the known gap:\n" + _report(r))
