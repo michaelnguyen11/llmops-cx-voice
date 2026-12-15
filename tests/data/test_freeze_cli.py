@@ -174,7 +174,11 @@ def test_a_build_that_would_freeze_needs_an_mlflow_run_even_with_no_publish(
     monkeypatch.setattr(cli_ops, "build_dataset", boom)
     logs: list[str] = []
     code, out = cli_ops.run_build(
-        settings, build_opts(pipeline, tmp_path, "o"), logs.append, tracker=Down(settings)
+        settings,
+        build_opts(pipeline, tmp_path, "o"),
+        logs.append,
+        tracker=Down(settings),
+        analyzer=lambda t: [],  # the data extra is not what this test is about
     )
     assert code == 3 and "needs an MLflow run" in out["error"], out
     assert not (settings.cxv_runs_dir / "freeze").exists()
