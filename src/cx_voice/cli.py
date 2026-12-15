@@ -384,15 +384,26 @@ def train_finish(
 
 @train_app.command("generate")
 def train_generate(
-    run_id: Annotated[str, typer.Argument(help="Finished SFT train run id")],
+    run_id: Annotated[str, typer.Argument(help="Finished train run id (SFT or OPSD)")],
     adapter: Annotated[
         Path | None,
-        typer.Option(help="Local adapter dir (default: the run's last checkpoint)"),
+        typer.Option(
+            help="Local adapter dir under $CXV_RUNS_DIR (default: the run's last checkpoint); "
+            "another checkpoint is its own generation (gen-<run_id>@<dir name>)"
+        ),
     ] = None,
     wait: Annotated[bool, typer.Option("--wait/--no-wait", help="Wait for the job")] = True,
     score_only: Annotated[
         bool,
         typer.Option("--score-only", help="Log the replies of an earlier --no-wait generation"),
+    ] = False,
+    allow_eval_mismatch: Annotated[
+        bool,
+        typer.Option(
+            "--allow-eval-mismatch",
+            help="OPSD run: generate even when its eval file differs from the one the start "
+            "adapter's SFT run used (tagged cxv.eval_match=different)",
+        ),
     ] = False,
     session: Annotated[
         str | None, typer.Option(help="Tag cxv.session (default: env CXV_SESSION)")
@@ -404,13 +415,14 @@ def train_generate(
 ) -> None:
     """Generate replies for the run's whole val file (queued `swift infer`), log them to MLflow.
 
-    One eval run `gen-<run_id>` under the training run, one trace per reply, a replies artifact
-    and metrics. A queue worker must be running. Ctrl-C leaves the job alone; resume with
-    `--score-only`.
+    One eval run `gen-<run_id>` (`@<checkpoint>` for a non-final checkpoint) under the training
+    run, one trace per reply, a replies artifact and metrics. An OPSD run generates on the voice
+    test file of its dataset revision. A queue worker must be running. Ctrl-C leaves the job
+    alone; resume with `--score-only` (and the same `--adapter`).
     """
     from cx_voice.train import generate as gen
 
-    opts = gen.GenOptions(run_id, adapter, wait, score_only, session, task, pr)
+    opts = gen.GenOptions(run_id, adapter, wait, score_only, allow_eval_mismatch, session, task, pr)
     code, payload = gen.generate(_train_deps(_settings()), opts, _err)
     _emit(payload, code)
 
@@ -496,6 +508,14 @@ def eval_select(
             help="Candidate vLLM engine seed (required with, and only with, --temperature > 0)"
         ),
     ] = None,
+    candidate_checkpoint: Annotated[
+        str | None,
+        typer.Option(
+            help="Judge a saved checkpoint of the candidate run (checkpoint-<N>) instead of its "
+            "final one; its own comparison (replies, eval run, state, call ceiling, tag "
+            "cxv.checkpoint). The reference stays the run's final checkpoint"
+        ),
+    ] = None,
     gold_norm: Annotated[
         str | None,
         typer.Option(
@@ -538,6 +558,7 @@ def eval_select(
         out_dir=out_dir,
         notes=tuple(note or ()),
         decoding=_decoding(temperature, top_p, seed),
+        candidate_checkpoint=candidate_checkpoint,
         gold_norm=gold_norm,
         allow_cross_dataset=allow_cross_dataset,
     )

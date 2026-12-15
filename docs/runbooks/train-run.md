@@ -122,9 +122,32 @@ uv run cxv train generate <run_id> --adapter <dir> # another local adapter than 
 
 Needs a running queue worker (GPU job, one at a time; the queue stops `cx-voice-serve`). Inputs come
 from `$CXV_RUNS_DIR/<run_id>/`: the model and revision from `resolved.yaml`, the whole val file the
-run used (`val_file` in `train_run.json`, never the `-subset-N` file; no val file: exit 3), and the
+run used (`val_file` in `train_run.json`, never the `-subset-N` file; an SFT run without one: exit 3), and the
 last checkpoint (final record of `output/logging.jsonl`, else the highest `checkpoint-N`).
 Files land in `<run_dir>/generate/` (`input.jsonl`, `items.json`, `replies.jsonl`, `state.json`).
+
+Any saved checkpoint, OPSD runs included (task 3.7):
+
+```bash
+uv run cxv train generate <opsd_run_id> --adapter $CXV_RUNS_DIR/<opsd_run_id>/output/checkpoint-200
+uv run cxv train generate <opsd_run_id> --adapter .../checkpoint-200 --score-only   # same --adapter
+```
+
+An OPSD (`rlhf-`) run has no val file, so it generates on the voice test file of its own dataset
+revision (`sft/test.jsonl`, `grounded/sft/test.jsonl` for a grounded run), downloaded from the Hub
+at the run's `data_sha` into `inputs/data/`; that is the file the start adapter's SFT run validated
+on when both used one revision. At submit the file's sha256 is compared with the start adapter's
+SFT run (a local run: its `generate/state.json` `eval_sha256`, else its val file): tag
+`cxv.eval_match=same|different|unknown`; `different` is refused (exit 3) unless
+`--allow-eval-mismatch` (tag `cxv.eval_match_overridden`), `unknown` warns. A missing or empty file:
+exit 3 (the legacy `dev` file is used only when the test file does not exist, as in `train run`).
+A checkpoint that is not the run's final one gets its own dir `<run_dir>/generate-checkpoint-200/`,
+eval run `gen-<run_id>@checkpoint-200` and tag `cxv.checkpoint`, so checkpoints never overwrite each
+other; naming the final one is the plain `generate/` run. A non-final `--adapter` must lie under
+`<run_dir>/output` and not be ambiguous (a resumed run with the step in two folders: exit 3). An
+adapter already generated is refused; `--score-only --adapter <dir>` finds its generation by the
+adapter recorded in each `generate*/state.json` (so it works however the checkpoint was named).
+`--adapter` must be a directory under `$CXV_RUNS_DIR` (exit 3 otherwise).
 
 The MLflow run `gen-<run_id>` nests under the training parent (`cxv.kind=eval_gen`,
 `cxv.parent_run`, `cxv.experiment_only` copied). It holds one trace per reply (inputs: the context
