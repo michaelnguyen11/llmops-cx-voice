@@ -451,7 +451,7 @@ def test_reconcile_stops_after_the_first_failing_close(
 
     def down(run_id: str) -> None:
         calls.append(run_id)
-        raise TrackingError("down")
+        raise TimeoutError("down")
 
     for n in range(3):
         job = queue.submit(["true"], env={"MLFLOW_RUN_ID": f"r{n}"})
@@ -878,7 +878,7 @@ def test_mlflow_down_is_noted_once_and_not_retried_every_poll(
 
     def down(run_id: str) -> None:
         calls.append(run_id)
-        raise TrackingError("down")
+        raise TimeoutError("down")
 
     for n in range(3):
         queue.cancel(queue.submit(["true"], env={"MLFLOW_RUN_ID": f"r{n}"}).job_id)
@@ -891,8 +891,14 @@ def test_mlflow_down_is_noted_once_and_not_retried_every_poll(
     assert len(notes) == 1
     queue._close_retry_at = 0.0
     queue._close_finished(deps)
-    assert len(calls) == 2
-    assert sum(j.note.count("not closed") for j in queue.list()) == 1  # same run, no note growth
+    assert calls == ["r0", "r1"]  # the next scan resumes after r0 (round-robin)
+    queue._close_retry_at = 0.0
+    queue._close_finished(deps)
+    assert calls[2:] == ["r2"]
+    queue._close_retry_at = 0.0
+    queue._close_finished(deps)
+    assert calls[3:] == ["r0"]  # r0 again: still one note per job, no growth
+    assert [j.note.count("not closed") for j in queue.list()] == [1, 1, 1]
 
 
 def test_worker_loop_closes_a_job_cancelled_while_another_runs(
@@ -1000,24 +1006,58 @@ def test_not_closed_note_is_cleared_once_a_retry_succeeds(
     assert killed == ["a"] and done.run_closed and "not closed" not in done.note
 
 
-def test_scan_stops_after_the_time_budget_whatever_the_error(
+def test_scan_stops_after_the_time_budget_and_resumes_round_robin(
     queue: JobQueue, make_deps: MakeDeps
 ) -> None:
-    """A server-side refusal is a TrackingError too: a slow failing close ends the scan."""
+    """Slow tracking errors (a hung server) end the scan through the budget, not early."""
     now = [1000.0]
     calls: list[str] = []
 
-    def refuse(run_id: str) -> None:
+    def hung(run_id: str) -> None:
         calls.append(run_id)
         now[0] += 4.0  # each failing call "takes" 4 s on the injected clock
-        raise ValueError("refused")
+        raise TrackingError("timed out")
 
     queue._clock = lambda: now[0]
     for n in range(5):
         queue.cancel(queue.submit(["true"], env={"MLFLOW_RUN_ID": f"r{n}"}).job_id)
-    deps = make_deps(kill_run=refuse, track_deadline_s=10.0)
+    deps = make_deps(kill_run=hung, track_deadline_s=10.0)
     queue._close_finished(deps)
     assert calls == ["r0", "r1", "r2"]  # 12 s used >= 10 s budget
     now[0] += queue_mod.CLOSE_RETRY_S
     queue._close_finished(deps)
-    assert calls[3:] == ["r0", "r1", "r2"]  # next scan after the window (still unclosed)
+    assert calls[3:] == ["r3", "r4", "r0"]  # resumes after r2, wraps round
+
+
+def test_fast_tracking_errors_do_not_stop_the_scan(queue: JobQueue, make_deps: MakeDeps) -> None:
+    """Connection refused or a server-side refusal fails at once: every job is tried."""
+    calls: list[str] = []
+
+    def refused(run_id: str) -> None:
+        calls.append(run_id)
+        raise TrackingError("refused")
+
+    for n in range(4):
+        queue.cancel(queue.submit(["true"], env={"MLFLOW_RUN_ID": f"r{n}"}).job_id)
+    queue._close_finished(make_deps(kill_run=refused))
+    assert calls == ["r0", "r1", "r2", "r3"]
+
+
+def test_a_job_mlflow_always_refuses_never_blocks_a_newer_one(
+    queue: JobQueue, make_deps: MakeDeps
+) -> None:
+    killed: list[str] = []
+
+    def kill(run_id: str) -> None:
+        if run_id == "bad":
+            raise TrackingError("403")
+        killed.append(run_id)
+
+    for rid in ("bad", "new"):
+        queue.cancel(queue.submit(["true"], env={"MLFLOW_RUN_ID": rid}).job_id)
+    deps = make_deps(kill_run=kill)
+    for _ in range(3):
+        queue._close_retry_at = 0.0
+        queue._close_finished(deps)
+    jobs = {j.env["MLFLOW_RUN_ID"]: j for j in queue.list()}
+    assert killed == ["new"] and jobs["new"].run_closed and not jobs["bad"].run_closed

@@ -32,7 +32,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from cx_voice.common.env import Settings, context_tags
-from cx_voice.common.tracking import TrackingError
 from cx_voice.ops.jobtrack import (
     SAMPLE_INTERVAL_S,
     TRACK_DEADLINE_S,
@@ -247,6 +246,7 @@ class JobQueue:
         self.unreadable: builtins.list[str] = []
         self._sampler: JobSampler | None = None
         self._clock: Callable[[], float] = time.monotonic  # injectable for tests
+        self._scan_after: str | None = None  # job id a stopped close scan resumes after
         self._close_retry_at = 0.0  # monotonic time before which the loop does not retry a close
 
     # --- spool ---
@@ -393,19 +393,26 @@ class JobQueue:
         self._close_pending(deps)
 
     def _close_pending(self, deps: WorkerDeps) -> None:
-        """Close the runs of every finished job not yet closed, oldest first. A failure starts
-        the retry window. Stops when MLflow is unreachable (any tracking error, timeout or busy
-        call: do not pay the deadline once per job) and, whatever the error, once the scan has
-        used ``track_deadline_s`` in total (a server-side refusal looks like an outage); the
-        next scan resumes after the retry window. Other errors are noted on their job."""
+        """Close the runs of every finished job not yet closed. A failure starts the retry
+        window. The scan stops on a timeout or a busy tracking call (MLflow hangs: do not pay
+        the deadline once per job) and once it has used ``track_deadline_s`` in total; any other
+        error, a tracking error included, is noted on its job and the scan goes on, so one job
+        MLflow refuses never blocks the others. A stopped scan is resumed after the job it
+        stopped at (round-robin), so a call that hangs for one job cannot starve the newer."""
         started = self._clock()
-        for job in self.list():
-            pending = job.status in (DONE, FAILED, CANCELLED) and not job.run_closed
-            if not pending:
-                continue
-            if self._close_runs(job, deps) == MLFLOW_DOWN:
-                break
-            if self._clock() - started >= deps.track_deadline_s:
+        pending = [
+            j for j in self.list() if j.status in (DONE, FAILED, CANCELLED) and not j.run_closed
+        ]
+        after = self._scan_after
+        pending = [j for j in pending if after and j.job_id > after] + [
+            j for j in pending if not (after and j.job_id > after)
+        ]
+        self._scan_after = None
+        for job in pending:
+            outcome = self._close_runs(job, deps)
+            over = self._clock() - started >= deps.track_deadline_s
+            if outcome == MLFLOW_DOWN or over:
+                self._scan_after = job.job_id
                 break
 
     def _close_runs(self, job: Job, deps: WorkerDeps) -> str:
@@ -517,7 +524,7 @@ class JobQueue:
     def _end_run(self, job: Job, run_id: str, deps: WorkerDeps) -> str:
         """End ``run_id`` by the job's final status if it is still RUNNING: done FINISHED,
         cancelled KILLED, otherwise FAILED. Bounded; a failure is noted. Returns ``CLOSED``,
-        ``MLFLOW_DOWN`` (tracking error, deadline passed or another call still running) or
+        ``MLFLOW_DOWN`` (deadline passed or another call still running) or
         ``CLOSE_FAILED``."""
         status = self.status(job.job_id).status
         fn = {DONE: deps.finish_run, CANCELLED: deps.kill_run}.get(status, deps.fail_run)
@@ -527,11 +534,7 @@ class JobQueue:
             run_bounded(lambda: fn(run_id), deps.track_deadline_s)
         except Exception as exc:  # noqa: BLE001 - MLflow may be down; say so in the record
             self._add_note(job, f"mlflow run {run_id} not closed ({type(exc).__name__})")
-            return (
-                MLFLOW_DOWN
-                if isinstance(exc, TimeoutError | TrackingBusy | TrackingError)
-                else CLOSE_FAILED
-            )
+            return MLFLOW_DOWN if isinstance(exc, TimeoutError | TrackingBusy) else CLOSE_FAILED
         return CLOSED
 
     def _fail_run(self, job: Job, deps: WorkerDeps) -> None:
