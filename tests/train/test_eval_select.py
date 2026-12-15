@@ -1214,14 +1214,15 @@ def test_candidate_checkpoint_refusals(
     assert code == 3 and "same run" in out["error"]
 
 
-def test_cli_select_has_the_candidate_checkpoint_option() -> None:
-    from typer.testing import CliRunner
+def test_cli_select_declares_the_candidate_checkpoint_option() -> None:
+    """The command's parameters, not its rendered help (Rich wraps it by terminal width)."""
+    import typer.main
 
     from cx_voice.cli import app
 
-    env = {"NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "200", "FORCE_COLOR": None}
-    out = CliRunner().invoke(app, ["eval", "select", "--help"], env=env)
-    assert out.exit_code == 0 and "--candidate-checkpoint" in out.output
+    group: Any = typer.main.get_command(app)
+    cmd = group.commands["eval"].commands["select"]
+    assert "--candidate-checkpoint" in {o for p in cmd.params for o in p.opts}
 
 
 def test_mid_run_candidate_checkpoint_is_refused_without_an_orphan_run(

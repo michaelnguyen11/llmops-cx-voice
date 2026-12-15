@@ -241,7 +241,7 @@ def _recorded_adapter(state_path: Path) -> str | None:
     except (OSError, ValueError):
         return None
     adapter = doc.get("adapter") if isinstance(doc, dict) else None
-    return adapter if isinstance(adapter, str) else None
+    return str(Path(adapter).resolve()) if isinstance(adapter, str) else None
 
 
 def check_checkpoint_of_run(run_dir: Path, adapter: Path) -> None:

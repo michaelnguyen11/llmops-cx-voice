@@ -657,11 +657,14 @@ def test_sft_checkpoint_other_than_final_gets_its_own_names(deps: RunDeps, train
     assert "cxv.checkpoint" not in deps.tracker.get_run_tags(plain["eval_run_id"])
 
 
-def test_cli_generate_help_mentions_the_checkpoint() -> None:
-    env = {"NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "200", "FORCE_COLOR": None}
-    result = runner.invoke(app, ["train", "generate", "--help"], env=env)
-    assert result.exit_code == 0 and "gen-<run_id>@<dir" in " ".join(result.output.split())
-    assert "--allow-eval-mismatch" in result.output
+def test_cli_generate_declares_the_new_options() -> None:
+    """The command's parameters, not its rendered help (Rich wraps it by terminal width)."""
+    import typer.main
+
+    group: Any = typer.main.get_command(app)
+    cmd = group.commands["train"].commands["generate"]
+    opts_ = {o for p in cmd.params for o in p.opts}
+    assert {"--adapter", "--allow-eval-mismatch", "--score-only"} <= opts_
 
 
 def _running(deps: RunDeps, run_dir: Path) -> None:
@@ -779,3 +782,19 @@ def test_eval_match_falls_back_to_the_start_runs_val_file_then_unknown(
     out = gen.generate(deps, gen_opts(), msgs.append)[1]
     assert deps.tracker.get_run_tags(out["eval_run_id"])["cxv.eval_match"] == "unknown"
     assert any("warning" in m for m in msgs)
+
+
+def test_recorded_adapter_matches_through_a_symlinked_runs_dir(
+    deps: RunDeps, opsd_run: Path, tmp_path: Path
+) -> None:
+    ckpt = opsd_run / "output" / "checkpoint-10"
+    out = gen.generate(deps, gen_opts(adapter=ckpt), lambda _m: None)[1]
+    state = opsd_run / "generate-checkpoint-10" / "state.json"
+    doc = json.loads(state.read_text())
+    link = tmp_path / "runs-link"
+    link.symlink_to(deps.settings.cxv_runs_dir)
+    doc["adapter"] = str(link / OPSD_ID / "output" / "checkpoint-10")  # recorded unresolved
+    state.write_text(json.dumps(doc))
+    assert gen.gen_dir_of_adapter(opsd_run, ckpt) == opsd_run / "generate-checkpoint-10"
+    code, err = gen.generate(deps, gen_opts(adapter=ckpt), lambda _m: None)
+    assert code == 3 and "already records" in err["error"] and out["job_id"]
