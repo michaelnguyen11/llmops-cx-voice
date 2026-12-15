@@ -844,11 +844,15 @@ def real_backend(deps: RunDeps) -> TraceBackend:
             try:
                 yield MlflowTraceSink(exp_id, run_id)
             finally:
-                # Flush on every exit, including a judge that stops mid-run (usage limit): the
-                # export is asynchronous, and once the URI is restored the queued traces would
-                # go to the default local store instead of the server.
+                # Flush on every exit, including a judge that stops mid-run (usage limit),
+                # while the server URI and credentials are still set: otherwise the async queue
+                # drains at interpreter exit without the login and the traces are lost. A flush
+                # error is logged, never raised: tracing must not fail the run or replace the
+                # judge's own exception.
                 try:
                     mlflow.flush_trace_async_logging()
+                except Exception as exc:
+                    log.warning("trace flush failed (%s)", type(exc).__name__)
                 finally:
                     mlflow.set_tracking_uri(previous)
 
