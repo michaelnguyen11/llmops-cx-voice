@@ -88,6 +88,10 @@ Get or re-check a digest without pulling: `docker buildx imagetools inspect nvcr
 - **bitsandbytes**: use >= 0.50.2 if 4-bit is needed (for example a 4-bit base for Qwen4-35B-A3B);
   it adds an sm121 dispatch rule. [verified: bnb release notes]
 
+## GKD/OPSD colocate vLLM needs a single-process dist env (3.1, 2026-12-15)
+
+- `swift rlhf --rlhf_type gkd --use_vllm true --vllm_mode colocate` as one plain process died in vLLM engine init with `KeyError: 'RANK'` (`uniproc_executor.py` `_distributed_args`). The engine uses `external_launcher` (`swift/rlhf_trainers/rollout_mixin.py:526`); ms-swift sets the env via `set_default_ddp_config()` (`swift/utils/torch_utils.py:343-352`) only for GRPO (`swift/arguments/rlhf_args.py:345-346`). Fix: `plugins/single_process_dist.py` calls it at import (no-op under torchrun); both OPSD configs load it first (`tests/test_swift_configs.py::test_opsd_colocate_sets_single_process_dist`). Remove once ms-swift does this for GKD. [verified in source; in-image run pending]
+
 ## Unverified reports
 
 - Triton crashes and GDN compile errors on DGX Spark (NVIDIA forum topic 380704).
