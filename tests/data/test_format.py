@@ -991,14 +991,17 @@ def test_opsd_voice_rows_get_brand_prompt_and_lose_twitter_signoffs() -> None:
     assert abr[1].messages[2].content == "We can help! ^Madison"
 
 
-def test_opsd_prompt_whose_reply_was_only_a_signoff_is_kept() -> None:
-    # skip rules read the original reply, so the prompt pool does not move (v3d: only the
-    # system message and history text change in opsd/voice.jsonl)
-    tw = mk("o", ("customer", "hello there"), ("agent", "^Name"), source="twitter")
-    plain = mk("o", ("customer", "hello there"), ("agent", "^Name"), source="abcd")
-    assert len(fmt.opsd_voice_rows(tw, PERSONA, FormatReport())) == len(
-        fmt.opsd_voice_rows(plain, PERSONA, FormatReport())
-    )
+def test_opsd_skip_reads_the_original_reply_not_the_stripped_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # "Okay ^Madison" is two words; stripped it is "Okay", a short target. OPSD reads the
+    # original reply, so the prompt stays (the pool does not move, v3d); SFT reads the
+    # stripped target and skips it. The module fixture turns the short rule off: back on.
+    monkeypatch.setattr(clean_mod, "MIN_AGENT_WORDS", 2)
+    tw = mk("o", ("customer", "hello there"), ("agent", "Okay ^Madison"), source="twitter")
+    assert len(fmt.opsd_voice_rows(tw, PERSONA, FormatReport())) == 1
+    rep = FormatReport()
+    assert fmt.sft_rows(tw, rep) == [] and rep.skipped["short_target"] == 1
 
 
 def test_grounded_and_tool_rows_stay_neutral_after_opsd_change() -> None:

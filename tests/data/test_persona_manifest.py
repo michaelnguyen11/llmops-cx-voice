@@ -17,7 +17,7 @@ from cx_voice.data.cli_ops import score_run_name
 from cx_voice.data.format import data_config_hash
 
 REPO = Path(__file__).resolve().parents[2]
-P1 = REPO / "resources" / "persona.md"
+PERSONA = REPO / "resources" / "persona.md"  # p4 from v3d
 P3 = REPO / "resources" / "personas" / "p3-strict.md"
 
 
@@ -37,11 +37,11 @@ def _rows(path: Path) -> list[dict[str, Any]]:
 
 
 def test_manifest_records_persona_and_only_teacher_prompts_change(tmp_path: Path) -> None:
-    a = build(tmp_path / "a", P1)
+    a = build(tmp_path / "a", PERSONA)
     b = build(tmp_path / "b", P3)
     assert (
         a.manifest["persona"]
-        == persona_record(P1)
+        == persona_record(PERSONA)
         == {"version": "p4", "sha256": a.manifest["persona"]["sha256"]}
     )
     assert b.manifest["persona"]["version"] == "p3-strict"
@@ -54,7 +54,7 @@ def test_manifest_records_persona_and_only_teacher_prompts_change(tmp_path: Path
         same = entry["sha256"] == b.manifest["files"][name]["sha256"]
         assert same == (name != "opsd/voice.jsonl"), name
     voice = _rows(tmp_path / "a" / "opsd" / "voice.jsonl")
-    assert voice and all(load_prompt(P1) in r["teacher_prompt"] for r in voice)
+    assert voice and all(load_prompt(PERSONA) in r["teacher_prompt"] for r in voice)
     assert all(
         load_prompt(P3) in r["teacher_prompt"] for r in _rows(tmp_path / "b/opsd/voice.jsonl")
     )

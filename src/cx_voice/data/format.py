@@ -365,7 +365,8 @@ class FormatReport:
     SFT and ``voice`` eval rows, and ``twitter_unknown_brand`` (SFT rows of a twitter
     conversation whose handle is empty or unlisted, so they got the neutral prompt), and
     ``twitter_signoff_turns.<sft|eval|opsd>`` (distinct agent turns that lost a tail sign-off,
-    before target filtering; ``opsd`` counts the train prompt pool, before the mix sample) and
+    before target filtering; ``opsd`` counts every agent turn of a twitter train conversation
+    that lost one, whether or not a prompt is built from it or sampled) and
     ``twitter_signoff_targets.<sft|eval>`` (emitted rows whose target lost one), and
     ``opsd.<source>.<brand|neutral>`` (written ``opsd/voice.jsonl`` rows, after the mix
     sample)."""
