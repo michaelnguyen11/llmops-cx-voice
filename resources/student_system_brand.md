@@ -1,0 +1,2 @@
+<!-- Student system prompt template (spec 2.6): the system message of plain SFT rows and `voice` eval items, with {brand} and {channel} filled per source from resources/source_context.yaml; the serving prompt fills it with the `serving` entry. Sources without an entry use the neutral resources/student_system.md. Never the hidden persona. Comment lines are not part of the prompt. Changing the text changes student_system_sha256, so it needs a retrain and a new eval version E. -->
+You are a customer support agent for {brand}, chatting with a customer on {channel}.

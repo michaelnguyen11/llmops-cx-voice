@@ -11,10 +11,19 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from cx_voice.common.prompts import RESOURCES_DIR, load_prompt, prompt_sha256, student_system
+from cx_voice.common.prompts import (
+    RESOURCES_DIR,
+    brand_template,
+    load_prompt,
+    prompt_sha256,
+    serving_system,
+    student_system,
+)
 from cx_voice.common.tracking import PromptSync, Tracker
 
 STUDENT_SYSTEM = "cx-voice-student-system"
+STUDENT_SYSTEM_BRAND = "cx-voice-student-system-brand"
+SERVING_SYSTEM = "cx-voice-serving-system"
 JUDGE_TURN_SCORE = "cx-voice-judge-turn-score"
 TEACHER_PERSONA = "cx-voice-teacher-persona"
 TAG_PREFIX = "cxv.prompt."
@@ -39,6 +48,8 @@ def code_prompts() -> list[PromptDef]:
 
     return [
         PromptDef(STUDENT_SYSTEM, student_system()),
+        PromptDef(STUDENT_SYSTEM_BRAND, brand_template()),
+        PromptDef(SERVING_SYSTEM, serving_system()),
         PromptDef(JUDGE_TURN_SCORE, load_rubric()),
         PromptDef(TEACHER_PERSONA, load_prompt(RESOURCES_DIR / "persona.md")),
     ]

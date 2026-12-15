@@ -310,6 +310,9 @@ def test_build_run_is_tagged_and_linked_with_prompt_versions(
     tags = {k: v for k, v in run.data.tags.items() if k.startswith("cxv.prompt.")}
     assert tags == {
         "cxv.prompt.cx-voice-student-system": "1",
+        # the brand template and the rendered serving prompt are registered too (spec 2.6)
+        "cxv.prompt.cx-voice-student-system-brand": "1",
+        "cxv.prompt.cx-voice-serving-system": "1",
         "cxv.prompt.cx-voice-judge-turn-score": "1",
         "cxv.prompt.cx-voice-teacher-persona": "1",
     }

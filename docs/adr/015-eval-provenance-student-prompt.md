@@ -34,3 +34,5 @@ Once eval-v1 is published, changing any of this costs a new eval version.
 - **Train (2.x/3.x).** No change. SFT and OPSD bytes are identical (golden test), and `opsd/base` deliberately has no system message.
 - **Compatibility.** An eval file written before this change no longer validates. None was published.
 - Changing the student prompt text is a `contract:` change that needs a new `vN`, a retrain and a new `E`.
+
+> **Amendment (task 2.6).** The student prompt is now a per-source brand template plus the neutral prompt; `student_system_sha256()` hashes both and `source_context.yaml`, and `check_student_system(expected)` returns `"brand"` or `"neutral"` (legacy models). See spec 2.6.
