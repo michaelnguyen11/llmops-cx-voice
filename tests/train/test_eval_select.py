@@ -908,3 +908,50 @@ def test_rendering_line_says_unknown_for_an_unreadable_hash() -> None:
         }
     )
     assert "student_system_sha256 unknown" in line and "Same dataset" in line
+
+
+def test_same_dataset_with_an_unreadable_hub_still_runs(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path, tracker: Tracker
+) -> None:
+    _system_shas(deps.hub, {})  # every manifest read fails
+    run(deps, opts(selection, wait=False))
+    finish(deps, "x")
+    code, res = run(deps, opts(selection))
+    assert code == 0 and res["status"] == "finished", res
+    summary = Path(res["summary"]).read_text()
+    assert "student_system_sha256 unknown" in summary and "Same dataset" in summary
+    r = tracker.client.get_run(res["mlflow_run_id"])
+    assert r.data.tags["cxv.rendering_match"] == "true"
+
+
+def test_toggling_the_flag_keeps_the_same_eval_run(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path
+) -> None:
+    code, out = run(deps, opts(selection, wait=False))
+    assert code == 0, out
+    code, out2 = run(deps, opts(selection, wait=False, allow_cross_dataset=True))
+    assert code == 0 and out2["mlflow_run_id"] == out["mlflow_run_id"], out2
+    assert len(jobs(deps)) == 2
+
+
+def test_resumed_eval_run_from_before_the_check_gets_the_rendering_params(
+    deps: RunDeps,
+    runs: tuple[Path, Path],
+    selection: Path,
+    tracker: Tracker,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _system_shas(deps.hub, {DATA_SHA: "a" * 64})
+    params = select._rendering_params
+    monkeypatch.setattr(select, "_rendering_params", lambda _r: {})  # an eval run from before
+    code, out = run(deps, opts(selection, wait=False))
+    assert code == 0, out
+    run_id = out["mlflow_run_id"]
+    assert "candidate_dataset" not in tracker.client.get_run(run_id).data.params
+    monkeypatch.setattr(select, "_rendering_params", params)
+    finish(deps, "x")
+    code, res = run(deps, opts(selection))
+    assert code == 0 and res["mlflow_run_id"] == run_id, res
+    got = tracker.client.get_run(run_id).data.params
+    assert got["candidate_student_system_sha256"] == "a" * 64
+    assert got["candidate_dataset"] == DATASET

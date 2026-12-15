@@ -238,10 +238,10 @@ def rendering_check(
 
     Selection rows are rendered with their dataset's system prompts (spec 2.6: per-source brand
     prompts from v3b on), so a candidate trained on another dataset may see prompts it never
-    trained on. Refused (:class:`Refused`) when the datasets (repo and commit) differ, which also
-    covers a different ``student_system_sha256``, or cannot be read, unless ``allow``. Both
-    ``student_system_sha256`` values are read from the dataset manifests on the Hub (None when
-    unreadable) and recorded."""
+    trained on. Refused (:class:`Refused`) when the datasets (repo and commit) differ or are not
+    recorded, unless ``allow`` (a hash mismatch implies a dataset mismatch; it is reported too).
+    Both ``student_system_sha256`` values are read from the dataset manifests on the Hub (None
+    when unreadable) and recorded."""
     label = str(manifest.get("dataset") or "")
     m = _DATASET_LABEL.match(label)
     sel = {
@@ -781,7 +781,8 @@ def _create_eval_run(
 
 
 def _rendering_tag(rendering: Mapping[str, Any]) -> str:
-    return "true" if rendering["match"] else ("overridden" if rendering["overridden"] else "false")
+    """``true``, or ``overridden``: a mismatch without the flag is refused before any eval run."""
+    return "true" if rendering["match"] else "overridden"
 
 
 def _rendering_params(rendering: Mapping[str, Any]) -> dict[str, str]:
@@ -1045,6 +1046,10 @@ def _run(
     if judge_meta:
         tags |= {f"cxv.judge.{k}": str(v) for k, v in judge_meta.items()}
     tags["cxv.rendering_match"] = _rendering_tag(rendering)
+    # An eval run created before the rendering check (resumed now) lacks its params; MLflow
+    # refuses to change a logged param, so a run that already has them keeps them.
+    with suppress(Exception):
+        tracker.log_params(eval_run, _rendering_params(rendering))
     if l2_report:
         tags["cxv.l2.position_warning"] = "; ".join(l2_report["position_warnings"]) or "none"
     tracker.set_tags(eval_run, tags)
