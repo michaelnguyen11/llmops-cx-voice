@@ -198,7 +198,7 @@ MIXED_BATCH_GAP = (
     "view for every sample (swift/rlhf_trainers/gkd_helpers.py:65-76); the base row has "
     "teacher_messages=None (swift/rl_core/data.py:97-98,117) and "
     "replace_assistant_response_with_ids fails (swift/rlhf_trainers/utils.py:903). The plain OPSD "
-    "run feeds opsd/base.jsonl too (cx_voice/train/run.py:298)."
+    "run feeds opsd/base.jsonl too (cx_voice/train/run.py:303)."
 )
 
 
