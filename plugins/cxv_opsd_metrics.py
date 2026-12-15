@@ -49,7 +49,12 @@ Metrics (``cxv/`` prefix):
   logs, else 0.0 (``len_flag_ratio: 0`` disables it). It only reports and never stops training; the
   orchestrator's MLflow watcher alerts on ``cxv/len_collapse_flag == 1``. Without a step-0 probe
   (``kl_at_start: false``, ``kl_every: 0``, a resumed run, no probe rows) neither key is logged and
-  a warning is written once. Lengths are the re-tokenized ones above (not the generated ids).
+  a warning is written once. The two sides are measured differently: the numerator is the
+  re-tokenized reply text above (no end-of-turn token); the denominator counts the probe's generated
+  ids up to and including the stop token. So the ratio reads about L/(L+1) low, 1-2% at CX reply
+  lengths: negligible against the 0.6 threshold. The flag does not latch: it drops back to 0.0 when
+  the ratio recovers, so alert on any 1.0. A missing key after the first log means not measured,
+  not healthy.
 - ``cxv/probe_kl``: KL(policy || reference) per completion token on a fixed probe
   (``cx_voice.eval.probe``, 200 prompts), every ``kl_every`` (100) steps. The reference is the
   trainable weights at the start of training: with ``cxv train run --adapter <voice>`` that is the
