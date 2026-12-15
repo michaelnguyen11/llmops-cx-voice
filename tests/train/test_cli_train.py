@@ -10,6 +10,7 @@ from typer.testing import CliRunner
 
 from cx_voice import cli
 from cx_voice.cli import app
+from cx_voice.train import swift_compat
 from cx_voice.train.run import RunDeps
 
 runner = CliRunner()
@@ -54,7 +55,7 @@ def test_no_wait_then_finish_with_session_env(
     assert done.exit_code == 0 and json.loads(done.stdout)["status"] == "finished"
 
 
-def test_no_base_flag_reaches_the_run() -> None:
+def test_no_base_flag_reaches_the_run(base_rows_allowed: None) -> None:
     args = ["train", "run", OPSD, "--data", "v1", "--adapter", "runs/sft-prev", "--dry-run"]
     on = json.loads(runner.invoke(app, args).stdout)
     off = json.loads(runner.invoke(app, [*args, "--no-base"]).stdout)
@@ -62,3 +63,11 @@ def test_no_base_flag_reaches_the_run() -> None:
     assert off["opsd_base"] == "off" and off["train_files"] == ["opsd/voice.jsonl"]
     refused = runner.invoke(app, ["train", "run", SFT, "--data", "v1", "--no-base", "--dry-run"])
     assert refused.exit_code == 3
+
+
+def test_plain_opsd_with_base_is_refused_with_exit_3(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(swift_compat, "MIXED_BASE_BROKEN", frozenset({swift_compat.MSWIFT_PIN}))
+    args = ["train", "run", OPSD, "--data", "v1", "--adapter", "runs/sft-prev", "--dry-run"]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 3 and "--no-base" in json.loads(result.stdout)["error"]
+    assert runner.invoke(app, [*args, "--no-base"]).exit_code == 0

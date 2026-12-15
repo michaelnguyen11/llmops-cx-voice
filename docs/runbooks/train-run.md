@@ -18,7 +18,7 @@ the adapter. Never run it with a GPU job you did not mean to start: it queues on
 
 ```bash
 uv run cxv train run configs/swift/sft-qwen35-4b.yaml --data v1 --session my-session
-uv run cxv train run configs/swift/opsd-qwen35-4b.yaml --data v1 --adapter runs/<sft run_id>@<sha>
+uv run cxv train run configs/swift/opsd-qwen35-4b.yaml --data v1 --adapter runs/<sft run_id>@<sha> --no-base
 ```
 
 - `--no-base` (plain OPSD only; exit 3 for SFT and grounded configs): train on `opsd/voice.jsonl`
@@ -30,14 +30,7 @@ uv run cxv train run configs/swift/opsd-qwen35-4b.yaml --data v1 --adapter runs/
   `cxv.train_files` and `cxv.opsd_base`. The `cxv_opsd_metrics` probe already draws from rows with
   a `teacher_prompt`, so `cxv.probe_sha256` stays comparable with default runs. Eval runs of
   `cxv train generate` copy `cxv.opsd_base` from the train run.
-  **Use `--no-base` for plain OPSD at the pinned ms-swift (93e0f54): the default run (with base)
-  crashes at the first micro-batch that mixes voice and base rows.** ms-swift encodes a teacher
-  view for every row of such a batch (`swift/rlhf_trainers/gkd_helpers.py:65-76`), a base row has
-  `teacher_messages=None` (`swift/rl_core/data.py:97-98,117`) and
-  `replace_assistant_response_with_ids` raises (`swift/rlhf_trainers/utils.py:903`); with batch 4
-  and a 70/30 mix almost every batch is mixed. The tiny OPSD smoke's mixed-rows case pins this
-  (`tests/test_smoke_opsd.py`, docs/runbooks/gb10-notes.md "Pre-probe gate"). Tool behaviour is
-  then guarded by the tool-drift hard stop (owner decision, 2026-12-15).
+  **A plain OPSD run with base is refused (exit 3, also with `--dry-run`, before any run dir, download or MLflow run) at the pinned ms-swift (93e0f54), so use `--no-base`.** The default run crashes at the first micro-batch that mixes voice and base rows: ms-swift encodes a teacher view for every row of such a batch (`swift/rlhf_trainers/gkd_helpers.py:65-76`), a base row has `teacher_messages=None` (`swift/rl_core/data.py:97-98,117`) and `replace_assistant_response_with_ids` raises (`swift/rlhf_trainers/utils.py:903`); with batch 4 and a 70/30 mix almost every batch is mixed. `MIXED_BASE_BROKEN` (`src/cx_voice/train/swift_compat.py`) holds the literal broken hash, so changing `MSWIFT_PIN` lifts the refusal by itself: bump the pin only after `tests/test_smoke_opsd.py::test_opsd_smoke_mixed_rows` (an expected-failure test that fails if it starts passing; docs/runbooks/gb10-notes.md "Pre-probe gate") passes on the new commit, and in the same PR invert or remove `test_pinned_commit_is_marked_broken_for_mixed_rows`. Grounded OPSD and SFT are unaffected. Tool behaviour is guarded by the tool-drift hard stop (owner decision, 2026-12-15).
 - `--dry-run`: leaves a run directory with the downloaded inputs (safe to delete); downloads the files, writes `$CXV_RUNS_DIR/<run_id>/resolved.yaml` and
   `lineage.json`; no MLflow run, no job. Check the injected keys and `val_note` in the JSON.
 - Smoke: `--max-steps 20 --no-push` (injects `max_steps`; the parent gets tag `cxv.max_steps`).
