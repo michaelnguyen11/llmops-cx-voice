@@ -260,6 +260,20 @@ CXV_CLAUDE_BIN=/nonexistent uv run cxv data build --config configs/data/phase-mi
 - Finish with the normal full build (no flag, the judge resumes from the store): it becomes the next `vN`
   and its `eval-vE` is created then.
 
+## Rebuilding with a format-only change (v3e: bare agent names)
+
+The bare trailing agent-name strip (spec 2.6, task 1.2) lives in `format`, train split only, so
+`clean`, `redact`, `demacro`, `sample` and `score` keys do not move: no re-redaction and no rescoring.
+To build v3e with only Twitter `sft/train` and `opsd` history changed and `sft/test` byte-identical:
+
+1. Use the same config file and the same `--eval-version` as the v3d build (so `eval-vE` is unchanged).
+2. Hard-link the v3d build's stage cache into the new out dir (`ln <v3d dir>/.stages/* <new dir>/.stages/`).
+3. Build with `--version v3e` (and `--stored-only` if v3d was a stored-only build).
+4. Compare before approving: `sha256sum sft/test.jsonl` of v3d and v3e must be equal, and
+   `diff <(jq -r .id v3d/sft/test.jsonl) <(jq -r .id v3e/sft/test.jsonl)` empty. Only twitter rows of
+   `sft/train.jsonl` and `opsd/voice.jsonl` should differ; `format.system_prompts.twitter_signoff_turns.*`
+   counts them.
+
 ## Approve
 
 `cxv data approve vN` creates Hub tag `vN-approved` and sets MLflow tag `approved=true` on the
