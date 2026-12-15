@@ -15,12 +15,12 @@ agent turns with text, not a macro, after a customer turn), across all ``voice``
 3. Inside a source, units are ranked by ``sha256("<split.seed>:score-sample:<split key>")``
    (ties by the key) and taken in that order while the running total stays within the share;
    the first unit that does not fit ends the sample. A unit is a whole conversation, or all
-   conversations sharing ``meta.dialogue_key`` (``format.split_key``), so the training context
+   conversations sharing ``meta.dialogue_key`` (``splits.split_key``), so the training context
    stays intact and a sample never cuts a dialogue. Each source ends under its share by less
    than one unit.
 
 Properties: deterministic across runs and machines; independent of input and source order; the
-salt makes the sample independent of the train/dev/eval split hash (``format.split_of``), so the
+salt makes the sample independent of the train/dev/eval split hash (``splits.split_of``), so the
 split fractions hold inside the sample; a larger budget gives a superset (shares only grow and
 the ranking is fixed), so verdicts in the resumable judge store are reused. Conversations left
 out are removed here and reach no output file: SFT, OPSD and eval are all built from the sample.
@@ -43,8 +43,8 @@ from typing import Any, Literal
 
 from cx_voice.common.config import DataConfig
 from cx_voice.common.schemas import Conversation
-from cx_voice.data.format import split_key
 from cx_voice.data.score import eligible_turns, sft_target_indices
+from cx_voice.data.splits import split_key
 
 SALT = "score-sample"
 RULE = "whole sources first; rest by weight (water-filling); hash-ranked whole conversations"

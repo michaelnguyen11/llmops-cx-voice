@@ -41,6 +41,7 @@ from cx_voice.data import demacro as demacro_mod
 from cx_voice.data import redact as redact_mod
 from cx_voice.data import sample as sample_mod
 from cx_voice.data import score as score_mod
+from cx_voice.data import splits as splits_mod
 from cx_voice.data import stage_cache as sc
 from cx_voice.data import variants as variants_mod
 from cx_voice.data.clean import CleanReport, clean_all, roles_by_source
@@ -327,7 +328,9 @@ def _sample_key(input_sha: str, cfg: DataConfig) -> str:
             for name, s in sorted(cfg.sources.items())
         },
     }
-    return sc.stage_key(input_sha, config, _code(sample_mod, also=(clean_mod, score_mod)))
+    return sc.stage_key(
+        input_sha, config, _code(sample_mod, also=(clean_mod, score_mod, splits_mod))
+    )
 
 
 def _resolve_workers(workers: WorkerCount) -> int:
