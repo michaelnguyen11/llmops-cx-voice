@@ -148,8 +148,9 @@ def script_gate(command_name: str, budget_gb: float, *, force: bool, quiet: bool
     """Preflight for ``python -m`` scripts (no typer): loads settings itself.
 
     Settings that cannot be loaded skip the check with one stderr line unless ``quiet``
-    (typer commands whose output is parsed as JSON; these scripts must keep
-    working without a ``.env``). Raises ``HostMemRefused``; progress goes to stderr.
+    (these commands must keep working without a ``.env``). ``quiet`` only silences that
+    line: the preflight's own lines, ``--force-mem given`` included, always go to stderr.
+    Raises ``HostMemRefused``.
     """
     import sys
 
@@ -165,5 +166,5 @@ def script_gate(command_name: str, budget_gb: float, *, force: bool, quiet: bool
         return
     preflight(
         command_name, budget_gb, settings, force=force, queue_root=settings.cxv_cache_dir,
-        log=(lambda _m: None) if quiet else (lambda m: print(m, file=sys.stderr)),
+        log=lambda m: print(m, file=sys.stderr),
     )  # fmt: skip

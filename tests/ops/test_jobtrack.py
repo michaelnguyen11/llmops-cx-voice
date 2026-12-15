@@ -643,10 +643,11 @@ class FakeRun:
         return subprocess.CompletedProcess(argv, 0, stdout=str(out), stderr="")
 
 
-def _cgroup(root: Path, cid: str, nbytes: int) -> None:
+def _cgroup(root: Path, cid: str, nbytes: int) -> Path:
     path = root / "system.slice" / f"docker-{cid}.scope" / "memory.current"
     path.parent.mkdir(parents=True)
     path.write_text(f"{nbytes}\n")
+    return path
 
 
 def test_container_probe_reads_cgroup_and_resolves_the_container_once(tmp_path: Path) -> None:
@@ -670,6 +671,17 @@ def test_container_probe_falls_back_to_docker_stats(tmp_path: Path) -> None:
     assert len(run.calls) == 2  # no further docker call, not even ps
     now[0] = 61.0
     assert probe() == 13.0 and len(run.calls) == 3
+
+
+def test_container_probe_keeps_cgroup_mode_after_a_good_read(tmp_path: Path) -> None:
+    path = _cgroup(tmp_path, "abc123", 6 * 1024**3)
+    run = FakeRun("abc123\n", OSError(), "abc123\n")
+    probe = jobtrack.ContainerMemProbe(["docker"], "job1", run, tmp_path)
+    assert probe() == 6.0
+    path.unlink()  # the container exits: its scope goes away
+    assert probe() is None  # one stats attempt, which fails
+    path.write_text(str(3 * 1024**3))
+    assert probe() == 3.0  # still reads the cgroup: the miss did not switch to stats mode
 
 
 def test_container_probe_tolerates_failures(tmp_path: Path) -> None:

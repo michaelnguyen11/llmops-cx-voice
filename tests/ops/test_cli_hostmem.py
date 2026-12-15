@@ -57,7 +57,7 @@ def test_force_mem_passes_the_gate(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli_ops, "run_build", lambda s, o, e: seen.append(o) or (0, {"ok": 1}))
     res = runner.invoke(cli.app, ["data", "build", "--config", "c.yaml", "--force-mem"])
     assert res.exit_code == 0 and len(seen) == 1
-    assert "memory floor" not in res.output  # past the gate (fails later on the missing eval)
+    assert "memory floor" not in res.output  # past the gate: run_build (mocked) ran
     assert "--force-mem given" in res.stderr
 
 

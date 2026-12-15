@@ -297,6 +297,7 @@ class ContainerMemProbe:
         self._clock = clock
         self._cid: str | None = None
         self._no_cgroup = False  # the cgroup file is not where we look: use docker stats, slowly
+        self._cgroup_ok = False  # a cgroup read has succeeded at least once
         self._stats_at: float | None = None
 
     def _docker(self, args: list[str]) -> str | None:
@@ -320,10 +321,13 @@ class ContainerMemProbe:
     def _from_cgroup(self, cid: str) -> float | None:
         for path in cgroup_candidates(self._root, cid):
             try:
-                return int(path.read_text().strip()) / GIB
+                value = int(path.read_text().strip()) / GIB
             except (OSError, ValueError):
                 continue
-        self._no_cgroup = True
+            self._cgroup_ok = True
+            return value
+        if not self._cgroup_ok:  # a miss after a good read is the container exiting, not a layout
+            self._no_cgroup = True
         return None
 
     def _from_stats(self, cid: str) -> float | None:
