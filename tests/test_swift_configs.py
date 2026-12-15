@@ -142,7 +142,7 @@ def test_opsd_dynamic_self_teacher(path: Path) -> None:
     assert cfg["vllm_mode"] == "colocate"
 
 
-FIXED_TEACHER_KEYS = {"teacher_model", "teacher_model_revision"}
+FIXED_TEACHER_KEYS = {"teacher_model", "teacher_model_revision", "teacher_model_type", "model_type"}
 
 
 def test_fixed_teacher_config_differs_only_in_the_teacher_keys() -> None:
@@ -154,6 +154,7 @@ def test_fixed_teacher_config_differs_only_in_the_teacher_keys() -> None:
     assert changed == FIXED_TEACHER_KEYS
     assert fixed["teacher_model"] == fixed["model"]
     assert fixed["teacher_model_revision"] == fixed["model_revision"]
+    assert fixed["teacher_model_type"] == fixed["model_type"] == "qwen3_5"
     assert fixed["use_hf"] is True
     assert "teacher_adapters" not in fixed
 

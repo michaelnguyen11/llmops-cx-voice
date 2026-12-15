@@ -1410,6 +1410,7 @@ def test_fixed_teacher_without_adapter_is_refused_before_anything(
     [
         ("teacher_model", "Qwen/Qwen3.5-0.8B"),
         ("teacher_model_revision", "0" * 40),
+        ("teacher_model_type", "qwen3_5_moe"),
     ],
 )
 def test_fixed_teacher_must_match_the_student_base(
@@ -1424,18 +1425,20 @@ def test_fixed_teacher_must_match_the_student_base(
     assert not deps.settings.cxv_runs_dir.exists()
 
 
-def test_fixed_teacher_revision_missing_is_refused(deps: RunDeps, tmp_path: Path) -> None:
+@pytest.mark.parametrize("key", ["teacher_model_revision", "teacher_model_type"])
+def test_fixed_teacher_key_missing_is_refused(deps: RunDeps, tmp_path: Path, key: str) -> None:
     cfg = yaml.safe_load(OPSD_FT.read_text())
-    del cfg["teacher_model_revision"]
+    del cfg[key]
     bad = tmp_path / "opsd-bad.yaml"
     bad.write_text(yaml.safe_dump(cfg))
     code, out = run(deps, bad, adapter="runs/sft-prev", dry_run=True)
-    assert code == 3 and "teacher_model_revision" in out["error"]
+    assert code == 3 and key in out["error"]
 
 
 def test_fixed_teacher_is_plain_only(deps: RunDeps, tmp_path: Path) -> None:
     cfg = yaml.safe_load(OPSD_G.read_text())
     cfg["teacher_model"], cfg["teacher_model_revision"] = cfg["model"], cfg["model_revision"]
+    cfg["model_type"] = cfg["teacher_model_type"] = "qwen3_5"
     grounded = tmp_path / "opsd-qwen35-4b-grounded.yaml"
     grounded.write_text(yaml.safe_dump(cfg))
     code, out = run(deps, grounded, adapter="runs/sft-prev", dry_run=True)
@@ -1443,7 +1446,16 @@ def test_fixed_teacher_is_plain_only(deps: RunDeps, tmp_path: Path) -> None:
     assert not deps.settings.cxv_runs_dir.exists()
 
 
-@pytest.mark.parametrize("key", ["teacher_model", "teacher_model_revision", "teacher_adapters"])
+@pytest.mark.parametrize(
+    "key",
+    [
+        "teacher_model",
+        "teacher_model_revision",
+        "teacher_model_type",
+        "teacher_adapters",
+        "model_type",
+    ],
+)
 def test_teacher_keys_are_not_overridable(deps: RunDeps, key: str) -> None:
     assert key in tr.NO_OVERRIDE
     code, out = run(deps, OPSD_FT, dry_run=True, adapter="runs/sft-prev", overrides=(f"{key}=x",))
