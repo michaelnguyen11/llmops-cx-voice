@@ -502,7 +502,8 @@ logging_steps: 5                # ms-swift default, pinned: divides the 100-step
 #     completion per prompt (temperature 1, fixed seed); KL(policy || start weights) is the exact full-vocabulary KL of
 #     the next-token distributions. With --adapter <voice> the start weights are the voice SFT LoRA (a resumed run
 #     turns the probe off). cxv/probe_kl_step0 (expected ~0, MLflow step 0) checks the set-up.
-#   cxv/completion_len_ratio (completion_len_mean, re-tokenized text / the step-0 probe length, generated ids incl. stop token: reads ~1-2% low; also cxv/probe_len_mean_step0 and probe_len_step0
+#   cxv/completion_len_ratio (completion_len_mean, re-tokenized text / the step-0 probe length,
+#     generated ids incl. stop token: reads ~1-2% low; also cxv/probe_len_mean_step0 and probe_len_step0
 #     in cxv_probe.json) and cxv/len_collapse_flag (1.0 when the ratio was < len_flag_ratio, 0.6, for len_flag_logs, 2,
 #     consecutive completion logs; ratio 0 turns the flag off): logged with each completion log when the step-0 probe was
 #     measured, else neither (one warning). Report only, never stops training; the orchestrator's MLflow watcher alerts on
