@@ -273,6 +273,8 @@ class Prepared:
     val_subset_doc: dict[str, Any] | None = None  # the record plus the row ids (artifact)
     tags: dict[str, str] = field(default_factory=dict)
     overrides: dict[str, Any] = field(default_factory=dict)  # --set, applied to resolved.yaml
+    teacher_adapter: dict[str, Any] | None = None
+    """Fixed-teacher OPSD (3.1): the frozen teacher's adapter, always the start adapter."""
 
 
 # --- planning ---------------------------------------------------------------------------------
@@ -381,8 +383,11 @@ NO_OVERRIDE = frozenset(
         "dataset", "val_dataset", "adapters", "output_dir", "run_name", "logging_dir",
         "add_version", "max_steps", "use_hf", "enable_thinking", "model", "model_revision",
         "loss_scale", "rlhf_type", "tuner_type", "remove_unused_columns",
+        "teacher_model", "teacher_model_revision", "teacher_adapters",
     }
 )  # fmt: skip
+# The fixed-teacher keys (task 3.1) are in NO_OVERRIDE too: `teacher_model*` must equal `model*`
+# (`check_fixed_teacher`) and `teacher_adapters` is injected from `--adapter`.
 # LoRA shape: refused with --adapter (ms-swift loads the start adapter as it is and ignores these;
 # the tags and resolved.yaml would then record a shape that was not trained).
 LORA_SHAPE = frozenset({"lora_rank", "lora_alpha", "target_modules"})
@@ -434,6 +439,33 @@ def parse_overrides(cfg: Mapping[str, Any], raw: tuple[str, ...]) -> dict[str, A
             raise Refused(f"--set {key}={text}: may only be lowered (the YAML has {old!r})")
         out[key] = value
     return out
+
+
+def check_fixed_teacher(cfg: Mapping[str, Any], adapter: str | None) -> bool:
+    """Fixed-teacher OPSD (task 3.1): ``True`` when the config sets ``teacher_model``.
+
+    ms-swift 93e0f54 (swift/arguments/rlhf_args.py:403-434) with ``teacher_model == model``, LoRA
+    and no ``teacher_adapters`` makes the teacher ``disable_adapter()``, i.e. base Qwen, which would
+    undo the voice; with ``teacher_adapters`` it loads a separate frozen copy
+    (swift/pipelines/train/rlhf.py:85-112). So a start adapter is required, and the teacher must
+    be the student's base (same tokenizer, ms-swift's teacher rule). Raises ``Refused``."""
+    if "teacher_model" not in cfg:
+        return False
+    if cfg.get("rlhf_type") != "gkd":
+        raise Refused("teacher_model is only for OPSD (rlhf_type gkd) configs")
+    for key in ("model", "model_revision"):
+        teacher = cfg.get(f"teacher_{key}")
+        if teacher is None or teacher != cfg.get(key):
+            raise Refused(
+                f"teacher_{key} {teacher!r} must equal {key} {cfg.get(key)!r}: the frozen teacher "
+                "is the student's base plus the start adapter (same tokenizer)"
+            )
+    if not adapter:
+        raise Refused(
+            "a config with teacher_model needs --adapter: the frozen teacher is the start adapter; "
+            "without one ms-swift would use base Qwen as the teacher and undo the voice"
+        )
+    return True
 
 
 def load_swift(deps: RunDeps, path: Path) -> dict[str, Any]:
@@ -607,6 +639,7 @@ def inject_keys(
     val: list[str],
     adapter: str | None,
     max_steps: int | None,
+    teacher_adapter: str | None = None,
 ) -> dict[str, Any]:
     """The checked-in config plus the keys of spec 3.3."""
     out = dict(cfg)
@@ -615,6 +648,8 @@ def inject_keys(
         out["val_dataset"] = val
     if adapter:
         out["adapters"] = [adapter]
+    if teacher_adapter:
+        out["teacher_adapters"] = [teacher_adapter]
     out["output_dir"] = str(run_dir / "output")
     out["run_name"] = f"swift-{kind}-{run_id}"
     out["logging_dir"] = str(run_dir / "logs")
@@ -650,6 +685,8 @@ def prepare(
         if errors:
             raise Refused("--set makes the ms-swift config invalid", errors)
     kind, variant = kind_of(cfg), variant_of(opts.swift_yaml)
+    if check_fixed_teacher(cfg, opts.adapter) and variant != "plain":
+        raise Refused("the fixed teacher (teacher_model) is only for plain OPSD configs (task 3.1)")
     if opts.no_base and (kind != "rlhf" or variant != "plain"):
         raise Refused(
             "--no-base is only for plain OPSD runs (rlhf_type set, file stem not ending "
@@ -754,7 +791,18 @@ def _prepare_in(
     absent = [rel for rel in plan.optional if rel not in extra]
     data_note = f"no rows in {', '.join(absent)}: not part of the training data" if absent else None
     dataset = [str(data_dir / rel) for rel in (*plan.dataset, *extra)]
-    resolved = inject_keys(cfg, run_dir, run_id, kind, dataset, val, adapter_local, opts.max_steps)
+    fixed_teacher = "teacher_model" in cfg  # check_fixed_teacher: the start adapter is the teacher
+    resolved = inject_keys(
+        cfg,
+        run_dir,
+        run_id,
+        kind,
+        dataset,
+        val,
+        adapter_local,
+        opts.max_steps,
+        adapter_local if fixed_teacher else None,
+    )
     injected = [k for k in resolved if k not in cfg or resolved[k] != cfg[k]]
     (run_dir / "resolved.yaml").write_text(yaml.safe_dump(resolved, sort_keys=False))
     env = config_env(deps.settings, no_score=True)
@@ -795,6 +843,7 @@ def _prepare_in(
         original_yaml=opts.swift_yaml.read_text(),
         prov=prov,
         start_adapter=adapter.as_json(deps.model_repo) if adapter else None,
+        teacher_adapter=adapter.as_json(deps.model_repo) if adapter and fixed_teacher else None,
         val_subset=subset[0] if subset else None,
         val_subset_doc=subset[1] if subset else None,
         overrides=dict(overrides or {}),
@@ -817,6 +866,8 @@ def lineage_json(prep: Prepared) -> dict[str, Any]:
         out["experiment_only_reason"] = ",".join(prep.prov.reasons)
     if prep.start_adapter:
         out["start_adapter"] = prep.start_adapter
+    if prep.teacher_adapter:
+        out["teacher_adapter"] = prep.teacher_adapter
     out["val_file"] = prep.val_file
     out["val_legacy_split"] = prep.val_legacy
     out["train_files"] = prep.train_files
@@ -908,6 +959,7 @@ def _run(deps: RunDeps, opts: RunOptions, log: Log) -> Result:
     if opts.max_seconds is not None and not opts.max_seconds > 0:
         raise Refused("--max-seconds must be above 0")
     cfg = load_swift(deps, opts.swift_yaml)
+    check_fixed_teacher(cfg, opts.adapter)  # before any server contact, download or run dir
     deps.tracker.check_server()
     variant = variant_of(opts.swift_yaml)
     env = config_env(deps.settings, no_score=True)
@@ -947,6 +999,7 @@ def _base_payload(prep: Prepared) -> dict[str, Any]:
         "dataset_approved": prep.prov.dataset_approved,
         "experiment_only": prep.prov.experiment_only,
         "start_adapter": prep.start_adapter,
+        "teacher_adapter": prep.teacher_adapter,
         "val_subset": prep.val_subset,
         "val_file": prep.val_file,
         "val_legacy_split": prep.val_legacy,
@@ -991,6 +1044,10 @@ def _create_runs(deps: RunDeps, opts: RunOptions, prep: Prepared) -> tuple[str, 
         sa = prep.start_adapter
         ptags["cxv.start_adapter_ref"] = f"{sa['path']}@{sa['sha']}"
         ptags["cxv.start_adapter_repo"] = str(sa["repo"])
+    if prep.teacher_adapter:
+        ta = prep.teacher_adapter
+        ptags["cxv.teacher_adapter_ref"] = f"{ta['path']}@{ta['sha']}"
+        ptags["cxv.teacher_adapter_repo"] = str(ta["repo"])
     if opts.max_steps is not None:
         ptags["cxv.max_steps"] = str(opts.max_steps)
     if opts.max_seconds is not None:
@@ -1065,6 +1122,7 @@ def _initial_state(
         "dataset_approved": prep.prov.dataset_approved,
         "dataset_partial": prep.prov.partial,
         "start_adapter": prep.start_adapter,
+        "teacher_adapter": prep.teacher_adapter,
         "partial_logged": False,
         "max_steps": opts.max_steps,
         "max_seconds": opts.max_seconds,

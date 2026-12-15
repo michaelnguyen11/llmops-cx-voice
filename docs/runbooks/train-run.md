@@ -38,6 +38,22 @@ uv run cxv train run configs/swift/opsd-qwen35-4b.yaml --data v1 --adapter runs/
   and a 70/30 mix almost every batch is mixed. The tiny OPSD smoke's mixed-rows case pins this
   (`tests/test_smoke_opsd.py`, docs/runbooks/gb10-notes.md "Pre-probe gate"). Tool behaviour is
   then guarded by the tool-drift hard stop (owner decision, 2026-12-15).
+- Fixed, frozen teacher (task 3.1): pass `configs/swift/opsd-qwen35-4b-fixed-teacher.yaml` instead of
+  the plain OPSD file (plain OPSD only; same `--no-base` rule), always with `--adapter`:
+  `uv run cxv train run configs/swift/opsd-qwen35-4b-fixed-teacher.yaml --data v3d --adapter runs/<R3b run_id>@<sha> --no-base`.
+  The teacher is then the start adapter (R3b) frozen, reading the persona view, instead of the student's
+  own moving weights (run 1: mode collapse within about 40 steps). The file is the plain config plus
+  `teacher_model` / `teacher_model_revision` (equal to `model` / `model_revision`); it costs about 8.7 GiB
+  more (a second bf16 copy of the 4B). `cxv train run` injects `teacher_adapters` = the `adapters` dir.
+  Exit 3, before any run dir, download, MLflow run or job: no `--adapter` (ms-swift would use base Qwen
+  as the teacher, `swift/arguments/rlhf_args.py:427-431`), teacher model or revision not equal to the
+  student's, a grounded config. `--set teacher_model=...` (or its revision, or `teacher_adapters`) is
+  refused. Lineage: parent tags `cxv.teacher_adapter_ref` / `cxv.teacher_adapter_repo`, and
+  `teacher_adapter` in the JSON, `train_run.json` and `lineage.json`. Before the first real run, run
+  the smoke through the queue (the GPU must be free; Qwen3.5 tiny model, colocate vLLM, 2 steps; it
+  prints `peak RSS`):
+  `uv run cxv queue submit --image swift --max-seconds 1800 -- python scripts/gb10/smoke_opsd_tiny.py --mode gpu --rows voice --teacher fixed --work /tmp/cxv-smoke-opsd-fixed`.
+  The CPU variant is `uv run pytest -m smoke tests/test_smoke_opsd.py -k fixed_teacher`.
 - `--dry-run`: leaves a run directory with the downloaded inputs (safe to delete); downloads the files, writes `$CXV_RUNS_DIR/<run_id>/resolved.yaml` and
   `lineage.json`; no MLflow run, no job. Check the injected keys and `val_note` in the JSON.
 - Smoke: `--max-steps 20 --no-push` (injects `max_steps`; the parent gets tag `cxv.max_steps`).

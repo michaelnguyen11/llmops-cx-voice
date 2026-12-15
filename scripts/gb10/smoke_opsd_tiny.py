@@ -16,7 +16,11 @@ step, with the small settings in :data:`PROBE_SETTINGS` (passed by ``CXV_OPSD_ME
 
 ``--mode cpu``: ``use_vllm false`` (vLLM needs the GPU), ``use_cpu``, ``ddp_backend gloo`` and
 ``smoke_cpu_kernels.py`` added to the plugins. ``--mode gpu``: the config's colocate vLLM (at
-utilization 0.1). Exit 0 only if ms-swift finished both steps, logged the probe KL and the
+utilization 0.1). ``--teacher fixed`` (task 3.1) uses ``opsd-qwen35-4b-fixed-teacher.yaml`` and does
+what ``cxv train run`` does for it: a random-init tiny LoRA adapter (:func:`build_tiny_adapter`) is
+both ``adapters`` (start) and ``teacher_adapters`` (frozen teacher), and ``teacher_model`` is the
+tiny model dir, like ``model``. Peak RSS of the swift process is printed (``smoke: ... peak RSS``).
+Exit 0 only if ms-swift finished both steps, logged the probe KL and the
 completion metrics, and the step-0 probe KL (``kl_step0`` in ``cxv_probe.json``) is below
 :data:`KL_STEP0_MAX`.
 """
@@ -36,6 +40,7 @@ from typing import Any
 
 REPO = Path(__file__).resolve().parents[2]
 CONFIG = REPO / "configs" / "swift" / "opsd-qwen35-4b.yaml"
+CONFIG_FIXED = REPO / "configs" / "swift" / "opsd-qwen35-4b-fixed-teacher.yaml"
 CPU_SHIM = "scripts/gb10/smoke_cpu_kernels.py"
 TOKENIZER_FILES = [
     "config.json",
@@ -149,6 +154,20 @@ def build_tiny_model(out: Path, model_id: str, revision: str) -> None:
     model.to(torch.bfloat16).save_pretrained(out)
 
 
+def build_tiny_adapter(model: Path, out: Path) -> None:
+    """A random-init LoRA adapter (rank 4, all-linear: the smoke student's shape) on the tiny model,
+    the stand-in for R3b as ``adapters`` and ``teacher_adapters``. Its B matrices are zero, so the
+    teacher starts equal to the base; the smoke checks that ms-swift loads and runs a separate
+    frozen teacher, not the distillation."""
+    import torch
+    from peft import LoraConfig, get_peft_model
+    from transformers import Qwen3_5ForConditionalGeneration
+
+    base = Qwen3_5ForConditionalGeneration.from_pretrained(model, torch_dtype=torch.bfloat16)
+    cfg = LoraConfig(r=4, lora_alpha=8, target_modules="all-linear")
+    get_peft_model(base, cfg).save_pretrained(out)
+
+
 def voice_rows() -> list[dict[str, Any]]:
     """The :data:`ROWS` as ``opsd/voice`` rows (system prompt, history, teacher_prompt)."""
     if str(REPO / "src") not in sys.path:
@@ -194,7 +213,12 @@ def write_rows(path: Path, mixed: bool) -> None:
 
 
 def smoke_config(
-    cfg: dict[str, Any], mode: str, model: Path, data: Path, out: Path
+    cfg: dict[str, Any],
+    mode: str,
+    model: Path,
+    data: Path,
+    out: Path,
+    adapter: Path | None = None,
 ) -> dict[str, Any]:
     """The OPSD config with only sizes, paths and logging changed (and vLLM off on the CPU)."""
     overrides: dict[str, Any] = {
@@ -217,8 +241,13 @@ def smoke_config(
         "report_to": ["none"],  # no MLflow writes from a smoke
         "dataloader_num_workers": 0,
     }
-    out_cfg = {k: v for k, v in cfg.items() if k != "model_revision"}  # a local dir: no revision
+    drop = {"model_revision", "teacher_model_revision"}  # a local dir: no revision
+    out_cfg = {k: v for k, v in cfg.items() if k not in drop}
     out_cfg.update(overrides)
+    if adapter is not None:  # fixed teacher: what `cxv train run` injects (spec 3.3)
+        out_cfg["adapters"] = [str(adapter)]
+        out_cfg["teacher_adapters"] = [str(adapter)]
+        out_cfg["teacher_model"] = str(model)
     if mode == "cpu":
         # vLLM needs the GPU; ms-swift refuses vllm_mode without use_vllm (rlhf_args.py:444-445).
         out_cfg = {k: v for k, v in out_cfg.items() if not k.startswith("vllm_")}
@@ -274,19 +303,32 @@ def main() -> int:
         default="mixed",
         help="voice: 5 voice rows; mixed: 1 voice row + 1 opsd/base.jsonl-style row (batch 2)",
     )
+    ap.add_argument(
+        "--teacher",
+        choices=["dynamic", "fixed"],
+        default="dynamic",
+        help="dynamic: the plain config; fixed: the fixed-teacher config + teacher_adapters",
+    )
     a = ap.parse_args()
-    cfg = _load_yaml(CONFIG)
+    fixed = a.teacher == "fixed"
+    cfg = _load_yaml(CONFIG_FIXED if fixed else CONFIG)
     work = a.work
     model, data, out = work / "tiny-qwen35", work / "rows.jsonl", work / "out"
     for d in (model, out):
         shutil.rmtree(d, ignore_errors=True)
     work.mkdir(parents=True, exist_ok=True)
     build_tiny_model(model, cfg["model"], cfg["model_revision"])
+    adapter = work / "tiny-adapter"
+    if fixed:
+        shutil.rmtree(adapter, ignore_errors=True)
+        build_tiny_adapter(model, adapter)
     write_rows(data, mixed=a.rows == "mixed")
     import yaml
 
     smoke_yaml = work / "opsd-smoke.yaml"
-    smoke_yaml.write_text(yaml.safe_dump(smoke_config(cfg, a.mode, model, data, out)))
+    smoke_yaml.write_text(
+        yaml.safe_dump(smoke_config(cfg, a.mode, model, data, out, adapter if fixed else None))
+    )
     argv = ["swift", "rlhf", str(smoke_yaml)]
     settings = work / "opsd-metrics.yaml"
     settings.write_text(PROBE_SETTINGS)
