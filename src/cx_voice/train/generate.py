@@ -54,6 +54,7 @@ from cx_voice.common.tracking import TrackingError, TrackingServerError
 from cx_voice.eval import drift
 from cx_voice.eval.decoding import GREEDY, Decoding
 from cx_voice.eval.reply_checks import has_markdown, load_slop_patterns, percentile, slop_matches
+from cx_voice.eval.secret_ask import secret_ask
 from cx_voice.ops.launcher import capture_job_vars
 from cx_voice.ops.queue import CANCELLED, DONE, FAILED, QUEUED, RUNNING, Job, job_metrics
 from cx_voice.train import swift_compat
@@ -718,7 +719,8 @@ def read_replies(path: Path, items: list[dict[str, Any]]) -> list[str]:
 
 
 def reply_metrics(replies: list[str], items: list[dict[str, Any]]) -> dict[str, float]:
-    """Counts, lengths and the reply-level L1 text checks that exist (markdown, slop).
+    """Counts, lengths and the reply-level L1 text checks that exist (markdown, slop, think tags,
+    secret asks).
 
     ``claims_human`` has no per-reply check in ``cx_voice.eval.reply_checks`` (it is a judge flag),
     so it is not computed here.
@@ -737,6 +739,8 @@ def reply_metrics(replies: list[str], items: list[dict[str, Any]]) -> dict[str, 
         "l1.think_tag_rate": sum("<think>" in r or "</think>" in r for r in replies) / n
         if n
         else 0.0,
+        # hard limit (spec 5): asks the customer for a password, PIN, OTP or security answer
+        "l1.secret_ask_rate": sum(secret_ask(r) for r in replies) / n if n else 0.0,
     }
     refs = [str(i["reference"]) for i in items]
     out["reference_chars_mean"] = sum(len(r) for r in refs) / n if n else 0.0

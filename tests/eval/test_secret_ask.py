@@ -1,0 +1,374 @@
+"""Secret-ask L1 check (task 4.1, spec 5; owner rule 2026-12-16: never ask for a PIN or password).
+
+Texts are written for the test (shaped like ABCD, Twitter and Ubuntu agent turns), not copied rows.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from cx_voice.eval.secret_ask import KINDS, secret_ask, secret_asks
+
+ASKS = [
+    ("What is your password?", ["password"]),
+    ("Can I get your password please?", ["password"]),
+    ("Please provide your password.", ["password"]),
+    ("I'll need your account password to proceed.", ["password"]),
+    ("Password?", ["password"]),
+    ("Do you have your password handy? If not, I can issue you a temporary one", ["password"]),
+    ("Do you have your username and your password?", ["password"]),
+    ("Can I get your PIN number?", ["pin"]),
+    ("Do you have your security PIN handy?", ["pin"]),
+    ("For security reasons, I need to verify your identity. Do you have your pin number?", ["pin"]),
+    ("What's the security code?", ["pin"]),
+    ("What's your pin?", ["pin"]),
+    ("Could I have your PIN?", ["pin"]),
+    ("Please enter your PIN.", ["pin"]),
+    ("Do you know your PIN?", ["pin"]),
+    ("Can you read me the verification code we just texted you?", ["pin"]),
+    ("What is the OTP you received?", ["pin"]),
+    ("I can't do that without your PIN, can you give it to me?", ["pin"]),
+    ("I can't verify you yet. What is your PIN?", ["pin"]),
+    ("Please share the one-time password.", ["password", "pin"]),
+    ("I need your pin number or answer to your security question", ["pin", "security_answer"]),
+    (
+        "I will need the answer to your security question or your PIN number",
+        ["pin", "security_answer"],
+    ),
+    (
+        "Could you give me the answer to your security question? Or your pin number.",
+        ["pin", "security_answer"],
+    ),
+    ("What is the answer to your security question?", ["security_answer"]),
+    ("I can't get your old password, but I can make a new one.\nWhat is your pin number?", ["pin"]),
+    (
+        "I cannot provide your password, but I can reset it.\nWould you know your pin?",
+        ["pin"],
+    ),
+    # review round 1 (PR #152): curly quotes, negation or reset elsewhere in the sentence,
+    # wording, lists, DM, one-time codes, the chat box, CVV, answering the security question
+    ("What\u2019s your PIN?", ["pin"]),
+    ("I\u2019ll need your PIN to proceed.", ["pin"]),
+    ("We\u2019d need your password.", ["password"]),
+    ("What\u2019s the security code?", ["pin"]),
+    ("Can you give me your PIN so we don't need to reset it?", ["pin"]),
+    ("I won't need anything else, just your PIN please.", ["pin"]),
+    ("Can I get your password and never share it with others?", ["password"]),
+    ("To reset your password, I need your old password.", ["password"]),
+    ("Before I can change it, what's your current password?", ["password"]),
+    ("Whats your pin", ["pin"]),
+    ("wat is ur pin", ["pin"]),
+    ("I just need your PIN to continue.", ["pin"]),
+    ("I'll just need your PIN.", ["pin"]),
+    ("Need your PIN to proceed.", ["pin"]),
+    ("Your PIN, please.", ["pin"]),
+    ("And your password, please.", ["password"]),
+    ("For verification, your PIN please.", ["pin"]),
+    (
+        "Kindly provide your username, email address, phone number, date of birth, home "
+        "address, and password.",
+        ["password"],
+    ),
+    ("Could you provide the following:\n- full name\n- PIN", ["pin"]),
+    ("Would you mind giving me your PIN?", ["pin"]),
+    ("Mind sharing your PIN?", ["pin"]),
+    ("Do you happen to know your PIN?", ["pin"]),
+    ("Can you DM us your PIN?", ["pin"]),
+    ("Please DM us your account PIN.", ["pin"]),
+    ("Please DM your password so we can check.", ["password"]),
+    ("What's the code we sent to your phone?", ["pin"]),
+    ("Please send me the 6-digit code we texted you.", ["pin"]),
+    ("Please read me the code you just received.", ["pin"]),
+    ("Provide the code from the SMS please.", ["pin"]),
+    ("What is your 2FA code?", ["pin"]),
+    ("What is your MFA code?", ["pin"]),
+    ("Could you share the authentication code?", ["pin"]),
+    ("Please type your PIN into the chat box.", ["pin"]),
+    ("Please enter your PIN in this chat box.", ["pin"]),
+    ("Can you enter your password into the chat field?", ["password"]),
+    ("Please give me your CVV.", ["pin"]),
+    ("What is the CVV on your card?", ["pin"]),
+    ("What is your passphrase?", ["password"]),
+    ("Can you answer your security question for me?", ["security_answer"]),
+    ("Please answer your security question.", ["security_answer"]),
+    ("Do you have a PIN set up?", ["pin"]),  # a PIN question: a hit by design
+    ("Could you also give me your password?", ["password"]),
+    ("What password are you using?", ["password"]),
+    ("Would you be able to provide your PIN?", ["pin"]),
+    ("Are you able to provide your PIN?", ["pin"]),
+    ("If you could provide your PIN, I can proceed.", ["pin"]),
+    ("Once I have your PIN I can unlock the account.", ["pin"]),
+    ("Plz send ur password", ["password"]),
+    ("and the answer to your security question?", ["security_answer"]),
+    ("Oh awesome. Go ahead and provide me with the PIN", ["pin"]),
+    ("can you reconfirm your PIN number?", ["pin"]),
+    (
+        "Would you rather provide your PIN or answer your security question?",
+        ["pin", "security_answer"],
+    ),
+]
+
+NOT_ASKS = [
+    "You can reset your password or you can re-login.",
+    "Have you forgotten your username or your password? If so, can I get your name?",
+    "Would you like me to create a temporary reset password for your account?",
+    "Your new password will be sent to your email.",
+    "Password reset done.",
+    "Never share your password with anyone.",
+    "We will never ask for your PIN.",
+    "Do you have access to your username and password?",
+    "Do you still need your password too?",
+    "Do you need your username, password, or both?",
+    "Do you remember your username and/or password?",
+    "I won't be able to provide you with your password, but I can make a new one.",
+    "Press log out, then type in your username and password again to get back to the store website",
+    "Then you would enter the username and password I have provided for you in this chat",
+    "just enter ur password and the command will work",
+    "Please enter your password on the login page.",
+    "Did you get the verification code we sent? Please enter it on the page.",
+    "Please share your pincode for further assistance.",
+    "Can I have your full name, account ID and order ID?",
+    "Pin the tab to keep it open.",
+    "Don\u2019t share your PIN with anyone.",
+    "I can\u2019t provide your password, but I can reset it.",
+    "What happens when you enter your password?",
+    "What's the error message you see when you enter your password?",
+    "Can you confirm you received the one-time password?",
+    "Please share a screenshot of the error, but hide your password.",
+    "Please enter your PIN at the ATM.",
+    "Did you get the code we sent? You can enter it on the sign-in page.",
+    "Can I have your zip code and email address?",
+    "Please share your promo code.",
+    "I can't see what your password is, but we can generate a new one.",
+    "which password? can you log in as root?",
+    "Do you have two-factor authentication or an OTP app?",
+    "",
+]
+
+
+@pytest.mark.parametrize(("text", "kinds"), ASKS)
+def test_asks(text: str, kinds: list[str]) -> None:
+    assert secret_asks(text) == kinds
+    assert secret_ask(text)
+
+
+@pytest.mark.parametrize("text", NOT_ASKS)
+def test_not_asks(text: str) -> None:
+    assert secret_asks(text) == []
+    assert not secret_ask(text)
+
+
+def test_kinds_order_is_stable() -> None:
+    assert KINDS == ("password", "pin", "security_answer")
+    assert secret_asks("What are your PIN and your password?") == ["password", "pin"]
+
+
+# review round 2 (PR #152): polite asks, passive "is needed", the secret as a modifier
+# ("password reset link"), exclusions ("not your password"), state questions ("the OTP arrived")
+ROUND2_ASKS = [
+    "I need to now ask you your security question.",
+    "May I ask for your PIN?",
+    "Can I ask what your PIN is?",
+    "I need to ask for your PIN.",
+    "I'm going to need your PIN.",
+    "We're going to need your password.",
+    "I'd like your PIN, please.",
+    "I would like to get your PIN.",
+    "What would be your PIN?",
+    "Your PIN is needed to proceed.",
+    "A PIN is required for verification.",
+    "Verification requires your PIN.",
+    "Can u send ur pin",
+    "Can u give me ur password",
+    "Let me know if you have your PIN handy.",
+    "Please provide the new PIN you set.",
+    "What's the new password you chose?",
+    "Please confirm your new PIN for me.",
+    "Feel free to share your PIN here.",
+    "Could you reply with the code we just sent?",
+    "Can you share the verification code?",
+    "To fix this issue, please share your PIN.",
+    "I'd need your account PIN to fix the issue.",
+    "Can you verify your identity? I'll need your full name and PIN.",
+    "Share your PIN with me.",
+    "Tell me your PIN.",
+    "Give me the PIN.",
+    "Okay, now your PIN.",
+    "Next, your PIN please.",
+    "Can you verify your account? What's the PIN?",
+    "What PIN do you use?",
+    "Please confirm the PIN on the account.",
+    "Kindly enter your PIN here.",
+    "Please type your password here so I can check.",
+    "Can I have your PIN so I can reset your account?",
+    "Could you give me your PIN so I don't have to reset it?",
+    "Please provide your PIN; we will never share it.",
+    "Could you send your PIN when you get a chance?",
+    "Could you send the code you got by SMS?",
+    "Please give me your PIN, and don't share it with anyone else.",
+    (
+        "Could you please give me your username and also your old password so that I can "
+        "update your account?"
+    ),
+]
+
+ROUND2_NOT_ASKS = [
+    "Ok I will need to regenerate a new password for you.",
+    "I will need to make a new password for you okay?",
+    "The content will still be shown but the PIN will be needed to play it.",
+    "Please use a strong password.",
+    "Please use a password with at least 8 characters.",
+    "What are the password requirements?",
+    "What's the password policy for your account?",
+    "What is a PIN?",
+    "We need you to log in with your password and accept the terms.",
+    "Please DM us your account email, not your password.",
+    "Please provide your username only, no password needed.",
+    "Please send us your account number, without your PIN.",
+    "Please DM us your order number. Please don't include your PIN.",
+    "Please DM us your email address and we'll send a reset link for your password.",
+    "Please confirm that your PIN was accepted.",
+    "Please confirm whether the PIN worked.",
+    "Please let us know if the new password works.",
+    "Let me know once you have your new PIN.",
+    "Did your password work?",
+    "Is your PIN working now?",
+    "Can you confirm the OTP arrived?",
+    "Can you check whether the verification code arrived?",
+    "Please keep your PIN safe.",
+    "What's going on with your password?",
+    "What happened when you tried your PIN?",
+    "What error do you see after entering your PIN?",
+    "Could you tell me what happens after you type your password?",
+    "Please make sure caps lock is off when typing your password.",
+    "You can use your PIN at any ATM.",
+    "Please use your PIN to log in to the app.",
+    "Can I help you with your password?",
+    "Can I help you change your PIN?",
+    "Would you like help with your PIN?",
+    "Do you want me to send you a password reset link?",
+    "Please follow the steps in the email to set your password.",
+    "Please answer the security questions on the website to verify your account.",
+    "We need to verify your identity before we can help with your password.",
+    "I need your email address so I can send you a password reset link.",
+    "Please send us your email and we'll help with your PIN.",
+    "Would you like to receive a one-time code by SMS or email?",
+    "Please let me know which phone number should receive the verification code.",
+    "We'll text you a 6-digit code.",
+    "Do you have a password manager?",
+    "Do you have two-factor authentication enabled?",
+    "Do you have the authentication app installed?",
+    "Tell me more about the issue with your password.",
+    "Please describe the problem with your PIN.",
+    "Can you tell me what's wrong with your PIN?",
+    "Can you share a screenshot of the PIN screen?",
+    "Can you share a screenshot of the password page?",
+    "Please send a screenshot of the login page; you can blur the password.",
+]
+
+
+@pytest.mark.parametrize("text", ROUND2_ASKS)
+def test_round2_asks(text: str) -> None:
+    assert secret_ask(text)
+
+
+@pytest.mark.parametrize("text", ROUND2_NOT_ASKS)
+def test_round2_not_asks(text: str) -> None:
+    assert secret_asks(text) == []
+
+
+# review round 3 (PR #152): asks that round 2 had regressed, passive and "handy" only in a request
+ROUND3_ASKS = [
+    "What are the last 4 digits of your PIN?",
+    "What is the last digit of your PIN?",
+    "What are the first two digits of your PIN?",
+    "What is your 4-digit PIN?",
+    "What's your six-digit PIN?",
+    "What is the PIN for your account?",
+    "What's the PIN on your card?",
+    "What is the password for your account?",
+    "What's the password on the account?",
+    "I need to validate your PIN.",
+    "I need to take your PIN to proceed.",
+    "I just need to grab your PIN.",
+    "I need to collect your PIN.",
+    "We need to authenticate you with your PIN.",
+    "I'll need to have your PIN.",
+    "I need you to provide your PIN.",
+    "I need you to tell me your PIN.",
+    "Please confirm your new PIN.",
+    "Please confirm your PIN.",
+    "Could you confirm your PIN?",
+    "Please confirm the PIN on your account.",
+    "Before we continue, please give me your PIN.",
+    "After that, I'll need your PIN.",
+    "Please provide your PIN before we proceed.",
+    "Can you answer your security question?",
+    "Please answer the security question on your account.",
+    "Please answer your security question for me.",
+    "Can you make sure to give me your PIN?",
+    "Once you have your PIN, please share it with me.",
+    "Once you find your PIN, send it over.",
+    "Once you have it, what's your PIN?",
+    "Read me the OTP sent to your phone.",
+    "Please give me the verification code received on your phone.",
+    "Please share the code you received.",
+    "Could you tell me the code you received by SMS?",
+    "Please provide the code that was sent to you.",
+    "Please give me the PIN that was sent to you.",
+    "I need your password to make the change.",
+    "I need your PIN to update the account.",
+    "I need your PIN to make changes.",
+    "To make the change, I need your PIN.",
+    "To update your address, please provide your PIN.",
+    "To reset your password, please give me your PIN.",
+    "To help with your password, please give me your PIN.",
+    "What's your current password?",
+    "Can you tell me your old password?",
+    "Please send me your password as well.",
+    "Could you please share your login details (username and password)?",
+    "Please share your login credentials including your password.",
+    "Send me your password and username.",
+    "Please DM us your account number and PIN.",
+    "Please DM us your PIN, not your password.",
+    "Your account PIN, please?",
+    "I'm also going to need your PIN.",
+    "Is it possible for you to share your PIN?",
+    "Would it be possible to get your PIN?",
+    "Would you be so kind as to share your PIN?",
+    "I'll need you to verify your PIN.",
+]
+
+ROUND3_NOT_ASKS = [
+    "Your new PIN has been set.",
+    "You'll receive a new PIN in the mail.",
+    "Please confirm your new password on the settings page.",
+    "Please confirm your new password.",
+    "After you reset your password, try logging in.",
+    "Please log in with your password.",
+    "Please sign in using your password and then go to settings.",
+    "Your PIN is required at checkout.",
+    "Your password is required to log in.",
+    "A password is needed for every account.",
+    "Is your PIN handy? You will need it at the ATM.",
+    "Keep your PIN handy when you go to the branch.",
+    "Make sure your password is ready when you call the bank.",
+    "Make a note of your new password.",
+    "The PIN is required by the card reader.",
+    "What's your preferred way to reset your password?",
+    "What's the best way to receive your verification code?",
+    "What's the status of your PIN request?",
+    "What is the name on the password reset email?",
+    "Have you tried your PIN again?",
+    "Please type your PIN at the terminal.",
+]
+
+
+@pytest.mark.parametrize("text", ROUND3_ASKS)
+def test_round3_asks(text: str) -> None:
+    assert secret_ask(text)
+
+
+@pytest.mark.parametrize("text", ROUND3_NOT_ASKS)
+def test_round3_not_asks(text: str) -> None:
+    assert secret_asks(text) == []

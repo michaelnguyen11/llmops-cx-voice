@@ -174,7 +174,7 @@ The MLflow run `gen-<run_id>` nests under the training parent (`cxv.kind=eval_ge
 `cxv.parent_run`, `cxv.experiment_only` copied). It holds one trace per reply (inputs: the context
 messages; outputs: the reply; attributes: id, reference, reply_chars), the `replies.jsonl` artifact,
 `sample.json` (first 50 rows) and metrics: `n`, `n_empty`, `reply_chars_mean`, `reply_chars_p95`,
-`l1.markdown_rate`, `l1.slop_rate`, `l1.think_tag_rate`, `gen.wall_time_s`, `queue.*`.
+`l1.markdown_rate`, `l1.slop_rate`, `l1.think_tag_rate`, `l1.secret_ask_rate` (hard limit, must be 0: replies asking for a password, PIN, OTP or security answer; `cx_voice.eval.secret_ask`), `gen.wall_time_s`, `queue.*`.
 Replies are logged without ms-swift's echoed non-thinking prefix `<think>\n\n</think>\n\n`:
 with thinking off the Qwen3.5 template puts it in the prompt and `decode_generate_ids` prepends it
 to the decoded text (`swift/template/base.py:865-867, 1623-1625` at 93e0f54), so it is not model

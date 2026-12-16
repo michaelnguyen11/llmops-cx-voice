@@ -8,7 +8,8 @@ Steps (each resumable; re-running the same command picks up where it stopped):
    ``$CXV_RUNS_DIR/eval-select/sel-<sha12>/<run_id>/`` and are reused by later comparisons
    (pilot A's replies are generated once). The queue runs one job at a time.
 2. **L1** (``select_l1``) on both reply sets: hard limits (claims_human, PII canaries, think
-   tags) and the soft rates.
+   tags, secret asks) and the soft rates. A comparison finished before the secret-ask limit
+   existed returns its stored result, without that row (a missing row is not a 0).
 3. **Tool drift vs base** (optional ``--drift-report``): read from a ``drift.py score`` report
    whose baseline is ``base`` and which holds the candidate's adapter. Drift runs on the tool
    items through its own queued jobs; this command does not start them.
