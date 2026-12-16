@@ -119,6 +119,10 @@
       "base": 8,
       "voice": 9
     },
+    "secret_ask_dropped": {
+      "opsd": 0,
+      "sft": 0
+    },
     "weights": {
       "base": 0.3,
       "voice": 0.7

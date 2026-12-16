@@ -135,6 +135,7 @@ from cx_voice.data.splits import Split as Split  # re-exported: importers keep u
 from cx_voice.data.splits import split_key as split_key
 from cx_voice.data.splits import split_of as split_of
 from cx_voice.eval.brand_claims import channel_move
+from cx_voice.eval.secret_ask import secret_ask
 from cx_voice.train.privileged import build_teacher_prompt
 
 SPLITS: tuple[Split, ...] = ("train", "test", "eval")
@@ -982,6 +983,7 @@ def format_dataset(
     _apply_mix(ds, cfg, voice_prompts, base_prompts, strict=strict_mix)
     if sft_share > 0:
         _apply_sft_mix(ds, cfg, tool_rows, eval_queries, strict=strict_mix)
+    _drop_secret_asks(ds, rep)
     ds.licenses = {k: sorted(v) for k, v in sorted(licenses.items())}
     _count_opsd_prompts(ds.opsd_voice, rep)
     _count_rows(ds, rep)
@@ -1080,6 +1082,46 @@ def sft_mix_error_message(share: float, requested: int, built: int, near: int) -
     else:
         why = f"no tool rows are left ({built} built, {near} near-duplicates of eval queries)"
     return f"sft mix: mix.sft.base={share} but {why}; set the share to 0 or fix the source"
+
+
+def _asks_for_secret(messages: Sequence[Message]) -> bool:
+    return any(m.role == "assistant" and secret_ask(m.content or "") for m in messages)
+
+
+def _drop_secret_asks(ds: FormattedDataset, rep: FormatReport) -> None:
+    """Drop train rows where an agent turn asks the customer for a secret (v3f, spec 2.6).
+
+    Owner rule 2026-12-16: the agent never asks for a password, PIN, security code, passcode,
+    one-time code or security-question answer (:func:`cx_voice.eval.secret_ask.secret_ask`, the
+    L1 hard limit). A plain SFT row goes when its target or any agent turn of its history asks
+    (``skipped["secret_ask_target"]`` / ``skipped["secret_ask_history"]``); an OPSD ``voice``
+    row when an agent turn of its prompt asks (``skipped["secret_ask_opsd"]``). In the data the
+    hits are ABCD's identity check ("I will need your PIN or the answer to your security
+    question") and the rest of that flow, so the whole flow leaves training.
+
+    It runs after both mix samples, so every other row is the row it was before (same OPSD
+    sample, same ``sft/base`` rows, whose count was taken from ``sft/train`` before the drop);
+    ``mix.actual.voice`` is the count written and ``mix.secret_ask_dropped`` the rows dropped.
+    ``FormatReport.system_prompts`` ``sft.*`` and ``twitter_signoff_*`` are counted while rows
+    are built, so they count rows before this drop (``opsd.*`` counts the written rows).
+    ``sft/test`` and the eval items are not touched: the frozen comparisons stay valid.
+    """
+    kept: list[SFTRow] = []
+    for row in ds.sft_train:
+        *history, target = row.messages
+        if _asks_for_secret([target]):
+            rep.skipped["secret_ask_target"] += 1
+        elif _asks_for_secret(history):
+            rep.skipped["secret_ask_history"] += 1
+        else:
+            kept.append(row)
+    voice = [r for r in ds.opsd_voice if not _asks_for_secret(r.messages)]
+    rep.skipped["secret_ask_opsd"] += len(ds.opsd_voice) - len(voice)
+    dropped = {"sft": len(ds.sft_train) - len(kept), "opsd": len(ds.opsd_voice) - len(voice)}
+    ds.sft_train, ds.opsd_voice = kept, voice
+    if ds.mix:
+        ds.mix["actual"] = {**ds.mix.get("actual", {}), "voice": len(voice)}
+        ds.mix["secret_ask_dropped"] = dropped
 
 
 def _count_opsd_prompts(rows: Sequence[OPSDRow], rep: FormatReport) -> None:

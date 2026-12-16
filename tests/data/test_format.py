@@ -1272,3 +1272,66 @@ def test_strip_tail_signoff_bare_names_negatives(text: str, want: str) -> None:
 )
 def test_strip_tail_signoff_bare_names_review_nits(text: str, want: str) -> None:
     assert fmt.strip_tail_signoff(text, bare_names=True) == want
+
+
+# --- secret asks leave the train split (owner rule 2026-12-16, dataset v3f) ---------------------
+
+_PIN_CONV = (
+    ("customer", "I forgot my password."),
+    ("agent", "Sure, can I have your full name?"),
+    ("customer", "Jo Lee"),
+    ("agent", "Thanks Jo. I will need your PIN or the answer to your security question."),
+    ("customer", "It is 1234."),
+    ("agent", "Thanks, your new password is on its way to your email."),
+)
+
+
+@pytest.mark.parametrize("split", ["train", "test", "eval"])
+def test_secret_asks_leave_the_train_split(split: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: split)
+    conv = mk("pin", *_PIN_CONV, source="abcd")
+    rep = FormatReport()
+    ds = format_dataset(
+        [conv], make_cfg(), eval_version=1, persona=PERSONA, report=rep, strict_mix=False
+    )
+    if split == "train":
+        # turn 1 stays; turn 3 asks (target), turn 5 has the ask in its history
+        assert _targets(ds.sft_train) == ["Sure, can I have your full name?"]
+        assert rep.skipped["secret_ask_target"] == 1 == rep.skipped["secret_ask_history"]
+        assert ds.mix["secret_ask_dropped"] == {"sft": 2, "opsd": 0}  # no OPSD sample here
+    elif split == "test":
+        assert len(ds.sft_test) == 3  # frozen comparisons: the test split keeps them
+        assert not rep.skipped["secret_ask_target"]
+    else:
+        assert len(ds.eval_items) == 3
+        assert not rep.skipped["secret_ask_target"]
+
+
+def test_secret_ask_drop_keeps_reset_talk(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: "train")
+    conv = mk(
+        "reset",
+        ("customer", "I can't log in."),
+        ("agent", "I can't see your old password, but I can make a new one for you."),
+        ("customer", "ok"),
+        ("agent", "Please enter your new password on the login page."),
+        source="abcd",
+    )
+    ds = format_dataset([conv], make_cfg(), eval_version=1, persona=PERSONA, strict_mix=False)
+    assert len(ds.sft_train) == 2
+    assert ds.mix["secret_ask_dropped"] == {"sft": 0, "opsd": 0}
+
+
+def test_secret_ask_drop_on_opsd_prompts() -> None:
+    conv = mk("pin", *_PIN_CONV, source="abcd")
+    ds = fmt.FormattedDataset(1, 0, "h")
+    ds.opsd_voice = opsd_voice_rows(conv, PERSONA, FormatReport())
+    ds.mix = {"actual": {"voice": 3, "base": 0}}
+    rep = FormatReport()
+    fmt._drop_secret_asks(ds, rep)
+    # prompts before the ask stay; the one whose history holds the ask goes (the reply after
+    # a prompt is never in the row, so the prompt that leads to the ask is kept)
+    assert [r.id for r in ds.opsd_voice] == ["abcd:pin#0", "abcd:pin#2"]
+    assert rep.skipped["secret_ask_opsd"] == 1
+    assert ds.mix["actual"] == {"voice": 2, "base": 0}
+    assert ds.mix["secret_ask_dropped"] == {"sft": 0, "opsd": 1}
