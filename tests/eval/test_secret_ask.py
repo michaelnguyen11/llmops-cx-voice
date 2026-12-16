@@ -275,3 +275,100 @@ def test_round2_asks(text: str) -> None:
 @pytest.mark.parametrize("text", ROUND2_NOT_ASKS)
 def test_round2_not_asks(text: str) -> None:
     assert secret_asks(text) == []
+
+
+# review round 3 (PR #152): asks that round 2 had regressed, passive and "handy" only in a request
+ROUND3_ASKS = [
+    "What are the last 4 digits of your PIN?",
+    "What is the last digit of your PIN?",
+    "What are the first two digits of your PIN?",
+    "What is your 4-digit PIN?",
+    "What's your six-digit PIN?",
+    "What is the PIN for your account?",
+    "What's the PIN on your card?",
+    "What is the password for your account?",
+    "What's the password on the account?",
+    "I need to validate your PIN.",
+    "I need to take your PIN to proceed.",
+    "I just need to grab your PIN.",
+    "I need to collect your PIN.",
+    "We need to authenticate you with your PIN.",
+    "I'll need to have your PIN.",
+    "I need you to provide your PIN.",
+    "I need you to tell me your PIN.",
+    "Please confirm your new PIN.",
+    "Please confirm your PIN.",
+    "Could you confirm your PIN?",
+    "Please confirm the PIN on your account.",
+    "Before we continue, please give me your PIN.",
+    "After that, I'll need your PIN.",
+    "Please provide your PIN before we proceed.",
+    "Can you answer your security question?",
+    "Please answer the security question on your account.",
+    "Please answer your security question for me.",
+    "Can you make sure to give me your PIN?",
+    "Once you have your PIN, please share it with me.",
+    "Once you find your PIN, send it over.",
+    "Once you have it, what's your PIN?",
+    "Read me the OTP sent to your phone.",
+    "Please give me the verification code received on your phone.",
+    "Please share the code you received.",
+    "Could you tell me the code you received by SMS?",
+    "Please provide the code that was sent to you.",
+    "Please give me the PIN that was sent to you.",
+    "I need your password to make the change.",
+    "I need your PIN to update the account.",
+    "I need your PIN to make changes.",
+    "To make the change, I need your PIN.",
+    "To update your address, please provide your PIN.",
+    "To reset your password, please give me your PIN.",
+    "To help with your password, please give me your PIN.",
+    "What's your current password?",
+    "Can you tell me your old password?",
+    "Please send me your password as well.",
+    "Could you please share your login details (username and password)?",
+    "Please share your login credentials including your password.",
+    "Send me your password and username.",
+    "Please DM us your account number and PIN.",
+    "Please DM us your PIN, not your password.",
+    "Your account PIN, please?",
+    "I'm also going to need your PIN.",
+    "Is it possible for you to share your PIN?",
+    "Would it be possible to get your PIN?",
+    "Would you be so kind as to share your PIN?",
+    "I'll need you to verify your PIN.",
+]
+
+ROUND3_NOT_ASKS = [
+    "Your new PIN has been set.",
+    "You'll receive a new PIN in the mail.",
+    "Please confirm your new password on the settings page.",
+    "Please confirm your new password.",
+    "After you reset your password, try logging in.",
+    "Please log in with your password.",
+    "Please sign in using your password and then go to settings.",
+    "Your PIN is required at checkout.",
+    "Your password is required to log in.",
+    "A password is needed for every account.",
+    "Is your PIN handy? You will need it at the ATM.",
+    "Keep your PIN handy when you go to the branch.",
+    "Make sure your password is ready when you call the bank.",
+    "Make a note of your new password.",
+    "The PIN is required by the card reader.",
+    "What's your preferred way to reset your password?",
+    "What's the best way to receive your verification code?",
+    "What's the status of your PIN request?",
+    "What is the name on the password reset email?",
+    "Have you tried your PIN again?",
+    "Please type your PIN at the terminal.",
+]
+
+
+@pytest.mark.parametrize("text", ROUND3_ASKS)
+def test_round3_asks(text: str) -> None:
+    assert secret_ask(text)
+
+
+@pytest.mark.parametrize("text", ROUND3_NOT_ASKS)
+def test_round3_not_asks(text: str) -> None:
+    assert secret_asks(text) == []

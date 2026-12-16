@@ -49,6 +49,7 @@ _SECRET: dict[SecretKind, re.Pattern[str]] = {
         r"|\d[- ]?digit)\s+(?:pass)?codes?\b"
         r"|\bone[- ]time\s+passwords?\b|\botp\b(?!\s+app)|\bcvv2?\b|\bcvc\b|\bcsc\b"
         r"|\bcodes?\s+(?:that\s+)?(?:i|we)\s+(?:just\s+)?(?:sent|texted|emailed)\b"
+        r"|\bcodes?\s+(?:that\s+)?(?:was|were)\s+(?:just\s+)?(?:sent|texted|emailed)\b"
         r"|\bcodes?\s+(?:that\s+)?you(?:'ve|\s+have)?\s+(?:just\s+)?(?:received|got|get)\b"
         r"|\bcodes?\s+(?:from|in)\s+(?:the|your)\s+(?:sms|text|email|message)\b",
         _I,
@@ -90,7 +91,13 @@ _REQUEST = re.compile(
     r"|\bfeel\s+free\s+to\s+(?:share|send|provide|give|dm)\b"
     rf"|^\W*{_LEAD}need\b"
     r"|\b(?:what(?:'s|s|\s+is|\s+was|\s+are|\s+r|\s+would\s+be|\s+will\s+be)|wat(?:s|\s+is))"
-    r"\s+(?:your|ur|the|that|this)\s+(?:(?!(?:with|about|of|for|on|in)\b)\w+\s+){0,4}$"
+    r"\s+(?:your|ur|the|that|this)\s+"
+    r"(?:(?:first|last|final)\s+(?:[\w-]+\s+)?digits?\s+of\s+(?:your|ur|the)\s+)?"
+    r"(?:(?!(?:with|about|of|for|on|in)\b)[\w-]+\s+){0,4}$"
+    r"|\b(?:is|would)\s+it\s+(?:be\s+)?possible\s+(?:for\s+you\s+)?to\s+"
+    rf"(?:{_VERBS})\b"
+    rf"|\bso\s+kind\s+as\s+to\s+(?:{_VERBS})\b"
+    r"|\b(?:give|tell|send|show)\s+(?:me|us)\b"
     r"|\bdo\s+you\s+(?:happen\s+to\s+)?have\b"
     r"|\b(?:would|do)\s+you\s+mind\b|\bmind\s+(?:giving|sharing|sending|telling|providing)\b"
     r"|\bdo\s+you\s+happen\s+to\s+know\b",
@@ -101,6 +108,7 @@ _REQUEST = re.compile(
 _REQUEST_PIN = re.compile(r"\b(?:do|would|did)\s+you\s+(?:still\s+)?(?:know|remember|recall)\b", _I)
 _TYPING = re.compile(r"\b(?:enter|type|key\s+in|input|use|confirm|answer)$", _I)
 # typing a new secret (setting it on a page) is not telling it to the agent
+_TYPING_NEW = re.compile(r"\b(?:enter|type|key\s+in|input|use)$", _I)
 _NEW = re.compile(r"\b(?:new|temporary|temp)\s+$", _I)
 _NEGATED = re.compile(
     r"\b(?:never|don'?t|dont|do\s+not|won'?t|will\s+not|shouldn'?t|should\s+not)\s+"
@@ -110,11 +118,13 @@ _NEGATED = re.compile(
 _BLOCK = re.compile(
     r"\b(?:never|don'?t|dont|do\s+not|won'?t|will\s+not|shouldn'?t|should\s+not|no\s+need\s+to"
     r"|not)\s+(?:\w+\s+){0,2}?(?:share|give|send|tell|provide|enter|type|disclose|ask)\w*\b"
+    r"(?:\s+(?:me|us)\b)?"
     r"|\b(?:reset|resetting|change|changing|update|updating|recover|forgot|forgotten|forget"
-    r"|(?:re)?(?:create|creating|generate|generating|issue|issuing)|set\s+up|setup|make|making"
+    r"|(?:re)?(?:create|creating|generate|generating|issue|issuing)|set\s+up|setup"
     r"|expired|wrong|incorrect)\b"
-    r"|\bneed\s+to\s+(?:now\s+|just\s+|also\s+|first\s+)?"
-    r"(?!(?:now|just|also|first|ask|get|have|confirm|verify|know|see|check)\b)\w+"
+    r"|\b(?:make|making)\s+(?:a\s+|an\s+|the\s+|your\s+)?(?:new|temporary|temp)\b"
+    r"|\bneed\s+to\s+(?:\w+\s+)?(?:reset|regenerate|make|create|generate|issue|send|update"
+    r"|change|escalate|transfer)\b"
     r"|\bhelp(?:\s+you)?\s+with\b"
     r"|\b(?:not|no|without|except|excluding)\s+(?:your\s+|the\s+|a\s+|any\s+)?$"
     r"|\bconfirm\s+(?:that|whether)\b"
@@ -155,7 +165,7 @@ _BARE_LEAD = re.compile(
 )
 _BARE_TAIL = re.compile(r"[\s,]*(?:please|pls|plz|thanks|thank\s+you)?\W*$", _I)
 _BARE_NOUN = re.compile(
-    r"(?:(?:your|ur|the|that|this|account|current|old|login)\s+(?:\w+\s+){0,2}?)?", _I
+    r"(?:(?:your|ur|the|that|this|account|current|old|login)\s+(?:[\w-]+\s+){0,2}?)?", _I
 )
 _CLAUSE_SEP = re.compile(r";|\b(?:but|when|whenever|while|if|unless|after|before)\b", _I)
 # the secret named as a modifier of another noun ("password reset link", "PIN screen")
@@ -166,10 +176,14 @@ _MODIFIER = re.compile(
 )
 # after the secret: a passive request ("Your PIN is needed") or "handy / ready"
 _AFTER_ASK = re.compile(
-    r"^\s*(?:(?:is|are)\s+(?:also\s+)?(?:needed|required)"
-    r"|(?:handy|ready|available|on\s+hand|nearby|with\s+you)\b)",
+    r"^\s*(?:is|are)\s+(?:also\s+)?(?:needed|required)"
+    r"(?=\s*(?:[.?!,;]|$|to\s+(?:proceed|continue|verify|confirm|go\s+on)"
+    r"|for\s+(?:verification|security|this|that|identity)))",
     _I,
 )
+# "do you have / if you have your PIN handy": an ask only after "have"
+_HANDY = re.compile(r"^\s*(?:handy|ready|available|on\s+hand|nearby|with\s+you)\b", _I)
+_HAVE = re.compile(r"\bhave\s+(?:\w+\s+){0,3}$", _I)
 # after the secret: its state, not its value ("the PIN was accepted", "the OTP arrived")
 _AFTER_STATE = re.compile(
     r"^\s*(?:(?:was|is|has\s+been|got)\s+(?:accepted|working|rejected|received|sent|delivered)"
@@ -217,7 +231,11 @@ def _requested(clause: str, start: int, kind: SecretKind, after: str) -> bool:
         return False
     if _TYPING.search(cue) is None:
         return True
-    if _NEW.search(clause, 0, start) and not _CHAT.search(after):
+    if (
+        _NEW.search(clause, 0, start)
+        and (_TYPING_NEW.search(cue) or (kind == "password" and cue.lower().endswith("confirm")))
+        and not _CHAT.search(after)
+    ):
         return False
     return not (_INTO_SYSTEM.search(after) and not _CHAT.search(after))
 
@@ -230,9 +248,8 @@ def _bare(piece: str, kind: SecretKind, question: bool) -> bool:
     tail = _BARE_TAIL.search(core)
     polite = bool(tail and re.search(r"please|pls|plz", tail.group(0), _I))
     core = core[: tail.start()] if tail else core
-    noun = _BARE_NOUN.match(core)
-    rest = core[noun.end() :] if noun else core
-    if not _SECRET[kind].fullmatch(rest.strip()) or _BLOCK.search(core):
+    whole = rf"{_BARE_NOUN.pattern}(?:{_SECRET[kind].pattern})"
+    if not re.fullmatch(whole, core.strip(), _I) or _BLOCK.search(core):
         return False
     return bool(lead and lead.end()) or polite or question
 
@@ -250,7 +267,11 @@ def _sentence_kinds(sentence: str) -> set[SecretKind]:
                 if _MODIFIER.match(after) or _AFTER_STATE.match(after):
                     continue
                 before = clause[max(0, m.start() - 40) : m.start()]
-                cue_after = _PRONOUN_ASK.search(after) or _AFTER_ASK.match(after)
+                cue_after = (
+                    _PRONOUN_ASK.search(after)
+                    or (_AFTER_ASK.match(after) and not _INTO_SYSTEM.search(after))
+                    or (_HANDY.match(after) and _HAVE.search(clause, 0, m.start()))
+                )
                 if _requested(clause, m.start(), kind, text[cstart + m.end() :]) or (
                     cue_after and not _NEGATED.search(before)
                 ):
