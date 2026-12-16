@@ -482,6 +482,12 @@ def test_reply_metrics_no_think_tags_after_strip() -> None:
     assert m["l1.think_tag_rate"] == 0.0
 
 
+def test_reply_metrics_secret_ask_rate() -> None:
+    replies = ["What's your pin?", "You can reset your password here.", "Sure.", "Password?"]
+    m = gen.reply_metrics(replies, [{"reference": "x"}] * 4)
+    assert m["l1.secret_ask_rate"] == 0.5
+
+
 def test_logged_outputs_use_the_stripped_reply(deps: RunDeps, train_run: Path) -> None:
     out = submit(deps)
     finish_job(deps, train_run, out["job_id"])
