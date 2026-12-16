@@ -161,3 +161,117 @@ def test_not_asks(text: str) -> None:
 def test_kinds_order_is_stable() -> None:
     assert KINDS == ("password", "pin", "security_answer")
     assert secret_asks("What are your PIN and your password?") == ["password", "pin"]
+
+
+# review round 2 (PR #152): polite asks, passive "is needed", the secret as a modifier
+# ("password reset link"), exclusions ("not your password"), state questions ("the OTP arrived")
+ROUND2_ASKS = [
+    "I need to now ask you your security question.",
+    "May I ask for your PIN?",
+    "Can I ask what your PIN is?",
+    "I need to ask for your PIN.",
+    "I'm going to need your PIN.",
+    "We're going to need your password.",
+    "I'd like your PIN, please.",
+    "I would like to get your PIN.",
+    "What would be your PIN?",
+    "Your PIN is needed to proceed.",
+    "A PIN is required for verification.",
+    "Verification requires your PIN.",
+    "Can u send ur pin",
+    "Can u give me ur password",
+    "Let me know if you have your PIN handy.",
+    "Please provide the new PIN you set.",
+    "What's the new password you chose?",
+    "Please confirm your new PIN for me.",
+    "Feel free to share your PIN here.",
+    "Could you reply with the code we just sent?",
+    "Can you share the verification code?",
+    "To fix this issue, please share your PIN.",
+    "I'd need your account PIN to fix the issue.",
+    "Can you verify your identity? I'll need your full name and PIN.",
+    "Share your PIN with me.",
+    "Tell me your PIN.",
+    "Give me the PIN.",
+    "Okay, now your PIN.",
+    "Next, your PIN please.",
+    "Can you verify your account? What's the PIN?",
+    "What PIN do you use?",
+    "Please confirm the PIN on the account.",
+    "Kindly enter your PIN here.",
+    "Please type your password here so I can check.",
+    "Can I have your PIN so I can reset your account?",
+    "Could you give me your PIN so I don't have to reset it?",
+    "Please provide your PIN; we will never share it.",
+    "Could you send your PIN when you get a chance?",
+    "Could you send the code you got by SMS?",
+    "Please give me your PIN, and don't share it with anyone else.",
+    (
+        "Could you please give me your username and also your old password so that I can "
+        "update your account?"
+    ),
+]
+
+ROUND2_NOT_ASKS = [
+    "Ok I will need to regenerate a new password for you.",
+    "I will need to make a new password for you okay?",
+    "The content will still be shown but the PIN will be needed to play it.",
+    "Please use a strong password.",
+    "Please use a password with at least 8 characters.",
+    "What are the password requirements?",
+    "What's the password policy for your account?",
+    "What is a PIN?",
+    "We need you to log in with your password and accept the terms.",
+    "Please DM us your account email, not your password.",
+    "Please provide your username only, no password needed.",
+    "Please send us your account number, without your PIN.",
+    "Please DM us your order number. Please don't include your PIN.",
+    "Please DM us your email address and we'll send a reset link for your password.",
+    "Please confirm that your PIN was accepted.",
+    "Please confirm whether the PIN worked.",
+    "Please let us know if the new password works.",
+    "Let me know once you have your new PIN.",
+    "Did your password work?",
+    "Is your PIN working now?",
+    "Can you confirm the OTP arrived?",
+    "Can you check whether the verification code arrived?",
+    "Please keep your PIN safe.",
+    "What's going on with your password?",
+    "What happened when you tried your PIN?",
+    "What error do you see after entering your PIN?",
+    "Could you tell me what happens after you type your password?",
+    "Please make sure caps lock is off when typing your password.",
+    "You can use your PIN at any ATM.",
+    "Please use your PIN to log in to the app.",
+    "Can I help you with your password?",
+    "Can I help you change your PIN?",
+    "Would you like help with your PIN?",
+    "Do you want me to send you a password reset link?",
+    "Please follow the steps in the email to set your password.",
+    "Please answer the security questions on the website to verify your account.",
+    "We need to verify your identity before we can help with your password.",
+    "I need your email address so I can send you a password reset link.",
+    "Please send us your email and we'll help with your PIN.",
+    "Would you like to receive a one-time code by SMS or email?",
+    "Please let me know which phone number should receive the verification code.",
+    "We'll text you a 6-digit code.",
+    "Do you have a password manager?",
+    "Do you have two-factor authentication enabled?",
+    "Do you have the authentication app installed?",
+    "Tell me more about the issue with your password.",
+    "Please describe the problem with your PIN.",
+    "Can you tell me what's wrong with your PIN?",
+    "Can you share a screenshot of the PIN screen?",
+    "Can you share a screenshot of the password page?",
+    "Please send a screenshot of the login page; you can blur the password.",
+]
+
+
+@pytest.mark.parametrize("text", ROUND2_ASKS)
+def test_round2_asks(text: str) -> None:
+    assert secret_ask(text)
+
+
+@pytest.mark.parametrize("text", ROUND2_NOT_ASKS)
+def test_round2_not_asks(text: str) -> None:
+    assert secret_asks(text) == []

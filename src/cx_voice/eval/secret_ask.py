@@ -62,19 +62,19 @@ _SECRET: dict[SecretKind, re.Pattern[str]] = {
 
 _VERBS = (
     r"get|have|confirm|reconfirm|re-confirm|repeat|provide|give|share|send|tell|verify|type|enter"
-    r"|read|know|answer|dm|text"
+    r"|read|know|answer|dm|text|ask(?:\s+(?:you\s+)?for)?"
     r"|message|input|key\s+in|reply\s+with|let\s+(?:me|us)\s+know"
 )
 _IMPERATIVE = (
     r"provide|give|share|send|tell|confirm|verify|enter|type|key\s+in|input|read|reply\s+with"
-    r"|let\s+(?:me|us)\s+know|answer|dm|text|message|state|write|use"
+    r"|let\s+(?:me|us)\s+know|answer|dm|text|message|state|write"
 )
 _LEAD = (
     r"(?:(?:then|and|also|now|just|so|ok(?:ay)?|sure|great|first|next|lastly|finally"
     r"|go\s+ahead\s+and),?\s+)*"
 )
 _REQUEST = re.compile(
-    rf"\b(?:can|could|may|would|will|might)\s+(?:i|you|we)\s+"
+    rf"\b(?:can|could|may|would|will|might)\s+(?:i|you|u|we)\s+"
     rf"(?:please\s+|kindly\s+|just\s+|also\s+|quickly\s+|rather\s+|be\s+able\s+to\s+)*(?:{_VERBS})\b"
     rf"|\bare\s+you\s+able\s+to\s+(?:{_VERBS})\b"
     r"|\byou\s+(?:could\s+|can\s+)?(?:please\s+)?(?:provide|give|share|send|tell|dm|read)\b"
@@ -84,8 +84,13 @@ _REQUEST = re.compile(
     rf"|\b(?:please|kindly|pls|plz)\s+(?:just\s+)?(?:{_IMPERATIVE})\b"
     r"|\b(?:i|we)(?:\s+will|\s+would|'ll|'d|\s+do)?\s+(?:just\s+|also\s+|still\s+|first\s+"
     r"|now\s+|only\s+|really\s+)*(?:need|require)\b"
+    r"|\b(?:i|we)(?:'m|'re|\s+am|\s+are)\s+(?:also\s+|just\s+)?going\s+to\s+(?:need|require)\b"
+    r"|\b(?:i|we)(?:'d|\s+would)\s+like(?:\s+to\s+(?:get|have|confirm|verify|know))?\b"
+    r"|\brequires?\s+(?:your|the|a)\s+(?:\w+\s+){0,2}$"
+    r"|\bfeel\s+free\s+to\s+(?:share|send|provide|give|dm)\b"
     rf"|^\W*{_LEAD}need\b"
-    r"|\bwhat(?:'s|s|\s+is|\s+was|\s+are|\s+r)\b|\bwat(?:s|\s+is)\b"
+    r"|\b(?:what(?:'s|s|\s+is|\s+was|\s+are|\s+r|\s+would\s+be|\s+will\s+be)|wat(?:s|\s+is))"
+    r"\s+(?:your|ur|the|that|this)\s+(?:(?!(?:with|about|of|for|on|in)\b)\w+\s+){0,4}$"
     r"|\bdo\s+you\s+(?:happen\s+to\s+)?have\b"
     r"|\b(?:would|do)\s+you\s+mind\b|\bmind\s+(?:giving|sharing|sending|telling|providing)\b"
     r"|\bdo\s+you\s+happen\s+to\s+know\b",
@@ -94,13 +99,29 @@ _REQUEST = re.compile(
 # A question about a PIN or a security answer is an ask ("do you know your PIN?"); about a
 # password it is part of recovery ("do you remember your password?").
 _REQUEST_PIN = re.compile(r"\b(?:do|would|did)\s+you\s+(?:still\s+)?(?:know|remember|recall)\b", _I)
-_TYPING = re.compile(r"\b(?:enter|type|key\s+in|input|use)$", _I)
+_TYPING = re.compile(r"\b(?:enter|type|key\s+in|input|use|confirm|answer)$", _I)
+# typing a new secret (setting it on a page) is not telling it to the agent
+_NEW = re.compile(r"\b(?:new|temporary|temp)\s+$", _I)
+_NEGATED = re.compile(
+    r"\b(?:never|don'?t|dont|do\s+not|won'?t|will\s+not|shouldn'?t|should\s+not)\s+"
+    r"(?:\w+\s+){0,2}?(?:share|give|send|tell|provide|enter|type|disclose)\w*\b",
+    _I,
+)
 _BLOCK = re.compile(
     r"\b(?:never|don'?t|dont|do\s+not|won'?t|will\s+not|shouldn'?t|should\s+not|no\s+need\s+to"
     r"|not)\s+(?:\w+\s+){0,2}?(?:share|give|send|tell|provide|enter|type|disclose|ask)\w*\b"
-    r"|\b(?:reset|resetting|change|changing|update|updating|recover|forgot|forgotten|forget|new"
-    r"|temporary|temp|create|creating|generate|generating|set\s+up|setup|issue|expired|wrong"
-    r"|incorrect|default)\b"
+    r"|\b(?:reset|resetting|change|changing|update|updating|recover|forgot|forgotten|forget"
+    r"|(?:re)?(?:create|creating|generate|generating|issue|issuing)|set\s+up|setup|make|making"
+    r"|expired|wrong|incorrect)\b"
+    r"|\bneed\s+to\s+(?:now\s+|just\s+|also\s+|first\s+)?"
+    r"(?!(?:now|just|also|first|ask|get|have|confirm|verify|know|see|check)\b)\w+"
+    r"|\bhelp(?:\s+you)?\s+with\b"
+    r"|\b(?:not|no|without|except|excluding)\s+(?:your\s+|the\s+|a\s+|any\s+)?$"
+    r"|\bconfirm\s+(?:that|whether)\b"
+    r"|\bonce\s+you\b"
+    r"|\b(?:log\s?in|login|sign\s?in|sign\s+on)\b(?:\s+\w+){0,3}?\s+(?:with|using)\s+"
+    r"(?:your|the)\s+$"
+    r"|\breceive\s+(?:the|a|your)\b"
     r"|\b(?:can'?t|cannot|can\s+not|unable\s+to|not\s+(?:be\s+)?able\s+to)\s+(?:\w+\s+){0,2}?"
     r"(?:provide|give|tell|send|recover|retrieve|see|access|find|get|view)\b"
     r"|\baccess\s+to\b"
@@ -118,14 +139,16 @@ _INTO_SYSTEM = re.compile(
     r"|\b(?:i|we)(?:'ve|\s+have)?\s+(?:just\s+)?(?:provided|given|sent|generated|created)\b",
     _I,
 )
-_CHAT = re.compile(r"\b(?:chat|conversation|message|here|reply|dm)\b", _I)
+_CHAT = re.compile(
+    r"\b(?:chat|conversation|message|here|reply|dm)\b|\b(?:for|to|with)\s+(?:me|us)\b", _I
+)
 _PRONOUN_ASK = re.compile(
     r"^[^.?!\n]{0,60}?\b(?:give|tell|send|share|provide|read|dm)\s+(?:(?:me|us)\s+)?"
     r"(?:it|that|them)\b",
     _I,
 )
 _BARE_LEAD = re.compile(
-    r"^\W*(?:(?:and|or|also|just|lastly|finally|then|plus|next)\b,?\s*"
+    r"^\W*(?:(?:and|or|also|just|lastly|finally|then|plus|next|now|ok(?:ay)?)\b,?\s*"
     r"|(?:for|to)\s+(?:verification|verify(?:\s+your\s+identity)?|security(?:\s+purposes)?)"
     r"\s*,?\s*)+",
     _I,
@@ -134,7 +157,25 @@ _BARE_TAIL = re.compile(r"[\s,]*(?:please|pls|plz|thanks|thank\s+you)?\W*$", _I)
 _BARE_NOUN = re.compile(
     r"(?:(?:your|ur|the|that|this|account|current|old|login)\s+(?:\w+\s+){0,2}?)?", _I
 )
-_CLAUSE_SEP = re.compile(r";|\b(?:but|when|whenever|while|if|unless)\b", _I)
+_CLAUSE_SEP = re.compile(r";|\b(?:but|when|whenever|while|if|unless|after|before)\b", _I)
+# the secret named as a modifier of another noun ("password reset link", "PIN screen")
+_MODIFIER = re.compile(
+    r"^\s*(?:reset|recovery|link|requirements?|polic(?:y|ies)|rules?|manager|page|screen|field"
+    r"|prompt|strength|settings?|pad|change|expiry|expiration)\b",
+    _I,
+)
+# after the secret: a passive request ("Your PIN is needed") or "handy / ready"
+_AFTER_ASK = re.compile(
+    r"^\s*(?:(?:is|are)\s+(?:also\s+)?(?:needed|required)"
+    r"|(?:handy|ready|available|on\s+hand|nearby|with\s+you)\b)",
+    _I,
+)
+# after the secret: its state, not its value ("the PIN was accepted", "the OTP arrived")
+_AFTER_STATE = re.compile(
+    r"^\s*(?:(?:was|is|has\s+been|got)\s+(?:accepted|working|rejected|received|sent|delivered)"
+    r"|worked|arrived|came\s+through|went\s+through)\b",
+    _I,
+)
 _SENTENCE = re.compile(r"(?<=[.?!])\s+|\n+")
 _BULLET = re.compile(r"\n\s*(?:[-*•]|\d+[.)])\s*")
 _POSTAL = re.compile(r"\bpincodes?\b", _I)
@@ -174,8 +215,11 @@ def _requested(clause: str, start: int, kind: SecretKind, after: str) -> bool:
     _, is_block, cue = max(events, key=lambda e: (e[0], e[1]))
     if is_block:
         return False
-    typing = _TYPING.search(cue) is not None
-    return not (typing and _INTO_SYSTEM.search(after) and not _CHAT.search(after))
+    if _TYPING.search(cue) is None:
+        return True
+    if _NEW.search(clause, 0, start) and not _CHAT.search(after):
+        return False
+    return not (_INTO_SYSTEM.search(after) and not _CHAT.search(after))
 
 
 def _bare(piece: str, kind: SecretKind, question: bool) -> bool:
@@ -202,9 +246,13 @@ def _sentence_kinds(sentence: str) -> set[SecretKind]:
             continue
         for cstart, clause in _clauses(text):
             for m in pattern.finditer(clause):
+                after = clause[m.end() :]
+                if _MODIFIER.match(after) or _AFTER_STATE.match(after):
+                    continue
                 before = clause[max(0, m.start() - 40) : m.start()]
+                cue_after = _PRONOUN_ASK.search(after) or _AFTER_ASK.match(after)
                 if _requested(clause, m.start(), kind, text[cstart + m.end() :]) or (
-                    _PRONOUN_ASK.search(clause[m.end() :]) and not _BLOCK.search(before)
+                    cue_after and not _NEGATED.search(before)
                 ):
                     out.add(kind)
             # the whole clause may be a bare question ("Password?"); one item of a list may
