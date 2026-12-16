@@ -288,6 +288,21 @@ writes one) and `opsd/base.jsonl` byte-identical; grounded files unchanged (the 
 and no kept row may change). `manifest.json` and the card differ as expected: new row counts and
 hashes, `mix.actual.voice`, `mix.secret_ask_dropped`.
 
+### v3g: B2B style filter
+
+Same recipe from v3f (`--version v3g`, v3f's `.stages` hard-linked, same config and
+`--eval-version`). Build only after PR #153 has merged and the orchestrator says go. The B2B
+post-pass (spec 2.6, task 1.2) runs after v3f's secret-ask drop and after both mix samples. Check:
+- `sft/test.jsonl`, `eval/eval-v<E>.jsonl`, `sft/base.jsonl` (if written), `opsd/base.jsonl` and
+  the grounded files are byte-identical to v3f.
+- `sft/train.jsonl` is v3f minus the ids counted under `skipped.{channel_move_history,
+  irc_channel_target,b2c_retail_target,social_tag_target,emoji_only_target}`. Each kept row is
+  identical except for an emoji-stripped target (`b2b.emoji_stripped.*`).
+- `opsd/voice.jsonl` is v3f minus `skipped.channel_move_history_opsd` (twitter only).
+- Expected on v3e data: `sft/train` 19,535 → about 17,316; `opsd/voice` 14,299 → about 14,062.
+- `manifest.json` gains `mix.b2b_style_dropped`.
+- Score L1/L2 on the full sets and on the B2B slice ids in `resources/eval_slices/`.
+
 ## Approve
 
 `cxv data approve vN` creates Hub tag `vN-approved` and sets MLflow tag `approved=true` on the
