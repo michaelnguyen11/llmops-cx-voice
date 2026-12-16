@@ -130,7 +130,8 @@ from cx_voice.common.schemas import (
     Turn,
     jsonl_dict,
 )
-from cx_voice.data.clean import is_short_target
+from cx_voice.data import b2b_style
+from cx_voice.data.clean import MIN_AGENT_WORDS, is_short_target, word_count
 from cx_voice.data.splits import Split as Split  # re-exported: importers keep using format
 from cx_voice.data.splits import split_key as split_key
 from cx_voice.data.splits import split_of as split_of
@@ -470,6 +471,11 @@ class FormatReport:
     ``opsd.<source>.<brand|neutral>`` (written ``opsd/voice.jsonl`` rows, after the mix
     sample)."""
 
+    b2b: Counter[str] = field(default_factory=Counter)
+    """B2B style counts of emitted train SFT rows (task 1.2, v3g): ``emoji_stripped.<source>``
+    (targets that lost an emoji) and ``slang_targets.<source>`` (targets with casual slang, counted
+    only). The drops are in ``skipped``."""
+
     def as_metrics(self) -> dict[str, float]:
         """Flat ``format.*`` metrics for MLflow."""
         out: dict[str, float] = {"format.seen": self.seen}
@@ -478,6 +484,7 @@ class FormatReport:
         out.update({f"format.skipped.{k}": v for k, v in sorted(self.skipped.items())})
         out.update({f"format.excluded.{k}": v for k, v in sorted(self.excluded.items())})
         out.update({f"format.system_prompt.{k}": v for k, v in sorted(self.system_prompts.items())})
+        out.update({f"format.b2b.{k}": v for k, v in sorted(self.b2b.items())})
         return out
 
 
@@ -953,7 +960,11 @@ def format_dataset(
         if role == "voice":
             if split == "train":
                 ds.sft_train += sft_rows(
-                    conv, rep, min_score, drop_channel_move=True, strip_names=True
+                    conv,
+                    rep,
+                    min_score,
+                    drop_channel_move=True,
+                    strip_names=True,
                 )
                 voice_prompts += opsd_voice_rows(conv, persona, rep, min_score, strip_names=True)
             elif split == "test":
@@ -984,6 +995,7 @@ def format_dataset(
     if sft_share > 0:
         _apply_sft_mix(ds, cfg, tool_rows, eval_queries, strict=strict_mix)
     _drop_secret_asks(ds, rep)
+    _apply_b2b_style(ds, rep)
     ds.licenses = {k: sorted(v) for k, v in sorted(licenses.items())}
     _count_opsd_prompts(ds.opsd_voice, rep)
     _count_rows(ds, rep)
@@ -1122,6 +1134,104 @@ def _drop_secret_asks(ds: FormattedDataset, rep: FormatReport) -> None:
     if ds.mix:
         ds.mix["actual"] = {**ds.mix.get("actual", {}), "voice": len(voice)}
         ds.mix["secret_ask_dropped"] = dropped
+
+
+# --- B2B style (task 1.2, v3g) ----------------------------------------------------------------
+
+
+def b2b_skip_reason(row: SFTRow) -> str | None:
+    """Why the train SFT ``row`` breaks the B2B style rules (``None``: it does not).
+
+    Checked in this order, the first hit counts:
+
+    * ``channel_move_history``: an assistant turn before the target of a
+      :data:`~cx_voice.data.b2b_style.HISTORY_CHANNEL_MOVE_SOURCES` row (twitter) is a channel
+      move (``brand_claims.channel_move``): the target answers a "DM us" exchange;
+    * ``irc_channel_target``: an ubuntu target that sends the user to another IRC channel
+      (:func:`~cx_voice.data.b2b_style.irc_channel_move`);
+    * ``b2c_retail_target``: an abcd or twitter target with a consumer refund, promo or
+      membership tier, payment card or home address (:func:`~cx_voice.data.b2b_style.b2c_retail`);
+    * ``social_tag_target``: a twitter target with an ``@handle`` or a brand hashtag;
+    * ``emoji_only_target``: the target is short (``clean.word_count`` below
+      ``clean.MIN_AGENT_WORDS``) once its emoji are stripped.
+    """
+    *history, last = row.messages
+    target = last.content
+    src = row.source
+    if src in b2b_style.HISTORY_CHANNEL_MOVE_SOURCES and any(
+        m.role == "assistant" and channel_move(m.content) for m in history
+    ):
+        return "channel_move_history"
+    if src in b2b_style.IRC_CHANNEL_FILTER_SOURCES and b2b_style.irc_channel_move(target):
+        return "irc_channel_target"
+    if src in b2b_style.RETAIL_FILTER_SOURCES and b2b_style.b2c_retail(target):
+        return "b2c_retail_target"
+    if src in b2b_style.SOCIAL_TAG_FILTER_SOURCES and b2b_style.social_tag(target):
+        return "social_tag_target"
+    if (
+        src in b2b_style.EMOJI_STRIP_SOURCES
+        and word_count(b2b_style.strip_emoji(target)) < MIN_AGENT_WORDS
+    ):
+        return "emoji_only_target"
+    return None
+
+
+def _apply_b2b_style(ds: FormattedDataset, rep: FormatReport) -> None:
+    """Drop B2B-breaking train SFT rows and strip emoji from the rest (task 1.2, v3g).
+
+    A post-pass on ``ds.sft_train`` and ``ds.opsd_voice`` (train split by construction), run
+    after both mix samples: ``opsd/base`` and ``sft/base`` are the rows they would be without it
+    (the ``sft/base`` count follows the pre-filter SFT size), the kept ``opsd/voice`` rows are
+    the sampled ones, and ``sft/test`` and eval are never read. SFT drops count
+    ``skipped[<reason>]`` and ``skipped[<reason>.<source>]`` (:func:`b2b_skip_reason`). An OPSD
+    voice prompt has no target, so only the history rule applies: a twitter prompt with a
+    channel-move assistant turn is dropped, counted ``channel_move_history_opsd`` (and
+    ``.<source>``); ``ds.mix["actual"]["voice"]`` is updated. ``ds.mix["b2b_style_dropped"]``
+    holds ``{"sft": {source: n}, "opsd": {source: n}}``.
+    Kept targets of :data:`~cx_voice.data.b2b_style.EMOJI_STRIP_SOURCES` lose their emoji
+    (``b2b.emoji_stripped.<source>``); slang is counted only (``b2b.slang_targets.<source>``).
+    History turns are not edited. The ``system_prompt.sft.*`` counts stay pre-filter.
+    """
+    kept: list[SFTRow] = []
+    dropped: Counter[str] = Counter()
+    for row in ds.sft_train:
+        reason = b2b_skip_reason(row)
+        if reason is not None:
+            rep.skipped[reason] += 1
+            rep.skipped[f"{reason}.{row.source}"] += 1
+            dropped[row.source] += 1
+            continue
+        target = row.messages[-1].content
+        if row.source in b2b_style.EMOJI_STRIP_SOURCES:
+            stripped = b2b_style.strip_emoji(target)
+            if stripped != target:
+                rep.b2b[f"emoji_stripped.{row.source}"] += 1
+                last = row.messages[-1].model_copy(update={"content": stripped})
+                row = row.model_copy(update={"messages": [*row.messages[:-1], last]})
+                target = stripped
+        if b2b_style.casual_slang(target):
+            rep.b2b[f"slang_targets.{row.source}"] += 1
+        kept.append(row)
+    ds.sft_train = kept
+    opsd_kept: list[OPSDRow] = []
+    opsd_dropped: Counter[str] = Counter()
+    for prompt in ds.opsd_voice:
+        if prompt.source in b2b_style.HISTORY_CHANNEL_MOVE_SOURCES and any(
+            m.role == "assistant" and channel_move(m.content) for m in prompt.messages
+        ):
+            rep.skipped["channel_move_history_opsd"] += 1
+            rep.skipped[f"channel_move_history_opsd.{prompt.source}"] += 1
+            opsd_dropped[prompt.source] += 1
+            continue
+        opsd_kept.append(prompt)
+    ds.opsd_voice = opsd_kept
+    actual = ds.mix.get("actual")
+    if isinstance(actual, dict) and "voice" in actual:
+        actual["voice"] = len(ds.opsd_voice)
+    ds.mix["b2b_style_dropped"] = {
+        "sft": dict(sorted(dropped.items())),
+        "opsd": dict(sorted(opsd_dropped.items())),
+    }
 
 
 def _count_opsd_prompts(rows: Sequence[OPSDRow], rep: FormatReport) -> None:

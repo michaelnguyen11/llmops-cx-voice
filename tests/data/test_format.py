@@ -1080,10 +1080,12 @@ def test_channel_move_filter_split_wiring(split: str, monkeypatch: pytest.Monkey
         [_dm_conv()], make_cfg(), eval_version=1, persona=PERSONA, report=rep, strict_mix=False
     )
     if split == "train":
-        assert len(ds.sft_train) == 1
+        # v3c drops the DM target; v3g (B2B style) drops the reply after it too
+        assert len(ds.sft_train) == 0
         # OPSD rows do not use the filter
         assert len(opsd_voice_rows(_dm_conv(), PERSONA, FormatReport())) == 2
         assert rep.skipped["channel_move_target.twitter"] == 1
+        assert rep.skipped["channel_move_history.twitter"] == 1
     elif split == "test":
         assert len(ds.sft_test) == 2  # test split keeps the channel-move target
         assert not rep.skipped["channel_move_target"]
