@@ -1335,3 +1335,28 @@ def test_secret_ask_drop_on_opsd_prompts() -> None:
     assert rep.skipped["secret_ask_opsd"] == 1
     assert ds.mix["actual"] == {"voice": 2, "base": 0}
     assert ds.mix["secret_ask_dropped"] == {"sft": 0, "opsd": 1}
+
+
+def test_secret_ask_drop_leaves_sft_base_and_opsd_sample_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The drop runs after both mix samples: ``sft/base`` is sized from the train rows before
+    the drop, and the OPSD sample is the one drawn without the drop (spec 2.6, v3f)."""
+    monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: "train")
+    convs = [mk("pin", *_PIN_CONV, source="abcd")]
+    convs += [mk(f"ok{i}", *_DM_CONV[2:], source="abcd") for i in range(4)]
+    convs += [_xlam(f"x{i:02d}", f"Weather in city number {i} please") for i in range(30)]
+    cfg = _with_share(0.5)
+    ds = format_dataset(convs, cfg, eval_version=1, persona=PERSONA, strict_mix=False)
+    monkeypatch.setattr(fmt, "_drop_secret_asks", lambda ds, rep: None)
+    ref = format_dataset(convs, cfg, eval_version=1, persona=PERSONA, strict_mix=False)
+    assert ds.mix["secret_ask_dropped"]["sft"] == 2
+    assert len(ds.sft_train) == len(ref.sft_train) - 2
+    # sft/base: same rows, sized from the train rows before the drop
+    assert [r.id for r in ds.sft_base] == [r.id for r in ref.sft_base]
+    assert ds.mix["sft"]["requested"] == round(0.5 / 0.5 * len(ref.sft_train))
+    # OPSD: the kept rows are the reference sample minus the asking prompts, in order
+    assert ds.opsd_base == ref.opsd_base
+    asking = {r.id for r in ref.opsd_voice if fmt._asks_for_secret(r.messages)}
+    assert [r.id for r in ds.opsd_voice] == [r.id for r in ref.opsd_voice if r.id not in asking]
+    assert asking and ds.mix["secret_ask_dropped"]["opsd"] == len(asking)

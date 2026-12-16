@@ -282,10 +282,11 @@ To build v3e with only Twitter `sft/train` and `opsd` history changed and `sft/t
 
 Same recipe from v3e (`--version v3f`, v3e's `.stages` hard-linked, same config and
 `--eval-version`). The drop (spec 2.6, task 1.6) runs after both mix samples, so check:
-`sft/test.jsonl` and `eval/eval-v<E>.jsonl` byte-identical to v3e; `sft/base.jsonl` and `opsd/base.jsonl`
-byte-identical; `sft/train.jsonl` and `opsd/voice.jsonl` equal to v3e minus the rows listed in
+`sft/test.jsonl` and `eval/eval-v<E>.jsonl` byte-identical to v3e; `sft/base.jsonl` (if the config
+writes one) and `opsd/base.jsonl` byte-identical; grounded files unchanged (the drop does not touch them); `sft/train.jsonl` and `opsd/voice.jsonl` equal to v3e minus the rows listed in
 `skipped.secret_ask_*` (every removed id must fail `cx_voice.eval.secret_ask` on an assistant turn,
-and no kept row may change).
+and no kept row may change). `manifest.json` and the card differ as expected: new row counts and
+hashes, `mix.actual.voice`, `mix.secret_ask_dropped`.
 
 ## Approve
 
