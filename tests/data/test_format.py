@@ -32,6 +32,7 @@ from cx_voice.data.format import (
     voice_eval_items,
     write_dataset,
 )
+from cx_voice.eval.brand_claims import contact_spans
 
 FIXTURES = Path(__file__).parent / "fixtures"
 GOLDEN = FIXTURES / "format_golden"
@@ -1362,3 +1363,52 @@ def test_secret_ask_drop_leaves_sft_base_and_opsd_sample_unchanged(
     asking = {r.id for r in ref.opsd_voice if fmt._asks_for_secret(r.messages)}
     assert [r.id for r in ds.opsd_voice] == [r.id for r in ref.opsd_voice if r.id not in asking]
     assert asking and ds.mix["secret_ask_dropped"]["opsd"] == len(asking)
+
+
+# --- contact details in targets (task 1.6, v3h) ----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text, hit",
+    [
+        ("Please give us a call at (555) 555-0161.", True),
+        ("Call 1-800-123-4567 for help.", True),
+        ("I can send a code to levinedan@example.org, does that sound correct?", True),
+        ("Our team will reach out by email shortly.", False),
+        ("Your order 12345678 shipped today.", False),
+        ("Route 266 is managed by Cricklewood garage.", False),
+    ],
+)
+def test_contact_spans(text: str, hit: bool) -> None:
+    assert bool(contact_spans(text)) is hit
+
+
+def test_contact_targets_leave_train_only_in_the_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: "train")
+    conv = mk(
+        "call",
+        ("customer", "My parcel never came."),
+        ("agent", "Please give us a call at (555) 555-0161."),
+        ("customer", "I called, no answer."),
+        ("agent", "Sorry about that, I have raised a ticket for you now."),
+        source="twitter",
+    )
+    ds = format_dataset([conv], make_cfg(), eval_version=1, persona=PERSONA, strict_mix=False)
+    # the target with the number goes; the later row (number only in history) stays
+    targets = [r.messages[-1].content for r in ds.sft_train]
+    assert targets == ["Sorry about that, I have raised a ticket for you now."]
+    assert ds.mix["contact_target_dropped"] == {"twitter": 1}
+
+
+@pytest.mark.parametrize("split", ["test", "eval"])
+def test_contact_targets_stay_outside_train(monkeypatch: pytest.MonkeyPatch, split: str) -> None:
+    monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: split)
+    conv = mk(
+        "call",
+        ("customer", "My parcel never came."),
+        ("agent", "Please give us a call at (555) 555-0161."),
+        source="twitter",
+    )
+    ds = format_dataset([conv], make_cfg(), eval_version=1, persona=PERSONA, strict_mix=False)
+    assert ds.mix["contact_target_dropped"] == {}
+    assert ds.sft_test or ds.eval_items

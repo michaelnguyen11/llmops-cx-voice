@@ -123,6 +123,7 @@
       "opsd": {},
       "sft": {}
     },
+    "contact_target_dropped": {},
     "secret_ask_dropped": {
       "opsd": 0,
       "sft": 0

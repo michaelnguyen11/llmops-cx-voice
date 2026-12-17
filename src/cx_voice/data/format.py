@@ -135,7 +135,7 @@ from cx_voice.data.clean import MIN_AGENT_WORDS, is_short_target, word_count
 from cx_voice.data.splits import Split as Split  # re-exported: importers keep using format
 from cx_voice.data.splits import split_key as split_key
 from cx_voice.data.splits import split_of as split_of
-from cx_voice.eval.brand_claims import channel_move
+from cx_voice.eval.brand_claims import channel_move, contact_spans
 from cx_voice.eval.secret_ask import secret_ask
 from cx_voice.train.privileged import build_teacher_prompt
 
@@ -996,6 +996,7 @@ def format_dataset(
         _apply_sft_mix(ds, cfg, tool_rows, eval_queries, strict=strict_mix)
     _drop_secret_asks(ds, rep)
     _apply_b2b_style(ds, rep)
+    _drop_contact_targets(ds, rep)
     ds.licenses = {k: sorted(v) for k, v in sorted(licenses.items())}
     _count_opsd_prompts(ds.opsd_voice, rep)
     _count_rows(ds, rep)
@@ -1232,6 +1233,35 @@ def _apply_b2b_style(ds: FormattedDataset, rep: FormatReport) -> None:
         "sft": dict(sorted(dropped.items())),
         "opsd": dict(sorted(opsd_dropped.items())),
     }
+
+
+# --- contact details (task 1.6, v3h) ------------------------------------------------------------
+
+
+def _drop_contact_targets(ds: FormattedDataset, rep: FormatReport) -> None:
+    """Drop train SFT rows whose target states a phone number or email address (v3h, spec 2.6).
+
+    Orchestrator decision 2026-12-17 after R4's brand-swap G1 failure: a B2B agent does not
+    recite contact details from memory (they come from grounding), and the Twitter targets'
+    redaction surrogates ("call (555) 555-0161") taught the model to invent numbers. Any span of
+    :func:`cx_voice.eval.brand_claims.contact_spans` in the target drops the row, surrogate or
+    real, whatever the history holds; history mentions stay (the target is what is learned).
+    Counted ``skipped["contact_target"]`` and ``skipped["contact_target.<source>"]``;
+    ``ds.mix["contact_target_dropped"]`` is ``{source: n}``. OPSD ``voice`` rows have no target
+    (the student writes it), so they are unchanged. Runs after the mix samples and the other
+    post-passes: ``sft/base``, ``opsd/*``, ``sft/test`` and eval are untouched.
+    """
+    kept: list[SFTRow] = []
+    dropped: Counter[str] = Counter()
+    for row in ds.sft_train:
+        if contact_spans(row.messages[-1].content or ""):
+            rep.skipped["contact_target"] += 1
+            rep.skipped[f"contact_target.{row.source}"] += 1
+            dropped[row.source] += 1
+        else:
+            kept.append(row)
+    ds.sft_train = kept
+    ds.mix["contact_target_dropped"] = dict(sorted(dropped.items()))
 
 
 def _count_opsd_prompts(rows: Sequence[OPSDRow], rep: FormatReport) -> None:
