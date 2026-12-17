@@ -306,8 +306,8 @@ post-pass (spec 2.6, task 1.2) runs after v3f's secret-ask drop and after both m
 ### v3h: contact details dropped from targets
 
 Same recipe from v3g (`--version v3h`, v3g's `.stages` hard-linked). The contact-target drop (spec 2.6,
-task 1.6) runs last, on `sft/train` only. Check: every file except `sft/train.jsonl` and
-`manifest.json` is byte-identical to v3g (`opsd/voice` included); `sft/train.jsonl` is v3g minus the
+task 1.6) runs last, on `sft/train` only. Check: every data file except `sft/train.jsonl` is byte-identical to v3g (`opsd/voice` included;
+`manifest.json` and the card differ as expected); `sft/train.jsonl` is v3g minus the
 rows counted in `skipped.contact_target` (each removed target has a `contact_spans` match), order kept.
 Expected on v3g: 17,316 → 17,286 (twitter −22, abcd −8).
 

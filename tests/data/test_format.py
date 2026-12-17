@@ -1377,6 +1377,13 @@ def test_secret_ask_drop_leaves_sft_base_and_opsd_sample_unchanged(
         ("Our team will reach out by email shortly.", False),
         ("Your order 12345678 shipped today.", False),
         ("Route 266 is managed by Cricklewood garage.", False),
+        ("Log in as root@ubuntu:~# and run it.", False),
+        ("Try user@localhost or bob@192.168.1.10.", False),
+        ("Version 2.4.1 was released on 2016-05-12.", False),
+        # known over-matches (not emails), pinned so a change is deliberate; 0 ubuntu rows on v3g
+        ("sudo systemctl restart openvpn@server.service", True),
+        ("git clone git@github.com:org/repo.git", True),
+        ("Use icon@2x.png for retina screens.", True),
     ],
 )
 def test_contact_spans(text: str, hit: bool) -> None:
@@ -1411,4 +1418,7 @@ def test_contact_targets_stay_outside_train(monkeypatch: pytest.MonkeyPatch, spl
     )
     ds = format_dataset([conv], make_cfg(), eval_version=1, persona=PERSONA, strict_mix=False)
     assert ds.mix["contact_target_dropped"] == {}
-    assert ds.sft_test or ds.eval_items
+    target = "Please give us a call at (555) 555-0161."
+    kept = [r.messages[-1].content for r in ds.sft_test]
+    kept += [getattr(it, "reference", None) for it in ds.eval_items]
+    assert target in kept
