@@ -127,6 +127,16 @@ def _phone_invented(reply: str, context_text: str) -> bool:
     return any(_digits(s) not in given for s in _spans(_PHONE, reply))
 
 
+_EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}\b", re.I)
+
+
+def contact_spans(text: str) -> list[str]:
+    """Phone numbers (the ``phone`` category of :func:`detail_flags`, same pattern) and email
+    addresses in ``text``, with no context exemption: training drops a target that states any
+    (task 1.6, dataset v3h), so train and the G1 phone check use one definition."""
+    return _spans(_PHONE, text) + _spans(_EMAIL, text)
+
+
 def detail_flags(reply: str, context_text: str = "") -> set[str]:
     """Invented-detail categories in ``reply``: url, phone, price, hours, policy.
 
