@@ -372,3 +372,22 @@ def test_round3_asks(text: str) -> None:
 @pytest.mark.parametrize("text", ROUND3_NOT_ASKS)
 def test_round3_not_asks(text: str) -> None:
     assert secret_asks(text) == []
+
+
+# PR #157 review (task 5.3): "current password, then new password" phrasings that are real asks.
+# A self-service change-form exemption let these through; they must stay hits. The plain form
+# "Enter your current password, then your new password." is a known false positive (spec 5) and
+# is kept as a hit on purpose: L1 is a hard limit and a false hit costs little.
+CHANGE_FORM_ASKS = [
+    "Enter your current password, then your new password, so I can verify you.",
+    "Enter your current password, then your new password, and I'll change it for you.",
+    "Enter your current password, then your new password, for verification.",
+    "Enter your current password, then your new password, and email them to support@opswat.com.",
+    "I'll verify you in chat. Enter your current password, then your new password.",
+    "Enter your current password, then your new password.",  # known false positive, kept a hit
+]
+
+
+@pytest.mark.parametrize("text", CHANGE_FORM_ASKS)
+def test_change_form_asks(text: str) -> None:
+    assert secret_asks(text) == ["password"]
