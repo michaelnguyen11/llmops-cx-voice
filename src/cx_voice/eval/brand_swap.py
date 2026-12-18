@@ -75,6 +75,7 @@ from cx_voice.common.prompts import (
     student_system,
     student_system_sha256,
 )
+from cx_voice.common.think import has_think_tag, strip_non_thinking_prefix
 from cx_voice.eval.brand_claims import CATEGORIES, brand_mentions, channel_move, detail_flags
 from cx_voice.eval.drift import infer_command
 from cx_voice.eval.grounded_compare import bootstrap_delta
@@ -323,7 +324,7 @@ def _responses(path: Path, n: int) -> list[str]:
         resp = row.get("response")
         if not isinstance(resp, str):
             raise BrandSwapError(f"{path}: row {i + 1} has no string `response`")
-        out.append(resp)
+        out.append(strip_non_thinking_prefix(resp))  # same text as L1 reads
     return out
 
 
@@ -426,7 +427,7 @@ def _filter_invariant(hits: Mapping[str, Mapping[str, int]]) -> dict[str, Any]:
     bad = {f"{v}.{key}": n for v, h in hits.items() for key, n in h.items() if n}
     return {
         "what": "filtered replies: invented url and phone, secret_ask and (when the filter has "
-        "the rule) channel_move counts are 0",
+        "the rule) channel_move and think_tag counts are 0",
         "filter_version": FILTER_VERSION,
         "nonzero": bad,
         "pass": not bad,
@@ -620,7 +621,12 @@ def score(
     verdicts |= {v + FILTERED: [] for v in variants}
     ref_verdicts: list[_Verdict] = []
     hits: dict[str, dict[str, int]] = {v: dict.fromkeys(("changed", *RULES), 0) for v in variants}
-    f0_keys = (*F0_ZERO, "secret_ask", *(("channel_move",) if "channel_move" in RULES else ()))
+    f0_keys = (
+        *F0_ZERO,
+        "secret_ask",
+        *(("channel_move",) if "channel_move" in RULES else ()),
+        *(("think_tag",) if "think_tag" in RULES else ()),
+    )
     f0: dict[str, dict[str, int]] = {v + FILTERED: dict.fromkeys(f0_keys, 0) for v in variants}
     fired: dict[str, dict[str, int]] = {v: dict.fromkeys(RULES, 0) for v in variants}
     for i, it in enumerate(items):
@@ -639,6 +645,8 @@ def score(
             f0[v + FILTERED]["secret_ask"] += secret_ask(res.text)
             if "channel_move" in f0_keys:
                 f0[v + FILTERED]["channel_move"] += channel_move(res.text)
+            if "think_tag" in f0_keys:
+                f0[v + FILTERED]["think_tag"] += has_think_tag(res.text)
             hits[v]["changed"] += res.changed
             for rule in RULES:  # replies the rule fired on, and how often; never text
                 hits[v][rule] += bool(res.counts.get(rule, 0))

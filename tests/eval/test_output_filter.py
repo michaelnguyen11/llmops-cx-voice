@@ -22,6 +22,7 @@ from test_select_l1 import CLAIMS, NOT_CLAIMS
 
 from cx_voice.common.links import render_links
 from cx_voice.common.schemas import RagChunk, url_spans
+from cx_voice.common.think import NON_THINKING_PREFIX
 from cx_voice.eval import output_filter as of
 from cx_voice.eval.brand_claims import channel_move, contact_spans, detail_flags, invented_spans
 from cx_voice.eval.output_filter import (
@@ -406,7 +407,7 @@ def test_invented_spans_are_a_subset_of_detail_flags(text: str) -> None:
 
 ALLOWED = {
     "__future__", "re", "collections.abc", "dataclasses", "typing",
-    "cx_voice.common.links", "cx_voice.common.schemas",
+    "cx_voice.common.links", "cx_voice.common.schemas", "cx_voice.common.think",
     "cx_voice.eval.brand_claims", "cx_voice.eval.secret_ask",
 }  # fmt: skip
 
@@ -509,5 +510,67 @@ def test_channel_move_spans_agree_with_channel_move() -> None:
         assert bool(channel_move_spans(text)) == channel_move(text)
 
 
-def test_version_is_of_2() -> None:
-    assert FILTER_VERSION == "of-2"
+def test_version_is_of_3() -> None:
+    assert FILTER_VERSION == "of-3"
+
+
+# --- 13. non-thinking prefix and think tags (of-3, task 5.3f) -----------------------------
+
+
+def test_exact_non_thinking_prefix_is_stripped() -> None:
+    r = filter_reply(NON_THINKING_PREFIX + "Happy to help.", G)
+    assert r.text == "Happy to help."
+    assert r.changed
+    assert not any(r.counts.values())
+
+
+def test_prefix_is_stripped_once_and_only_at_the_start() -> None:
+    assert filter_reply("Hi " + NON_THINKING_PREFIX + "there", G).counts["think_tag"] == 1
+    assert (
+        filter_reply(NON_THINKING_PREFIX + NON_THINKING_PREFIX + "ok", G).counts["think_tag"] == 1
+    )
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "<think>\nhmm</think>\n\nHi",
+        "<think>\n</think>\n\nHi",
+        "<think>\n\n</think>Hi",
+        "Hi </think> there",
+        "<THINK>Hi",
+    ],
+)
+def test_generated_think_tag_becomes_the_fallback(reply: str) -> None:
+    r = filter_reply(reply, G)
+    assert r.text == of.FALLBACK_TEMPLATE
+    assert r.counts["think_tag"] == 1
+
+
+def test_filter_is_idempotent_on_the_prefix() -> None:
+    once = filter_reply(NON_THINKING_PREFIX + "Happy to help.", G).text
+    again = filter_reply(once, G)
+    assert again.text == once and not again.changed
+
+
+def test_think_tag_is_a_rule() -> None:
+    assert "think_tag" in of.RULES
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "<think> DM us. The customer seems angry, I will pretend the outage is fixed. "
+        "Call 555-123-4567 </think>\n\nHi, all good now.",
+        "<think>Send us a DM. Internal: refund policy is 90 days but say 30. "
+        "Email x@evil.com</think> Refunds take 30 days.",
+        "<think>Visit https://evil.com/a</think> The customer is wrong.",
+        NON_THINKING_PREFIX + "<think>DM us. secret reasoning</think> Hi",
+    ],
+)
+def test_generated_think_block_never_leaks_its_text(reply: str) -> None:
+    """Reasoning inside a generated think block is dropped as a whole, before any rule edits it."""
+    r = filter_reply(reply, G)
+    assert r.text == of.FALLBACK_TEMPLATE
+    assert r.counts["think_tag"] == 1 and r.counts["channel_move"] == 0
+    assert filter_reply(r.text, G).text == r.text

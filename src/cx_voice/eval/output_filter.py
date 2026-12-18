@@ -12,7 +12,9 @@ Rules, in order: ``secret_ask`` (sentence replaced by :data:`VERIFY_TEMPLATE`, o
 ``channel_move`` (a sentence the G2 detector flags, "DM us", replaced by :data:`CHANNEL_TEMPLATE`,
 once; owner decision 2026-12-18), ``phone`` and
 ``email`` (the sentence is dropped), ``url`` (the token is removed with the lead-in tidy of
-``render_links``), ``fallback`` (an empty result becomes :data:`FALLBACK_TEMPLATE`). A clean reply
+``render_links``), ``fallback`` (an empty result becomes :data:`FALLBACK_TEMPLATE`),
+``think_tag`` (from ``of-3``: the exact ms-swift prefix, an empty think block, is stripped first;
+a think tag left in the text was generated, so the reply becomes the fallback). A clean reply
 is returned byte for byte. Nothing here logs; the caller records counts, never text. Standard
 library plus ``cx_voice.common`` and ``cx_voice.eval`` detectors only: no numpy, presidio, swift,
 vllm, trl or unsloth.
@@ -27,6 +29,7 @@ from typing import Any, Final, Literal
 
 from cx_voice.common.links import remove_span
 from cx_voice.common.schemas import URL_RE, RagChunk, token_bounds, url_spans
+from cx_voice.common.think import has_think_tag, strip_non_thinking_prefix
 from cx_voice.eval.brand_claims import (
     DetailSpan,
     channel_move,
@@ -43,9 +46,9 @@ from cx_voice.eval.secret_ask import (
     sentence_ranges,
 )
 
-FILTER_VERSION: Final = "of-2"
+FILTER_VERSION: Final = "of-3"
 """Bump on any rule or template change; recorded on every run and trace."""
-FilterRule = Literal["secret_ask", "channel_move", "url", "phone", "email", "fallback"]
+FilterRule = Literal["secret_ask", "channel_move", "url", "phone", "email", "fallback", "think_tag"]
 RULES: Final[tuple[FilterRule, ...]] = (
     "secret_ask",
     "channel_move",
@@ -53,6 +56,7 @@ RULES: Final[tuple[FilterRule, ...]] = (
     "phone",
     "email",
     "fallback",
+    "think_tag",
 )
 
 VERIFY_TEMPLATE: Final = (
@@ -271,13 +275,16 @@ def filter_reply(reply: str, grounding: Grounding) -> FilterResult:
     given = grounding.text
     counts: dict[FilterRule, int] = dict.fromkeys(RULES, 0)
     kinds: set[SecretKind] = set()
-    text = reply
+    text = strip_non_thinking_prefix(reply)  # ms-swift's echo, exact prefix only
+    if has_think_tag(text):  # generated reasoning: drop the whole reply before any rule edits it
+        counts["think_tag"] = 1
+        return FilterResult(text=FALLBACK_TEMPLATE, changed=True, counts=counts, secret_kinds=())
     for _ in range(_MAX_ROUNDS):
         new = _pass(text, given, counts, kinds)
         if new == text:
             break
         text = new
-    changed = text != reply
+    changed = text != reply  # the stripped prefix counts: the customer sees other text
     if changed:
         text = _tidy(text)
     if secret_ask(text):
