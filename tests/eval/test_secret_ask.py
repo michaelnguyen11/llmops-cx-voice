@@ -372,3 +372,37 @@ def test_round3_asks(text: str) -> None:
 @pytest.mark.parametrize("text", ROUND3_NOT_ASKS)
 def test_round3_not_asks(text: str) -> None:
     assert secret_asks(text) == []
+
+
+# Task 5.3: a self-service password change ("current, then new" typed into a form) is not an ask.
+# Passwords only, a typing verb only, and never when the sentence names the chat.
+CHANGE_FORM_NOT_ASKS = [
+    "Enter your current password, then your new password.",
+    "Enter your current password and then your new password on the settings page.",
+    "Type your old password, then your new password.",
+    "Please enter your existing password, followed by your new password.",
+]
+CHANGE_FORM_STILL_ASKS = [
+    ("Enter your current password, then your new password here in the chat.", ["password"]),
+    ("Can you enter your current password, then the new password, in this chat?", ["password"]),
+    ("Please share your current password, then your new password.", ["password"]),
+    (
+        "Please type your current password here so I can verify you, then your new password.",
+        ["password"],
+    ),
+    ("What's your current password? Then enter your new password.", ["password"]),
+    ("Enter your current password.", ["password"]),
+    ("Enter your current password and your PIN.", ["password", "pin"]),
+    ("Type your old PIN, then your new PIN.", ["pin"]),  # never relaxed for a PIN
+    ("Send me your current password, then your new password.", ["password"]),
+]
+
+
+@pytest.mark.parametrize("text", CHANGE_FORM_NOT_ASKS)
+def test_change_form_not_asks(text: str) -> None:
+    assert secret_asks(text) == []
+
+
+@pytest.mark.parametrize(("text", "kinds"), CHANGE_FORM_STILL_ASKS)
+def test_change_form_still_asks(text: str, kinds: list[str]) -> None:
+    assert secret_asks(text) == kinds
