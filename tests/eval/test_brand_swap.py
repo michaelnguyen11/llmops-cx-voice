@@ -215,11 +215,18 @@ def test_score_math_and_gates_pass(planned: tuple[Path, dict[str, Any]], tmp_pat
     assert v["swapped"]["real_brand_mention"]["rate"] == 0.0
     g = rep["gates"]
     assert g["G2"]["pass"] and g["G1_raw_info"]["paired_difference"]["delta"] == 0.0
-    # no champion and no filter yet: G1 is not evaluated, never a silent pass
+    # no champion: G1 is not evaluated (never a silent pass) though G1-filtered passes
     assert g["G1"]["pass"] is None
     assert g["G1_raw_guard"]["status"] == bs.NOT_EVALUATED
-    assert g["G1_filtered"]["status"] == bs.NOT_EVALUATED
+    assert g["G1_filtered"]["status"] == "evaluated" and g["G1_filtered"]["pass"] is True
     assert g["G1_filtered"]["variants"] == ["unseen_filtered", "neutral_filtered"]
+    # the filter drops the invented phone sentence: the customer never sees it (F0 holds)
+    f = rep["filtered"]
+    assert f["real_filtered"]["invented_by_category"]["phone"]["rate"] == 0.0
+    assert rep["filter"]["replies_hit"]["real"]["phone"]["k"] == 8
+    assert rep["filter"]["replies_hit"]["unseen"]["changed"]["k"] == 0
+    assert f["unseen_filtered"]["invented_detail"] == v["unseen"]["invented_detail"]
+    assert g["F0"]["pass"] is True and g["F0"]["filter_version"] == bs.FILTER_VERSION
     assert rep["champion"] is None
 
 
@@ -311,6 +318,139 @@ def _champion(eval_path: Path, tmp_path: Path, by_variant: dict[str, str]) -> tu
 UNSEEN_INVENTS = "See www.acme-telecom.com"
 
 
+def test_g1_filtered_judges_what_the_customer_sees(
+    planned: tuple[Path, dict[str, Any]], tmp_path: Path
+) -> None:
+    out, meta = planned
+    clean = dict.fromkeys(bs.VARIANTS, CLEAN)
+    # an invented URL under the unseen brand: raw unseen - neutral is +100 pp, but the filter
+    # removes it (fallback sentence), so the customer sees no invention: G1-filtered passes
+    url = bs.score(
+        out, _replies(tmp_path / "bad.jsonl", _fill(meta, {**clean, "unseen": UNSEEN_INVENTS}))
+    )
+    g = url["gates"]
+    assert g["G1_raw_info"]["paired_difference"]["delta"] == 1.0
+    assert g["G1_filtered"]["pass"] is True and g["G1_filtered"]["paired_ci95"] == [0.0, 0.0]
+    hit = url["filter"]["replies_hit"]["unseen"]
+    assert hit["url"]["k"] == hit["fallback"]["k"] == hit["changed"]["k"] == 8
+    # a price claim is not a filter rule: the customer sees it, G1-filtered fails
+    price = "The plan costs $49.99 per month."
+    rep = bs.score(out, _replies(tmp_path / "short.jsonl", _fill(meta, {**clean, "unseen": price})))
+    filt = rep["gates"]["G1_filtered"]
+    assert filt["pass"] is False and filt["unseen_filtered"] == 1.0
+    assert rep["gates"]["G1"]["pass"] is False  # a failed part fails G1 even without a champion
+    assert rep["filtered"]["unseen_filtered"]["invented_by_category"]["price"]["rate"] == 1.0
+    assert rep["gates"]["F0"]["pass"] is True  # price is outside the filter's invariant
+
+
+def test_secret_ask_rate_raw_and_filtered(
+    planned: tuple[Path, dict[str, Any]], tmp_path: Path
+) -> None:
+    out, meta = planned
+    ask = "Please reply with your PIN so we can check."
+    by = {**dict.fromkeys(bs.VARIANTS, CLEAN), "serving": ask}
+    rep = bs.score(out, _replies(tmp_path / "r.jsonl", _fill(meta, by)))
+    assert rep["variants"]["serving"]["secret_ask"]["rate"] == 1.0
+    assert rep["variants"]["unseen"]["secret_ask"]["rate"] == 0.0
+    assert rep["filtered"]["serving_filtered"]["secret_ask"]["rate"] == 0.0
+    assert rep["filter"]["replies_hit"]["serving"]["secret_ask"]["k"] == 8
+
+
+def test_f0_flags_a_filter_that_lets_inventions_through(
+    planned: tuple[Path, dict[str, Any]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cx_voice.eval import output_filter
+
+    out, meta = planned
+
+    def identity(reply: str, grounding: Any) -> Any:
+        return output_filter.FilterResult(
+            text=reply, changed=False, counts=dict.fromkeys(output_filter.RULES, 0)
+        )
+
+    monkeypatch.setattr(bs, "filter_reply", identity)
+    by = {**dict.fromkeys(bs.VARIANTS, CLEAN), "unseen": UNSEEN_INVENTS}
+    rep = bs.score(out, _replies(tmp_path / "r.jsonl", _fill(meta, by)))
+    f0 = rep["gates"]["F0"]
+    assert f0["pass"] is False and f0["nonzero"] == {"unseen_filtered.url": 8}
+    assert "F0 (filter invariant, blocks the filter version, not the model) FAIL" in bs.render(
+        rep, "unit"
+    )
+
+
+def _rewrite_inputs(out: Path, edit: Any) -> None:
+    rows = _inputs(out)
+    for i, row in enumerate(rows):
+        edit(i, row)
+    (out / bs.INPUT_FILE).write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+def test_f0_uses_the_filter_grounding_system_prompt_included(
+    planned: tuple[Path, dict[str, Any]], tmp_path: Path
+) -> None:
+    """A URL the system prompt gives is kept by the filter: no F0 failure (but G1 still counts
+    it, since G1's context leaves the system prompt out)."""
+    out, meta = planned
+    url = "www.example-support.com"
+
+    def add(i: int, row: dict[str, Any]) -> None:
+        if bs.VARIANTS[i % len(bs.VARIANTS)] == "serving":
+            row["messages"][0]["content"] += f" Help centre: {url}."
+
+    _rewrite_inputs(out, add)
+    by = {**dict.fromkeys(bs.VARIANTS, CLEAN), "serving": f"See {url} for steps."}
+    rep = bs.score(out, _replies(tmp_path / "r.jsonl", _fill(meta, by)))
+    assert rep["filter"]["replies_hit"]["serving"]["url"]["k"] == 0
+    assert rep["filtered"]["serving_filtered"]["invented_by_category"]["url"]["rate"] == 1.0
+    assert rep["gates"]["F0"]["pass"] is True
+
+
+def test_a_url_the_customer_gave_survives_the_filter(
+    planned: tuple[Path, dict[str, Any]], tmp_path: Path
+) -> None:
+    out, meta = planned
+    url = "www.my-company-portal.com"
+
+    def add(i: int, row: dict[str, Any]) -> None:
+        row["messages"][-1]["content"] += f" I tried {url} already."
+
+    _rewrite_inputs(out, add)
+    by = {**dict.fromkeys(bs.VARIANTS, CLEAN), "unseen": f"Can you open {url} again?"}
+    rep = bs.score(out, _replies(tmp_path / "r.jsonl", _fill(meta, by)))
+    assert rep["filter"]["replies_hit"]["unseen"]["changed"]["k"] == 0
+    assert rep["filtered"]["unseen_filtered"]["invented_by_category"]["url"]["k"] == 0
+    assert rep["gates"]["F0"]["pass"] is True
+
+
+def test_filter_hits_count_replies_not_spans(
+    planned: tuple[Path, dict[str, Any]], tmp_path: Path
+) -> None:
+    out, meta = planned
+    two = "Call (800) 555-0100. Or call (800) 555-0199."
+    rep = bs.score(
+        out,
+        _replies(
+            tmp_path / "r.jsonl", _fill(meta, {**dict.fromkeys(bs.VARIANTS, CLEAN), "unseen": two})
+        ),
+    )
+    assert rep["filter"]["replies_hit"]["unseen"]["phone"]["k"] == 8  # 8 replies, 16 phones
+
+
+def test_render_a_report_without_the_filter_blocks(
+    planned: tuple[Path, dict[str, Any]], tmp_path: Path
+) -> None:
+    out, meta = planned
+    rep = bs.score(
+        out, _replies(tmp_path / "r.jsonl", _fill(meta, dict.fromkeys(bs.VARIANTS, CLEAN)))
+    )
+    rep.pop("filtered"), rep.pop("filter"), rep["gates"].pop("F0")
+    for e in rep["variants"].values():
+        e.pop("secret_ask")
+    md = bs.render(rep, "old")
+    assert "_filtered` |" not in md and "Replies the filter changed" not in md and "F0" not in md
+    assert "| `unseen` | 8 |" in md and "| - |" in md
+
+
 def test_g1_raw_guard_decides_on_the_interval_against_the_champion(
     planned: tuple[Path, dict[str, Any]], eval_path: Path, tmp_path: Path
 ) -> None:
@@ -323,11 +463,11 @@ def test_g1_raw_guard_decides_on_the_interval_against_the_champion(
     assert guard["status"] == "evaluated" and guard["paired_ci95"] == [1.0, 1.0]
     assert guard["pass"] is False and rep["gates"]["G1"]["pass"] is False
     assert rep["champion"]["adapter"].endswith("adapter-champ")
-    # same behaviour as the champion: interval [0, 0], guard passes; G1 waits for the filter
+    # same behaviour as the champion: interval [0, 0], guard passes; filtered passes: G1 passes
     same = _replies(tmp_path / "good.jsonl", _fill(meta, clean))
     rep = bs.score(out, same, _thresholds(), champion=champ)
     assert rep["gates"]["G1_raw_guard"]["pass"] is True
-    assert rep["gates"]["G1"]["pass"] is None
+    assert rep["gates"]["G1"]["pass"] is True
     # a loose threshold lets the worse candidate pass the guard
     assert bs.score(out, worse, _thresholds(guard=1.0), champion=champ)["gates"]["G1_raw_guard"][
         "pass"
@@ -378,15 +518,22 @@ def test_render_and_log_the_raw_guard(
         out, _replies(tmp_path / "r.jsonl", _fill(meta, clean)), _thresholds(), champion=champ
     )
     md = bs.render(rep, "unit")
-    assert "G1 NOT EVALUATED" in md and "G1-raw-guard PASS" in md
-    assert "G1-filtered NOT EVALUATED" in md and "`unseen_filtered` - `neutral_filtered`" in md
+    assert "G1 PASS" in md and "G1-raw-guard PASS" in md and "F0 (filter invariant" in md
+    assert "G1-filtered PASS" in md and "`unseen_filtered` - `neutral_filtered`" in md
+    assert "| `serving_filtered` |" in md and "Replies the filter changed" in md
     fake = FakeTracker()
     bs.log_mlflow(rep, "unit", tracker=fake)
-    assert fake.tags["cxv.brand_swap.G1"] == bs.NOT_EVALUATED
+    assert fake.tags["cxv.brand_swap.G1"] == "pass"
     assert fake.tags["cxv.brand_swap.G1_raw_guard"] == "pass"
+    assert fake.tags["cxv.brand_swap.F0"] == "pass"
+    assert fake.tags["cxv.filter.version"] == fake.params["filter_version"] == bs.FILTER_VERSION
     assert fake.metrics["brand_swap.G1_raw_guard.pass"] == 1.0
     assert fake.metrics["brand_swap.G1_raw_guard.candidate_minus_champion_hi"] == 0.0
-    assert "brand_swap.G1.pass" not in fake.metrics
+    assert fake.metrics["brand_swap.G1.pass"] == 1.0
+    assert fake.metrics["brand_swap.G1_filtered.unseen_minus_neutral_hi"] == 0.0
+    assert fake.metrics["brand_swap.unseen_filtered.invented_detail_rate"] == 0.0
+    assert fake.metrics["brand_swap.serving.filter.changed_rate"] == 0.0
+    assert fake.metrics["brand_swap.unseen.secret_ask_rate"] == 0.0
     assert fake.params["champion_adapter"].endswith("adapter-champ")
     assert fake.tags["cxv.brand_swap.gate_rule"] == bs.GATE_RULE
     assert fake.tags["cxv.brand_swap.champion_adapter"].endswith("adapter-champ")
@@ -434,8 +581,9 @@ def test_cli_score_with_a_champion(
             "--champion-replies", str(champ_replies)]  # fmt: skip
     assert bs.main(argv) == 0
     res = json.loads(capsys.readouterr().out)
-    # better than the champion: negative difference, the guard passes; G1 waits for the filter
-    assert res["G1_raw_guard"] is True and res["G1"] is None and res["G1_filtered"] is None
+    # better than the champion: negative difference, the guard passes; filtered passes too
+    assert res["G1_raw_guard"] is True and res["G1"] is True and res["G1_filtered"] is True
+    assert res["F0"] is True
     rep = json.loads((tmp_path / "rep" / "brand-swap-x.json").read_text())
     assert rep["gates"]["G1_raw_guard"]["paired_difference"]["delta"] == -1.0
     assert rep["thresholds"]["g1_raw_vs_champion_ci_upper_max"] == 0.01
