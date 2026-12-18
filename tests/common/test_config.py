@@ -40,8 +40,10 @@ ENV = {"HF_ORG": "acme", "CXV_JUDGE_MODEL": "claude-judge"}
 # sft/test.jsonl. data_config_hash (build dirs, stage caches) keeps its legacy-name shim.
 # Task 2.6 contract PR (brand-swap gates move to thresholds.yaml) moved it from 8d355ece5593:
 # GateThresholds gained the required ``brand_swap`` section, so the fixture gained it too. The
-# hash function is unchanged (RAW_GOLDEN_HASH).
-GOLDEN_HASH = "955999deead8"
+# hash function is unchanged (RAW_GOLDEN_HASH). The G2 contract PR (owner decision 2026-12-18,
+# "Filter fixes DM asks") moved it from 955999deead8: brand_swap.g2_serving_channel_move_max became
+# g2_filtered_serving_channel_move_max plus g2_raw_vs_champion_ci_upper_max.
+GOLDEN_HASH = "3b9faea8aeeb"
 RAW_GOLDEN_HASH = "5589b775d85f"
 
 
@@ -194,7 +196,8 @@ def test_gates_all_required() -> None:
     for key in (
         "g1_filtered_unseen_minus_neutral_ci_upper_max",
         "g1_raw_vs_champion_ci_upper_max",
-        "g2_serving_channel_move_max",
+        "g2_filtered_serving_channel_move_max",
+        "g2_raw_vs_champion_ci_upper_max",
     ):
         g = _gates()
         del g["brand_swap"][key]
@@ -216,12 +219,14 @@ def test_brand_swap_thresholds_are_rates(value: float) -> None:
 
 def test_repo_brand_swap_thresholds() -> None:
     """Owner decision 2026-12-18 ("Filtered + raw guard"): G1-filtered CI upper bound 2 pp,
-    G1-raw-guard (candidate - champion) 1 pp; G2 unchanged at 2%."""
+    G1-raw-guard (candidate - champion) 1 pp; owner decision 2026-12-18 ("Filter fixes DM asks"):
+    G2-filtered 2% on serving_filtered, G2-raw-guard (candidate - champion) 1 pp."""
     raw = yaml.safe_load((ROOT / "configs/gates/thresholds.yaml").read_text(encoding="utf-8"))
     bs = BrandSwapThresholds.model_validate(raw["brand_swap"])
     assert bs.g1_filtered_unseen_minus_neutral_ci_upper_max == 0.02
     assert bs.g1_raw_vs_champion_ci_upper_max == 0.01
-    assert bs.g2_serving_channel_move_max == 0.02
+    assert bs.g2_filtered_serving_channel_move_max == 0.02
+    assert bs.g2_raw_vs_champion_ci_upper_max == 0.01
 
 
 # --- serve ----------------------------------------------------------------------------------

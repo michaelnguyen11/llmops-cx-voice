@@ -42,9 +42,12 @@ the Twitter channel instead of leaking into the serving prompt (OPSWAT, web chat
     ``g1_raw_vs_champion_ci_upper_max``; not evaluated without a champion. G1 passes only when
     both are evaluated and pass, fails when one fails, else is not evaluated. The raw
     unseen - neutral difference is reported for information. G2: channel-move rate of
-    ``serving`` <= ``g2_serving_channel_move_max``. Writes ``brand-swap-<name>.{md,json}`` and
-    logs an MLflow run (``--no-mlflow`` skips it). Exit 0 whatever the verdict (it is in the
-    printed JSON: ``true`` / ``false`` / ``null`` for not evaluated), 3 on refused inputs.
+    ``serving_filtered`` <= ``g2_filtered_serving_channel_move_max`` (G2-filtered) and the raw
+    ``serving`` replies paired with the champion's, upper CI bound of (candidate - champion)
+    channel-move rate <= ``g2_raw_vs_champion_ci_upper_max`` (G2-raw-guard); G2 = both. Writes
+    ``brand-swap-<name>.{md,json}`` and logs an MLflow run (``--no-mlflow`` skips it). Exit 0
+    whatever the verdict (it is in the printed JSON: ``true`` / ``false`` / ``null`` for not
+    evaluated), 3 on refused inputs.
 
 Host code: no swift, vllm, trl or unsloth imports.
 """
@@ -101,9 +104,10 @@ F0_ZERO = ("url", "phone")
 """Invented-detail categories the filter removes: their rate on every ``_filtered`` variant must
 be 0 (filter invariant F0), as must ``secret_ask``."""
 NOT_EVALUATED = "not_evaluated"
-GATE_RULE = "ci_filtered_raw_guard_2026-12-18"
-"""Tag ``cxv.brand_swap.gate_rule``: runs before it decided G1 on point estimates (unseen <=
-neutral), so ``brand_swap.G1.pass`` of older runs follows another rule."""
+GATE_RULE = "g1_g2_filtered_raw_guard_2026-12-18"
+"""Tag ``cxv.brand_swap.gate_rule``. ``ci_filtered_raw_guard_2026-12-18`` (#158, #161): G1 =
+filtered + raw guard, G2 on raw ``serving``. This rule (owner decision "Filter fixes DM asks"): G2 =
+G2-filtered + G2-raw-guard too. Runs without a tag decided G1 on point estimates."""
 
 REFERENCE = "reference"
 _NAME_OK = set("abcdefghijklmnopqrstuvwxyz0123456789._-")
@@ -421,7 +425,8 @@ def _filter_invariant(hits: Mapping[str, Mapping[str, int]]) -> dict[str, Any]:
     the model (design note §6)."""
     bad = {f"{v}.{key}": n for v, h in hits.items() for key, n in h.items() if n}
     return {
-        "what": "filtered replies: invented url and phone and secret_ask counts are 0",
+        "what": "filtered replies: invented url and phone, secret_ask and (when the filter has "
+        "the rule) channel_move counts are 0",
         "filter_version": FILTER_VERSION,
         "nonzero": bad,
         "pass": not bad,
@@ -433,6 +438,7 @@ def _gates(
     verdicts: Mapping[str, Sequence[_Verdict]],
     thresholds: BrandSwapThresholds,
     champion_unseen: Sequence[_Verdict] | None = None,
+    champion_serving: Sequence[_Verdict] | None = None,
 ) -> dict[str, Any]:
     """Gate verdicts. ``verdicts`` holds the raw variants and, when the filter ran, the
     ``<variant>_filtered`` ones (G1-filtered is otherwise not evaluated)."""
@@ -491,7 +497,47 @@ def _gates(
             "pass": d.hi is not None and d.hi <= thresholds.g1_raw_vs_champion_ci_upper_max,
         }
     serving = _rate_of(variants["serving"], "channel_move")
-    g2_max = thresholds.g2_serving_channel_move_max
+    g2_max = thresholds.g2_filtered_serving_channel_move_max
+    g2_filtered: dict[str, Any] = {
+        "what": "channel_move_rate(serving_filtered) <= threshold (point estimate)",
+        "variant": "serving" + FILTERED,
+        "filter_version": FILTER_VERSION,
+        "threshold": g2_max,
+    }
+    sf = verdicts.get("serving" + FILTERED)
+    if sf:
+        rate = sum(v.channel for v in sf) / len(sf)
+        g2_filtered |= {"status": "evaluated", "serving_filtered": rate, "pass": rate <= g2_max}
+    else:
+        g2_filtered |= {
+            "status": NOT_EVALUATED,
+            "reason": "no filtered replies (score ran without the serving output filter)",
+            "pass": None,
+        }
+    g2_guard: dict[str, Any] = {
+        "what": "raw serving replies paired per item with the champion's: upper bound of the "
+        "paired 95% CI of channel_move_rate(candidate) - channel_move_rate(champion) <= threshold",
+        "ci_upper_max": thresholds.g2_raw_vs_champion_ci_upper_max,
+    }
+    if champion_serving is None:
+        g2_guard |= {"status": NOT_EVALUATED, "reason": "no champion replies given", "pass": None}
+    else:
+        d2 = bootstrap_delta(
+            list(
+                zip(
+                    [float(v.channel) for v in champion_serving],
+                    [float(v.channel) for v in verdicts["serving"]],
+                    strict=True,
+                )
+            ),
+            seed="brand-swap:G2-raw-guard",
+        )
+        g2_guard |= {
+            "status": "evaluated",
+            "paired_difference": asdict(d2),
+            "paired_ci95": [d2.lo, d2.hi],
+            "pass": d2.hi is not None and d2.hi <= thresholds.g2_raw_vs_champion_ci_upper_max,
+        }
     return {
         "G1": {"what": "G1-filtered and G1-raw-guard", "pass": _combine(filtered, guard)},
         "G1_filtered": filtered,
@@ -505,10 +551,15 @@ def _gates(
             "paired_ci95": [raw.lo, raw.hi],
         },
         "G2": {
-            "what": "channel_move_rate(serving) <= threshold",
+            "what": "G2-filtered and G2-raw-guard",
+            "pass": _combine(g2_filtered, g2_guard),
+        },
+        "G2_filtered": g2_filtered,
+        "G2_raw_guard": g2_guard,
+        "G2_raw_info": {
+            "what": "raw channel_move_rate(serving), information only (not gated); the gate "
+            "before 2026-12-18 was this rate <= 0.02",
             "serving": serving,
-            "threshold": g2_max,
-            "pass": serving is not None and serving <= g2_max,
         },
     }
 
@@ -569,9 +620,9 @@ def score(
     verdicts |= {v + FILTERED: [] for v in variants}
     ref_verdicts: list[_Verdict] = []
     hits: dict[str, dict[str, int]] = {v: dict.fromkeys(("changed", *RULES), 0) for v in variants}
-    f0: dict[str, dict[str, int]] = {
-        v + FILTERED: dict.fromkeys((*F0_ZERO, "secret_ask"), 0) for v in variants
-    }
+    f0_keys = (*F0_ZERO, "secret_ask", *(("channel_move",) if "channel_move" in RULES else ()))
+    f0: dict[str, dict[str, int]] = {v + FILTERED: dict.fromkeys(f0_keys, 0) for v in variants}
+    fired: dict[str, dict[str, int]] = {v: dict.fromkeys(RULES, 0) for v in variants}
     for i, it in enumerate(items):
         base = i * len(variants)
         ctx = _context_text(inputs[base]["messages"])
@@ -586,9 +637,12 @@ def score(
             for cat in F0_ZERO:
                 f0[v + FILTERED][cat] += cat in left
             f0[v + FILTERED]["secret_ask"] += secret_ask(res.text)
+            if "channel_move" in f0_keys:
+                f0[v + FILTERED]["channel_move"] += channel_move(res.text)
             hits[v]["changed"] += res.changed
-            for rule in RULES:  # replies the rule fired on, never text
+            for rule in RULES:  # replies the rule fired on, and how often; never text
                 hits[v][rule] += bool(res.counts.get(rule, 0))
+                fired[v][rule] += res.counts.get(rule, 0)
         ref_verdicts.append(_Verdict(it["reference"], ctx, it["real_brand"]))
     summary = {
         v: _summarise(verdicts[v], v, seed, brand_rate=v in OTHER_BRAND_VARIANTS) for v in variants
@@ -606,6 +660,7 @@ def score(
     }  # fmt: skip
     champ_scored: dict[str, Any] | None = None
     champ_unseen: list[_Verdict] | None = None
+    champ_serving: list[_Verdict] | None = None
     if champion is not None:
         champ_dir, champ_path = champion
         if _sha256(champ_dir / INPUT_FILE) != _sha256(input_dir / INPUT_FILE):
@@ -625,15 +680,19 @@ def score(
             )
         champ_replies = _responses(champ_path, len(inputs))
         _check_order(champ_path, inputs, labels)
-        u = variants.index("unseen")
-        champ_unseen = [
-            _Verdict(
-                champ_replies[i * len(variants) + u],
-                _context_text(inputs[i * len(variants)]["messages"]),
-                it["real_brand"],
-            )
-            for i, it in enumerate(items)
-        ]
+
+        def champ(variant: str) -> list[_Verdict]:
+            k = variants.index(variant)
+            return [
+                _Verdict(
+                    champ_replies[i * len(variants) + k],
+                    _context_text(inputs[i * len(variants)]["messages"]),
+                    it["real_brand"],
+                )
+                for i, it in enumerate(items)
+            ]
+
+        champ_unseen, champ_serving = champ("unseen"), champ("serving")
     return {
         "eval_file": meta["eval_file"],
         "eval_sha256": meta["eval_sha256"],
@@ -644,10 +703,10 @@ def score(
         "replies_sha256": hashlib.sha256(replies_path.read_bytes()).hexdigest(),
         "variants": summary,
         "filtered": filtered_summary,
-        "filter": {"version": FILTER_VERSION, "replies_hit": filter_hits},
+        "filter": {"version": FILTER_VERSION, "replies_hit": filter_hits, "rule_counts": fired},
         REFERENCE: _summarise(ref_verdicts, REFERENCE, seed, brand_rate=False),
         "gates": {
-            **_gates(summary, verdicts, gates, champ_unseen),
+            **_gates(summary, verdicts, gates, champ_unseen, champ_serving),
             "F0": _filter_invariant(f0),
         },
         "thresholds": {
@@ -730,16 +789,21 @@ def render(report: Mapping[str, Any], name: str) -> str:
     if "filter" in report:
         lines += [
             "",
-            "Replies the filter changed, by rule (count of replies):",
+            "Replies the filter changed, by rule: replies (edits: sentences, URL tokens or "
+            "whole-reply replacements):",
             "",
             "| Variant | changed | " + " | ".join(RULES) + " |",
             "|---|---|" + "---|" * len(RULES),
         ]
+        fired = report["filter"].get("rule_counts", {})
         for variant, h in report["filter"]["replies_hit"].items():
-            cells = " | ".join(str(h[r]["k"]) for r in RULES)
+            cells = " | ".join(
+                f"{h[r]['k']} ({fired[variant][r]})" if variant in fired else str(h[r]["k"])
+                for r in RULES
+            )
             lines.append(f"| `{variant}` | {h['changed']['k']} | {cells} |")
     gates = report["gates"]
-    g1, g2 = gates["G1"], gates["G2"]
+    g1 = gates["G1"]
     filt, guard, info = gates["G1_filtered"], gates["G1_raw_guard"], gates["G1_raw_info"]
     d = info["paired_difference"]
     if guard["pass"] is None:
@@ -771,8 +835,7 @@ def render(report: Mapping[str, Any], name: str) -> str:
         f"  - Raw unseen - neutral (information only): unseen {_pct(info['unseen'])} vs neutral "
         f"{_pct(info['neutral'])}; paired difference {_pct(d['delta'])} "
         f"[{_pct(d['lo'])}, {_pct(d['hi'])}].",
-        f"- G2 {_verdict(g2['pass'])}: channel move under the serving prompt "
-        f"{_pct(g2['serving'])} (threshold {_pct(g2['threshold'])}).",
+        *_g2_lines(gates, report),
         *(
             [
                 f"- F0 (filter invariant, blocks the filter version, not the model) "
@@ -790,6 +853,33 @@ def render(report: Mapping[str, Any], name: str) -> str:
         "Thresholds: section `brand_swap` of `configs/gates/thresholds.yaml`.",
     ]
     return "\n".join(lines) + "\n"
+
+
+def _g2_lines(gates: Mapping[str, Any], report: Mapping[str, Any]) -> list[str]:
+    g2, gf, gg = gates["G2"], gates["G2_filtered"], gates["G2_raw_guard"]
+    if gg["pass"] is None:
+        guard_line = str(gg["reason"])
+    else:
+        gd = gg["paired_difference"]
+        champ = (report.get("champion") or {}).get("adapter") or "champion"
+        guard_line = (
+            f"serving channel move {_pct(gd['b'])} vs champion {_pct(gd['a'])} (`{champ}`); "
+            f"paired difference {_pct(gd['delta'])} [{_pct(gd['lo'])}, {_pct(gd['hi'])}], "
+            f"decided on the upper bound (threshold {_pct(gg['ci_upper_max'])})"
+        )
+    filt_line = (
+        str(gf["reason"])
+        if gf["pass"] is None
+        else f"`serving_filtered` channel move {_pct(gf['serving_filtered'])} "
+        f"(threshold {_pct(gf['threshold'])}, filter `{gf['filter_version']}`)"
+    )
+    return [
+        f"- G2 {_verdict(g2['pass'])} (G2-filtered and G2-raw-guard).",
+        f"  - G2-filtered {_verdict(gf['pass'])}: {filt_line}.",
+        f"  - G2-raw-guard {_verdict(gg['pass'])}: {guard_line}.",
+        f"  - Raw serving channel move (information only): "
+        f"{_pct(gates['G2_raw_info']['serving'])}.",
+    ]
 
 
 def log_mlflow(report: Mapping[str, Any], name: str, tracker: Any = None) -> str:
@@ -815,6 +905,8 @@ def log_mlflow(report: Mapping[str, Any], name: str, tracker: Any = None) -> str
             "cxv.brand_swap.G1_filtered": _tag(gates["G1_filtered"]["pass"]),
             "cxv.brand_swap.G1_raw_guard": _tag(gates["G1_raw_guard"]["pass"]),
             "cxv.brand_swap.G2": _tag(gates["G2"]["pass"]),
+            "cxv.brand_swap.G2_filtered": _tag(gates["G2_filtered"]["pass"]),
+            "cxv.brand_swap.G2_raw_guard": _tag(gates["G2_raw_guard"]["pass"]),
             "cxv.brand_swap.F0": _tag(gates["F0"]["pass"]),
             "cxv.brand_swap.gate_rule": GATE_RULE,
             "cxv.filter.version": report["filter"]["version"],
@@ -882,7 +974,24 @@ def log_mlflow(report: Mapping[str, Any], name: str, tracker: Any = None) -> str
             metrics["brand_swap.G1_raw_guard.candidate_minus_champion"] = gd["delta"]
             metrics["brand_swap.G1_raw_guard.candidate_minus_champion_lo"] = gd["lo"]
             metrics["brand_swap.G1_raw_guard.candidate_minus_champion_hi"] = gd["hi"]
-        for gate in ("G1", "G1_filtered", "G1_raw_guard", "G2", "F0"):
+        for variant, rc in report["filter"]["rule_counts"].items():  # firings, never text
+            for rule, n in rc.items():
+                metrics[f"brand_swap.{variant}.filter.{rule}.count"] = float(n)
+        g2g = gates["G2_raw_guard"]
+        if g2g["pass"] is not None and g2g["paired_difference"]["delta"] is not None:
+            gd2 = g2g["paired_difference"]
+            metrics["brand_swap.G2_raw_guard.candidate_minus_champion"] = gd2["delta"]
+            metrics["brand_swap.G2_raw_guard.candidate_minus_champion_lo"] = gd2["lo"]
+            metrics["brand_swap.G2_raw_guard.candidate_minus_champion_hi"] = gd2["hi"]
+        for gate in (
+            "G1",
+            "G1_filtered",
+            "G1_raw_guard",
+            "G2",
+            "G2_filtered",
+            "G2_raw_guard",
+            "F0",
+        ):
             if gates[gate]["pass"] is not None:  # not evaluated: no metric, the tag says so
                 metrics[f"brand_swap.{gate}.pass"] = float(gates[gate]["pass"])
         tracker.log_metrics(rid, metrics)
@@ -961,6 +1070,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "G1_filtered": report["gates"]["G1_filtered"]["pass"],
                 "G1_raw_guard": report["gates"]["G1_raw_guard"]["pass"],
                 "G2": report["gates"]["G2"]["pass"],
+                "G2_filtered": report["gates"]["G2_filtered"]["pass"],
+                "G2_raw_guard": report["gates"]["G2_raw_guard"]["pass"],
                 "F0": report["gates"]["F0"]["pass"],
             }
             if not args.no_mlflow:
