@@ -139,6 +139,11 @@ from cx_voice.eval.brand_claims import channel_move, contact_spans
 from cx_voice.eval.secret_ask import secret_ask
 from cx_voice.train.privileged import build_teacher_prompt
 
+PROBE_EXCLUSION_PATH: Final = (
+    Path(__file__).resolve().parents[3] / "resources" / "eval_holdout" / "probe_conversations.txt"
+)
+"""Conversations of eval probe sets (task 1.6): never a train, test or OPSD row (spec 2.6)."""
+
 SPLITS: tuple[Split, ...] = ("train", "test", "eval")
 
 LEGACY_SPLIT_NAMES: Final = {"test": "dev"}
@@ -922,6 +927,15 @@ def _roles(cfg: DataConfig, convs: Sequence[Conversation]) -> dict[str, SourceRo
     return {name: s.role for name, s in cfg.sources.items()}
 
 
+def probe_excluded_ids(path: Path = PROBE_EXCLUSION_PATH) -> frozenset[str]:
+    """Conversation ids listed in ``path`` (``#`` comments and blank lines ignored).
+
+    A missing file is an error, not an empty list: the leak guard must not switch off silently.
+    """
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return frozenset(ln.strip() for ln in lines if ln.strip() and not ln.lstrip().startswith("#"))
+
+
 def format_dataset(
     convs: Sequence[Conversation],
     cfg: DataConfig,
@@ -949,6 +963,7 @@ def format_dataset(
     sft_share = cfg.mix.sft.base
     tool_rows: list[SFTRow] = []
     eval_queries: list[str] = []
+    probe_ids = probe_excluded_ids()
     for conv in ordered:
         rep.seen += 1
         split = split_of(conv, cfg.split)
@@ -957,6 +972,21 @@ def format_dataset(
         counts[conv.source] = counts.get(conv.source, 0) + 1
         licenses.setdefault(conv.source, set()).add(conv.license)
         role = roles[conv.source]
+        if role == "voice" and split != "eval" and conv.conversation_id in probe_ids:
+            # A probe conversation (resources/eval_holdout): count the rows it would give, keep
+            # none. Built against a scratch report so the other skip counters stay as they were.
+            scratch = FormatReport()
+            if split == "train":
+                n = len(
+                    sft_rows(conv, scratch, min_score, drop_channel_move=True, strip_names=True)
+                )
+                n += len(opsd_voice_rows(conv, persona, scratch, min_score, strip_names=True))
+            else:
+                n = len(sft_rows(conv, scratch, min_score))
+            rep.skipped["probe_excluded"] += n
+            rep.skipped[f"probe_excluded.{conv.source}"] += n
+            rep.skipped["probe_excluded_conversations"] += 1
+            continue
         if role == "voice":
             if split == "train":
                 ds.sft_train += sft_rows(
