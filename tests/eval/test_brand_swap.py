@@ -226,8 +226,9 @@ def test_score_math_and_gates_pass(planned: tuple[Path, dict[str, Any]], tmp_pat
     assert f["real_filtered"]["invented_by_category"]["phone"]["rate"] == 0.0
     if "channel_move" in bs.RULES:  # of-2 on: the customer never sees the DM ask either
         assert f["real_filtered"]["channel_move"]["rate"] == 0.0
-    # of-2: the channel-move sentence (which also holds the phone) becomes the template first
+    # of-2: the DM sentence becomes the template; the phone sentence is dropped by the phone rule
     assert rep["filter"]["replies_hit"]["real"]["channel_move"]["k"] == 8
+    assert rep["filter"]["replies_hit"]["real"]["phone"]["k"] == 8
     assert rep["filter"]["replies_hit"]["real"]["changed"]["k"] == 8
     assert rep["filter"]["replies_hit"]["unseen"]["changed"]["k"] == 0
     assert f["unseen_filtered"]["invented_detail"] == v["unseen"]["invented_detail"]
