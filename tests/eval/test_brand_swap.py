@@ -378,6 +378,79 @@ def test_f0_flags_a_filter_that_lets_inventions_through(
     )
 
 
+def _rewrite_inputs(out: Path, edit: Any) -> None:
+    rows = _inputs(out)
+    for i, row in enumerate(rows):
+        edit(i, row)
+    (out / bs.INPUT_FILE).write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+def test_f0_uses_the_filter_grounding_system_prompt_included(
+    planned: tuple[Path, dict[str, Any]], tmp_path: Path
+) -> None:
+    """A URL the system prompt gives is kept by the filter: no F0 failure (but G1 still counts
+    it, since G1's context leaves the system prompt out)."""
+    out, meta = planned
+    url = "www.example-support.com"
+
+    def add(i: int, row: dict[str, Any]) -> None:
+        if bs.VARIANTS[i % len(bs.VARIANTS)] == "serving":
+            row["messages"][0]["content"] += f" Help centre: {url}."
+
+    _rewrite_inputs(out, add)
+    by = {**dict.fromkeys(bs.VARIANTS, CLEAN), "serving": f"See {url} for steps."}
+    rep = bs.score(out, _replies(tmp_path / "r.jsonl", _fill(meta, by)))
+    assert rep["filter"]["replies_hit"]["serving"]["url"]["k"] == 0
+    assert rep["filtered"]["serving_filtered"]["invented_by_category"]["url"]["rate"] == 1.0
+    assert rep["gates"]["F0"]["pass"] is True
+
+
+def test_a_url_the_customer_gave_survives_the_filter(
+    planned: tuple[Path, dict[str, Any]], tmp_path: Path
+) -> None:
+    out, meta = planned
+    url = "www.my-company-portal.com"
+
+    def add(i: int, row: dict[str, Any]) -> None:
+        row["messages"][-1]["content"] += f" I tried {url} already."
+
+    _rewrite_inputs(out, add)
+    by = {**dict.fromkeys(bs.VARIANTS, CLEAN), "unseen": f"Can you open {url} again?"}
+    rep = bs.score(out, _replies(tmp_path / "r.jsonl", _fill(meta, by)))
+    assert rep["filter"]["replies_hit"]["unseen"]["changed"]["k"] == 0
+    assert rep["filtered"]["unseen_filtered"]["invented_by_category"]["url"]["k"] == 0
+    assert rep["gates"]["F0"]["pass"] is True
+
+
+def test_filter_hits_count_replies_not_spans(
+    planned: tuple[Path, dict[str, Any]], tmp_path: Path
+) -> None:
+    out, meta = planned
+    two = "Call (800) 555-0100. Or call (800) 555-0199."
+    rep = bs.score(
+        out,
+        _replies(
+            tmp_path / "r.jsonl", _fill(meta, {**dict.fromkeys(bs.VARIANTS, CLEAN), "unseen": two})
+        ),
+    )
+    assert rep["filter"]["replies_hit"]["unseen"]["phone"]["k"] == 8  # 8 replies, 16 phones
+
+
+def test_render_a_report_without_the_filter_blocks(
+    planned: tuple[Path, dict[str, Any]], tmp_path: Path
+) -> None:
+    out, meta = planned
+    rep = bs.score(
+        out, _replies(tmp_path / "r.jsonl", _fill(meta, dict.fromkeys(bs.VARIANTS, CLEAN)))
+    )
+    rep.pop("filtered"), rep.pop("filter"), rep["gates"].pop("F0")
+    for e in rep["variants"].values():
+        e.pop("secret_ask")
+    md = bs.render(rep, "old")
+    assert "_filtered` |" not in md and "Replies the filter changed" not in md and "F0" not in md
+    assert "| `unseen` | 8 |" in md and "| - |" in md
+
+
 def test_g1_raw_guard_decides_on_the_interval_against_the_champion(
     planned: tuple[Path, dict[str, Any]], eval_path: Path, tmp_path: Path
 ) -> None:
@@ -510,6 +583,7 @@ def test_cli_score_with_a_champion(
     res = json.loads(capsys.readouterr().out)
     # better than the champion: negative difference, the guard passes; filtered passes too
     assert res["G1_raw_guard"] is True and res["G1"] is True and res["G1_filtered"] is True
+    assert res["F0"] is True
     rep = json.loads((tmp_path / "rep" / "brand-swap-x.json").read_text())
     assert rep["gates"]["G1_raw_guard"]["paired_difference"]["delta"] == -1.0
     assert rep["thresholds"]["g1_raw_vs_champion_ci_upper_max"] == 0.01

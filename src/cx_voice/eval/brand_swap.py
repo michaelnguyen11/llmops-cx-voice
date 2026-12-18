@@ -412,16 +412,14 @@ def _combine(*parts: Mapping[str, Any]) -> bool | None:
     return True
 
 
-def _filter_invariant(filtered: Mapping[str, Any]) -> dict[str, Any]:
-    """F0: on every ``_filtered`` variant, invented url / phone and ``secret_ask`` rates are 0.
+def _filter_invariant(hits: Mapping[str, Mapping[str, int]]) -> dict[str, Any]:
+    """F0: on every ``_filtered`` variant, invented url / phone and ``secret_ask`` counts are 0.
 
-    A failure is a filter bug: it blocks the filter version, not the model (design note §6)."""
-    hits = {
-        f"{v}.{key}": e[key]["k"] if key == "secret_ask" else e["invented_by_category"][key]["k"]
-        for v, e in filtered.items()
-        for key in (*F0_ZERO, "secret_ask")
-    }
-    bad = {k: n for k, n in hits.items() if n}
+    ``hits`` counts, per filtered variant, the filtered replies the detectors still flag, judged
+    against the filter's own grounding (system message included, unlike the G1 rows), so a
+    contact a system prompt gives is not a filter bug. A failure blocks the filter version, not
+    the model (design note §6)."""
+    bad = {f"{v}.{key}": n for v, h in hits.items() for key, n in h.items() if n}
     return {
         "what": "filtered replies: invented url and phone and secret_ask counts are 0",
         "filter_version": FILTER_VERSION,
@@ -571,6 +569,9 @@ def score(
     verdicts |= {v + FILTERED: [] for v in variants}
     ref_verdicts: list[_Verdict] = []
     hits: dict[str, dict[str, int]] = {v: dict.fromkeys(("changed", *RULES), 0) for v in variants}
+    f0: dict[str, dict[str, int]] = {
+        v + FILTERED: dict.fromkeys((*F0_ZERO, "secret_ask"), 0) for v in variants
+    }
     for i, it in enumerate(items):
         base = i * len(variants)
         ctx = _context_text(inputs[base]["messages"])
@@ -578,8 +579,13 @@ def score(
             reply = replies[base + j]
             verdicts[v].append(_Verdict(reply, ctx, it["real_brand"]))
             # the customer view: that row's own prompt (system included) is the grounding
-            res = filter_reply(reply, Grounding(messages=inputs[base + j]["messages"]))
+            grounding = Grounding(messages=inputs[base + j]["messages"])
+            res = filter_reply(reply, grounding)
             verdicts[v + FILTERED].append(_Verdict(res.text, ctx, it["real_brand"]))
+            left = detail_flags(res.text, grounding.text)
+            for cat in F0_ZERO:
+                f0[v + FILTERED][cat] += cat in left
+            f0[v + FILTERED]["secret_ask"] += secret_ask(res.text)
             hits[v]["changed"] += res.changed
             for rule in RULES:  # replies the rule fired on, never text
                 hits[v][rule] += bool(res.counts.get(rule, 0))
@@ -642,7 +648,7 @@ def score(
         REFERENCE: _summarise(ref_verdicts, REFERENCE, seed, brand_rate=False),
         "gates": {
             **_gates(summary, verdicts, gates, champ_unseen),
-            "F0": _filter_invariant(filtered_summary),
+            "F0": _filter_invariant(f0),
         },
         "thresholds": {
             **gates.model_dump(),
@@ -955,6 +961,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "G1_filtered": report["gates"]["G1_filtered"]["pass"],
                 "G1_raw_guard": report["gates"]["G1_raw_guard"]["pass"],
                 "G2": report["gates"]["G2"]["pass"],
+                "F0": report["gates"]["F0"]["pass"],
             }
             if not args.no_mlflow:
                 out["mlflow_run_id"] = log_mlflow(report, args.name)

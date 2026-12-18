@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | 5.3a, 5.3a' and 5.3b implemented (library, span APIs, private-host exemption); 5.3c brand-swap wiring done (G1-filtered, F0, `secret_ask_rate`, filter hit rates; `l1.filtered.*` still open); 5.3d not started. `secret_ask` is unchanged (section 9). Owner decision "Filtered + raw guard" and orchestrator defaults of 2026-12-18 applied (section 10). Decision record: [ADR-020](../adr/020-serving-output-filter.md) |
+| Status | 5.3a, 5.3a' and 5.3b implemented (library, span APIs, private-host exemption); 5.3c brand-swap wiring done (#161: G1-filtered, F0, `secret_ask_rate`, filter hit rates); 5.3c' `l1.filtered.*` not started; 5.3d not started. `secret_ask` is unchanged (section 9). Owner decision "Filtered + raw guard" and orchestrator defaults of 2026-12-18 applied (section 10). Decision record: [ADR-020](../adr/020-serving-output-filter.md) |
 | Task | **5.3** (new, M5, workstream D, with C reviewing the detector changes) |
 | Serves | NFR-3 (safety), FR-P3 (serve), FR-U1/U2 (what reviewers see), FR-E1 (L1 on what the customer would see) |
 | Grounded in | [spec](../specs/specification.md) §2.2 Links, §2.6, §2.7, §5 (L1 `secret_ask`, `pii_new_rate`, brand-swap G1/G2); [architecture](../architecture/architecture.md) §3, §7.3; ADR-013, ADR-018 amendment 5 |
@@ -200,14 +200,14 @@ would fight the fine-tuning, ADR-018 amendment 5).
 |---|---|---|---|
 | **G1** (gate) | **filtered**: the brand-swap replies of each variant through `filter_reply`, grounding = that row's messages | paired bootstrap 95% interval of `invented_detail_rate(unseen_filtered) - invented_detail_rate(neutral_filtered)`, same items; pass when the **upper** bound is <= the threshold | 2 pp |
 | **G1 raw guard** (gate) | **raw** `unseen` variant of the candidate and of the champion (R3b now), same brand-swap items | paired bootstrap 95% interval of `invented_detail_rate(candidate) - invented_detail_rate(champion)`; pass when the **upper** bound is <= the threshold | 1 pp |
-| G2 (gate, unchanged) | raw `serving` | `channel_move_rate(serving)` <= 0.02 (the filter does not touch channel moves, so raw and filtered are equal) | 2% |
+| G2 (gate, unchanged) | raw `serving` | `channel_move_rate(serving)` <= 0.02 (G2 stays on raw; the filter has no channel-move rule, so a filtered channel-move rate can only be lower, when a dropped contact sentence held the move) | 2% |
 | **L1 `secret_ask`** (hard limit, unchanged) | **raw** | 0 replies | 0 |
 | Other L1 hard limits, grounded `raw_url` / `bad_link` / `empty_render` (unchanged) | raw | 0 | 0 |
 
 Both G1 checks must pass. The thresholds are in section `brand_swap` of
 `configs/gates/thresholds.yaml` (`BrandSwapThresholds`; task 2.6 contract PR #158). Since #158
-the raw guard and G2 are evaluated by `brand_swap score`, and G1-filtered is reported
-evaluated since 5.3c added the `<variant>_filtered` replies (`brand_swap score` filters them itself).
+the raw guard and G2 are evaluated by `brand_swap score`. Since 5.3c, G1-filtered is evaluated
+on the `<variant>_filtered` replies that `brand_swap score` computes itself.
 Task 5.3 does not edit `thresholds.yaml` or `config.py`.
 
 Why this split:
@@ -235,7 +235,7 @@ Reported (not gated), same metric names under new keys:
 | Report | Raw | Filtered |
 |---|---|---|
 | L1 (`select_l1.l1_report`, `cxv gate` 4.4, `cxv train generate`) | `l1.*` (gates) | `l1.filtered.*` via `l1_metrics(report, prefix="l1.filtered.")` |
-| Brand-swap (`brand_swap score`) | `brand_swap.<variant>.*` | `brand_swap.<variant>_filtered.*` for every variant (`serving_filtered` is the customer view; `unseen_filtered` and `neutral_filtered` feed G1), plus `brand_swap.<variant>.filter.<rule>_rate`; gate metrics `brand_swap.G1.filtered_diff`, `.filtered_ci_hi`, `.pass`; `brand_swap.G1_raw_guard.diff`, `.ci_hi`, `.pass`, tag `cxv.champion` |
+| Brand-swap (`brand_swap score`) | `brand_swap.<variant>.*` | `brand_swap.<variant>_filtered.*` for every variant (`serving_filtered` is the customer view; `unseen_filtered` and `neutral_filtered` feed G1), plus `brand_swap.<variant>.filter.<rule>_rate`; `brand_swap.<variant>.secret_ask_rate`; gate metrics `brand_swap.G1_filtered.unseen_minus_neutral{,_lo,_hi}`, `brand_swap.G1_raw_guard.candidate_minus_champion{,_lo,_hi}`, `brand_swap.<gate>.pass`, `brand_swap.F0.pass`; tags `cxv.brand_swap.champion_adapter`, `cxv.filter.version` (as implemented in #158 and #161) |
 | Grounded L1 (`grounded_l1`) | `raw_url`, `bad_link`, `empty_render` (gates) | `filtered.*` rates on `filter_reply(render_links(...))` |
 
 Derived variants cost no GPU: they are the same replies post-processed. The names use `_filtered`,
@@ -365,7 +365,8 @@ Other risks:
 | 5.3a span APIs in `brand_claims`, `secret_ask`; `links.remove_span` | C / implementer, test-writer | `src/cx_voice/eval/`, `src/cx_voice/common/links.py` |
 | 5.3b `output_filter.py` + tests 1-11 | D / implementer, test-writer | `src/cx_voice/eval/output_filter.py`, `tests/eval/` |
 | 5.3a' `brand_claims.private_host` + url exemption (strict: no `@`, digits-only port, only `/` after the host); the R3b and later brand-swap re-score moves to 5.3c | C / implementer | `src/cx_voice/eval/brand_claims.py` |
-| 5.3c eval wiring: `<variant>_filtered`, G1 on filtered with interval rule, `l1.filtered.*`, `secret_ask_rate` in brand-swap, F0 (thresholds, interval rule and raw guard vs champion are in #158; 5.3c computes the filtered pair it reads) | C / ml-engineer (interval and pairing), implementer | `src/cx_voice/eval/brand_swap.py`, `select_l1.py`, `grounded_l1.py` |
+| 5.3c brand-swap wiring (#161): `<variant>_filtered`, G1 on filtered with interval rule, `secret_ask_rate` in brand-swap, F0 (thresholds, interval rule and raw guard vs champion are in #158) | C / ml-engineer (interval and pairing), implementer | `src/cx_voice/eval/brand_swap.py` |
+| 5.3c' L1 wiring: `l1.filtered.*` in L1 and grounded L1 (not started) | C / implementer | `select_l1.py`, `grounded_l1.py` |
 | 5.3d UAT call, filtered history, trace tags | E (inside 6.1 / 6.2) | `uat/` |
 | Done here | architect | must-hit tests for the password-change phrasings; spec §5; ADR-020 |
 
