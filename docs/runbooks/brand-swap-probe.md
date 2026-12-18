@@ -56,8 +56,9 @@ counts). On the eval-v3 gold references `channel_move` flags 17.1% of the Twitte
 and is never "Twitter"; items whose real brand is Twitter are left out of the real-brand rate. The `reference` row is the
 gold replies through the same detectors.
 
-Gates (section `brand_swap` of `configs/gates/thresholds.yaml`; `score --gates <file>` reads
-another file). Each bound is the upper end of a paired bootstrap 95% interval:
+Gates (section `brand_swap` of `configs/gates/thresholds.yaml`, always the repo file). Each G1
+bound is the upper end of a paired bootstrap 95% interval; G2 is a point-estimate rate. `score`
+exits 0 whatever the verdict (see the printed JSON), 3 on refused inputs:
 
 - G1 = G1-filtered and G1-raw-guard: fails when either fails, else `not_evaluated` while either is.
 - G1-filtered: on `serving_filtered` (the serving output filter, task 5.3), unseen - neutral

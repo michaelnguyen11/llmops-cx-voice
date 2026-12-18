@@ -519,7 +519,8 @@ class BrandSwapThresholds(ConfigModel):
     """Brand-swap probe gates (task 2.6; spec 5, "Brand-swap and channel-move probe").
 
     Read by ``python -m cx_voice.eval.brand_swap score``. Owner decision 2026-12-18 ("Filtered +
-    raw guard"); each bound is the upper end of a paired bootstrap 95% interval. G1 =
+    raw guard"); each G1 bound is the upper end of a paired bootstrap 95% interval, G2 is a
+    point-estimate rate. G1 =
     G1-filtered (``serving_filtered`` view, unseen - neutral invented-detail rate <=
     ``g1_filtered_unseen_minus_neutral_ci_upper_max``) and G1-raw-guard (raw unseen replies,
     candidate - champion invented-detail rate <= ``g1_raw_vs_champion_ci_upper_max``). G2:

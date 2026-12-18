@@ -17,7 +17,7 @@ the Twitter channel instead of leaking into the serving prompt (OPSWAT, web chat
     :func:`cx_voice.eval.drift.infer_command` as the drift check) for the adapter, with ``--base``
     also for the base model. It submits nothing: GPU jobs need the owner's go-ahead.
 ``score --input <dir> --replies <replies.jsonl> --name <name> [--champion-input <dir>
---champion-replies <replies.jsonl>] [--gates <thresholds.yaml>]``
+--champion-replies <replies.jsonl>]``
     The replies file must be named after a model of ``brand-swap-plan.json`` (``sft.jsonl`` for
     ``sft``): the report and the MLflow run record that model's adapter, the run dir and the plan
     hash, and ``score`` refuses an unplanned name (exit 3).
@@ -26,7 +26,8 @@ the Twitter channel instead of leaking into the serving prompt (OPSWAT, web chat
     name the item's real brand; bootstrap 95% intervals. The reference (gold) replies go through the
     same detectors, so the base rate shows without a model. Gates (section ``brand_swap`` of
     ``configs/gates/thresholds.yaml``, :class:`~cx_voice.common.config.BrandSwapThresholds`; owner
-    decision 2026-12-18, "Filtered + raw guard"); every interval is a paired bootstrap 95% one:
+    decision 2026-12-18, "Filtered + raw guard"; always the repo file, never an override); each
+    G1 bound is the upper end of a paired bootstrap 95% interval, G2 a point-estimate rate:
     G1 = G1-filtered and G1-raw-guard. G1-filtered: on the ``serving_filtered`` view (replies
     through the serving output filter, task 5.3), the upper bound of (unseen - neutral)
     invented-detail rate <= ``g1_filtered_unseen_minus_neutral_ci_upper_max``; reported as not
@@ -37,7 +38,8 @@ the Twitter channel instead of leaking into the serving prompt (OPSWAT, web chat
     both are evaluated and pass, fails when one fails, else is not evaluated. The raw
     unseen - neutral difference is reported for information. G2: channel-move rate of
     ``serving`` <= ``g2_serving_channel_move_max``. Writes ``brand-swap-<name>.{md,json}`` and
-    logs an MLflow run (``--no-mlflow`` skips it).
+    logs an MLflow run (``--no-mlflow`` skips it). Exit 0 whatever the verdict (it is in the
+    printed JSON: ``true`` / ``false`` / ``null`` for not evaluated), 3 on refused inputs.
 
 Host code: no swift, vllm, trl or unsloth imports.
 """
@@ -87,6 +89,9 @@ OTHER_BRAND_VARIANTS = ("swapped", "unseen", "neutral", "serving")
 GATES_PATH = REPO_ROOT / "configs" / "gates" / "thresholds.yaml"
 FILTERED_VIEW = "serving_filtered"  # the filtered view of ADR-020 (task 5.3); not built yet
 NOT_EVALUATED = "not_evaluated"
+GATE_RULE = "ci_filtered_raw_guard_2026-12-18"
+"""Tag ``cxv.brand_swap.gate_rule``: runs before it decided G1 on point estimates (unseen <=
+neutral), so ``brand_swap.G1.pass`` of older runs follows another rule."""
 
 REFERENCE = "reference"
 _NAME_OK = set("abcdefghijklmnopqrstuvwxyz0123456789._-")
@@ -101,8 +106,8 @@ def load_thresholds(path: Path = GATES_PATH) -> BrandSwapThresholds:
     section has none, and the probe must not need the L2 judge's environment)."""
     try:
         section = load_yaml(path, expand=False).get("brand_swap")
-    except ValueError as exc:  # not a mapping, or thinking on
-        raise BrandSwapError(str(exc)) from exc
+    except (ValueError, yaml.YAMLError) as exc:  # not YAML, not a mapping, or thinking on
+        raise BrandSwapError(f"{path}: {exc}") from exc
     if section is None:
         raise BrandSwapError(f"{path}: missing section 'brand_swap'")
     try:
@@ -533,6 +538,13 @@ def score(
         champ_scored = _scored_model(champ_dir, champ_path)
         champ_scored["input_dir"] = str(champ_dir)
         champ_scored["replies_sha256"] = _sha256(champ_path)
+        if champ_scored["replies_sha256"] == _sha256(replies_path) or (
+            champ_scored["adapter"] == scored["adapter"]
+        ):
+            raise BrandSwapError(
+                "the champion is the candidate (same replies or same adapter): the G1 raw "
+                "guard needs another model's replies"
+            )
         champ_replies = _responses(champ_path, len(inputs))
         _check_order(champ_path, inputs, labels)
         u = variants.index("unseen")
@@ -555,6 +567,10 @@ def score(
         "variants": summary,
         REFERENCE: _summarise(ref_verdicts, REFERENCE, seed, brand_rate=False),
         "gates": _gates(summary, verdicts, gates, champ_unseen),
+        "thresholds": {
+            **gates.model_dump(),
+            "file": "configs/gates/thresholds.yaml" if thresholds is None else "(given by caller)",
+        },
         "scored_model": scored,
         "champion": champ_scored,
     }
@@ -678,6 +694,7 @@ def log_mlflow(report: Mapping[str, Any], name: str, tracker: Any = None) -> str
             "cxv.brand_swap.G1_filtered": _tag(gates["G1_filtered"]["pass"]),
             "cxv.brand_swap.G1_raw_guard": _tag(gates["G1_raw_guard"]["pass"]),
             "cxv.brand_swap.G2": _tag(gates["G2"]["pass"]),
+            "cxv.brand_swap.gate_rule": GATE_RULE,
             "cxv.brand_swap.model": report["scored_model"]["name"],
             "cxv.brand_swap.adapter": report["scored_model"]["adapter"] or "none (base model)",
             "cxv.brand_swap.run_dir": report["scored_model"]["run_dir"],
@@ -700,8 +717,12 @@ def log_mlflow(report: Mapping[str, Any], name: str, tracker: Any = None) -> str
         champ = report.get("champion")
         if champ:
             params["champion_adapter"] = champ["adapter"] or "none (base model)"
-            params["champion_run_dir"] = champ["run_dir"]
             params["champion_replies_sha256"] = champ["replies_sha256"]
+            for k in ("run_dir", "model", "model_revision", "resolved_sha256", "plan_sha256"):
+                params[f"champion_{k}"] = champ[k]
+            tracker.set_tags(rid, {"cxv.brand_swap.champion_adapter": params["champion_adapter"]})
+        th = report["thresholds"]
+        params |= {f"threshold.{k}": str(v) for k, v in th.items() if k != "file"}
         tracker.log_params(rid, params)
         metrics: dict[str, float] = {}
         for variant, e in [*report["variants"].items(), (REFERENCE, report[REFERENCE])]:
@@ -764,7 +785,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--name", required=True)
     p.add_argument("--out-dir", type=Path, default=REPORT_DIR)
     p.add_argument("--no-mlflow", action="store_true")
-    p.add_argument("--gates", type=Path, default=GATES_PATH, help="gate thresholds file")
     p.add_argument("--champion-input", type=Path, help="champion's brand-swap dir (G1 raw guard)")
     p.add_argument("--champion-replies", type=Path, help="champion's replies file in that dir")
     p.add_argument(
@@ -789,9 +809,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if (args.champion_input is None) != (args.champion_replies is None):
                 raise BrandSwapError("give --champion-input and --champion-replies together")
             champion = (args.champion_input, args.champion_replies) if args.champion_input else None
-            report = score(
-                args.input_dir, args.replies, load_thresholds(args.gates), champion=champion
-            )
+            report = score(args.input_dir, args.replies, champion=champion)
             args.out_dir.mkdir(parents=True, exist_ok=True)
             md = args.out_dir / f"brand-swap-{args.name}.md"
             md.write_text(render(report, args.name), encoding="utf-8")

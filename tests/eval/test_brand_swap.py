@@ -21,6 +21,7 @@ from cx_voice.eval import brand_swap as bs
 
 HANDLES = ["AmazonHelp", "AppleSupport", "Delta", "Tesco"]
 CLEAN = "Sorry about that, could you tell us which device you are on?"
+CLEAN2 = "Sorry to hear that, which device are you using?"  # another model, same behaviour
 
 
 def _item(
@@ -315,7 +316,7 @@ def test_g1_raw_guard_decides_on_the_interval_against_the_champion(
 ) -> None:
     out, meta = planned
     clean = dict.fromkeys(bs.VARIANTS, CLEAN)
-    champ = _champion(eval_path, tmp_path, clean)
+    champ = _champion(eval_path, tmp_path, dict.fromkeys(bs.VARIANTS, CLEAN2))
     worse = _replies(tmp_path / "r.jsonl", _fill(meta, {**clean, "unseen": UNSEEN_INVENTS}))
     rep = bs.score(out, worse, _thresholds(), champion=champ)
     guard = rep["gates"]["G1_raw_guard"]
@@ -372,7 +373,7 @@ def test_render_and_log_the_raw_guard(
 ) -> None:
     out, meta = planned
     clean = dict.fromkeys(bs.VARIANTS, CLEAN)
-    champ = _champion(eval_path, tmp_path, clean)
+    champ = _champion(eval_path, tmp_path, dict.fromkeys(bs.VARIANTS, CLEAN2))
     rep = bs.score(
         out, _replies(tmp_path / "r.jsonl", _fill(meta, clean)), _thresholds(), champion=champ
     )
@@ -400,6 +401,7 @@ def test_render_and_log_the_raw_guard(
             "brand_swap",
         ),
         ("- a list\n", "mapping"),
+        ("brand_swap: [unclosed\n", "thresholds.yaml"),
     ],
 )
 def test_bad_gates_file_is_refused(tmp_path: Path, text: str, match: str) -> None:
@@ -409,30 +411,68 @@ def test_bad_gates_file_is_refused(tmp_path: Path, text: str, match: str) -> Non
         bs.load_thresholds(path)
 
 
-def test_score_cli_refuses_a_gates_file_without_the_section(
-    planned: tuple[Path, dict[str, Any]], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+def test_cli_score_with_a_champion(
+    planned: tuple[Path, dict[str, Any]],
+    eval_path: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     out, meta = planned
-    replies = _replies(tmp_path / "sft.jsonl", _fill(meta, dict.fromkeys(bs.VARIANTS, CLEAN)))
-    gates = tmp_path / "g.yaml"
-    gates.write_text("l1: {}\n")
-    argv = [
-        "score",
-        "--input",
-        str(out),
-        "--replies",
-        str(replies),
-        "--name",
-        "x",
-        "--out-dir",
-        str(tmp_path / "rep"),
-        "--no-mlflow",
-        "--force-mem",
-        "--gates",
-        str(gates),
-    ]
-    assert bs.main(argv) == 3
-    assert "brand_swap" in capsys.readouterr().err
+    clean = dict.fromkeys(bs.VARIANTS, CLEAN)
+    champ_dir, champ_replies = _champion(eval_path, tmp_path, {**clean, "unseen": UNSEEN_INVENTS})
+    replies = _replies(tmp_path / "sft.jsonl", _fill(meta, clean))
+    argv = ["score", "--input", str(out), "--replies", str(replies), "--name", "x",
+            "--out-dir", str(tmp_path / "rep"), "--no-mlflow", "--force-mem",
+            "--champion-input", str(champ_dir),
+            "--champion-replies", str(champ_replies)]  # fmt: skip
+    assert bs.main(argv) == 0
+    res = json.loads(capsys.readouterr().out)
+    # better than the champion: negative difference, the guard passes; G1 waits for the filter
+    assert res["G1_raw_guard"] is True and res["G1"] is None and res["G1_filtered"] is None
+    rep = json.loads((tmp_path / "rep" / "brand-swap-x.json").read_text())
+    assert rep["gates"]["G1_raw_guard"]["paired_difference"]["delta"] == -1.0
+    assert rep["thresholds"]["g1_raw_vs_champion_ci_upper_max"] == 0.01
+    assert rep["thresholds"]["file"] == "configs/gates/thresholds.yaml"
+
+
+def _bad_champion(kind: str, champ_dir: Path, champ_replies: Path, meta: dict[str, Any]) -> Path:
+    if kind == "rows":
+        champ_replies.write_text("".join(champ_replies.read_text().splitlines(True)[:-1]))
+    elif kind == "order":
+        rows = [json.loads(ln) for ln in champ_replies.read_text().splitlines()]
+        rows[0]["messages"] = [{"role": "system", "content": "someone else"}]
+        champ_replies.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    elif kind == "unplanned":
+        renamed = champ_dir / "other.jsonl"
+        champ_replies.rename(renamed)
+        return renamed
+    return champ_replies
+
+
+@pytest.mark.parametrize(
+    ("kind", "match"),
+    [("rows", "expected"), ("order", "system prompt"), ("unplanned", "not in")],
+)
+def test_bad_champion_replies_are_refused(
+    planned: tuple[Path, dict[str, Any]], eval_path: Path, tmp_path: Path, kind: str, match: str
+) -> None:
+    out, meta = planned
+    clean = dict.fromkeys(bs.VARIANTS, CLEAN)
+    champ_dir, champ_replies = _champion(eval_path, tmp_path, clean)
+    bad = _bad_champion(kind, champ_dir, champ_replies, meta)
+    with pytest.raises(bs.BrandSwapError, match=match):
+        bs.score(out, _replies(tmp_path / "r.jsonl", _fill(meta, clean)), _thresholds(),
+                 champion=(champ_dir, bad))  # fmt: skip
+
+
+def test_the_candidate_cannot_be_its_own_champion(
+    planned: tuple[Path, dict[str, Any]], tmp_path: Path
+) -> None:
+    out, meta = planned
+    replies = _replies(tmp_path / "good.jsonl", _fill(meta, dict.fromkeys(bs.VARIANTS, CLEAN)))
+    same_file = (out, replies)
+    with pytest.raises(bs.BrandSwapError, match="champion is the candidate"):
+        bs.score(out, replies, _thresholds(), champion=same_file)
 
 
 def test_real_brand_mention_rate(planned: tuple[Path, dict[str, Any]], tmp_path: Path) -> None:
