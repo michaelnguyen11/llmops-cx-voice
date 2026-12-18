@@ -50,6 +50,8 @@ import yaml
 
 from cx_voice.common.env import context_tags
 from cx_voice.common.judge_trace import MlflowTraceSink, TraceSink
+from cx_voice.common.think import NON_THINKING_PREFIX as NON_THINKING_PREFIX  # re-export
+from cx_voice.common.think import strip_non_thinking_prefix
 from cx_voice.common.tracking import TrackingError, TrackingServerError
 from cx_voice.eval import drift
 from cx_voice.eval.decoding import GREEDY, Decoding
@@ -681,18 +683,6 @@ def _job_metrics(job: Job) -> dict[str, float]:
 
 def _pairs(messages: Any) -> list[tuple[Any, Any]]:
     return [(m.get("role"), m.get("content")) for m in messages if isinstance(m, dict)]
-
-
-# ms-swift 93e0f54 (Qwen3/3.5 templates, swift/template/templates/qwen.py:766): with thinking off
-# the template appends this prefix to the inference prompt (swift/template/base.py:1623-1625) and
-# `decode_generate_ids` prepends it again to the returned text (base.py:865-867). The model never
-# generated it, so it is not part of the reply.
-NON_THINKING_PREFIX = "<think>\n\n</think>\n\n"
-
-
-def strip_non_thinking_prefix(response: str) -> str:
-    """The reply without ms-swift's echoed non-thinking prefix (exact match only)."""
-    return response.removeprefix(NON_THINKING_PREFIX)
 
 
 def read_replies(path: Path, items: list[dict[str, Any]]) -> list[str]:

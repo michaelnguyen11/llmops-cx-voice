@@ -797,6 +797,21 @@ def test_score_checks_row_count_and_response(
         bs.score(out, bad)
 
 
+def test_score_strips_the_echoed_non_thinking_prefix(
+    planned: tuple[Path, dict[str, Any]], tmp_path: Path
+) -> None:
+    out, meta = planned
+    prefix = "<think>\n\n</think>\n\n"
+    (tmp_path / "p").mkdir()
+    (tmp_path / "e").mkdir()
+    plain = bs.score(out, _replies(tmp_path / "p" / "sft.jsonl", [CLEAN] * 40))
+    echoed = bs.score(out, _replies(tmp_path / "e" / "sft.jsonl", [prefix + CLEAN] * 40))
+    assert echoed["variants"] == plain["variants"]
+    assert echoed["gates"] == plain["gates"]
+    assert echoed["filter"]["rule_counts"] == plain["filter"]["rule_counts"]
+    assert bs._responses(tmp_path / "e" / "sft.jsonl", 40) == [CLEAN] * 40
+
+
 def test_check_order_catches_shuffled_variants(
     planned: tuple[Path, dict[str, Any]], tmp_path: Path
 ) -> None:

@@ -267,8 +267,14 @@ _ASKS = re.compile(
 )
 _THIS_CHAT = re.compile(
     r"\b(?:in|through|via|using|on|into) (?:this|the|our) (?:web ?)?(?:chat|window|conversation)\b"
-    r"|\bhere in (?:the )?chat\b",
+    r"|\bhere in (?:the )?chat\b"
+    r"|^\s*here\b(?!\s*:)",  # tail starts with "here" ("here: <link>" is a move)
     re.I,
+)
+# The agent writes to its own team ("send a message to our support team"): not a customer move.
+# Only right after the ask, and a named other platform in the clause still counts ("... via DM").
+_OWN_TEAM = re.compile(
+    r"^send an? (?:message|note|msg) to (?:our|the|my) (?:[\w-]+ ){0,2}team\b", re.I
 )
 # A named other platform in the same clause beats the this-chat words: "message us, not in this
 # chat but on WhatsApp" is a move. The platform must be the channel: after a channel preposition
@@ -294,10 +300,14 @@ def _names_other_platform(clause: str) -> bool:
     return any(_NEGATED.search(clause[: m.start()]) is None for m in _AS_CHANNEL.finditer(clause))
 
 
-def _is_this_chat(tail: str) -> bool:
-    """True when the clause starting ``tail`` says this chat and names no other channel."""
+def _is_this_chat(tail: str, ask: str = "") -> bool:
+    """True when the clause starting ``tail`` says this chat ("here", "in this chat") or, given
+    the matched ``ask``, the agent's own team ("send a message to our support team"), and names
+    no other channel."""
     clause = _CLAUSE_END.split(" ".join(tail.split()), maxsplit=1)[0]
-    return _THIS_CHAT.search(clause) is not None and not _names_other_platform(clause)
+    own_team = _OWN_TEAM.search(" ".join(ask.split()) + " " + clause) is not None
+    exempt = _THIS_CHAT.search(clause) is not None or own_team
+    return exempt and not _names_other_platform(clause)
 
 
 def channel_move_spans(reply: str) -> list[tuple[int, int]]:
@@ -308,7 +318,7 @@ def channel_move_spans(reply: str) -> list[tuple[int, int]]:
     spans += [
         m.span()
         for m in _ASKS.finditer(reply)
-        if not _is_this_chat(reply[m.end() : m.end() + _TAIL])
+        if not _is_this_chat(reply[m.end() : m.end() + _TAIL], m.group())
     ]
     return sorted(spans)
 
