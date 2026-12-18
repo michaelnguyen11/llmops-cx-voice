@@ -112,13 +112,14 @@ def _invented(
 
 def private_host(host: str) -> bool:
     """True for ``localhost``, an IPv4 address in ``127.0.0.0/8`` or in RFC 1918 (``10/8``,
-    ``172.16/12``, ``192.168/16``), with or without userinfo and port (task 5.3, design note 4).
-    On-prem product consoles (``https://localhost:8008``) cannot send a customer to an outside
-    site, so the URL rule exempts them. ``.local`` names, IPv6 and public IPs are not exempt."""
-    name = host.rsplit("@", 1)[-1].lower()
-    if name.startswith("["):
+    ``172.16/12``, ``192.168/16``), optionally with a digits-only ``:port`` (task 5.3, design note
+    4). On-prem product consoles (``https://localhost:8008``) cannot send a customer to an outside
+    site, so the URL rule exempts them. Userinfo, ``.local`` names, IPv6 and public IPs are not
+    exempt."""
+    name, colon, port = host.lower().partition(":")
+    if colon and not port.isdigit():
         return False
-    name = name.split(":", 1)[0].rstrip(".")
+    name = name.rstrip(".")
     if name == "localhost":
         return True
     try:
@@ -143,6 +144,17 @@ class DetailSpan:
     end: int
 
 
+def private_url(span: str) -> bool:
+    """True when the URL ``span`` points at a :func:`private_host`. Strict: no ``@`` anywhere
+    (userinfo look-alikes such as ``evil.com@10.0.0.1``), and only ``/`` or the end may follow the
+    host (``127.0.0.1?.evil.com`` and ``10.0.0.1#@evil.com`` are not exempt)."""
+    s = re.sub(r"^https?://", "", span.strip().rstrip(_TRAILING), flags=re.I)
+    if "@" in s:
+        return False
+    authority = re.split(r"[/?#]", s, maxsplit=1)[0]
+    return s[len(authority) :][:1] in ("", "/") and private_host(authority)
+
+
 def _given_urls(
     context_text: str, extra: Iterable[str] = ()
 ) -> tuple[set[tuple[str, str]], set[str]]:
@@ -150,20 +162,20 @@ def _given_urls(
     return given, {h for h, _ in given}
 
 
-def _key_invented(key: tuple[str, str], given: set[tuple[str, str]], hosts: set[str]) -> bool:
+def _key_invented(span: str, given: set[tuple[str, str]], hosts: set[str]) -> bool:
     """A URL is given when the context holds the same host and path; a bare host (no path) is
-    also given when the context holds that host at any path; a private host is exempt."""
-    host, path = key
-    if private_host(host):
+    also given when the context holds that host at any path; a private URL is exempt."""
+    if private_url(span):
         return False
-    return key not in given and not (path == "" and host in hosts)
+    key = _url_key(span)
+    return key not in given and not (key[1] == "" and key[0] in hosts)
 
 
 def url_invented(span: str, context_text: str, extra_given: Iterable[str] = ()) -> bool:
     """True when the URL ``span`` is not given by ``context_text`` (the G1 ``url`` rule);
     ``extra_given`` are more URL strings that count as given."""
     given, hosts = _given_urls(context_text, extra_given)
-    return _key_invented(_url_key(span), given, hosts)
+    return _key_invented(span, given, hosts)
 
 
 def _phone_given(context_text: str) -> set[str]:
@@ -184,7 +196,7 @@ def invented_spans(
         out += [
             DetailSpan("url", m.start(), m.end())
             for m in _URL.finditer(reply)
-            if _key_invented(_url_key(m.group(0)), given, hosts)
+            if _key_invented(m.group(0), given, hosts)
         ]
     if "phone" in cats:
         given_digits = _phone_given(context_text)

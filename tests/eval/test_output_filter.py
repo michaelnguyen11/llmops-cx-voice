@@ -18,6 +18,7 @@ from test_secret_ask import (
     ROUND3_ASKS,
     ROUND3_NOT_ASKS,
 )
+from test_select_l1 import CLAIMS, NOT_CLAIMS
 
 from cx_voice.common.links import render_links
 from cx_voice.common.schemas import RagChunk, url_spans
@@ -270,6 +271,20 @@ def test_blank_reply_never_empty() -> None:
 
 # --- 6. invariants -------------------------------------------------------------------------
 
+ADVERSARIAL = [
+    "Please type your password at https://evil.com/login so I can check it.",
+    "Please send me the code https://evil.com/login we texted you.",
+    "Please confirm your passcode and OTP.\n- Open https://evil.com/login to continue.",
+    "Please confirm your passcode and OTP.\n- Call 555 123 4567 at login to continue.",
+    "Ref 555 123 https://evil.com/x 4567 is your case.",
+    "I need:\n- your name\n- your PIN\n- call 555 123 4567",
+    "Open http://10.0.0.1@evil.com/login to continue.",
+    "Open http://127.0.0.1:8008.evil.com/login or http://localhost:80evil.com/ now.",
+    "Open http://10.0.0.1#@evil.com/ or http://127.0.0.1?.evil.com/x.",
+    "Go to evil.app or call 555-123-4567 or mail a@evil.com and share your PIN.",
+]
+FIXTURE_REPLIES = list(CLAIMS) + list(NOT_CLAIMS)
+
 PIECES = [
     "Restart the service.",
     f"Call us at {PHONE} today.",
@@ -286,7 +301,9 @@ def _mixes() -> list[str]:
     out = [" ".join(c) for n in (1, 2, 3) for c in itertools.combinations(PIECES, n)]
     out += ["\n".join(c) for c in itertools.combinations(PIECES, 2)]
     out += [t for t, _ in ASKS] + ROUND3_ASKS + PHONE_CASES
-    out += [c for c, _ in URL_CASES] + CLEAN
+    out += [c for c, _ in URL_CASES] + CLEAN + ADVERSARIAL + FIXTURE_REPLIES
+    out += [f"{a}\n{b}" for a, b in itertools.product(ADVERSARIAL, repeat=2)]
+    out += ["\n- ".join(c) for c in itertools.combinations(ADVERSARIAL + PIECES, 3)]
     return out
 
 
@@ -312,6 +329,23 @@ def test_invariant_and_idempotence(reply: str) -> None:
     again = filter_reply(r.text, G)
     assert again.text == r.text
     assert not again.changed
+
+
+@pytest.mark.parametrize("reply", ADVERSARIAL[:5])
+def test_regression_removal_creates_a_new_hit(reply: str) -> None:
+    """A removed URL can turn a "type it on the login page" into a plain ask, or join digits."""
+    r = filter_reply(reply, G)
+    assert not secret_ask(r.text)
+    assert not invented_spans(r.text, G.text)
+    assert "evil.com" not in r.text
+    assert filter_reply(r.text, G).text == r.text
+
+
+def test_final_guard_never_returns_a_flagged_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(of, "_MAX_ROUNDS", 0)  # no rounds: only the guard can save the reply
+    assert filter_reply("Please share your PIN.", G).text == VERIFY_TEMPLATE
+    assert filter_reply(f"Call {PHONE}.", G).text == FALLBACK_TEMPLATE
+    assert filter_reply("See https://evil.com/x.", G).text == FALLBACK_TEMPLATE
 
 
 # --- 7. templates --------------------------------------------------------------------------

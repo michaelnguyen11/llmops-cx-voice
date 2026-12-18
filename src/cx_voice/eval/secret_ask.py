@@ -197,13 +197,6 @@ _POSTAL = re.compile(r"\bpincodes?\b", _I)
 _WINDOW = 160
 
 
-def _normalise(text: str) -> str:
-    for curly, straight in (("’", "'"), ("‘", "'"), ("“", '"'), ("”", '"')):
-        text = text.replace(curly, straight)
-    text = _BULLET.sub(", ", text)  # "- full name\n- PIN" stays in the sentence that asks
-    return re.sub(r":\s*\n\s*", ": ", text)
-
-
 def _clauses(sentence: str) -> list[tuple[int, str]]:
     """``(start, text)`` of each clause; separators are left out."""
     out, pos = [], 0
@@ -307,8 +300,9 @@ def _sub_mapped(
 
 
 def _normalise_mapped(text: str) -> tuple[str, list[int]]:
-    """:func:`_normalise` plus the offset map back into ``text`` (one entry per character and
-    one for the end)."""
+    """The text a reply is read as (curly quotes to straight, a bulleted list joined to the line
+    that introduces it) plus the offset map back into ``text`` (one entry per character and one
+    for the end)."""
     for curly, straight in (("’", "'"), ("‘", "'"), ("“", '"'), ("”", '"')):
         text = text.replace(curly, straight)
     index = list(range(len(text) + 1))

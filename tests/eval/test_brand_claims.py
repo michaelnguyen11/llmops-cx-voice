@@ -266,6 +266,12 @@ PUBLIC_URLS = [
     "https://printer.local/x",
     "http://[::1]:80/x",
     "https://localhost.example.com/x",
+    "http://127.0.0.1:8008.evil.com/x",
+    "http://localhost:80evil.com/x",
+    "http://evil.com@10.0.0.1/x",
+    "http://10.0.0.1@evil.com/x",
+    "http://10.0.0.1#@evil.com/x",
+    "http://127.0.0.1?.evil.com/x",
 ]
 
 

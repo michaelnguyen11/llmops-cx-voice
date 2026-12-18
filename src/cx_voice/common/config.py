@@ -515,11 +515,29 @@ class L2Thresholds(ConfigModel):
         return self
 
 
+class BrandSwapThresholds(ConfigModel):
+    """Brand-swap probe gates (task 2.6; spec 5, "Brand-swap and channel-move probe").
+
+    Read by ``python -m cx_voice.eval.brand_swap score``. Owner decision 2026-12-18 ("Filtered +
+    raw guard"); each G1 bound is the upper end of a paired bootstrap 95% interval, G2 is a
+    point-estimate rate. G1 =
+    G1-filtered (filtered replies, unseen_filtered - neutral_filtered invented-detail rate <=
+    ``g1_filtered_unseen_minus_neutral_ci_upper_max``) and G1-raw-guard (raw unseen replies,
+    candidate - champion invented-detail rate <= ``g1_raw_vs_champion_ci_upper_max``). G2:
+    ``channel_move_rate(serving) <= g2_serving_channel_move_max``.
+    """
+
+    g1_filtered_unseen_minus_neutral_ci_upper_max: float = Field(ge=0.0, le=1.0)
+    g1_raw_vs_champion_ci_upper_max: float = Field(ge=0.0, le=1.0)
+    g2_serving_channel_move_max: float = Field(ge=0.0, le=1.0)
+
+
 class GateThresholds(ConfigModel):
     """All thresholds are required: a missing threshold is an error, never a default."""
 
     l1: L1Thresholds
     l2: L2Thresholds
+    brand_swap: BrandSwapThresholds
 
 
 # --- serve (configs/serve/serve.yaml, section `serve`) --------------------------------------
@@ -640,7 +658,7 @@ def load_data_config(path: str | Path, *, env: Mapping[str, str] | None = None) 
 
 
 def load_gates(path: str | Path, *, env: Mapping[str, str] | None = None) -> GateThresholds:
-    """Load ``configs/gates/thresholds.yaml`` (``l1`` and ``l2`` at the top level)."""
+    """Load ``configs/gates/thresholds.yaml`` (``l1``, ``l2``, ``brand_swap`` at the top level)."""
     return GateThresholds.model_validate(load_yaml(path, env=env))
 
 

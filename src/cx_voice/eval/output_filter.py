@@ -52,6 +52,7 @@ FALLBACK_TEMPLATE: Final = (
     "Let me look into this for you. Could you share a few more details about the issue?"
 )
 _MAX_PASSES: Final = 3
+_MAX_ROUNDS: Final = 4
 
 
 def _content_text(content: Any) -> str:
@@ -198,22 +199,48 @@ def _tidy(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
-def filter_reply(reply: str, grounding: Grounding) -> FilterResult:
-    """The reply the customer sees (module docstring). Pure, idempotent, never empty."""
-    given = grounding.text
-    text, n_ask, kinds = _replace_secret_asks(reply)
+def _residual(text: str, given: str) -> bool:
+    """True when ``text`` still holds an ungrounded phone, email or URL."""
+    return bool(
+        invented_spans(text, given, ("phone",))
+        or _ungrounded_emails(text, given)
+        or _next_ungrounded_url(text, given) is not None
+    )
+
+
+def _pass(text: str, given: str, counts: dict[FilterRule, int], kinds: set[SecretKind]) -> str:
+    """One round of steps 1-3; the counts and kinds are updated in place."""
+    text, n_ask, found = _replace_secret_asks(text)
     text, n_phone, n_email = _drop_contact_sentences(text, given)
     text, n_url = _remove_urls(text, given)
-    counts: dict[FilterRule, int] = {
-        "secret_ask": n_ask,
-        "url": n_url,
-        "phone": n_phone,
-        "email": n_email,
-        "fallback": 0,
-    }
-    changed = any(counts.values())
+    kinds |= found
+    for rule, n in (("secret_ask", n_ask), ("phone", n_phone), ("email", n_email), ("url", n_url)):
+        counts[rule] += n  # type: ignore[index]
+    return text
+
+
+def filter_reply(reply: str, grounding: Grounding) -> FilterResult:
+    """The reply the customer sees (module docstring). Pure, idempotent, never empty.
+
+    Steps 1-3 repeat until the text stops changing (a removed URL can join a phone number, a
+    removed URL can turn a "type it on the login page" into a plain ask). A final guard sends the
+    verification template or the fallback if the detectors still fire."""
+    given = grounding.text
+    counts: dict[FilterRule, int] = dict.fromkeys(RULES, 0)
+    kinds: set[SecretKind] = set()
+    text = reply
+    for _ in range(_MAX_ROUNDS):
+        new = _pass(text, given, counts, kinds)
+        if new == text:
+            break
+        text = new
+    changed = text != reply
     if changed:
         text = _tidy(text)
+    if secret_ask(text):
+        text, counts["secret_ask"], changed = VERIFY_TEMPLATE, counts["secret_ask"] + 1, True
+    elif _residual(text, given):
+        text, counts["fallback"], changed = FALLBACK_TEMPLATE, 1, True
     if not text.strip():
         text, counts["fallback"], changed = FALLBACK_TEMPLATE, 1, True
     return FilterResult(
