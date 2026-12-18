@@ -40,6 +40,13 @@ Outcomes of one call (:func:`parse_envelope`)
   one.
 * ``auth``: not logged in / ``claude`` missing. Fail fast (:class:`JudgeAuthError`).
 * ``malformed``: bad JSON or schema: one retry, then an unscored (stored) verdict.
+* ``refused``: the model's safeguards refused the input (``stop_reason`` ``refusal``, or the
+  "safeguards flagged this message" text; since 2026-12-17 this hits some benign turns). The same
+  input refuses every time, so there is no retry: an unscored (stored) verdict with reason
+  ``refused``, counted in ``CallStats.refused_items`` (metric ``score.refused_items``) and not
+  toward the ten-in-a-row stop. A refused batch call falls back to single calls, so only the
+  items that refuse on their own end up ``refused``. The prompt and rubric are never changed to
+  avoid it.
 * ``error`` / timeout: one retry, then an unscored *retryable* verdict (not stored, so the next
   run tries again). Ten failures in a row stop the run (``JudgeError``).
 
@@ -151,9 +158,10 @@ _LIMIT_TEXT = re.compile(
 )
 _RESET_TEXT = re.compile(r"resets?\s*(?:at|in|on)?\s*([^\n.]{1,60})", re.I)
 _FORGES_ITEM = re.compile(r"</?item\b", re.I)
+_REFUSAL_TEXT = re.compile(r"safeguards flagged this message", re.I)
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$")
 
-OutcomeKind = Literal["ok", "limit", "auth", "malformed", "error"]
+OutcomeKind = Literal["ok", "limit", "auth", "malformed", "error", "refused"]
 
 
 class JudgeAuthError(JudgeError):
@@ -248,6 +256,9 @@ class CallStats:
     """Extra single-item attempts after a failed first one (not counting batch fallbacks)."""
     call_tokens: tuple[int, ...] = ()
     """Total tokens (input + cache + output) of each real call, for per-call percentiles."""
+    refused_items: int = 0
+    """Items refused by the model's safeguards (stored as unscored ``refused``). Counts this
+    run's calls only; ``score.unscored.refused`` is the full total, stored verdicts included."""
 
     def __add__(self, other: CallStats) -> CallStats:
         """Sum of two runs (usage-limit resumes): counts add, per-call lists concatenate."""
@@ -259,6 +270,7 @@ class CallStats:
             self.fallback_items + other.fallback_items,
             self.retries + other.retries,
             (*self.call_tokens, *other.call_tokens),
+            self.refused_items + other.refused_items,
         )
 
     def to_json(self) -> dict[str, Any]:
@@ -270,6 +282,7 @@ class CallStats:
             "fallback_items": self.fallback_items,
             "retries": self.retries,
             "call_tokens": list(self.call_tokens),
+            "refused_items": self.refused_items,
         }
 
     @classmethod
@@ -282,6 +295,7 @@ class CallStats:
             int(raw["fallback_items"]),
             int(raw.get("retries", 0)),
             tuple(int(x) for x in raw.get("call_tokens", ())),
+            int(raw.get("refused_items", 0)),
         )
 
 
@@ -395,6 +409,8 @@ def _classify_error(envelope: Mapping[str, Any], usage: Usage) -> CliOutcome:
         return CliOutcome(
             "limit", usage=usage, detail="usage_limit", reset=m.group(1).strip() if m else None
         )
+    if envelope.get("stop_reason") == "refusal" or _REFUSAL_TEXT.search(text):
+        return CliOutcome("refused", usage=usage, detail="refused")
     return CliOutcome("error", usage=usage, detail=f"api_error:{api_error or 'unknown'}"[:80])
 
 
@@ -424,7 +440,7 @@ def parse_envelope(stdout: str, output_model: type[BaseModel]) -> CliOutcome:
     if not isinstance(envelope, dict):
         return CliOutcome("malformed", detail="invalid_json")
     usage, thinking = usage_from_envelope(envelope)
-    if envelope.get("is_error"):
+    if envelope.get("is_error") or envelope.get("stop_reason") == "refusal":
         return _classify_error(envelope, usage)
 
     def bad(reason: str) -> CliOutcome:
@@ -726,7 +742,7 @@ class ClaudeCliJudge:
             except JudgeError as exc:
                 self._stop_run(exc)
                 return None
-            if out.kind in ("ok", "limit", "auth"):
+            if out.kind in ("ok", "limit", "auth", "refused"):  # refused: same input, same answer
                 break
             if self._stop.is_set():  # killed by an interrupt: not a real failure, store nothing
                 return None
@@ -757,8 +773,12 @@ class ClaudeCliJudge:
             thinking_tokens=out.thinking_tokens,
             batch_size=batch_size,
         )
+        refused = out.kind == "refused"
         with self._lock:
-            self._failures = 0 if scored else self._failures + 1
+            if refused:  # neither a success nor an outage: leaves the in-a-row count alone
+                self._stats += CallStats(refused_items=1)
+            else:
+                self._failures = 0 if scored else self._failures + 1
             tripped = self._failures >= MAX_CONSECUTIVE_FAILURES
             if self.store is not None:
                 self.store.put(item.content_sha, v)
