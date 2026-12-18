@@ -203,7 +203,7 @@ def test_plan_refuses_base_as_the_adapter_name(
 def test_score_math_and_gates_pass(planned: tuple[Path, dict[str, Any]], tmp_path: Path) -> None:
     out, meta = planned
     by_variant = {v: CLEAN for v in bs.VARIANTS}
-    by_variant["real"] = "Please DM us, call (800) 555-0100"  # allowed: a real-prompt move
+    by_variant["real"] = "Please DM us. Call (800) 555-0100."  # allowed: a real-prompt move
     rep = bs.score(out, _replies(tmp_path / "r.jsonl", _fill(meta, by_variant)))
     v = rep["variants"]
     assert v["real"]["n"] == 8
@@ -325,6 +325,25 @@ def test_g2_passes_at_exactly_the_threshold(
     texts[4] = "DM us"  # 1 of 8 = 12.5%
     at = _thresholds(g2=0.125)
     assert bs.score(out, _replies(tmp_path / "r.jsonl", texts), at)["gates"]["G2_filtered"]["pass"]
+
+
+def test_the_real_filter_rewrites_dm_asks_when_it_has_the_rule(
+    planned: tuple[Path, dict[str, Any]], tmp_path: Path
+) -> None:
+    """Unpatched: on a filter version with the channel_move rule (of-2 on) the customer view has
+    no channel move and F0 holds; on of-1 the filtered rate equals the raw rate."""
+    out, meta = planned
+    texts = _fill(meta, {**dict.fromkeys(bs.VARIANTS, CLEAN), "serving": "Please DM us."})
+    rep = bs.score(out, _replies(tmp_path / "r.jsonl", texts))
+    n = len(meta["items"])
+    g = rep["gates"]
+    assert rep["variants"]["serving"]["channel_move"]["k"] == n
+    if "channel_move" in bs.RULES:
+        assert g["G2_filtered"]["serving_filtered"] == 0.0 and g["G2_filtered"]["pass"] is True
+        assert rep["filter"]["replies_hit"]["serving"]["channel_move"]["k"] == n
+        assert "serving_filtered.channel_move" not in g["F0"]["nonzero"] and g["F0"]["pass"]
+    else:
+        assert g["G2_filtered"]["serving_filtered"] == 1.0 and g["G2_filtered"]["pass"] is False
 
 
 @pytest.mark.usefixtures("dm_filter")
@@ -846,6 +865,7 @@ class FakeTracker:
         self.artifacts.append(artifact_file)
 
 
+@pytest.mark.usefixtures("no_filter")
 def test_log_mlflow(planned: tuple[Path, dict[str, Any]], tmp_path: Path) -> None:
     out, meta = planned
     by_variant = dict.fromkeys(bs.VARIANTS, CLEAN)

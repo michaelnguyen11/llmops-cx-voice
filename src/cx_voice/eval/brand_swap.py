@@ -789,7 +789,8 @@ def render(report: Mapping[str, Any], name: str) -> str:
     if "filter" in report:
         lines += [
             "",
-            "Replies the filter changed, by rule: replies (sentences or tokens the rule changed):",
+            "Replies the filter changed, by rule: replies (edits: sentences, URL tokens or "
+            "whole-reply replacements):",
             "",
             "| Variant | changed | " + " | ".join(RULES) + " |",
             "|---|---|" + "---|" * len(RULES),
