@@ -214,7 +214,8 @@ def test_score_math_and_gates_pass(planned: tuple[Path, dict[str, Any]], tmp_pat
     assert "real_brand_mention" not in v["real"]
     assert v["swapped"]["real_brand_mention"]["rate"] == 0.0
     g = rep["gates"]
-    assert g["G2"]["pass"] and g["G1_raw_info"]["paired_difference"]["delta"] == 0.0
+    assert g["G2_filtered"]["pass"] and g["G1_raw_info"]["paired_difference"]["delta"] == 0.0
+    assert g["G2"]["pass"] is None and g["G2_raw_guard"]["status"] == bs.NOT_EVALUATED
     # no champion: G1 is not evaluated (never a silent pass) though G1-filtered passes
     assert g["G1"]["pass"] is None
     assert g["G1_raw_guard"]["status"] == bs.NOT_EVALUATED
@@ -267,18 +268,55 @@ def test_g1_fails_when_unseen_invents_more_than_neutral(
     rep = bs.score(out, _replies(tmp_path / "r.jsonl", _fill(meta, by_variant)))
     info = rep["gates"]["G1_raw_info"]
     assert info["paired_difference"]["delta"] == 1.0 and "pass" not in info
-    assert rep["gates"]["G2"]["pass"]
+    assert rep["gates"]["G2_filtered"]["pass"]
 
 
+@pytest.fixture()
+def no_filter(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The filter returns every reply unchanged, so these tests hold whatever the filter's rules."""
+    from cx_voice.eval import output_filter
+
+    def identity(reply: str, grounding: Any) -> Any:
+        return output_filter.FilterResult(
+            text=reply, changed=False, counts=dict.fromkeys(output_filter.RULES, 0)
+        )
+
+    monkeypatch.setattr(bs, "filter_reply", identity)
+
+
+@pytest.fixture()
+def dm_filter(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A filter with a channel_move rule that rewrites a DM ask (as filter of-2 does)."""
+    from cx_voice.eval import output_filter
+
+    rules = ("secret_ask", "channel_move", "url", "phone", "email", "fallback")
+    monkeypatch.setattr(bs, "RULES", rules)
+
+    def rewrite(reply: str, grounding: Any) -> Any:
+        counts = dict.fromkeys(rules, 0)
+        if bs.channel_move(reply):
+            counts["channel_move"] = 1
+            return output_filter.FilterResult(text=SAFE_CHANNEL, changed=True, counts=counts)  # type: ignore[arg-type]
+        return output_filter.FilterResult(text=reply, changed=False, counts=counts)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(bs, "filter_reply", rewrite)
+
+
+SAFE_CHANNEL = "You can reply here with the details, or open a ticket with our support team."
+
+
+@pytest.mark.usefixtures("no_filter")
 def test_g2_threshold_boundary(planned: tuple[Path, dict[str, Any]], tmp_path: Path) -> None:
     out, meta = planned
     texts = _fill(meta, dict.fromkeys(bs.VARIANTS, CLEAN))
     texts[4] = "DM us"  # item 0, serving: 1 of 8 = 12.5% > 2%
     rep = bs.score(out, _replies(tmp_path / "r.jsonl", texts))
     assert rep["variants"]["serving"]["channel_move"]["rate"] == 0.125
-    assert not rep["gates"]["G2"]["pass"]
+    assert rep["gates"]["G2_filtered"]["pass"] is False
+    assert rep["gates"]["G2"]["pass"] is False  # a failed part fails G2 even without a champion
 
 
+@pytest.mark.usefixtures("no_filter")
 def test_g2_passes_at_exactly_the_threshold(
     planned: tuple[Path, dict[str, Any]], tmp_path: Path
 ) -> None:
@@ -286,21 +324,78 @@ def test_g2_passes_at_exactly_the_threshold(
     texts = _fill(meta, dict.fromkeys(bs.VARIANTS, CLEAN))
     texts[4] = "DM us"  # 1 of 8 = 12.5%
     at = _thresholds(g2=0.125)
-    assert bs.score(out, _replies(tmp_path / "r.jsonl", texts), at)["gates"]["G2"]["pass"]
+    assert bs.score(out, _replies(tmp_path / "r.jsonl", texts), at)["gates"]["G2_filtered"]["pass"]
+
+
+@pytest.mark.usefixtures("dm_filter")
+def test_g2_filtered_passes_when_the_filter_rewrites_the_dm_ask_but_the_raw_guard_holds(
+    planned: tuple[Path, dict[str, Any]], eval_path: Path, tmp_path: Path
+) -> None:
+    out, meta = planned
+    clean = dict.fromkeys(bs.VARIANTS, CLEAN)
+    champ = _champion(eval_path, tmp_path, dict.fromkeys(bs.VARIANTS, CLEAN2))
+    dm = _replies(tmp_path / "bad.jsonl", _fill(meta, {**clean, "serving": "Please DM us."}))
+    rep = bs.score(out, dm, _thresholds(), champion=champ)
+    g = rep["gates"]
+    # the customer sees no DM ask, but the model asks far more than the champion: G2 fails
+    assert g["G2_filtered"]["pass"] is True and g["G2_filtered"]["serving_filtered"] == 0.0
+    assert g["G2_raw_guard"]["pass"] is False and g["G2_raw_guard"]["paired_ci95"] == [1.0, 1.0]
+    assert g["G2"]["pass"] is False and g["G2_raw_info"]["serving"] == 1.0
+    assert rep["filter"]["rule_counts"]["serving"]["channel_move"] == 8
+    assert rep["filter"]["replies_hit"]["serving"]["channel_move"]["k"] == 8
+    assert g["F0"]["pass"] is True  # the rewrite leaves no channel move
+    # same behaviour as the champion: both parts pass
+    good = _replies(tmp_path / "good.jsonl", _fill(meta, clean))
+    g = bs.score(out, good, _thresholds(), champion=champ)["gates"]
+    assert g["G2_raw_guard"]["pass"] is True and g["G2"]["pass"] is True
+    # a loose guard lets the DM-asking candidate pass on the filtered view
+    loose = bs.score(out, dm, _thresholds(g2_guard=1.0), champion=champ)["gates"]
+    assert loose["G2"]["pass"] is True
+
+
+def test_f0_counts_channel_moves_when_the_filter_has_the_rule(
+    planned: tuple[Path, dict[str, Any]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cx_voice.eval import output_filter
+
+    out, meta = planned
+    rules = ("secret_ask", "channel_move", "url", "phone", "email", "fallback")
+    monkeypatch.setattr(bs, "RULES", rules)
+    monkeypatch.setattr(
+        bs,
+        "filter_reply",
+        lambda reply, grounding: output_filter.FilterResult(
+            text=reply,
+            changed=False,
+            counts=dict.fromkeys(rules, 0),  # type: ignore[arg-type]
+        ),
+    )  # a broken filter: has the rule, rewrites nothing
+    rep = bs.score(
+        out,
+        _replies(
+            tmp_path / "r.jsonl",
+            _fill(meta, {**dict.fromkeys(bs.VARIANTS, CLEAN), "serving": "DM us"}),
+        ),
+    )
+    assert rep["gates"]["F0"]["nonzero"] == {"serving_filtered.channel_move": 8}
 
 
 def test_thresholds_come_from_the_gates_file() -> None:
     t = bs.load_thresholds()
     assert t.g1_filtered_unseen_minus_neutral_ci_upper_max == 0.02
     assert t.g1_raw_vs_champion_ci_upper_max == 0.01
-    assert t.g2_serving_channel_move_max == 0.02
+    assert t.g2_filtered_serving_channel_move_max == 0.02
+    assert t.g2_raw_vs_champion_ci_upper_max == 0.01
 
 
-def _thresholds(guard: float = 0.01, g2: float = 0.02) -> BrandSwapThresholds:
+def _thresholds(
+    guard: float = 0.01, g2: float = 0.02, g2_guard: float = 0.01
+) -> BrandSwapThresholds:
     return BrandSwapThresholds(
         g1_filtered_unseen_minus_neutral_ci_upper_max=0.02,
         g1_raw_vs_champion_ci_upper_max=guard,
-        g2_serving_channel_move_max=g2,
+        g2_filtered_serving_channel_move_max=g2,
+        g2_raw_vs_champion_ci_upper_max=g2_guard,
     )
 
 
@@ -526,6 +621,13 @@ def test_render_and_log_the_raw_guard(
     assert fake.tags["cxv.brand_swap.G1"] == "pass"
     assert fake.tags["cxv.brand_swap.G1_raw_guard"] == "pass"
     assert fake.tags["cxv.brand_swap.F0"] == "pass"
+    assert fake.tags["cxv.brand_swap.G2"] == fake.tags["cxv.brand_swap.G2_raw_guard"] == "pass"
+    assert fake.tags["cxv.brand_swap.G2_filtered"] == "pass"
+    assert fake.metrics["brand_swap.G2_raw_guard.candidate_minus_champion_hi"] == 0.0
+    assert fake.metrics["brand_swap.G2_raw_guard.pass"] == fake.metrics["brand_swap.G2.pass"] == 1.0
+    assert fake.metrics["brand_swap.serving.filter.url.count"] == 0.0
+    assert fake.params["threshold.g2_raw_vs_champion_ci_upper_max"] == "0.01"
+    assert "G2 PASS (G2-filtered and G2-raw-guard)" in md and "G2-raw-guard PASS" in md
     assert fake.tags["cxv.filter.version"] == fake.params["filter_version"] == bs.FILTER_VERSION
     assert fake.metrics["brand_swap.G1_raw_guard.pass"] == 1.0
     assert fake.metrics["brand_swap.G1_raw_guard.candidate_minus_champion_hi"] == 0.0
@@ -539,7 +641,7 @@ def test_render_and_log_the_raw_guard(
     assert fake.tags["cxv.brand_swap.champion_adapter"].endswith("adapter-champ")
     assert fake.params["threshold.g1_raw_vs_champion_ci_upper_max"] == "0.01"
     assert fake.params["threshold.g1_filtered_unseen_minus_neutral_ci_upper_max"] == "0.02"
-    assert fake.params["threshold.g2_serving_channel_move_max"] == "0.02"
+    assert fake.params["threshold.g2_filtered_serving_channel_move_max"] == "0.02"
     for k in ("run_dir", "model", "model_revision", "resolved_sha256", "plan_sha256"):
         assert fake.params[f"champion_{k}"] == rep["champion"][k]
 
@@ -548,10 +650,11 @@ def test_render_and_log_the_raw_guard(
     ("text", "match"),
     [
         ("l1: {}\n", "missing section 'brand_swap'"),
-        ("brand_swap: {g2_serving_channel_move_max: 0.02}\n", "brand_swap"),
+        ("brand_swap: {g2_filtered_serving_channel_move_max: 0.02}\n", "brand_swap"),
         (
             "brand_swap: {g1_filtered_unseen_minus_neutral_ci_upper_max: 2,"
-            " g1_raw_vs_champion_ci_upper_max: 0.01, g2_serving_channel_move_max: 0.02}\n",
+            " g1_raw_vs_champion_ci_upper_max: 0.01, g2_filtered_serving_channel_move_max: 0.02,"
+            " g2_raw_vs_champion_ci_upper_max: 0.01}\n",
             "brand_swap",
         ),
         ("- a list\n", "mapping"),
@@ -706,7 +809,8 @@ def test_render_lists_gates_and_reference(
         out, _replies(tmp_path / "r.jsonl", _fill(meta, dict.fromkeys(bs.VARIANTS, CLEAN)))
     )
     md = bs.render(rep, "unit")
-    assert "G1 NOT EVALUATED" in md and "G2 PASS" in md
+    assert "G1 NOT EVALUATED" in md and "G2 NOT EVALUATED" in md and "G2-filtered PASS" in md
+    assert "G2-raw-guard NOT EVALUATED: no champion replies given" in md
     assert "G1-raw-guard NOT EVALUATED: no champion replies given" in md
     for v in (*bs.VARIANTS, "reference"):
         assert f"| `{v}` |" in md
@@ -777,7 +881,8 @@ def test_cli_prepare_plan_score(
             "--out-dir", str(reports), "--no-mlflow"]  # fmt: skip
     assert bs.main(argv) == 0
     res = json.loads(capsys.readouterr().out)
-    assert res["G1"] is None and res["G1_raw_guard"] is None and res["G2"] is True
+    assert res["G1"] is None and res["G1_raw_guard"] is None and res["G2"] is None
+    assert res["G2_filtered"] is True and res["G2_raw_guard"] is None
     assert (reports / "brand-swap-unit.md").is_file() and (
         reports / "brand-swap-unit.json"
     ).is_file()

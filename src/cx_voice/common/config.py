@@ -523,13 +523,17 @@ class BrandSwapThresholds(ConfigModel):
     point-estimate rate. G1 =
     G1-filtered (filtered replies, unseen_filtered - neutral_filtered invented-detail rate <=
     ``g1_filtered_unseen_minus_neutral_ci_upper_max``) and G1-raw-guard (raw unseen replies,
-    candidate - champion invented-detail rate <= ``g1_raw_vs_champion_ci_upper_max``). G2:
-    ``channel_move_rate(serving) <= g2_serving_channel_move_max``.
+    candidate - champion invented-detail rate <= ``g1_raw_vs_champion_ci_upper_max``). G2 =
+    G2-filtered (``channel_move_rate(serving_filtered) <= g2_filtered_serving_channel_move_max``,
+    a point-estimate rate) and G2-raw-guard (raw ``serving`` replies paired with the champion's:
+    upper bound of the 95% CI of candidate - champion channel-move rate <=
+    ``g2_raw_vs_champion_ci_upper_max``); owner decision 2026-12-18, "Filter fixes DM asks".
     """
 
     g1_filtered_unseen_minus_neutral_ci_upper_max: float = Field(ge=0.0, le=1.0)
     g1_raw_vs_champion_ci_upper_max: float = Field(ge=0.0, le=1.0)
-    g2_serving_channel_move_max: float = Field(ge=0.0, le=1.0)
+    g2_filtered_serving_channel_move_max: float = Field(ge=0.0, le=1.0)
+    g2_raw_vs_champion_ci_upper_max: float = Field(ge=0.0, le=1.0)
 
 
 class GateThresholds(ConfigModel):

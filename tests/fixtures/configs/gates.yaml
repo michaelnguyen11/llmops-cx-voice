@@ -14,4 +14,5 @@ l2:
 brand_swap:
   g1_filtered_unseen_minus_neutral_ci_upper_max: 0.02
   g1_raw_vs_champion_ci_upper_max: 0.01
-  g2_serving_channel_move_max: 0.02
+  g2_filtered_serving_channel_move_max: 0.02
+  g2_raw_vs_champion_ci_upper_max: 0.01

@@ -65,13 +65,21 @@ exits 0 whatever the verdict (see the printed JSON), 3 on refused inputs:
   grounding = that row's prompt; no new inference), then `unseen_filtered` - `neutral_filtered`
   invented-detail rate <= 0.02. The report adds the `<variant>_filtered` rows and the replies each
   filter rule changed.
-- F0 (filter invariant): no invented url or phone and no secret ask in any `_filtered` row. A
-  failure blocks the filter version, not the model; it is not part of G1.
+- F0 (filter invariant): no invented url or phone, no secret ask and (filter `of-2` on) no
+  channel move in any `_filtered` row. A failure blocks the filter version, not the model; it is
+  not part of G1 or G2.
 - G1-raw-guard: raw `unseen` replies against the champion's, candidate - champion <= 0.01. Pass
   the champion's brand-swap dir, prepared from the same eval file and seed:
   `--champion-input <dir> --champion-replies <dir>/replies/sft.jsonl`.
 - The raw unseen - neutral difference is in the report for information.
-- G2: channel-move rate of `serving` <= 0.02.
+- G2 = G2-filtered and G2-raw-guard (owner decision 2026-12-18, "Filter fixes DM asks"):
+  - G2-filtered: channel-move rate of `serving_filtered` <= 0.02 (what the customer sees; filter
+    `of-2` rewrites a DM ask into a reply-here line).
+  - G2-raw-guard: raw `serving` replies against the champion's, upper CI bound of candidate -
+    champion <= 0.01 (same `--champion-*` options). Without a champion G2 is not evaluated.
+  - The raw `serving` channel-move rate stays in the report for information. The filter table
+    shows, per variant, the replies each rule changed and (in brackets) how many sentences: read
+    the `channel_move` count on `serving` for B2B false positives ("the DM module of ...").
 
 The detectors are regexes: a hit is a flag to read, not a verdict on reply quality.
 
