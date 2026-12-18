@@ -7,7 +7,7 @@
 | [mlflow.md](mlflow.md) | MLflow server: start, stop, backup, restore |
 | [secrets-and-tracking.md](secrets-and-tracking.md) | `.env`, tokens and how runs reach MLflow |
 | [queue-and-watchdog.md](queue-and-watchdog.md) | One-GPU queue, memory watchdog and GPU container launcher (ADR-011) |
-| [serve.md](serve.md) | `cx-voice-serve` (`swift deploy`): start, stop, switch stage, roll back |
+| [serve.md](serve.md) | `cx-voice-serve` (`swift deploy`): start, stop, switch stage, roll back; the serving output filter (task 5.3) |
 | [data-redaction.md](data-redaction.md) | Presidio redaction with Faker surrogates: setup, entities, known misses (task 1.3) |
 | [data-loaders.md](data-loaders.md) | Source loaders (ABCD, Twitter, Ubuntu, xLAM, Bitext): usage, fetch layer, network tests |
 | [grounded-retrieve.md](grounded-retrieve.md) | Retrieve stage of the grounded build: MultiDoc2Dial loader, BM25 and `oscar_rag` retrievers, caching, recall@k (task G.2) |

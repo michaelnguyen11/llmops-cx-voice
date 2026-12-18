@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Proposed, not implemented. `secret_ask` is unchanged (section 9). Owner decision "Filtered + raw guard" and orchestrator defaults of 2026-12-18 applied (section 10). Decision record: [ADR-020](../adr/020-serving-output-filter.md) |
+| Status | 5.3a, 5.3a' and 5.3b implemented (library, span APIs, private-host exemption); 5.3c-d not started. `secret_ask` is unchanged (section 9). Owner decision "Filtered + raw guard" and orchestrator defaults of 2026-12-18 applied (section 10). Decision record: [ADR-020](../adr/020-serving-output-filter.md) |
 | Task | **5.3** (new, M5, workstream D, with C reviewing the detector changes) |
 | Serves | NFR-3 (safety), FR-P3 (serve), FR-U1/U2 (what reviewers see), FR-E1 (L1 on what the customer would see) |
 | Grounded in | [spec](../specs/specification.md) §2.2 Links, §2.6, §2.7, §5 (L1 `secret_ask`, `pii_new_rate`, brand-swap G1/G2); [architecture](../architecture/architecture.md) §3, §7.3; ADR-013, ADR-018 amendment 5 |
@@ -150,7 +150,7 @@ which G1 and v3h count as invented, so if added, its sha256 joins the filter ide
 **One URL definition.** The private-host exemption lives in `brand_claims` (a public
 `private_host(host)` used by `_url_invented`), not only in the filter, so G1 (raw and filtered),
 the raw guard and the filter agree. It changes G1's `url` category slightly for every run;
-brand-swap scoring is CPU only, so R3b and later candidates are re-scored when 5.3a lands. On the
+brand-swap scoring is CPU only, so R3b and later candidates are re-scored when 5.3c lands (the exemption is in the code since 5.3a'). On the
 grounded path `render_links` still strips every raw URL, a private one included (ADR-018
 amendment 5 is unchanged); the exemption only matters on the plain voice path.
 
@@ -364,7 +364,7 @@ Other risks:
 |---|---|---|
 | 5.3a span APIs in `brand_claims`, `secret_ask`; `links.remove_span` | C / implementer, test-writer | `src/cx_voice/eval/`, `src/cx_voice/common/links.py` |
 | 5.3b `output_filter.py` + tests 1-11 | D / implementer, test-writer | `src/cx_voice/eval/output_filter.py`, `tests/eval/` |
-| 5.3a' `brand_claims.private_host` + `_url_invented` exemption; re-score R3b and later brand-swap runs | C / implementer | `src/cx_voice/eval/brand_claims.py` |
+| 5.3a' `brand_claims.private_host` + url exemption (strict: no `@`, digits-only port, only `/` after the host); the R3b and later brand-swap re-score moves to 5.3c | C / implementer | `src/cx_voice/eval/brand_claims.py` |
 | 5.3c eval wiring: `<variant>_filtered`, G1 on filtered with interval rule, `l1.filtered.*`, `secret_ask_rate` in brand-swap, F0 (thresholds, interval rule and raw guard vs champion are in #158; 5.3c computes the filtered pair it reads) | C / ml-engineer (interval and pairing), implementer | `src/cx_voice/eval/brand_swap.py`, `select_l1.py`, `grounded_l1.py` |
 | 5.3d UAT call, filtered history, trace tags | E (inside 6.1 / 6.2) | `uat/` |
 | Done here | architect | must-hit tests for the password-change phrasings; spec §5; ADR-020 |

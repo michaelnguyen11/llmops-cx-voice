@@ -348,8 +348,10 @@ def _ends_lead_in(left: str) -> bool:
     return bool(_DANGLING.search(left.rstrip()))
 
 
-def _remove(text: str, start: int, end: int) -> str:
-    """``text`` without ``text[start:end]`` (a link), its line tidied (module docstring)."""
+def remove_span(text: str, start: int, end: int) -> str:
+    """``text`` without ``text[start:end]`` (a link), its line tidied (module docstring).
+
+    Public so the serving output filter (task 5.3) removes an ungrounded URL the same way."""
     line_start = text.rfind("\n", 0, start) + 1
     line_end = text.find("\n", end)
     if line_end < 0:
@@ -423,7 +425,7 @@ def render_links(reply: str, chunks: Sequence[RagChunk]) -> RenderedReply:
     while (item := _next_removal(text, chunks)) is not None:
         start, end, flag = item
         flags.add(flag)
-        text, changed = _remove(text, start, end), True
+        text, changed = remove_span(text, start, end), True
     linked: list[int] = []
 
     def _url(m: re.Match[str]) -> str:

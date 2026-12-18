@@ -591,3 +591,12 @@ def test_a_label_and_its_continuation_both_survive() -> None:
         out = render_links(reply, UNRENDERABLE).text
         assert label in out and cont in out, (reply, out)
         assert out.count(".") <= reply.count("."), (reply, out)  # no sentence break invented
+
+
+def test_remove_span_is_public_and_tidies_the_lead_in() -> None:
+    from cx_voice.common.links import remove_span
+
+    text = "Here's the page: https://x.com/a"
+    assert remove_span(text, 17, len(text)) == ""
+    text = "Download it from https://x.com/a now."
+    assert "x.com" not in remove_span(text, 17, 32)

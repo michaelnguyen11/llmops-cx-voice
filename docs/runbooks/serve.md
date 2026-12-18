@@ -88,3 +88,22 @@ The docker CLI follows `CXV_DOCKER_CMD`. If the session lacks the docker group, 
 - Serve is not watched by the memory watchdog while it runs. Only the queue's kill during a job
   guards memory.
 - Serve is down during GPU jobs. UAT is offline until the job ends.
+
+## Output filter (task 5.3, ADR-020)
+
+Replies from `cx-voice-serve` go through `cx_voice.eval.output_filter.filter_reply(reply,
+Grounding(messages, chunks))` before a customer or reviewer sees them (after `render_links` on the
+grounded path). It is a host-side library call, not part of the swift image. It removes phone
+numbers, emails and URLs that are not in the grounding (system, every turn, chunk title, content
+and url; `localhost`, `127/8` and RFC 1918 hosts are exempt), replaces a secret-ask sentence with a
+fixed verification ask, and returns a fallback sentence if nothing is left. Store the **filtered**
+text in the chat history, or a removed number becomes "given" next turn.
+
+```python
+result = filter_reply(rendered.text, Grounding(messages=history, chunks=chunks))
+result.text            # send this
+result.metrics()       # counts only, safe to log; never log the raw reply or removed spans
+```
+
+Changing a rule or template: bump `FILTER_VERSION` (currently `of-1`). Eval wiring (G1 on the
+filtered view, raw guard) is task 5.3c.
