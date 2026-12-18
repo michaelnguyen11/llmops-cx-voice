@@ -2,7 +2,8 @@
 # 1262ce98b6d50fabd07f0b7c08f125513c42a30767e29ec9dda7e452de38d568, MLflow run a7929e913c2146868b0ef8e525229f4c).
 # format_dataset never builds a train, test or OPSD row from these conversations (counted as
 # format.skipped.probe_excluded); eval items are unchanged. One conversation id per line; ids are
-# the loaders' opaque hashes, not conversation text. Append only: removing an id lets a later build
+# the upstream dataset's opaque conversation ids as the loaders pass them (<source>:<id>), not
+# conversation text; a dataset revision that renumbers them shows as format.probe_listed_seen 0. Append only: removing an id lets a later build
 # train on a probe item.
 # 246 eval-v3 twitter conversations (eval split) + 239 unsampled twitter conversations (pool A).
 twitter:00433ad077ec7b432f86bb0eb08a802d

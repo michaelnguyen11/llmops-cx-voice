@@ -94,6 +94,26 @@ def test_counts_in_manifest_and_metrics(tmp_path: Path) -> None:
         assert key in res.metrics
 
 
+def test_probe_exclusion_reaches_build_drops_and_metrics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cx_voice.data import format as format_mod
+
+    plain = run(tmp_path / "a")
+    # test-split voice conversations of the fixture (train rows must remain for the OPSD mix)
+    listed = {"abcd:3005", "abcd:3006", "ubuntu:test-0", "ubuntu:test-1"}
+    voice = [c for c in fixture_convs() if c.conversation_id in listed]
+    ids = frozenset(listed)
+    monkeypatch.setattr(format_mod, "probe_excluded_ids", lambda path=None: ids)
+    res = run(tmp_path / "b")
+    assert 0 < res.metrics["format.probe_listed_seen"] <= len(voice)  # clean may drop some
+    assert plain.metrics["format.probe_listed_seen"] == 0
+    excluded = res.metrics["format.skipped.probe_excluded_conversations"]
+    assert excluded == res.drops["format.skipped.probe_excluded_conversations"] > 0
+    assert res.drops["format.skipped.probe_excluded"] > 0
+    assert "format.skipped.probe_excluded" not in plain.drops
+
+
 def test_without_scores_keeps_all_targets_and_is_marked(tmp_path: Path) -> None:
     scored = run(tmp_path / "a", StubJudge())
     unscored = run(tmp_path / "b")

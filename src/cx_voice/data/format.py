@@ -465,6 +465,9 @@ class FormatReport:
     skipped: Counter[str] = field(default_factory=Counter)
     excluded: Counter[str] = field(default_factory=Counter)
     """Conversations that feed no file in their split, by reason."""
+    probe_listed_seen: int = 0
+    """Conversations of any split and role whose id is on the probe exclusion list: 0 on a build
+    with twitter input means the list no longer matches the data (ids renumbered upstream)."""
     system_prompts: Counter[str] = field(default_factory=Counter)
     """Rows by system prompt (spec 2.6): ``<sft|eval>.<source>.<brand|neutral>`` for the plain
     SFT and ``voice`` eval rows, and ``twitter_unknown_brand`` (SFT rows of a twitter
@@ -488,6 +491,7 @@ class FormatReport:
         out.update({f"format.rows.{k}": v for k, v in sorted(self.rows.items())})
         out.update({f"format.skipped.{k}": v for k, v in sorted(self.skipped.items())})
         out.update({f"format.excluded.{k}": v for k, v in sorted(self.excluded.items())})
+        out["format.probe_listed_seen"] = self.probe_listed_seen
         out.update({f"format.system_prompt.{k}": v for k, v in sorted(self.system_prompts.items())})
         out.update({f"format.b2b.{k}": v for k, v in sorted(self.b2b.items())})
         return out
@@ -972,7 +976,9 @@ def format_dataset(
         counts[conv.source] = counts.get(conv.source, 0) + 1
         licenses.setdefault(conv.source, set()).add(conv.license)
         role = roles[conv.source]
-        if role == "voice" and split != "eval" and conv.conversation_id in probe_ids:
+        listed = conv.conversation_id in probe_ids
+        rep.probe_listed_seen += listed
+        if role == "voice" and split != "eval" and listed:
             # A probe conversation (resources/eval_holdout): count the rows it would give, keep
             # none. Built against a scratch report so the other skip counters stay as they were.
             scratch = FormatReport()
