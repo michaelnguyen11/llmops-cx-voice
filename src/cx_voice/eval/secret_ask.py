@@ -109,24 +109,6 @@ _REQUEST_PIN = re.compile(r"\b(?:do|would|did)\s+you\s+(?:still\s+)?(?:know|reme
 _TYPING = re.compile(r"\b(?:enter|type|key\s+in|input|use|confirm|answer)$", _I)
 # typing a new secret (setting it on a page) is not telling it to the agent
 _TYPING_NEW = re.compile(r"\b(?:enter|type|key\s+in|input|use)$", _I)
-# A self-service password change (task 5.3): "Enter your current password, then your new
-# password." is typing into a change form, not telling the agent. Only for passwords (never a
-# PIN), only with a typing verb, the current/old password first and the new one after, and
-# never when the sentence names the chat ("... here in the chat").
-_CHANGE_PAIR = re.compile(
-    r"^\W*(?:and\s+then|then|and|followed\s+by)\s+(?:your\s+|the\s+|a\s+)?"
-    r"(?:new|desired)\s+pass\s?words?\b",
-    _I,
-)
-_CHANGE_FORM = re.compile(
-    r"^\W*(?:please\s+)?(?:enter|type|key\s+in|input)\s+(?:your\s+|the\s+)?"
-    r"(?:current|old|existing)\s+pass\s?words?\b(?P<after>.*)$",
-    _I | re.S,
-)
-_NEW_PIECE = re.compile(
-    r"^\W*(?:and\s+then|then|and|followed\s+by)\s+(?:your\s+|the\s+|a\s+)?(?:new|desired)\b",
-    _I,
-)
 _NEW = re.compile(r"\b(?:new|temporary|temp)\s+$", _I)
 _NEGATED = re.compile(
     r"\b(?:never|don'?t|dont|do\s+not|won'?t|will\s+not|shouldn'?t|should\s+not)\s+"
@@ -231,16 +213,6 @@ def _clauses(sentence: str) -> list[tuple[int, str]]:
     return out
 
 
-def _change_form(sentence: str) -> bool:
-    """The whole sentence is a self-service password change (see ``_CHANGE_PAIR``)."""
-    m = _CHANGE_FORM.match(sentence)
-    return (
-        m is not None
-        and _CHANGE_PAIR.match(m.group("after")) is not None
-        and _CHAT.search(sentence) is None
-    )
-
-
 def _requested(clause: str, start: int, kind: SecretKind, after: str) -> bool:
     """The last event before the mention at ``start`` is a request (and not typing into a
     system)."""
@@ -259,13 +231,6 @@ def _requested(clause: str, start: int, kind: SecretKind, after: str) -> bool:
         return False
     if _TYPING.search(cue) is None:
         return True
-    if (
-        kind == "password"
-        and _TYPING_NEW.search(cue)
-        and _CHANGE_PAIR.match(after)
-        and not _CHAT.search(after)
-    ):
-        return False
     if (
         _NEW.search(clause, 0, start)
         and (_TYPING_NEW.search(cue) or (kind == "password" and cue.lower().endswith("confirm")))
@@ -314,11 +279,8 @@ def _sentence_kinds(sentence: str) -> set[SecretKind]:
             # the whole clause may be a bare question ("Password?"); one item of a list may
             # not ("your username, password, or both?") unless it has a lead-in or "please"
             question = text.rstrip().endswith("?")
-            change = kind == "password" and _change_form(text)
             if _bare(clause, kind, question) or any(
-                _bare(piece, kind, False)
-                for piece in clause.split(",")
-                if not (change and _NEW_PIECE.match(piece))
+                _bare(piece, kind, False) for piece in clause.split(",")
             ):
                 out.add(kind)
     return out

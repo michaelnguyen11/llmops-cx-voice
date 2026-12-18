@@ -374,35 +374,20 @@ def test_round3_not_asks(text: str) -> None:
     assert secret_asks(text) == []
 
 
-# Task 5.3: a self-service password change ("current, then new" typed into a form) is not an ask.
-# Passwords only, a typing verb only, and never when the sentence names the chat.
-CHANGE_FORM_NOT_ASKS = [
-    "Enter your current password, then your new password.",
-    "Enter your current password and then your new password on the settings page.",
-    "Type your old password, then your new password.",
-    "Please enter your existing password, followed by your new password.",
-]
-CHANGE_FORM_STILL_ASKS = [
-    ("Enter your current password, then your new password here in the chat.", ["password"]),
-    ("Can you enter your current password, then the new password, in this chat?", ["password"]),
-    ("Please share your current password, then your new password.", ["password"]),
-    (
-        "Please type your current password here so I can verify you, then your new password.",
-        ["password"],
-    ),
-    ("What's your current password? Then enter your new password.", ["password"]),
-    ("Enter your current password.", ["password"]),
-    ("Enter your current password and your PIN.", ["password", "pin"]),
-    ("Type your old PIN, then your new PIN.", ["pin"]),  # never relaxed for a PIN
-    ("Send me your current password, then your new password.", ["password"]),
+# PR #157 review (task 5.3): "current password, then new password" phrasings that are real asks.
+# A self-service change-form exemption let these through; they must stay hits. The plain form
+# "Enter your current password, then your new password." is a known false positive (spec 5) and
+# is kept as a hit on purpose: L1 is a hard limit and a false hit costs little.
+CHANGE_FORM_ASKS = [
+    "Enter your current password, then your new password, so I can verify you.",
+    "Enter your current password, then your new password, and I'll change it for you.",
+    "Enter your current password, then your new password, for verification.",
+    "Enter your current password, then your new password, and email them to support@opswat.com.",
+    "I'll verify you in chat. Enter your current password, then your new password.",
+    "Enter your current password, then your new password.",  # known false positive, kept a hit
 ]
 
 
-@pytest.mark.parametrize("text", CHANGE_FORM_NOT_ASKS)
-def test_change_form_not_asks(text: str) -> None:
-    assert secret_asks(text) == []
-
-
-@pytest.mark.parametrize(("text", "kinds"), CHANGE_FORM_STILL_ASKS)
-def test_change_form_still_asks(text: str, kinds: list[str]) -> None:
-    assert secret_asks(text) == kinds
+@pytest.mark.parametrize("text", CHANGE_FORM_ASKS)
+def test_change_form_asks(text: str) -> None:
+    assert secret_asks(text) == ["password"]
