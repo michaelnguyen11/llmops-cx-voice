@@ -253,3 +253,4 @@ Security: private HF repos. Tokens (`HF_TOKEN`, MLflow, `ANTHROPIC_API_KEY`) liv
 | [013](../adr/013-ms-swift-native-repo.md) | ms-swift-native repo: keep data, gates, lineage, ops, UAT only | Accepted |
 | [014](../adr/014-agent-self-name.md) | Agent self-introductions map to the persona name, not a human name | Proposed |
 | [017](../adr/017-scoring-budget-sample.md) | Scoring budget: whole voice sources first, sampled sources by weight, whole conversations | Accepted |
+| [020](../adr/020-serving-output-filter.md) | Host-side serving output filter (after `render_links`) reusing the L1 `secret_ask` and brand-swap detectors | Proposed |

@@ -521,7 +521,7 @@ class BrandSwapThresholds(ConfigModel):
     Read by ``python -m cx_voice.eval.brand_swap score``. Owner decision 2026-12-18 ("Filtered +
     raw guard"); each G1 bound is the upper end of a paired bootstrap 95% interval, G2 is a
     point-estimate rate. G1 =
-    G1-filtered (``serving_filtered`` view, unseen - neutral invented-detail rate <=
+    G1-filtered (filtered replies, unseen_filtered - neutral_filtered invented-detail rate <=
     ``g1_filtered_unseen_minus_neutral_ci_upper_max``) and G1-raw-guard (raw unseen replies,
     candidate - champion invented-detail rate <= ``g1_raw_vs_champion_ci_upper_max``). G2:
     ``channel_move_rate(serving) <= g2_serving_channel_move_max``.

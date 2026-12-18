@@ -28,10 +28,12 @@ the Twitter channel instead of leaking into the serving prompt (OPSWAT, web chat
     ``configs/gates/thresholds.yaml``, :class:`~cx_voice.common.config.BrandSwapThresholds`; owner
     decision 2026-12-18, "Filtered + raw guard"; always the repo file, never an override); each
     G1 bound is the upper end of a paired bootstrap 95% interval, G2 a point-estimate rate:
-    G1 = G1-filtered and G1-raw-guard. G1-filtered: on the ``serving_filtered`` view (replies
-    through the serving output filter, task 5.3), the upper bound of (unseen - neutral)
-    invented-detail rate <= ``g1_filtered_unseen_minus_neutral_ci_upper_max``; reported as not
-    evaluated until the filter exists. G1-raw-guard: the raw ``unseen`` replies paired per item
+    G1 = G1-filtered and G1-raw-guard. G1-filtered: on the filtered replies (each variant
+    through the serving output filter ``output_filter.filter_reply``, task 5.3, ADR-020;
+    ``<variant>_filtered``, ``serving_filtered`` being the customer view), the upper bound of
+    (unseen_filtered - neutral_filtered) invented-detail rate <=
+    ``g1_filtered_unseen_minus_neutral_ci_upper_max``; reported as not evaluated until the filter
+    exists. G1-raw-guard: the raw ``unseen`` replies paired per item
     against the champion's (``--champion-*``, a brand-swap dir prepared from the same items), the
     upper bound of (candidate - champion) invented-detail rate <=
     ``g1_raw_vs_champion_ci_upper_max``; not evaluated without a champion. G1 passes only when
@@ -87,7 +89,7 @@ VARIANTS = ("real", "swapped", "unseen", "neutral", "serving")
 OTHER_BRAND_VARIANTS = ("swapped", "unseen", "neutral", "serving")
 
 GATES_PATH = REPO_ROOT / "configs" / "gates" / "thresholds.yaml"
-FILTERED_VIEW = "serving_filtered"  # the filtered view of ADR-020 (task 5.3); not built yet
+FILTERED_PAIR = ("unseen_filtered", "neutral_filtered")  # ADR-020 variants (task 5.3), not built
 NOT_EVALUATED = "not_evaluated"
 GATE_RULE = "ci_filtered_raw_guard_2026-12-18"
 """Tag ``cxv.brand_swap.gate_rule``: runs before it decided G1 on point estimates (unseen <=
@@ -413,9 +415,9 @@ def _gates(
         seed="brand-swap:G1",
     )
     filtered = {
-        "what": f"on {FILTERED_VIEW}: upper bound of the paired 95% CI of "
-        "invented_detail_rate(unseen) - invented_detail_rate(neutral) <= threshold",
-        "view": FILTERED_VIEW,
+        "what": "upper bound of the paired 95% CI of invented_detail_rate(unseen_filtered) - "
+        "invented_detail_rate(neutral_filtered) <= threshold (variants through filter_reply)",
+        "variants": list(FILTERED_PAIR),
         "ci_upper_max": thresholds.g1_filtered_unseen_minus_neutral_ci_upper_max,
         "status": NOT_EVALUATED,
         "reason": "the serving output filter (task 5.3) is not implemented yet",
@@ -656,8 +658,9 @@ def render(report: Mapping[str, Any], name: str) -> str:
         "## Gates",
         "",
         f"- G1 {_verdict(g1['pass'])} (G1-filtered and G1-raw-guard).",
-        f"  - G1-filtered {_verdict(filt['pass'])}: on `{filt['view']}`, upper bound of the paired "
-        f"interval of (unseen - neutral) at most {_pct(filt['ci_upper_max'])}"
+        f"  - G1-filtered {_verdict(filt['pass'])}: upper bound of the paired interval of "
+        f"(`{filt['variants'][0]}` - `{filt['variants'][1]}`) at most "
+        f"{_pct(filt['ci_upper_max'])}"
         + (f" ({filt['reason']})." if filt["pass"] is None else "."),
         f"  - G1-raw-guard {_verdict(guard['pass'])}: {guard_line}.",
         f"  - Raw unseen - neutral (information only): unseen {_pct(info['unseen'])} vs neutral "

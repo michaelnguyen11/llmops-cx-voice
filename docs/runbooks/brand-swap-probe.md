@@ -61,8 +61,9 @@ bound is the upper end of a paired bootstrap 95% interval; G2 is a point-estimat
 exits 0 whatever the verdict (see the printed JSON), 3 on refused inputs:
 
 - G1 = G1-filtered and G1-raw-guard: fails when either fails, else `not_evaluated` while either is.
-- G1-filtered: on `serving_filtered` (the serving output filter, task 5.3), unseen - neutral
-  invented-detail rate <= 0.02. Not evaluated until the filter exists.
+- G1-filtered: every variant through the serving output filter (task 5.3), then
+  `unseen_filtered` - `neutral_filtered` invented-detail rate <= 0.02. Not evaluated until the
+  filter exists.
 - G1-raw-guard: raw `unseen` replies against the champion's, candidate - champion <= 0.01. Pass
   the champion's brand-swap dir, prepared from the same eval file and seed:
   `--champion-input <dir> --champion-replies <dir>/replies/sft.jsonl`.

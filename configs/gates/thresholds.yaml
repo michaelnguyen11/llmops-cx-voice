@@ -13,6 +13,6 @@ l2:
   policy_drop_max: 0.0
   min_pairs: 300
 brand_swap:                          # brand-swap probe (task 2.6, spec 5)
-  g1_filtered_unseen_minus_neutral_ci_upper_max: 0.02  # G1-filtered: CI upper bound, unseen - neutral, serving_filtered view
+  g1_filtered_unseen_minus_neutral_ci_upper_max: 0.02  # G1-filtered: CI upper bound, unseen_filtered - neutral_filtered
   g1_raw_vs_champion_ci_upper_max: 0.01                # G1-raw-guard: CI upper bound, raw unseen, candidate - champion
   g2_serving_channel_move_max: 0.02                    # G2: channel moves under the serving prompt

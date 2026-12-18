@@ -219,7 +219,7 @@ def test_score_math_and_gates_pass(planned: tuple[Path, dict[str, Any]], tmp_pat
     assert g["G1"]["pass"] is None
     assert g["G1_raw_guard"]["status"] == bs.NOT_EVALUATED
     assert g["G1_filtered"]["status"] == bs.NOT_EVALUATED
-    assert g["G1_filtered"]["view"] == "serving_filtered"
+    assert g["G1_filtered"]["variants"] == ["unseen_filtered", "neutral_filtered"]
     assert rep["champion"] is None
 
 
@@ -379,7 +379,7 @@ def test_render_and_log_the_raw_guard(
     )
     md = bs.render(rep, "unit")
     assert "G1 NOT EVALUATED" in md and "G1-raw-guard PASS" in md
-    assert "G1-filtered NOT EVALUATED" in md and "serving_filtered" in md
+    assert "G1-filtered NOT EVALUATED" in md and "`unseen_filtered` - `neutral_filtered`" in md
     fake = FakeTracker()
     bs.log_mlflow(rep, "unit", tracker=fake)
     assert fake.tags["cxv.brand_swap.G1"] == bs.NOT_EVALUATED
