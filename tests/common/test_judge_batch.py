@@ -337,6 +337,20 @@ def test_refusal_envelope_is_classified_by_stop_reason_or_text() -> None:
     assert flag_only.kind == "refused"
 
 
+def test_limit_and_auth_win_over_refusal_stop_reason() -> None:
+    limit = envelope(
+        is_error=True, stop_reason="refusal", api_error="rate_limit", structured_output=None
+    )
+    assert judge_cli.parse_envelope(limit, Out).kind == "limit"
+    auth = envelope(
+        is_error=True,
+        stop_reason="refusal",
+        api_error="authentication_failed",
+        structured_output=None,
+    )
+    assert judge_cli.parse_envelope(auth, Out).kind == "auth"
+
+
 def test_single_refusal_is_stored_unscored_without_retry(tmp_path: Path) -> None:
     store = JudgeStore(tmp_path / "run", spec(1))
     runner = FakeRunner([refusal()])
@@ -385,7 +399,7 @@ def test_refusals_do_not_trip_the_consecutive_failure_stop() -> None:
     assert judge.call_stats().refused_items == n
 
 
-def test_refusals_do_not_reset_or_add_to_real_failure_count() -> None:
+def test_refusals_do_not_reset_real_failure_count() -> None:
     k = judge_cli.MAX_CONSECUTIVE_FAILURES
     # 9 real failures (x2 attempts each) interleaved with refusals still stop at the 10th failure
     replies: list[str] = []

@@ -257,7 +257,8 @@ class CallStats:
     call_tokens: tuple[int, ...] = ()
     """Total tokens (input + cache + output) of each real call, for per-call percentiles."""
     refused_items: int = 0
-    """Items refused by the model's safeguards (stored as unscored ``refused``)."""
+    """Items refused by the model's safeguards (stored as unscored ``refused``). Counts this
+    run's calls only; ``score.unscored.refused`` is the full total, stored verdicts included."""
 
     def __add__(self, other: CallStats) -> CallStats:
         """Sum of two runs (usage-limit resumes): counts add, per-call lists concatenate."""
@@ -401,8 +402,6 @@ def usage_from_envelope(envelope: Mapping[str, Any]) -> tuple[Usage, int]:
 def _classify_error(envelope: Mapping[str, Any], usage: Usage) -> CliOutcome:
     text = str(envelope.get("result") or "")
     api_error = str(envelope.get("api_error") or "")
-    if envelope.get("stop_reason") == "refusal":
-        return CliOutcome("refused", usage=usage, detail="refused")
     if api_error in _AUTH_ERRORS or _AUTH_TEXT.search(text):
         return CliOutcome("auth", usage=usage, detail=api_error or "not_logged_in")
     if api_error == "rate_limit" or _LIMIT_TEXT.search(text):
@@ -410,7 +409,7 @@ def _classify_error(envelope: Mapping[str, Any], usage: Usage) -> CliOutcome:
         return CliOutcome(
             "limit", usage=usage, detail="usage_limit", reset=m.group(1).strip() if m else None
         )
-    if _REFUSAL_TEXT.search(text):
+    if envelope.get("stop_reason") == "refusal" or _REFUSAL_TEXT.search(text):
         return CliOutcome("refused", usage=usage, detail="refused")
     return CliOutcome("error", usage=usage, detail=f"api_error:{api_error or 'unknown'}"[:80])
 
