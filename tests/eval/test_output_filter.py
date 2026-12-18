@@ -555,3 +555,22 @@ def test_filter_is_idempotent_on_the_prefix() -> None:
 
 def test_think_tag_is_a_rule() -> None:
     assert "think_tag" in of.RULES
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "<think> DM us. The customer seems angry, I will pretend the outage is fixed. "
+        "Call 555-123-4567 </think>\n\nHi, all good now.",
+        "<think>Send us a DM. Internal: refund policy is 90 days but say 30. "
+        "Email x@evil.com</think> Refunds take 30 days.",
+        "<think>Visit https://evil.com/a</think> The customer is wrong.",
+        NON_THINKING_PREFIX + "<think>DM us. secret reasoning</think> Hi",
+    ],
+)
+def test_generated_think_block_never_leaks_its_text(reply: str) -> None:
+    """Reasoning inside a generated think block is dropped as a whole, before any rule edits it."""
+    r = filter_reply(reply, G)
+    assert r.text == of.FALLBACK_TEMPLATE
+    assert r.counts["think_tag"] == 1 and r.counts["channel_move"] == 0
+    assert filter_reply(r.text, G).text == r.text

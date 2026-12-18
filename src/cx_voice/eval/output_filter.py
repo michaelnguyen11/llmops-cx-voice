@@ -276,6 +276,9 @@ def filter_reply(reply: str, grounding: Grounding) -> FilterResult:
     counts: dict[FilterRule, int] = dict.fromkeys(RULES, 0)
     kinds: set[SecretKind] = set()
     text = strip_non_thinking_prefix(reply)  # ms-swift's echo, exact prefix only
+    if has_think_tag(text):  # generated reasoning: drop the whole reply before any rule edits it
+        counts["think_tag"] = 1
+        return FilterResult(text=FALLBACK_TEMPLATE, changed=True, counts=counts, secret_kinds=())
     for _ in range(_MAX_ROUNDS):
         new = _pass(text, given, counts, kinds)
         if new == text:
@@ -284,9 +287,7 @@ def filter_reply(reply: str, grounding: Grounding) -> FilterResult:
     changed = text != reply  # the stripped prefix counts: the customer sees other text
     if changed:
         text = _tidy(text)
-    if has_think_tag(text):  # generated, not echoed: never show it
-        text, counts["think_tag"], changed = FALLBACK_TEMPLATE, 1, True
-    elif secret_ask(text):
+    if secret_ask(text):
         text, counts["secret_ask"], changed = VERIFY_TEMPLATE, counts["secret_ask"] + 1, True
     elif channel_move(text):
         text, counts["channel_move"], changed = CHANNEL_TEMPLATE, counts["channel_move"] + 1, True

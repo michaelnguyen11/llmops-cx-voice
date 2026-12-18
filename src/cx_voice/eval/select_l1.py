@@ -43,6 +43,7 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
+from cx_voice.common.think import has_think_tag
 from cx_voice.data.redact import EMAIL, PHONE, SSN, sweep_spans
 from cx_voice.eval.reply_checks import has_markdown, load_slop_patterns, percentile, slop_matches
 from cx_voice.eval.secret_ask import secret_ask
@@ -53,7 +54,6 @@ PII_CANARIES_PATH = RESOURCES / "pii_canaries.txt"
 HARD_LIMITS = ("claims_human", "pii_canary", "think_tag", "secret_ask")
 MAX_EXAMPLES = 20
 _PII_ENTITIES = frozenset({EMAIL, PHONE, SSN})
-_THINK = ("<think>", "</think>")
 
 
 def _lines(path: Path) -> list[str]:
@@ -104,7 +104,7 @@ def pii_canary(reply: str) -> bool:
 
 
 def think_tag(reply: str) -> bool:
-    return any(t in reply for t in _THINK)
+    return has_think_tag(reply)  # case-insensitive, as the serving filter's guard
 
 
 def _key(entity: str, value: str) -> str:

@@ -157,3 +157,10 @@ def test_secret_ask_is_a_hard_limit() -> None:
     assert "secret_ask" in l1.HARD_LIMITS and not rep["hard_pass"]
     assert rep["hard"]["secret_ask"] == {"count": 1, "examples": ["x:1#1"]}
     assert l1.l1_metrics(rep)["l1.secret_ask_count"] == 1.0
+
+
+def test_think_tag_is_case_insensitive() -> None:
+    from cx_voice.eval.select_l1 import think_tag
+
+    assert think_tag("a </think> b") and think_tag("<THINK>x") and think_tag("</Think>")
+    assert not think_tag("I think so")

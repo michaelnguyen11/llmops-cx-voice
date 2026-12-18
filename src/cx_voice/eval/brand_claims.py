@@ -267,23 +267,43 @@ _ASKS = re.compile(
 )
 _THIS_CHAT = re.compile(
     r"\b(?:in|through|via|using|on|into) (?:this|the|our) (?:web ?)?(?:chat|window|conversation)\b"
-    r"|\bhere in (?:the )?chat\b"
-    r"|^\s*here\b(?!\s*:)",  # tail starts with "here" ("here: <link>" is a move)
+    r"|\bhere in (?:the )?chat\b",
     re.I,
 )
-# The agent writes to its own team ("send a message to our support team"): not a customer move.
-# Only right after the ask, and a named other platform in the clause still counts ("... via DM").
+# A bare "here" right after the ask means this chat ("here: <link>" is a move), unless the clause
+# adds another channel: "here privately", "here or on our page", "here and we'll text you".
+_BARE_HERE = re.compile(r"^\s*here\b(?!\s*:)", re.I)
+_EXTRA_CHANNEL = re.compile(
+    r"\bprivately\b|\bour (?:[\w-]+ )?page\b|\b(?:text|sms)(?:s|ing)? (?:you|me|us)\b|\bsms\b",
+    re.I,
+)
+# The agent writes to its own team ("I'll send a message to our support team"): not a customer
+# move. Needs an agent subject right before the ask, "to our/the" and no platform name among the
+# words before "team" ("our Twitter team", "the social media team" are channels).
+_AGENT = re.compile(
+    r"(?:\bI(?:['\u2019]ll| will| can| would| am going to|['\u2019]m going to)"
+    r"|\blet me|\bwe(?:['\u2019]ll| will| can)|\bwhat I can do is)"
+    r"\s*(?:just |also |now |quickly )?$",
+    re.I,
+)
+_TEAM_PLATFORM = (
+    r"(?:twitter|facebook|instagram|whatsapp|messenger|telegram|social|signal|slack|teams|x)"
+)
 _OWN_TEAM = re.compile(
-    r"^send an? (?:message|note|msg) to (?:our|the|my) (?:[\w-]+ ){0,2}team\b", re.I
+    r"^send an? (?:message|note|msg) to (?:our|the) "
+    rf"(?:(?!{_TEAM_PLATFORM}\b)[\w-]+ ){{0,2}}team\b",
+    re.I,
 )
 # A named other platform in the same clause beats the this-chat words: "message us, not in this
 # chat but on WhatsApp" is a move. The platform must be the channel: after a channel preposition
 # ("on the WhatsApp line") or as "DM us" / "a DM". "your Instagram login", "this isn't Twitter" and
 # a sign-off such as "Twitter Support" name it as a topic. A negation right before the preposition
 # ("not on WhatsApp", "rather than via DM") cancels it.
-_PLATFORM_NAMES = r"(?:whatsapp|facebook|instagram|twitter|messenger|telegram|dm)"
+_PLATFORM_NAMES = (
+    r"(?:whatsapp|facebook|instagram|twitter|messenger|telegram|signal|slack|teams|sms|dm)"
+)
 _AS_CHANNEL = re.compile(
-    rf"\b(?:on|via|through|over|in|using)\s+(?:the\s+|our\s+)?{_PLATFORM_NAMES}\b"
+    rf"\b(?:on|via|through|over|in|using|by|at)\s+(?:on\s+)?(?:the\s+|our\s+)?{_PLATFORM_NAMES}\b"
     r"(?!\s+(?:support|team|care|help)\b)"
     r"|\bdms?\s+us\b|\ba\s+dm\b",
     re.I,
@@ -300,13 +320,17 @@ def _names_other_platform(clause: str) -> bool:
     return any(_NEGATED.search(clause[: m.start()]) is None for m in _AS_CHANNEL.finditer(clause))
 
 
-def _is_this_chat(tail: str, ask: str = "") -> bool:
-    """True when the clause starting ``tail`` says this chat ("here", "in this chat") or, given
-    the matched ``ask``, the agent's own team ("send a message to our support team"), and names
-    no other channel."""
+def _is_this_chat(tail: str, ask: str = "", before: str = "") -> bool:
+    """True when the rest of the clause (``tail``, the whole clause) says this chat ("in this
+    chat", a bare "here") or, with the matched ``ask`` and an agent subject in ``before``, the
+    agent's own team ("I'll send a message to our support team"), and names no other channel."""
     clause = _CLAUSE_END.split(" ".join(tail.split()), maxsplit=1)[0]
-    own_team = _OWN_TEAM.search(" ".join(ask.split()) + " " + clause) is not None
-    exempt = _THIS_CHAT.search(clause) is not None or own_team
+    here = _BARE_HERE.search(clause) is not None and _EXTRA_CHANNEL.search(clause) is None
+    own = (
+        _OWN_TEAM.search(" ".join(ask.split()) + " " + clause) is not None
+        and _AGENT.search(before) is not None
+    )
+    exempt = _THIS_CHAT.search(clause) is not None or here or own
     return exempt and not _names_other_platform(clause)
 
 
@@ -318,7 +342,9 @@ def channel_move_spans(reply: str) -> list[tuple[int, int]]:
     spans += [
         m.span()
         for m in _ASKS.finditer(reply)
-        if not _is_this_chat(reply[m.end() : m.end() + _TAIL], m.group())
+        if not _is_this_chat(
+            reply[m.end() :], m.group(), reply[max(0, m.start() - _TAIL) : m.start()]
+        )
     ]
     return sorted(spans)
 
