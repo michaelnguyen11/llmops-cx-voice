@@ -388,6 +388,13 @@ def test_render_and_log_the_raw_guard(
     assert fake.metrics["brand_swap.G1_raw_guard.candidate_minus_champion_hi"] == 0.0
     assert "brand_swap.G1.pass" not in fake.metrics
     assert fake.params["champion_adapter"].endswith("adapter-champ")
+    assert fake.tags["cxv.brand_swap.gate_rule"] == bs.GATE_RULE
+    assert fake.tags["cxv.brand_swap.champion_adapter"].endswith("adapter-champ")
+    assert fake.params["threshold.g1_raw_vs_champion_ci_upper_max"] == "0.01"
+    assert fake.params["threshold.g1_filtered_unseen_minus_neutral_ci_upper_max"] == "0.02"
+    assert fake.params["threshold.g2_serving_channel_move_max"] == "0.02"
+    for k in ("run_dir", "model", "model_revision", "resolved_sha256", "plan_sha256"):
+        assert fake.params[f"champion_{k}"] == rep["champion"][k]
 
 
 @pytest.mark.parametrize(
@@ -473,6 +480,23 @@ def test_the_candidate_cannot_be_its_own_champion(
     same_file = (out, replies)
     with pytest.raises(bs.BrandSwapError, match="champion is the candidate"):
         bs.score(out, replies, _thresholds(), champion=same_file)
+
+
+def test_a_champion_with_the_candidate_adapter_is_refused(
+    planned: tuple[Path, dict[str, Any]], eval_path: Path, tmp_path: Path
+) -> None:
+    """Different replies, but the champion dir plans the candidate's adapter: still refused."""
+    out, meta = planned
+    champ_dir = tmp_path / "champ-probe"
+    bs.prepare(eval_path, champ_dir)
+    run = tmp_path / "champ-run"
+    run.mkdir()
+    (run / "resolved.yaml").write_text("model: m\nmodel_revision: r\nlora_rank: 64\n")
+    bs.plan(champ_dir, tmp_path / "adapter-good", run, name="champ")  # the candidate's adapter
+    champ = _replies(champ_dir / "champ.jsonl", _fill(meta, dict.fromkeys(bs.VARIANTS, CLEAN2)))
+    cand = _replies(tmp_path / "good.jsonl", _fill(meta, dict.fromkeys(bs.VARIANTS, CLEAN)))
+    with pytest.raises(bs.BrandSwapError, match="champion is the candidate"):
+        bs.score(out, cand, _thresholds(), champion=(champ_dir, champ))
 
 
 def test_real_brand_mention_rate(planned: tuple[Path, dict[str, Any]], tmp_path: Path) -> None:
