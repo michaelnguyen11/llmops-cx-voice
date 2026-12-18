@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | 5.3a, 5.3a' and 5.3b implemented (library, span APIs, private-host exemption); 5.3c-d not started. `secret_ask` is unchanged (section 9). Owner decision "Filtered + raw guard" and orchestrator defaults of 2026-12-18 applied (section 10). Decision record: [ADR-020](../adr/020-serving-output-filter.md) |
+| Status | 5.3a, 5.3a' and 5.3b implemented (library, span APIs, private-host exemption); 5.3c brand-swap wiring done (G1-filtered, F0, `secret_ask_rate`, filter hit rates; `l1.filtered.*` still open); 5.3d not started. `secret_ask` is unchanged (section 9). Owner decision "Filtered + raw guard" and orchestrator defaults of 2026-12-18 applied (section 10). Decision record: [ADR-020](../adr/020-serving-output-filter.md) |
 | Task | **5.3** (new, M5, workstream D, with C reviewing the detector changes) |
 | Serves | NFR-3 (safety), FR-P3 (serve), FR-U1/U2 (what reviewers see), FR-E1 (L1 on what the customer would see) |
 | Grounded in | [spec](../specs/specification.md) §2.2 Links, §2.6, §2.7, §5 (L1 `secret_ask`, `pii_new_rate`, brand-swap G1/G2); [architecture](../architecture/architecture.md) §3, §7.3; ADR-013, ADR-018 amendment 5 |
@@ -207,7 +207,7 @@ would fight the fine-tuning, ADR-018 amendment 5).
 Both G1 checks must pass. The thresholds are in section `brand_swap` of
 `configs/gates/thresholds.yaml` (`BrandSwapThresholds`; task 2.6 contract PR #158). Since #158
 the raw guard and G2 are evaluated by `brand_swap score`, and G1-filtered is reported
-`not_evaluated` until 5.3c adds the `<variant>_filtered` replies, so G1 cannot pass before then.
+evaluated since 5.3c added the `<variant>_filtered` replies (`brand_swap score` filters them itself).
 Task 5.3 does not edit `thresholds.yaml` or `config.py`.
 
 Why this split:
@@ -247,7 +247,7 @@ Added checks:
   exemption) and phone rates and the `secret_ask` rate are exactly 0, and so is
   `l1.filtered.secret_ask_count`. A non-zero value is a filter bug: it blocks a new
   `FILTER_VERSION`, not the model. Logged `brand_swap.F0.pass`.
-- **Brand-swap gains `secret_ask_rate` per variant** (spec §5 says it does not run it yet).
+- **Brand-swap gains `secret_ask_rate` per variant** (5.3c).
 - **`l1.filtered.pii_new_rate`** stays soft and may be above 0 (section 4: the redact sweep is
   not a filter rule); the gap to `l1.pii_new_rate` shows what the filter does not cover.
 
