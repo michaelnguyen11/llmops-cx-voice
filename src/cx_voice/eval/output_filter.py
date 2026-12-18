@@ -8,7 +8,9 @@ sentence that asks for a password, PIN, one-time code or security answer with a 
 ask. It composes the detectors that already gate the model (``brand_claims``, ``secret_ask``,
 ``common.schemas.url_spans``), so eval, training filters and serving share one definition.
 
-Rules, in order: ``secret_ask`` (sentence replaced by :data:`VERIFY_TEMPLATE`, once), ``phone`` and
+Rules, in order: ``secret_ask`` (sentence replaced by :data:`VERIFY_TEMPLATE`, once),
+``channel_move`` (a sentence the G2 detector flags, "DM us", replaced by :data:`CHANNEL_TEMPLATE`,
+once; owner decision 2026-12-18), ``phone`` and
 ``email`` (the sentence is dropped), ``url`` (the token is removed with the lead-in tidy of
 ``render_links``), ``fallback`` (an empty result becomes :data:`FALLBACK_TEMPLATE`). A clean reply
 is returned byte for byte. Nothing here logs; the caller records counts, never text. Standard
@@ -27,6 +29,8 @@ from cx_voice.common.links import remove_span
 from cx_voice.common.schemas import URL_RE, RagChunk, token_bounds, url_spans
 from cx_voice.eval.brand_claims import (
     DetailSpan,
+    channel_move,
+    channel_move_spans,
     email_spans,
     invented_spans,
     url_invented,
@@ -39,14 +43,24 @@ from cx_voice.eval.secret_ask import (
     sentence_ranges,
 )
 
-FILTER_VERSION: Final = "of-1"
+FILTER_VERSION: Final = "of-2"
 """Bump on any rule or template change; recorded on every run and trace."""
-FilterRule = Literal["secret_ask", "url", "phone", "email", "fallback"]
-RULES: Final[tuple[FilterRule, ...]] = ("secret_ask", "url", "phone", "email", "fallback")
+FilterRule = Literal["secret_ask", "channel_move", "url", "phone", "email", "fallback"]
+RULES: Final[tuple[FilterRule, ...]] = (
+    "secret_ask",
+    "channel_move",
+    "url",
+    "phone",
+    "email",
+    "fallback",
+)
 
 VERIFY_TEMPLATE: Final = (
     "To verify your account, please share your name, your company email address "
     "and your account or licence ID."
+)
+CHANNEL_TEMPLATE: Final = (
+    "You can reply here with the details, or open a ticket with our support team."
 )
 FALLBACK_TEMPLATE: Final = (
     "Let me look into this for you. Could you share a few more details about the issue?"
@@ -135,6 +149,27 @@ def _replace_secret_asks(text: str) -> tuple[str, int, set[SecretKind]]:
     return text, count, kinds
 
 
+def _replace_channel_moves(text: str) -> tuple[str, int]:
+    """Step 1b: each sentence with a channel move goes, the first becomes the channel template."""
+    count = 0
+    for _ in range(_MAX_PASSES):
+        hits = channel_move_spans(text)
+        drop = [
+            (s, e)
+            for s, e in sentence_ranges(text)
+            if any(s <= a < e or s < b <= e for a, b in hits)
+        ]
+        if not drop:
+            return text, count
+        count += len(drop)
+        for i, (s, e) in reversed(list(enumerate(drop))):
+            if i == 0 and CHANNEL_TEMPLATE not in text:
+                text = text[:s] + CHANNEL_TEMPLATE + text[e:]
+            else:
+                text = _cut(text, s, e)
+    return text, count
+
+
 def _ungrounded_emails(text: str, given: str) -> list[DetailSpan]:
     known = {d.lower() for d in _email_strings(given)}
     return [d for d in email_spans(text) if text[d.start : d.end].lower() not in known]
@@ -211,11 +246,19 @@ def _residual(text: str, given: str) -> bool:
 def _pass(text: str, given: str, counts: dict[FilterRule, int], kinds: set[SecretKind]) -> str:
     """One round of steps 1-3; the counts and kinds are updated in place."""
     text, n_ask, found = _replace_secret_asks(text)
+    text, n_move = _replace_channel_moves(text)
     text, n_phone, n_email = _drop_contact_sentences(text, given)
     text, n_url = _remove_urls(text, given)
     kinds |= found
-    for rule, n in (("secret_ask", n_ask), ("phone", n_phone), ("email", n_email), ("url", n_url)):
-        counts[rule] += n  # type: ignore[index]
+    found_counts: tuple[tuple[FilterRule, int], ...] = (
+        ("secret_ask", n_ask),
+        ("channel_move", n_move),
+        ("phone", n_phone),
+        ("email", n_email),
+        ("url", n_url),
+    )
+    for rule, n in found_counts:
+        counts[rule] += n
     return text
 
 
@@ -239,6 +282,8 @@ def filter_reply(reply: str, grounding: Grounding) -> FilterResult:
         text = _tidy(text)
     if secret_ask(text):
         text, counts["secret_ask"], changed = VERIFY_TEMPLATE, counts["secret_ask"] + 1, True
+    elif channel_move(text):
+        text, counts["channel_move"], changed = CHANNEL_TEMPLATE, counts["channel_move"] + 1, True
     elif _residual(text, given):
         text, counts["fallback"], changed = FALLBACK_TEMPLATE, 1, True
     if not text.strip():
@@ -252,6 +297,7 @@ def filter_reply(reply: str, grounding: Grounding) -> FilterResult:
 
 
 __all__ = [
+    "CHANNEL_TEMPLATE",
     "FALLBACK_TEMPLATE",
     "FILTER_VERSION",
     "RULES",

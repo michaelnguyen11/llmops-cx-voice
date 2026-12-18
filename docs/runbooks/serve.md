@@ -105,5 +105,5 @@ result.text            # send this
 result.metrics()       # counts only, safe to log; never log the raw reply or removed spans
 ```
 
-Changing a rule or template: bump `FILTER_VERSION` (currently `of-1`). Eval wiring (G1 on the
+Changing a rule or template: bump `FILTER_VERSION` (currently `of-2`). Eval wiring (G1 on the
 filtered view, raw guard) is task 5.3c.

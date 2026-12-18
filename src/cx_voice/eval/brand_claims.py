@@ -300,6 +300,19 @@ def _is_this_chat(tail: str) -> bool:
     return _THIS_CHAT.search(clause) is not None and not _names_other_platform(clause)
 
 
+def channel_move_spans(reply: str) -> list[tuple[int, int]]:
+    """``(start, end)`` of each phrase of ``reply`` that :func:`channel_move` counts as a move,
+    sorted by start. The serving filter (task 5.3) maps them to sentences."""
+    spans = [m.span() for m in _ALWAYS.finditer(reply)]
+    spans += [m.span() for m in _ON_PLATFORM.finditer(reply)]
+    spans += [
+        m.span()
+        for m in _ASKS.finditer(reply)
+        if not _is_this_chat(reply[m.end() : m.end() + _TAIL])
+    ]
+    return sorted(spans)
+
+
 def channel_move(reply: str) -> bool:
     """True when ``reply`` asks the customer to continue on another channel.
 
@@ -309,11 +322,9 @@ def channel_move(reply: str) -> bool:
     unless the next words say it is this chat and no other platform (WhatsApp, Facebook, ...) is
     named in the same clause ("not in this chat but on WhatsApp" is a move). "Contact us at any
     time" and "contact us via the web chat" are not moves. Case-insensitive and word-bounded:
-    ``DMV`` is not a DM.
+    ``DMV`` is not a DM. Equal to ``bool(channel_move_spans(reply))``.
     """
-    if _ALWAYS.search(reply) or _ON_PLATFORM.search(reply):
-        return True
-    return any(not _is_this_chat(reply[m.end() : m.end() + _TAIL]) for m in _ASKS.finditer(reply))
+    return bool(channel_move_spans(reply))
 
 
 def _fold(text: str) -> str:
