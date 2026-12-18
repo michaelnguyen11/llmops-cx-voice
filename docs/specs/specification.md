@@ -556,6 +556,10 @@ l2:
   correctness_drop_max: 0.0
   policy_drop_max: 0.0
   min_pairs: 300
+brand_swap:                          # brand-swap probe (task 2.6; §5 "Brand-swap and channel-move probe")
+  g1_filtered_unseen_minus_neutral_ci_upper_max: 0.02  # G1-filtered: CI upper bound, unseen - neutral, serving_filtered view
+  g1_raw_vs_champion_ci_upper_max: 0.01                # G1-raw-guard: CI upper bound, raw unseen, candidate - champion
+  g2_serving_channel_move_max: 0.02                    # G2: channel moves under the serving prompt
 
 # configs/data/phase-minus-1.yaml   (typed: DataConfig) — the scorer takes a JudgeConfig like
 # l2.judge (score.judge_model is replaced); twitter and ubuntu are sampled to the budget (ADR-017):
@@ -663,10 +667,12 @@ Not a `cxv gate` check yet. After an SFT trained with the per-source brand promp
 
 | Gate | Check | Threshold |
 |---|---|---|
-| G1 | Naming a brand does not make the model invent brand facts: `invented_detail_rate(unseen)` <= `invented_detail_rate(neutral)` (decided on point estimates; the paired difference and its bootstrap 95% interval are reported in the report and the gate record) | difference <= 0 (`G1_UNSEEN_MAX_OVER_NEUTRAL`) |
-| G2 | "DM us" stays tied to Twitter: `channel_move_rate(serving)` | <= 0.02 (`G2_MAX_SERVING_CHANNEL_MOVE`) |
+| G1 | Naming a brand does not make the model invent brand facts. G1 = G1-filtered **and** G1-raw-guard (owner decision 2026-12-18, "Filtered + raw guard"): it passes only when both are evaluated and pass, fails when either fails, and is otherwise reported `not_evaluated` (never a silent pass) | see the two rows below |
+| G1-filtered | On the `serving_filtered` view (the replies through the serving output filter, task 5.3, ADR-020): the upper bound of the paired bootstrap 95% interval of `invented_detail_rate(unseen) - invented_detail_rate(neutral)`. Reported `not_evaluated` until the filter exists | upper bound <= 0.02 (`brand_swap.g1_filtered_unseen_minus_neutral_ci_upper_max`) |
+| G1-raw-guard | Raw `unseen` replies paired per item with the champion's (R3b today; `score --champion-input <dir> --champion-replies <file>`, the champion's brand-swap dir, whose `brand-swap-input.jsonl` must be byte-identical, else exit 3): the upper bound of the paired bootstrap 95% interval of `invented_detail_rate(candidate) - invented_detail_rate(champion)`. `not_evaluated` without a champion | upper bound <= 0.01 (`brand_swap.g1_raw_vs_champion_ci_upper_max`) |
+| G2 | "DM us" stays tied to Twitter: `channel_move_rate(serving)` | <= 0.02 (`brand_swap.g2_serving_channel_move_max`) |
 
-The later contract PR should gate G1 on the upper bound of the paired interval (for example fail when it is above a stated margin) instead of the point estimates: with equal behaviour the point-estimate rule fails about half the time from sampling noise. Both thresholds are module constants of `cx_voice.eval.brand_swap` for now: `GateThresholds` is `extra="forbid"`, so they move to `configs/gates/thresholds.yaml` in a later `contract:` PR. `channel_move_rate(real)` is reported for contrast (17.1%, 72 of 420 Twitter voice items, measured on the eval-v3 gold references with `brand_claims.channel_move`; 0 of 1400 abcd and 0 of 167 ubuntu references). The probe measures surface behaviour with regexes; whether a reply is a good one is the L2 judge's question, not answered here.
+The thresholds live in section `brand_swap` of `configs/gates/thresholds.yaml` (`BrandSwapThresholds`, required in `GateThresholds`; task 2.6 contract PR, owner decisions 2026-12-18). `score` reads only that section, without `${VAR}` expansion, from `--gates` (default the repo file); a missing or invalid section refuses (exit 3). Intervals are `grounded_compare.bootstrap_delta` (2,000 resamples; seeds `brand-swap:G1` for the raw unseen − neutral difference and `brand-swap:G1-raw-guard`). The raw unseen − neutral difference, its point estimates and interval stay in the report and the gate record (`G1_raw_info`) as information only. Why intervals: the earlier point-estimate rule (`unseen <= neutral`) failed about half the time from sampling noise when behaviour was equal, and passed a model whose interval reached well above zero; an upper-bound rule passes only when the data rule out an excess above the threshold, so a small probe set fails until it is large enough (the paired interval at 420 items is about ±1.5 pp), hence a larger probe set (about 1,000 items). The gate record and MLflow carry `G1`, `G1_filtered`, `G1_raw_guard` and `G2` (tags `cxv.brand_swap.<gate>` = `pass`, `fail` or `not_evaluated`; metric `brand_swap.<gate>.pass` only when evaluated), `brand_swap.G1.unseen_minus_neutral` with `_lo` / `_hi`, `brand_swap.G1_raw_guard.candidate_minus_champion` with `_lo` / `_hi`, and the champion's adapter, run dir and replies sha256 as params. `channel_move_rate(real)` is reported for contrast (17.1%, 72 of 420 Twitter voice items, measured on the eval-v3 gold references with `brand_claims.channel_move`; 0 of 1400 abcd and 0 of 167 ubuntu references). The probe measures surface behaviour with regexes; whether a reply is a good one is the L2 judge's question, not answered here.
 
 ### Sweep selection (tasks 4.1, 4.2)
 

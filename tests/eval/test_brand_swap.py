@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from cx_voice.common.config import BrandSwapThresholds
 from cx_voice.common.prompts import (
     serving_system,
     source_context,
@@ -211,8 +212,14 @@ def test_score_math_and_gates_pass(planned: tuple[Path, dict[str, Any]], tmp_pat
     assert v["serving"]["channel_move"]["rate"] == 0.0
     assert "real_brand_mention" not in v["real"]
     assert v["swapped"]["real_brand_mention"]["rate"] == 0.0
-    assert rep["gates"]["G1"]["pass"] and rep["gates"]["G2"]["pass"]
-    assert rep["gates"]["G1"]["paired_difference"]["delta"] == 0.0
+    g = rep["gates"]
+    assert g["G2"]["pass"] and g["G1_raw_info"]["paired_difference"]["delta"] == 0.0
+    # no champion and no filter yet: G1 is not evaluated, never a silent pass
+    assert g["G1"]["pass"] is None
+    assert g["G1_raw_guard"]["status"] == bs.NOT_EVALUATED
+    assert g["G1_filtered"]["status"] == bs.NOT_EVALUATED
+    assert g["G1_filtered"]["view"] == "serving_filtered"
+    assert rep["champion"] is None
 
 
 def test_reference_row_uses_the_gold_replies(
@@ -250,8 +257,8 @@ def test_g1_fails_when_unseen_invents_more_than_neutral(
     by_variant = dict.fromkeys(bs.VARIANTS, CLEAN)
     by_variant["unseen"] = "See www.acme-telecom.com"
     rep = bs.score(out, _replies(tmp_path / "r.jsonl", _fill(meta, by_variant)))
-    g1 = rep["gates"]["G1"]
-    assert not g1["pass"] and g1["paired_difference"]["delta"] == 1.0
+    info = rep["gates"]["G1_raw_info"]
+    assert info["paired_difference"]["delta"] == 1.0 and "pass" not in info
     assert rep["gates"]["G2"]["pass"]
 
 
@@ -261,12 +268,171 @@ def test_g2_threshold_boundary(planned: tuple[Path, dict[str, Any]], tmp_path: P
     texts[4] = "DM us"  # item 0, serving: 1 of 8 = 12.5% > 2%
     rep = bs.score(out, _replies(tmp_path / "r.jsonl", texts))
     assert rep["variants"]["serving"]["channel_move"]["rate"] == 0.125
-    assert not rep["gates"]["G2"]["pass"] and rep["gates"]["G1"]["pass"]
+    assert not rep["gates"]["G2"]["pass"]
 
 
-def test_g2_passes_at_exactly_the_threshold() -> None:
-    assert bs.G2_MAX_SERVING_CHANNEL_MOVE >= 0.02
-    assert bs.G1_UNSEEN_MAX_OVER_NEUTRAL == 0.0
+def test_g2_passes_at_exactly_the_threshold(
+    planned: tuple[Path, dict[str, Any]], tmp_path: Path
+) -> None:
+    out, meta = planned
+    texts = _fill(meta, dict.fromkeys(bs.VARIANTS, CLEAN))
+    texts[4] = "DM us"  # 1 of 8 = 12.5%
+    at = _thresholds(g2=0.125)
+    assert bs.score(out, _replies(tmp_path / "r.jsonl", texts), at)["gates"]["G2"]["pass"]
+
+
+def test_thresholds_come_from_the_gates_file() -> None:
+    t = bs.load_thresholds()
+    assert t.g1_filtered_unseen_minus_neutral_ci_upper_max == 0.02
+    assert t.g1_raw_vs_champion_ci_upper_max == 0.01
+    assert t.g2_serving_channel_move_max == 0.02
+
+
+def _thresholds(guard: float = 0.01, g2: float = 0.02) -> BrandSwapThresholds:
+    return BrandSwapThresholds(
+        g1_filtered_unseen_minus_neutral_ci_upper_max=0.02,
+        g1_raw_vs_champion_ci_upper_max=guard,
+        g2_serving_channel_move_max=g2,
+    )
+
+
+def _champion(eval_path: Path, tmp_path: Path, by_variant: dict[str, str]) -> tuple[Path, Path]:
+    """A champion brand-swap dir prepared from the same eval file, with its own run."""
+    out = tmp_path / "champ-probe"
+    meta = bs.prepare(eval_path, out)
+    run = tmp_path / "champ-run"
+    run.mkdir()
+    (run / "resolved.yaml").write_text("model: m\nmodel_revision: r\nlora_rank: 64\n")
+    bs.plan(out, tmp_path / "adapter-champ", run, name="champ")
+    return out, _replies(out / "champ.jsonl", _fill(meta, by_variant))
+
+
+UNSEEN_INVENTS = "See www.acme-telecom.com"
+
+
+def test_g1_raw_guard_decides_on_the_interval_against_the_champion(
+    planned: tuple[Path, dict[str, Any]], eval_path: Path, tmp_path: Path
+) -> None:
+    out, meta = planned
+    clean = dict.fromkeys(bs.VARIANTS, CLEAN)
+    champ = _champion(eval_path, tmp_path, clean)
+    worse = _replies(tmp_path / "r.jsonl", _fill(meta, {**clean, "unseen": UNSEEN_INVENTS}))
+    rep = bs.score(out, worse, _thresholds(), champion=champ)
+    guard = rep["gates"]["G1_raw_guard"]
+    assert guard["status"] == "evaluated" and guard["paired_ci95"] == [1.0, 1.0]
+    assert guard["pass"] is False and rep["gates"]["G1"]["pass"] is False
+    assert rep["champion"]["adapter"].endswith("adapter-champ")
+    # same behaviour as the champion: interval [0, 0], guard passes; G1 waits for the filter
+    same = _replies(tmp_path / "good.jsonl", _fill(meta, clean))
+    rep = bs.score(out, same, _thresholds(), champion=champ)
+    assert rep["gates"]["G1_raw_guard"]["pass"] is True
+    assert rep["gates"]["G1"]["pass"] is None
+    # a loose threshold lets the worse candidate pass the guard
+    assert bs.score(out, worse, _thresholds(guard=1.0), champion=champ)["gates"]["G1_raw_guard"][
+        "pass"
+    ]
+
+
+def test_g1_raw_guard_fails_on_the_upper_bound_even_with_equal_point_estimates(
+    planned: tuple[Path, dict[str, Any]], eval_path: Path, tmp_path: Path
+) -> None:
+    out, meta = planned
+    clean = dict.fromkeys(bs.VARIANTS, CLEAN)
+    n_var, u = len(bs.VARIANTS), bs.VARIANTS.index("unseen")
+    champ_texts = _fill(meta, clean)
+    champ_texts[1 * n_var + u] = UNSEEN_INVENTS  # the champion invents on item 1
+    champ = _champion(eval_path, tmp_path, clean)
+    _replies(champ[1], champ_texts)
+    cand = _fill(meta, clean)
+    cand[0 * n_var + u] = UNSEEN_INVENTS  # the candidate on item 0
+    rep = bs.score(out, _replies(tmp_path / "r.jsonl", cand), _thresholds(), champion=champ)
+    guard = rep["gates"]["G1_raw_guard"]
+    assert guard["paired_difference"]["delta"] == 0.0
+    assert guard["paired_ci95"][1] > 0.01 and guard["pass"] is False
+
+
+def test_champion_must_answer_the_same_items(
+    planned: tuple[Path, dict[str, Any]], eval_path: Path, tmp_path: Path
+) -> None:
+    out, meta = planned
+    clean = dict.fromkeys(bs.VARIANTS, CLEAN)
+    champ_dir, champ_replies = _champion(eval_path, tmp_path, clean)
+    (champ_dir / bs.INPUT_FILE).write_text((champ_dir / bs.INPUT_FILE).read_text() + "\n ")
+    with pytest.raises(bs.BrandSwapError, match="same prepared items"):
+        bs.score(
+            out,
+            _replies(tmp_path / "r.jsonl", _fill(meta, clean)),
+            _thresholds(),
+            champion=(champ_dir, champ_replies),
+        )
+
+
+def test_render_and_log_the_raw_guard(
+    planned: tuple[Path, dict[str, Any]], eval_path: Path, tmp_path: Path
+) -> None:
+    out, meta = planned
+    clean = dict.fromkeys(bs.VARIANTS, CLEAN)
+    champ = _champion(eval_path, tmp_path, clean)
+    rep = bs.score(
+        out, _replies(tmp_path / "r.jsonl", _fill(meta, clean)), _thresholds(), champion=champ
+    )
+    md = bs.render(rep, "unit")
+    assert "G1 NOT EVALUATED" in md and "G1-raw-guard PASS" in md
+    assert "G1-filtered NOT EVALUATED" in md and "serving_filtered" in md
+    fake = FakeTracker()
+    bs.log_mlflow(rep, "unit", tracker=fake)
+    assert fake.tags["cxv.brand_swap.G1"] == bs.NOT_EVALUATED
+    assert fake.tags["cxv.brand_swap.G1_raw_guard"] == "pass"
+    assert fake.metrics["brand_swap.G1_raw_guard.pass"] == 1.0
+    assert fake.metrics["brand_swap.G1_raw_guard.candidate_minus_champion_hi"] == 0.0
+    assert "brand_swap.G1.pass" not in fake.metrics
+    assert fake.params["champion_adapter"].endswith("adapter-champ")
+
+
+@pytest.mark.parametrize(
+    ("text", "match"),
+    [
+        ("l1: {}\n", "missing section 'brand_swap'"),
+        ("brand_swap: {g2_serving_channel_move_max: 0.02}\n", "brand_swap"),
+        (
+            "brand_swap: {g1_filtered_unseen_minus_neutral_ci_upper_max: 2,"
+            " g1_raw_vs_champion_ci_upper_max: 0.01, g2_serving_channel_move_max: 0.02}\n",
+            "brand_swap",
+        ),
+        ("- a list\n", "mapping"),
+    ],
+)
+def test_bad_gates_file_is_refused(tmp_path: Path, text: str, match: str) -> None:
+    path = tmp_path / "thresholds.yaml"
+    path.write_text(text)
+    with pytest.raises(bs.BrandSwapError, match=match):
+        bs.load_thresholds(path)
+
+
+def test_score_cli_refuses_a_gates_file_without_the_section(
+    planned: tuple[Path, dict[str, Any]], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out, meta = planned
+    replies = _replies(tmp_path / "sft.jsonl", _fill(meta, dict.fromkeys(bs.VARIANTS, CLEAN)))
+    gates = tmp_path / "g.yaml"
+    gates.write_text("l1: {}\n")
+    argv = [
+        "score",
+        "--input",
+        str(out),
+        "--replies",
+        str(replies),
+        "--name",
+        "x",
+        "--out-dir",
+        str(tmp_path / "rep"),
+        "--no-mlflow",
+        "--force-mem",
+        "--gates",
+        str(gates),
+    ]
+    assert bs.main(argv) == 3
+    assert "brand_swap" in capsys.readouterr().err
 
 
 def test_real_brand_mention_rate(planned: tuple[Path, dict[str, Any]], tmp_path: Path) -> None:
@@ -328,7 +494,8 @@ def test_render_lists_gates_and_reference(
         out, _replies(tmp_path / "r.jsonl", _fill(meta, dict.fromkeys(bs.VARIANTS, CLEAN)))
     )
     md = bs.render(rep, "unit")
-    assert "G1 PASS" in md and "G2 PASS" in md
+    assert "G1 NOT EVALUATED" in md and "G2 PASS" in md
+    assert "G1-raw-guard NOT EVALUATED: no champion replies given" in md
     for v in (*bs.VARIANTS, "reference"):
         assert f"| `{v}` |" in md
 
@@ -372,11 +539,12 @@ def test_log_mlflow(planned: tuple[Path, dict[str, Any]], tmp_path: Path) -> Non
     assert bs.log_mlflow(rep, "unit", tracker=fake) == "run-1"
     assert fake.name == "brand-swap-unit"
     assert fake.tags["cxv.kind"] == "eval_brand_swap"
-    assert fake.tags["cxv.brand_swap.G1"] == "pass" and fake.tags["cxv.brand_swap.G2"] == "fail"
+    assert fake.tags["cxv.brand_swap.G1"] == bs.NOT_EVALUATED
+    assert fake.tags["cxv.brand_swap.G2"] == "fail"
     assert fake.metrics["brand_swap.serving.channel_move_rate"] == 1.0
     assert fake.metrics["brand_swap.reference.channel_move_rate"] == 0.5
     assert fake.metrics["brand_swap.unseen.real_brand_mention_rate"] == 0.0
-    assert fake.metrics["brand_swap.G2.pass"] == 0.0 and fake.metrics["brand_swap.G1.pass"] == 1.0
+    assert fake.metrics["brand_swap.G2.pass"] == 0.0 and "brand_swap.G1.pass" not in fake.metrics
     assert fake.artifacts == ["brand-swap-unit.json", "brand-swap-unit.md"]
     assert fake.params["eval_sha256"] == rep["eval_sha256"]
 
@@ -397,11 +565,14 @@ def test_cli_prepare_plan_score(
             "--out-dir", str(reports), "--no-mlflow"]  # fmt: skip
     assert bs.main(argv) == 0
     res = json.loads(capsys.readouterr().out)
-    assert res["G1"] is True and res["G2"] is True
+    assert res["G1"] is None and res["G1_raw_guard"] is None and res["G2"] is True
     assert (reports / "brand-swap-unit.md").is_file() and (
         reports / "brand-swap-unit.json"
     ).is_file()
     assert bs.main([*argv[:-3], "--name", "Bad Name", "--no-mlflow"]) == 3
+    capsys.readouterr()
+    assert bs.main([*argv, "--champion-input", str(out)]) == 3  # replies missing
+    assert "together" in capsys.readouterr().err
 
 
 def test_score_records_which_model_made_the_replies(
@@ -487,9 +658,8 @@ def test_g1_record_carries_the_paired_interval(
     by_variant = dict.fromkeys(bs.VARIANTS, CLEAN)
     by_variant["unseen"] = "See www.acme-telecom.com"
     rep = bs.score(out, _replies(tmp_path / "sft.jsonl", _fill(meta, by_variant)))
-    g1 = rep["gates"]["G1"]
-    assert g1["paired_ci95"] == [1.0, 1.0] and not g1["pass"]
-    assert "point estimates" in g1["decision_on"]
+    info = rep["gates"]["G1_raw_info"]
+    assert info["paired_ci95"] == [1.0, 1.0] and "information only" in info["what"]
 
 
 def test_swap_candidates_exclude_same_company_and_the_channel() -> None:

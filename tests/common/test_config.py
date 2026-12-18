@@ -11,6 +11,7 @@ import yaml
 from pydantic import BaseModel, ValidationError
 
 from cx_voice.common.config import (
+    BrandSwapThresholds,
     DataConfig,
     GateThresholds,
     JudgeConfig,
@@ -37,7 +38,10 @@ ENV = {"HF_ORG": "acme", "CXV_JUDGE_MODEL": "claude-judge"}
 # ADR-017 added score.max_turns and sources.*.sample. 1.6 (dev -> test rename) moved it from
 # e9456f83dcd1: the dumped data config now has ``split.test`` and the fixture val_dataset is
 # sft/test.jsonl. data_config_hash (build dirs, stage caches) keeps its legacy-name shim.
-GOLDEN_HASH = "8d355ece5593"
+# Task 2.6 contract PR (brand-swap gates move to thresholds.yaml) moved it from 8d355ece5593:
+# GateThresholds gained the required ``brand_swap`` section, so the fixture gained it too. The
+# hash function is unchanged (RAW_GOLDEN_HASH).
+GOLDEN_HASH = "955999deead8"
 RAW_GOLDEN_HASH = "5589b775d85f"
 
 
@@ -187,6 +191,37 @@ def test_gates_all_required() -> None:
     del g["l1"]["ifeval_drop_max"]
     with pytest.raises(ValidationError):
         GateThresholds.model_validate(g)
+    for key in (
+        "g1_filtered_unseen_minus_neutral_ci_upper_max",
+        "g1_raw_vs_champion_ci_upper_max",
+        "g2_serving_channel_move_max",
+    ):
+        g = _gates()
+        del g["brand_swap"][key]
+        with pytest.raises(ValidationError):
+            GateThresholds.model_validate(g)
+    g = _gates()
+    del g["brand_swap"]
+    with pytest.raises(ValidationError):
+        GateThresholds.model_validate(g)
+
+
+@pytest.mark.parametrize("value", [-0.01, 1.5])
+def test_brand_swap_thresholds_are_rates(value: float) -> None:
+    g = _gates()
+    g["brand_swap"]["g1_raw_vs_champion_ci_upper_max"] = value
+    with pytest.raises(ValidationError):
+        GateThresholds.model_validate(g)
+
+
+def test_repo_brand_swap_thresholds() -> None:
+    """Owner decision 2026-12-18 ("Filtered + raw guard"): G1-filtered CI upper bound 2 pp,
+    G1-raw-guard (candidate - champion) 1 pp; G2 unchanged at 2%."""
+    raw = yaml.safe_load((ROOT / "configs/gates/thresholds.yaml").read_text(encoding="utf-8"))
+    bs = BrandSwapThresholds.model_validate(raw["brand_swap"])
+    assert bs.g1_filtered_unseen_minus_neutral_ci_upper_max == 0.02
+    assert bs.g1_raw_vs_champion_ci_upper_max == 0.01
+    assert bs.g2_serving_channel_move_max == 0.02
 
 
 # --- serve ----------------------------------------------------------------------------------

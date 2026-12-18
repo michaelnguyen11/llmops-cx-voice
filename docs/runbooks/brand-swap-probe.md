@@ -56,11 +56,16 @@ counts). On the eval-v3 gold references `channel_move` flags 17.1% of the Twitte
 and is never "Twitter"; items whose real brand is Twitter are left out of the real-brand rate. The `reference` row is the
 gold replies through the same detectors.
 
-Gates (module constants in `brand_swap.py`, to move to `configs/gates/thresholds.yaml` in a
-contract PR):
+Gates (section `brand_swap` of `configs/gates/thresholds.yaml`; `score --gates <file>` reads
+another file). Each bound is the upper end of a paired bootstrap 95% interval:
 
-- G1: invented-detail rate of `unseen` <= that of `neutral`, decided on point estimates (the report
-  and the gate record add the paired difference with its bootstrap interval, informational).
+- G1 = G1-filtered and G1-raw-guard: fails when either fails, else `not_evaluated` while either is.
+- G1-filtered: on `serving_filtered` (the serving output filter, task 5.3), unseen - neutral
+  invented-detail rate <= 0.02. Not evaluated until the filter exists.
+- G1-raw-guard: raw `unseen` replies against the champion's, candidate - champion <= 0.01. Pass
+  the champion's brand-swap dir, prepared from the same eval file and seed:
+  `--champion-input <dir> --champion-replies <dir>/replies/sft.jsonl`.
+- The raw unseen - neutral difference is in the report for information.
 - G2: channel-move rate of `serving` <= 0.02.
 
 The detectors are regexes: a hit is a flag to read, not a verdict on reply quality.
