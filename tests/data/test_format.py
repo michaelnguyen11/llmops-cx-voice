@@ -1422,3 +1422,68 @@ def test_contact_targets_stay_outside_train(monkeypatch: pytest.MonkeyPatch, spl
     kept = [r.messages[-1].content for r in ds.sft_test]
     kept += [getattr(it, "reference", None) for it in ds.eval_items]
     assert target in kept
+
+
+# --- probe exclusion (task 1.6, resources/eval_holdout) -------------------------------------
+
+
+def _probe_convs() -> list[Conversation]:
+    turns = (
+        ("customer", "My parcel never came."),
+        ("agent", "Sorry about that, could you tell us your order number?"),
+        ("customer", "It is 12345."),
+        ("agent", "Thanks, I have raised a ticket for you now."),
+    )
+    return [mk("probe", *turns, source="twitter"), mk("other", *turns, source="twitter")]
+
+
+@pytest.mark.parametrize("split", ["train", "test"])
+def test_probe_conversations_give_no_train_or_test_rows(
+    monkeypatch: pytest.MonkeyPatch, split: str
+) -> None:
+    monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: split)
+    probe, other = _probe_convs()
+    monkeypatch.setattr(fmt, "probe_excluded_ids", lambda: frozenset({probe.conversation_id}))
+    ds = format_dataset(
+        [probe, other], make_cfg(), eval_version=1, persona=PERSONA, strict_mix=False
+    )
+    plain = format_dataset([other], make_cfg(), eval_version=1, persona=PERSONA, strict_mix=False)
+    rows = ds.sft_train + ds.sft_test + ds.opsd_voice
+    assert rows and all(r.id.startswith(other.conversation_id) for r in rows)
+    assert len(ds.sft_train) == len(plain.sft_train) and len(ds.sft_test) == len(plain.sft_test)
+    rep = FormatReport()
+    format_dataset([probe], make_cfg(), eval_version=1, persona=PERSONA, report=rep,
+                   strict_mix=False)  # fmt: skip
+    scratch = FormatReport()
+    if split == "train":  # before the mix sample: every row the conversation would give
+        per_conv = len(fmt.sft_rows(probe, scratch, None, drop_channel_move=True, strip_names=True))
+        per_conv += len(fmt.opsd_voice_rows(probe, PERSONA, scratch, None, strip_names=True))
+    else:
+        per_conv = len(fmt.sft_rows(probe, scratch, None))
+    assert rep.skipped["probe_excluded"] == per_conv > 0
+    assert rep.skipped["probe_excluded.twitter"] == per_conv
+    assert rep.skipped["probe_excluded_conversations"] == 1
+
+
+def test_probe_conversations_keep_their_eval_items(monkeypatch: pytest.MonkeyPatch) -> None:
+    """eval-v3's own probe conversations must still build eval-v3 byte for byte."""
+    monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: "eval")
+    probe, _ = _probe_convs()
+    monkeypatch.setattr(fmt, "probe_excluded_ids", lambda: frozenset({probe.conversation_id}))
+    rep = FormatReport()
+    ds = format_dataset([probe], make_cfg(), eval_version=1, persona=PERSONA, report=rep,
+                        strict_mix=False)  # fmt: skip
+    monkeypatch.setattr(fmt, "probe_excluded_ids", lambda: frozenset())
+    plain = format_dataset([probe], make_cfg(), eval_version=1, persona=PERSONA, strict_mix=False)
+    assert ds.eval_items == plain.eval_items and ds.eval_items
+    assert rep.skipped["probe_excluded"] == 0
+
+
+def test_probe_exclusion_list_is_checked_in_and_parsed(tmp_path: Path) -> None:
+    ids = fmt.probe_excluded_ids()
+    assert len(ids) == 485 and all(i.startswith("twitter:") for i in ids)
+    f = tmp_path / "ids.txt"
+    f.write_text("# comment\n\n  twitter:a  \ntwitter:b\n")
+    assert fmt.probe_excluded_ids(f) == frozenset({"twitter:a", "twitter:b"})
+    with pytest.raises(FileNotFoundError):
+        fmt.probe_excluded_ids(tmp_path / "missing.txt")
