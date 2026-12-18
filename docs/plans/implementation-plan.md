@@ -129,6 +129,7 @@ Owner decision (2026-12-08): remove everything from the previous setup and rebui
 |---|---|---|---|
 | 5.1 | `cxv publish`: queued `swift export --merge_lora`, push `adapter/` + `merged/`, tag `vK`, model card | 1 | Not started |
 | 5.2 | `cxv serve set-stage`: alias + restart `cx-voice-serve` at `vK` + smoke; rollback drill | 1 | Not started |
+| 5.3 | Serving output filter (NFR-3, FR-P3): host-side `eval.output_filter.filter_reply` after `render_links`; removes contacts and URLs not in the grounding, replaces secret asks with a verification template; reuses the `secret_ask` and `brand_claims` detectors; eval reports `l1.filtered.*` and brand-swap `serving_filtered` (gates stay raw). Design: `docs/design/serving-output-filter.md`, ADR-020 | 2 | Proposed (design) |
 
 ### M6 UAT and feedback
 | # | Task | Est. | Status |

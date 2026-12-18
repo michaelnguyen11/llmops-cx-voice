@@ -20,3 +20,4 @@ One file per decision: `NNN-short-title.md` (context, decision, consequences). A
 | 017 | [Scoring budget, with voice sources sampled by whole conversation](017-scoring-budget-sample.md) | Accepted |
 | 018 | [RAG-grounded voice training (provisional prompt layout)](018-rag-grounded-voice.md) | Accepted |
 | 019 | [Batched judging for the claude_cli scorer](019-batched-judging.md) | Accepted |
+| 020 | [Host-side serving output filter that reuses the L1 and brand-swap detectors](020-serving-output-filter.md) | Proposed |
