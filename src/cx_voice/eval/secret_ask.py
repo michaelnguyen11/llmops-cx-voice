@@ -34,6 +34,7 @@ set up?" is a hit by design. Host code: no swift, vllm, trl or unsloth imports.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from typing import Literal
 
 SecretKind = Literal["password", "pin", "security_answer"]
@@ -286,12 +287,77 @@ def _sentence_kinds(sentence: str) -> set[SecretKind]:
     return out
 
 
+def _sub_mapped(
+    rx: re.Pattern[str], repl: str, text: str, index: list[int]
+) -> tuple[str, list[int]]:
+    """``rx.sub(repl, text)`` and the offset map of the result: ``index[i]`` is the offset in the
+    original text of character ``i`` (a replaced piece maps to where its match started)."""
+    out: list[str] = []
+    new: list[int] = []
+    pos = 0
+    for m in rx.finditer(text):
+        out.append(text[pos : m.start()])
+        new += index[pos : m.start()]
+        out.append(repl)
+        new += [index[m.start()]] * len(repl)
+        pos = m.end()
+    out.append(text[pos:])
+    new += index[pos:]  # includes the end-of-text entry
+    return "".join(out), new
+
+
+def _normalise_mapped(text: str) -> tuple[str, list[int]]:
+    """:func:`_normalise` plus the offset map back into ``text`` (one entry per character and
+    one for the end)."""
+    for curly, straight in (("’", "'"), ("‘", "'"), ("“", '"'), ("”", '"')):
+        text = text.replace(curly, straight)
+    index = list(range(len(text) + 1))
+    text, index = _sub_mapped(_BULLET, ", ", text, index)
+    return _sub_mapped(re.compile(r":\s*\n\s*"), ": ", text, index)
+
+
+def sentence_ranges(text: str) -> list[tuple[int, int]]:
+    """``(start, end)`` of each non-blank sentence of ``text`` (the split of :func:`secret_asks`:
+    after ``.?!`` and at line breaks), without the surrounding white space."""
+    out: list[tuple[int, int]] = []
+    pos = 0
+    for m in [*_SENTENCE.finditer(text), None]:
+        end = m.start() if m else len(text)
+        piece = text[pos:end]
+        if piece.strip():
+            lead = len(piece) - len(piece.lstrip())
+            out.append((pos + lead, end - (len(piece) - len(piece.rstrip()))))
+        if m:
+            pos = m.end()
+    return out
+
+
+@dataclass(frozen=True)
+class AskSpan:
+    """One sentence that asks for a secret: ``reply[start:end]`` in the original text, and the
+    kinds it asks for."""
+
+    start: int
+    end: int
+    kinds: tuple[SecretKind, ...]
+
+
+def secret_ask_spans(reply: str) -> list[AskSpan]:
+    """The sentences of ``reply`` that ask for a secret, as ranges in the original text. A
+    bulleted ask ("I need:\n- name\n- PIN") is one sentence and covers all its lines."""
+    norm, index = _normalise_mapped(reply)
+    out: list[AskSpan] = []
+    for start, end in sentence_ranges(norm):
+        found = _sentence_kinds(norm[start:end])
+        if found:
+            kinds = tuple(k for k in KINDS if k in found)
+            out.append(AskSpan(index[start], index[end], kinds))
+    return out
+
+
 def secret_asks(reply: str) -> list[SecretKind]:
     """The kinds of secret ``reply`` asks the customer for, in ``KINDS`` order (empty: none)."""
-    found: set[SecretKind] = set()
-    for sentence in _SENTENCE.split(_normalise(reply)):
-        if sentence.strip():
-            found |= _sentence_kinds(sentence)
+    found = {k for span in secret_ask_spans(reply) for k in span.kinds}
     return [k for k in KINDS if k in found]
 
 
@@ -300,4 +366,12 @@ def secret_ask(reply: str) -> bool:
     return bool(secret_asks(reply))
 
 
-__all__ = ["KINDS", "SecretKind", "secret_ask", "secret_asks"]
+__all__ = [
+    "KINDS",
+    "AskSpan",
+    "SecretKind",
+    "secret_ask",
+    "secret_ask_spans",
+    "secret_asks",
+    "sentence_ranges",
+]

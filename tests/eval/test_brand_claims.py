@@ -245,3 +245,50 @@ def test_brand_mentions_negative() -> None:
     assert not brand_mentions("hello", [])
     assert not brand_mentions("hello", [""])
     assert not brand_mentions("go2 away", ["O2"])
+
+
+# --- task 5.3a/5.3a': private-host exemption and span APIs --------------------------------
+
+PRIVATE_URLS = [
+    "https://localhost:8008",
+    "http://127.0.0.1/x",
+    "http://127.200.3.4:81/x",
+    "https://10.0.0.7/console",
+    "http://172.16.0.1",
+    "http://172.31.9.9/a",
+    "https://192.168.1.10:8443/login",
+]
+PUBLIC_URLS = [
+    "http://172.32.0.1/x",
+    "http://172.15.0.1/x",
+    "https://8.8.8.8/x",
+    "https://192.169.1.1/x",
+    "https://printer.local/x",
+    "http://[::1]:80/x",
+    "https://localhost.example.com/x",
+]
+
+
+@pytest.mark.parametrize("url", PRIVATE_URLS)
+def test_private_host_urls_are_not_invented(url: str) -> None:
+    assert "url" not in detail_flags(f"Open {url} to sign in.", "")
+
+
+@pytest.mark.parametrize("url", PUBLIC_URLS)
+def test_other_hosts_stay_invented(url: str) -> None:
+    assert "url" in detail_flags(f"Open {url} to sign in.", "")
+
+
+def test_invented_spans_positions_and_context() -> None:
+    from cx_voice.eval.brand_claims import email_spans, invented_spans
+
+    reply = "Call 202-555-0143 or see https://x.com/a today."
+    spans = invented_spans(reply, "")
+    assert [(d.category, reply[d.start : d.end]) for d in spans] == [
+        ("phone", "202-555-0143"),
+        ("url", "https://x.com/a"),
+    ]
+    assert invented_spans(reply, "202 555 0143 and https://x.com/a") == []
+    assert [d.category for d in invented_spans(reply, "", ("url",))] == ["url"]
+    mail = "Write a.b@x.org now"
+    assert [mail[d.start : d.end] for d in email_spans(mail)] == ["a.b@x.org"]
