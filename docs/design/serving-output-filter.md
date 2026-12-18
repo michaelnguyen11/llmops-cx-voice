@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | 5.3a, 5.3a' and 5.3b implemented (library, span APIs, private-host exemption); 5.3c-d not started. `secret_ask` is unchanged (section 9). Owner decision "Filtered + raw guard" and orchestrator defaults of 2026-12-18 applied (section 10). Decision record: [ADR-020](../adr/020-serving-output-filter.md) |
+| Status | 5.3a, 5.3a' and 5.3b implemented (library, span APIs, private-host exemption); 5.3e (`of-2`, channel-move rewrite) implemented; 5.3c-d not started. `secret_ask` is unchanged (section 9). Owner decision "Filtered + raw guard" and orchestrator defaults of 2026-12-18 applied (section 10). Decision record: [ADR-020](../adr/020-serving-output-filter.md) |
 | Task | **5.3** (new, M5, workstream D, with C reviewing the detector changes) |
 | Serves | NFR-3 (safety), FR-P3 (serve), FR-U1/U2 (what reviewers see), FR-E1 (L1 on what the customer would see) |
 | Grounded in | [spec](../specs/specification.md) §2.2 Links, §2.6, §2.7, §5 (L1 `secret_ask`, `pii_new_rate`, brand-swap G1/G2); [architecture](../architecture/architecture.md) §3, §7.3; ADR-013, ADR-018 amendment 5 |
@@ -154,8 +154,8 @@ brand-swap scoring is CPU only, so R3b and later candidates are re-scored when 5
 grounded path `render_links` still strips every raw URL, a private one included (ADR-018
 amendment 5 is unchanged); the exemption only matters on the plain voice path.
 
-Not in scope for `of-1`: price, hours and policy claims (G1 categories, an L2 correctness matter,
-not contact data), channel moves ("DM us": G2, a possible later rule), SSNs and the
+Not in scope for `of-1` / `of-2`: price, hours and policy claims (G1 categories, an L2 correctness matter,
+not contact data), SSNs and the
 keyword-driven `data.redact` phone sweep behind `pii_new_rate` (it flags KB, ticket and licence
 numbers, section 9; it stays a reported residual, see section 6).
 
@@ -171,6 +171,16 @@ Applied in this order, each on the output of the previous step:
    No "we will never ask for your password ..." line (orchestrator default 2026-12-18). The
    template was checked against the current detectors: no `secret_ask`, contact, URL,
    channel-move or `claims_human` hit.
+1b. **Channel move → template, sentence level (`of-2`).** Every sentence that holds a phrase of
+   `brand_claims.channel_move_spans` (the G2 detector: "DM us", "send us a private message",
+   "message us privately", "contact us on Facebook"; `channel_move(x)` is exactly
+   `bool(channel_move_spans(x))`) is removed; the first becomes `CHANNEL_TEMPLATE`, once per reply:
+
+   > You can reply here with the details, or open a ticket with our support team.
+
+   No URL, phone or email in it; it passes `secret_ask`, contact and channel-move detectors.
+   Mentions the detector does not flag ("contact us at any time", "message us here in this chat")
+   are untouched. Rule name `channel_move`.
 2. **Ungrounded phone or email → drop the sentence.** Contact sentences are almost always about
    the contact ("Call us at +1 ... for urgent issues."); removing only the span leaves a broken
    instruction ("Call us for urgent issues." with no number, or "email us at ."). The sentence
@@ -182,7 +192,8 @@ Applied in this order, each on the output of the previous step:
    is the same token).
 4. **Empty → fallback.** If the text is blank, return `FALLBACK_TEMPLATE`
    (*"Let me look into this for you. Could you share a few more details about the issue?"*),
-   rule `fallback`. ADR-018 already requires serving never to send an empty render.
+   rule `fallback`. ADR-018 already requires serving never to send an empty render. The final
+   guard also sends `CHANNEL_TEMPLATE` if a channel-move hit still remains after the rounds.
 
 No visible masks (`[phone removed]`): a mask in a customer message reads as a system error and
 tells a phishing tester what was caught. Reviewers see what was filtered from the flags (section
@@ -358,6 +369,14 @@ Other risks:
 | 5 | Fixed OPSWAT contact allowlist | None yet: grounding only; revisit when the owner supplies the official contacts | Orchestrator default |
 | 6 | "Enter your current password, then your new password." | Stays a `secret_ask` hit: known false positive (section 9); the exemption was reverted because it let real asks through | PR #157 review |
 
+**Amendment `of-2` (owner, 2026-12-18, "Filter fixes DM asks").** The serving filter also
+rewrites channel-move asks (section 5, step 1b). Consequences: F0 (the filtered-view check)
+includes the channel-move rule; brand-swap G2 (`channel_move_rate(serving)`) is judged on the
+filtered serving replies, so it measures what the customer sees (the raw rate stays reported).
+That wiring, and any threshold change, is 5.3c and a separate `contract:` PR; this change does
+not touch `thresholds.yaml` or the gate logic. A new `FILTER_VERSION` means G1 and G2 are
+re-scored before a gated model serves.
+
 ## 11. Work breakdown (task 5.3)
 
 | Step | Owner WS / agent | Paths |
@@ -367,6 +386,7 @@ Other risks:
 | 5.3a' `brand_claims.private_host` + url exemption (strict: no `@`, digits-only port, only `/` after the host); the R3b and later brand-swap re-score moves to 5.3c | C / implementer | `src/cx_voice/eval/brand_claims.py` |
 | 5.3c eval wiring: `<variant>_filtered`, G1 on filtered with interval rule, `l1.filtered.*`, `secret_ask_rate` in brand-swap, F0 (thresholds, interval rule and raw guard vs champion are in #158; 5.3c computes the filtered pair it reads) | C / ml-engineer (interval and pairing), implementer | `src/cx_voice/eval/brand_swap.py`, `select_l1.py`, `grounded_l1.py` |
 | 5.3d UAT call, filtered history, trace tags | E (inside 6.1 / 6.2) | `uat/` |
+| 5.3e `of-2`: `channel_move_spans`, `CHANNEL_TEMPLATE`, `channel_move` rule | D / implementer | `src/cx_voice/eval/output_filter.py`, `brand_claims.py`, `tests/eval/` |
 | Done here | architect | must-hit tests for the password-change phrasings; spec §5; ADR-020 |
 
 Branches `ws/d-serve/5.3a` ... `ws/d-serve/5.3c`, `ws/e-uat/6.1` for the app. Commits

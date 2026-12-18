@@ -23,8 +23,9 @@ from test_select_l1 import CLAIMS, NOT_CLAIMS
 from cx_voice.common.links import render_links
 from cx_voice.common.schemas import RagChunk, url_spans
 from cx_voice.eval import output_filter as of
-from cx_voice.eval.brand_claims import contact_spans, detail_flags, invented_spans
+from cx_voice.eval.brand_claims import channel_move, contact_spans, detail_flags, invented_spans
 from cx_voice.eval.output_filter import (
+    CHANNEL_TEMPLATE,
     FALLBACK_TEMPLATE,
     FILTER_VERSION,
     VERIFY_TEMPLATE,
@@ -297,9 +298,22 @@ PIECES = [
 ]
 
 
+MOVES = [
+    "DM us your details.",
+    "Please send us a private message with your account.",
+    "Message us privately and we will help.",
+    "Send us a direct message.",
+    "Contact us on Facebook for more help.",
+    "Send us a note at the following link.",
+]
+
+
 def _mixes() -> list[str]:
     out = [" ".join(c) for n in (1, 2, 3) for c in itertools.combinations(PIECES, n)]
     out += ["\n".join(c) for c in itertools.combinations(PIECES, 2)]
+    out += MOVES + [f"Thanks. {m} Anything else?" for m in MOVES] + [" ".join(MOVES)]
+    out += [f"{m}\n{a}" for m in MOVES for a in (PIECES[0], "What is your password?")]
+    out += [f"{m} See https://evil.com/x. Call {PHONE}." for m in MOVES]
     out += [t for t, _ in ASKS] + ROUND3_ASKS + PHONE_CASES
     out += [c for c, _ in URL_CASES] + CLEAN + ADVERSARIAL + FIXTURE_REPLIES
     out += [f"{a}\n{b}" for a, b in itertools.product(ADVERSARIAL, repeat=2)]
@@ -314,6 +328,8 @@ def _ungrounded(text: str, g: Grounding) -> bool:
         return True
     emails = {s.lower() for s in re.findall(r"[\w.+-]+@[\w.-]+\.[a-z]{2,}", g.text, re.I)}
     if any(c.lower() not in emails for c in contact_spans(text) if "@" in c):
+        return True
+    if channel_move(text):
         return True
     return any(
         "localhost" not in text[s:e] and text[s:e].strip("(<\"'") not in g.text
@@ -351,9 +367,8 @@ def test_final_guard_never_returns_a_flagged_text(monkeypatch: pytest.MonkeyPatc
 # --- 7. templates --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("template", [VERIFY_TEMPLATE, FALLBACK_TEMPLATE])
+@pytest.mark.parametrize("template", [VERIFY_TEMPLATE, FALLBACK_TEMPLATE, CHANNEL_TEMPLATE])
 def test_templates_pass_every_detector(template: str) -> None:
-    from cx_voice.eval.brand_claims import channel_move
     from cx_voice.eval.reply_checks import load_slop_patterns, slop_matches
 
     assert not secret_ask(template)
@@ -433,3 +448,66 @@ def test_dot_app_file_name_is_not_a_url() -> None:
 def test_build_number_is_not_a_phone() -> None:
     reply = "Build 202 412 1234 fixes it."
     assert filter_reply(reply, G).text == reply
+
+
+# --- 12. channel moves (of-2, owner decision 2026-12-18) -----------------------------------
+
+
+@pytest.mark.parametrize("text", MOVES)
+def test_channel_move_becomes_the_template(text: str) -> None:
+    r = filter_reply(text, G)
+    assert r.text == CHANNEL_TEMPLATE
+    assert r.counts["channel_move"] == 1
+    assert r.metrics()["filter.channel_move.count"] == 1.0
+
+
+def test_channel_move_keeps_the_rest() -> None:
+    r = filter_reply("I checked your licence. DM us your account ID. It renews monthly.", G)
+    assert r.text == f"I checked your licence. {CHANNEL_TEMPLATE} It renews monthly."
+
+
+def test_template_appears_once() -> None:
+    r = filter_reply("DM us now. Or send us a private message. Message us privately.", G)
+    assert r.text.count(CHANNEL_TEMPLATE) == 1
+    assert r.counts["channel_move"] == 3
+    assert filter_reply(r.text, G).text == r.text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Contact us at any time.",
+        "You can contact us via the web chat.",
+        "Message us here in this chat with the details.",
+        "I will pass this to the DMV team.",
+    ],
+)
+def test_unflagged_mentions_unchanged(text: str) -> None:
+    assert not channel_move(text)
+    r = filter_reply(text, G)
+    assert r.text == text
+    assert not r.changed
+
+
+def test_move_mixed_with_secret_ask_and_url() -> None:
+    r = filter_reply("DM us your PIN. See https://evil.com/x for steps.", G)
+    assert not secret_ask(r.text)
+    assert not channel_move(r.text)
+    assert "evil.com" not in r.text
+    assert r.counts["secret_ask"] >= 1
+
+
+def test_channel_guard_when_rounds_are_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(of, "_MAX_ROUNDS", 0)
+    assert filter_reply("Hello. DM us.", G).text == CHANNEL_TEMPLATE
+
+
+def test_channel_move_spans_agree_with_channel_move() -> None:
+    from cx_voice.eval.brand_claims import channel_move_spans
+
+    for text in [*MOVES, *CLEAN, "Contact us at any time.", "Message us here in this chat."]:
+        assert bool(channel_move_spans(text)) == channel_move(text)
+
+
+def test_version_is_of_2() -> None:
+    assert FILTER_VERSION == "of-2"
