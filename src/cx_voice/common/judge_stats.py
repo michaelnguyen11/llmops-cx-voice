@@ -43,6 +43,7 @@ def stats_metrics(prefix: str, stats: CallStats, items: int | None = None) -> di
         f"{prefix}.latency_p95_s": percentile(stats.latencies_s, 0.95),
         f"{prefix}.fallback_items": float(stats.fallback_items),
         f"{prefix}.retries": float(stats.retries),
+        f"{prefix}.refused_items": float(stats.refused_items),
     }
     if stats.call_tokens:
         tokens = [float(t) for t in stats.call_tokens]

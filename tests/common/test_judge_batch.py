@@ -14,6 +14,7 @@ from test_judge_cli import SCHEMA, FakeRunner, Out, envelope, proc
 
 from cx_voice.common import judge_cli
 from cx_voice.common.judge import (
+    JudgeError,
     JudgeItem,
     JudgeSpec,
     JudgeStore,
@@ -304,3 +305,111 @@ def test_estimate_for_batches() -> None:
     est = estimate_cli_run(50_000, 4, batch_size=20)
     assert est.n_calls == 2500 and "50000 items in batches of 20" in est.describe()
     assert estimate_cli_run(50_000, 4).n_calls == 50_000
+
+
+# --- model safeguard refusals (2026-12-17) -----------------------------------------------------
+
+REFUSAL_TEXT = (
+    "API Error: Opus 5.5's safeguards flagged this message (https://www.anthropic.com/legal/aup)."
+    "\n\nIt looked like a request for Claude's internal reasoning..."
+)
+
+
+def refusal(is_error: bool = True) -> str:
+    return envelope(
+        is_error=is_error,
+        stop_reason="refusal",
+        structured_output=None,
+        result=REFUSAL_TEXT,
+        usage={"input_tokens": 4, "output_tokens": 0},
+    )
+
+
+def test_refusal_envelope_is_classified_by_stop_reason_or_text() -> None:
+    by_reason = judge_cli.parse_envelope(refusal(), Out)
+    assert by_reason.kind == "refused" and by_reason.detail == "refused"
+    text_only = judge_cli.parse_envelope(
+        envelope(is_error=True, structured_output=None, result=REFUSAL_TEXT), Out
+    )
+    assert text_only.kind == "refused"
+    assert by_reason.usage.output_tokens == 0
+    flag_only = judge_cli.parse_envelope(refusal(is_error=False), Out)
+    assert flag_only.kind == "refused"
+
+
+def test_single_refusal_is_stored_unscored_without_retry(tmp_path: Path) -> None:
+    store = JudgeStore(tmp_path / "run", spec(1))
+    runner = FakeRunner([refusal()])
+    judge = ClaudeCliJudge(
+        spec(1), store=store, runner=runner, concurrency=1, environ={"PATH": "/usr/bin"}
+    )
+    it = items(1)
+    got = judge.run(it)
+    assert runner.scoring_calls == 1  # no retry
+    v = got["t0"]
+    assert not v.scored and v.reason == "refused" and not v.retryable
+    stored = store.get(it[0])
+    assert stored is not None and stored.reason == "refused"
+    assert judge.call_stats().refused_items == 1
+    again = ClaudeCliJudge(
+        spec(1), store=store, runner=FakeRunner(), concurrency=1, environ={"PATH": "/usr/bin"}
+    )
+    assert again.run(it)["t0"].reason == "refused"  # resume: not called again
+
+
+def test_refused_batch_falls_back_to_singles_with_mixed_outcomes(tmp_path: Path) -> None:
+    store = JudgeStore(tmp_path / "run", spec(3))
+    # batch call refused; then singles: t0 ok, t1 refused, t2 ok
+    runner = BatchRunner([refusal(), envelope(), refusal(), envelope()])
+    got = make(runner, store, size=3).run(items(3))
+    assert runner.scoring_calls == 4
+    assert got["t0"].scored and got["t2"].scored
+    assert got["t1"].reason == "refused" and not got["t1"].retryable
+
+
+def test_refused_batch_stats_count_only_refused_items() -> None:
+    runner = BatchRunner([refusal(), envelope(), refusal(), envelope()])
+    judge = make(runner, None, size=3)
+    judge.run(items(3))
+    stats = judge.call_stats()
+    assert stats.refused_items == 1 and stats.fallback_items == 3 and stats.calls == 4
+
+
+def test_refusals_do_not_trip_the_consecutive_failure_stop() -> None:
+    n = judge_cli.MAX_CONSECUTIVE_FAILURES * 3
+    runner = FakeRunner([refusal()] * n)
+    judge = make_single(runner)
+    got = judge.run(items_n(n))
+    assert len(got) == n and all(v.reason == "refused" for v in got.values())
+    assert runner.scoring_calls == n
+    assert judge.call_stats().refused_items == n
+
+
+def test_refusals_do_not_reset_or_add_to_real_failure_count() -> None:
+    k = judge_cli.MAX_CONSECUTIVE_FAILURES
+    # 9 real failures (x2 attempts each) interleaved with refusals still stop at the 10th failure
+    replies: list[str] = []
+    for _ in range(k):
+        replies += ["x", "x", refusal()]
+    runner = FakeRunner(replies)
+    with pytest.raises(JudgeError, match="in a row"):
+        make_single(runner).run(items_n(k * 2))
+
+
+def test_refused_count_adds_and_round_trips() -> None:
+    a = judge_cli.CallStats(refused_items=2)
+    b = judge_cli.CallStats(refused_items=3)
+    assert (a + b).refused_items == 5
+    assert judge_cli.CallStats.from_json((a + b).to_json()).refused_items == 5
+    legacy = {k: v for k, v in a.to_json().items() if k != "refused_items"}
+    assert judge_cli.CallStats.from_json(legacy).refused_items == 0
+
+
+def make_single(runner: FakeRunner) -> ClaudeCliJudge:
+    return ClaudeCliJudge(
+        spec(1), store=None, runner=runner, concurrency=1, environ={"PATH": "/usr/bin"}
+    )
+
+
+def items_n(n: int) -> list[JudgeItem]:
+    return items(n)
