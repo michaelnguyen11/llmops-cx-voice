@@ -42,3 +42,7 @@ Training filters (v3f secret asks, v3h contact targets) lower the rate of replie
 - **WS A, B:** none. No dataset, swift config or retrain.
 - **Contracts:** none. `common/schemas.py` and `common/config.py` are unchanged; `FeedbackRecord.flags` is already a free list and the filter fields live on traces.
 - **Risk:** false positives on `.app` / `.io` file names and phone-shaped ticket or build numbers; echo of customer-supplied URLs (design note section 9). Decisions: design note section 10.
+
+## Amendment 1 (2026-12-18): channel moves, filter version of-2
+
+Owner decision "Filter fixes DM asks": `filter_reply` also replaces a sentence the G2 channel-move detector flags (`brand_claims.channel_move_spans`) with one B2B template ("You can reply here with the details, or open a ticket with our support team."), once per reply; the final guard guarantees no hit remains. `FILTER_VERSION` is `of-2`. F0 includes the channel-move rule and G2 is judged on filtered serving replies (wiring in 5.3c; thresholds and gate logic in the contract PR #163: G2-filtered <= 2% and a G2 raw guard <= 1 pp vs the champion). No contract file, swift config or retrain changes.
