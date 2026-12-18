@@ -71,7 +71,7 @@ def test_golden_hashes_do_not_read_the_template(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(rag_prompt, "TEMPLATE_ID", "other")
     cfg = load_data_config(ROOT / "configs/data/phase-minus-1.yaml", env=ENV)
     assert data_config_hash(cfg) == PHASE_MINUS_1_HASH
-    assert _golden("GOLDEN_HASH") == "8d355ece5593"  # run_config_hash golden, test_config.py
+    assert _golden("GOLDEN_HASH") == "955999deead8"  # run_config_hash golden, test_config.py
 
 
 def test_out_dir_skips_the_token() -> None:

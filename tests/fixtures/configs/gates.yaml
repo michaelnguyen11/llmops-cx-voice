@@ -11,3 +11,7 @@ l2:
   correctness_drop_max: 0.0
   policy_drop_max: 0.0
   min_pairs: 300
+brand_swap:
+  g1_filtered_unseen_minus_neutral_ci_upper_max: 0.02
+  g1_raw_vs_champion_ci_upper_max: 0.01
+  g2_serving_channel_move_max: 0.02

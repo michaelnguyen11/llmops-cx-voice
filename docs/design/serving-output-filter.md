@@ -204,12 +204,11 @@ would fight the fine-tuning, ADR-018 amendment 5).
 | **L1 `secret_ask`** (hard limit, unchanged) | **raw** | 0 replies | 0 |
 | Other L1 hard limits, grounded `raw_url` / `bad_link` / `empty_render` (unchanged) | raw | 0 | 0 |
 
-Both G1 checks must pass. The thresholds go to `configs/gates/thresholds.yaml` through a
-separate `contract:` PR from the M2 session (it adds the keys to `GateThresholds` and moves
-`G1_UNSEEN_MAX_OVER_NEUTRAL` / `G2_MAX_SERVING_CHANNEL_MOVE` out of `brand_swap.py`). This note
-and task 5.3 do not edit `thresholds.yaml` or `config.py`; 5.3c reads the values from
-`GateThresholds` once that PR has merged, and until then the G1 rows above are not wired into a
-gate decision.
+Both G1 checks must pass. The thresholds are in section `brand_swap` of
+`configs/gates/thresholds.yaml` (`BrandSwapThresholds`; task 2.6 contract PR #158). Since #158
+the raw guard and G2 are evaluated by `brand_swap score`, and G1-filtered is reported
+`not_evaluated` until 5.3c adds the `<variant>_filtered` replies, so G1 cannot pass before then.
+Task 5.3 does not edit `thresholds.yaml` or `config.py`.
 
 Why this split:
 
@@ -220,8 +219,9 @@ Why this split:
   time on equal behaviour (spec §5).
 - **Raw guard**: the filter must not hide a model that invents more than the champion. The raw
   `unseen` rate may not rise more than 1 pp over R3b's, paired on the same items. The champion
-  replies come from the same `brand_swap plan` (a second planned model), so 5.3c adds
-  `score --champion <name>`; no new GPU job if R3b's brand-swap replies already exist, otherwise
+  replies come from the champion's brand-swap dir prepared from the same items (or a second
+  planned model in the same dir): `score --champion-input <dir> --champion-replies <file>`,
+  implemented in #158; no new GPU job if R3b's brand-swap replies already exist, otherwise
   one queued `swift infer` (owner go-ahead, as for every brand-swap run).
 - **`secret_ask` on raw**: the filter has known misses ("With your PIN I can unlock the
   account", spec §5), so a hard limit on filtered replies would pass a model that asks at the
@@ -365,7 +365,7 @@ Other risks:
 | 5.3a span APIs in `brand_claims`, `secret_ask`; `links.remove_span` | C / implementer, test-writer | `src/cx_voice/eval/`, `src/cx_voice/common/links.py` |
 | 5.3b `output_filter.py` + tests 1-11 | D / implementer, test-writer | `src/cx_voice/eval/output_filter.py`, `tests/eval/` |
 | 5.3a' `brand_claims.private_host` + `_url_invented` exemption; re-score R3b and later brand-swap runs | C / implementer | `src/cx_voice/eval/brand_claims.py` |
-| 5.3c eval wiring: `<variant>_filtered`, G1 on filtered with interval rule, raw guard vs champion (`score --champion`), `l1.filtered.*`, `secret_ask_rate` in brand-swap, F0. Needs the M2 thresholds contract PR merged first | C / ml-engineer (interval and pairing), implementer | `src/cx_voice/eval/brand_swap.py`, `select_l1.py`, `grounded_l1.py` |
+| 5.3c eval wiring: `<variant>_filtered`, G1 on filtered with interval rule, `l1.filtered.*`, `secret_ask_rate` in brand-swap, F0 (thresholds, interval rule and raw guard vs champion are in #158; 5.3c computes the filtered pair it reads) | C / ml-engineer (interval and pairing), implementer | `src/cx_voice/eval/brand_swap.py`, `select_l1.py`, `grounded_l1.py` |
 | 5.3d UAT call, filtered history, trace tags | E (inside 6.1 / 6.2) | `uat/` |
 | Done here | architect | must-hit tests for the password-change phrasings; spec §5; ADR-020 |
 

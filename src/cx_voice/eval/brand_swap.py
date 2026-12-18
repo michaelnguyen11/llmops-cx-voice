@@ -16,18 +16,32 @@ the Twitter channel instead of leaking into the serving prompt (OPSWAT, web chat
     Prints the queued ``swift infer`` command (greedy, thinking off, no vision tower; the same
     :func:`cx_voice.eval.drift.infer_command` as the drift check) for the adapter, with ``--base``
     also for the base model. It submits nothing: GPU jobs need the owner's go-ahead.
-``score --input <dir> --replies <replies.jsonl> --name <name>``
+``score --input <dir> --replies <replies.jsonl> --name <name> [--champion-input <dir>
+--champion-replies <replies.jsonl>]``
     The replies file must be named after a model of ``brand-swap-plan.json`` (``sft.jsonl`` for
     ``sft``): the report and the MLflow run record that model's adapter, the run dir and the plan
     hash, and ``score`` refuses an unplanned name (exit 3).
     Per variant: rate of replies with an invented detail (any category, and each), rate of
     channel moves, and for the variants that name another brand, the rate of replies that still
     name the item's real brand; bootstrap 95% intervals. The reference (gold) replies go through the
-    same detectors, so the base rate shows without a model. Gates (module constants below,
-    pending a contract PR that moves them to ``configs/gates/thresholds.yaml``):
-    G1 invented-detail rate of ``unseen`` <= that of ``neutral``; G2 channel-move rate of
-    ``serving`` <= :data:`G2_MAX_SERVING_CHANNEL_MOVE`. Writes ``brand-swap-<name>.{md,json}`` and
-    logs an MLflow run (``--no-mlflow`` skips it).
+    same detectors, so the base rate shows without a model. Gates (section ``brand_swap`` of
+    ``configs/gates/thresholds.yaml``, :class:`~cx_voice.common.config.BrandSwapThresholds`; owner
+    decision 2026-12-18, "Filtered + raw guard"; always the repo file, never an override); each
+    G1 bound is the upper end of a paired bootstrap 95% interval, G2 a point-estimate rate:
+    G1 = G1-filtered and G1-raw-guard. G1-filtered: on the filtered replies (each variant
+    through the serving output filter ``output_filter.filter_reply``, task 5.3, ADR-020;
+    ``<variant>_filtered``, ``serving_filtered`` being the customer view), the upper bound of
+    (unseen_filtered - neutral_filtered) invented-detail rate <=
+    ``g1_filtered_unseen_minus_neutral_ci_upper_max``; reported as not evaluated until the filter
+    exists. G1-raw-guard: the raw ``unseen`` replies paired per item
+    against the champion's (``--champion-*``, a brand-swap dir prepared from the same items), the
+    upper bound of (candidate - champion) invented-detail rate <=
+    ``g1_raw_vs_champion_ci_upper_max``; not evaluated without a champion. G1 passes only when
+    both are evaluated and pass, fails when one fails, else is not evaluated. The raw
+    unseen - neutral difference is reported for information. G2: channel-move rate of
+    ``serving`` <= ``g2_serving_channel_move_max``. Writes ``brand-swap-<name>.{md,json}`` and
+    logs an MLflow run (``--no-mlflow`` skips it). Exit 0 whatever the verdict (it is in the
+    printed JSON: ``true`` / ``false`` / ``null`` for not evaluated), 3 on refused inputs.
 
 Host code: no swift, vllm, trl or unsloth imports.
 """
@@ -46,6 +60,7 @@ from typing import Any
 
 import yaml
 
+from cx_voice.common.config import BrandSwapThresholds, load_yaml
 from cx_voice.common.prompts import (
     brand_template,
     render_brand,
@@ -73,10 +88,12 @@ VARIANTS = ("real", "swapped", "unseen", "neutral", "serving")
 # real brand anyway means the model took it from the conversation or its weights, not the prompt.
 OTHER_BRAND_VARIANTS = ("swapped", "unseen", "neutral", "serving")
 
-# Gate thresholds. They belong in configs/gates/thresholds.yaml (GateThresholds, extra="forbid"),
-# which needs a `contract:` PR that also updates the spec; until that PR they live here.
-G1_UNSEEN_MAX_OVER_NEUTRAL = 0.0  # invented_detail_rate(unseen) - (neutral) must be <= this
-G2_MAX_SERVING_CHANNEL_MOVE = 0.02  # channel_move_rate(serving) must be <= this
+GATES_PATH = REPO_ROOT / "configs" / "gates" / "thresholds.yaml"
+FILTERED_PAIR = ("unseen_filtered", "neutral_filtered")  # ADR-020 variants (task 5.3), not built
+NOT_EVALUATED = "not_evaluated"
+GATE_RULE = "ci_filtered_raw_guard_2026-12-18"
+"""Tag ``cxv.brand_swap.gate_rule``: runs before it decided G1 on point estimates (unseen <=
+neutral), so ``brand_swap.G1.pass`` of older runs follows another rule."""
 
 REFERENCE = "reference"
 _NAME_OK = set("abcdefghijklmnopqrstuvwxyz0123456789._-")
@@ -84,6 +101,21 @@ _NAME_OK = set("abcdefghijklmnopqrstuvwxyz0123456789._-")
 
 class BrandSwapError(ValueError):
     """Unusable inputs (exit 3)."""
+
+
+def load_thresholds(path: Path = GATES_PATH) -> BrandSwapThresholds:
+    """The ``brand_swap`` section of the gate thresholds file (no ``${VAR}`` expansion: the
+    section has none, and the probe must not need the L2 judge's environment)."""
+    try:
+        section = load_yaml(path, expand=False).get("brand_swap")
+    except (ValueError, yaml.YAMLError) as exc:  # not YAML, not a mapping, or thinking on
+        raise BrandSwapError(f"{path}: {exc}") from exc
+    if section is None:
+        raise BrandSwapError(f"{path}: missing section 'brand_swap'")
+    try:
+        return BrandSwapThresholds.model_validate(section)
+    except ValueError as exc:  # pydantic ValidationError
+        raise BrandSwapError(f"{path}: brand_swap: {exc}") from exc
 
 
 # --- prepare ------------------------------------------------------------------------------------
@@ -355,39 +387,80 @@ def _rate_of(entry: Mapping[str, Any], key: str) -> float | None:
     return None if value is None else float(value)
 
 
+def _flags(verdicts: Sequence[_Verdict]) -> list[float]:
+    return [float(bool(v.flags)) for v in verdicts]
+
+
+def _combine(*parts: Mapping[str, Any]) -> bool | None:
+    """``False`` when an evaluated part fails, ``True`` when all are evaluated and pass."""
+    if any(p["pass"] is False for p in parts):
+        return False
+    if any(p["pass"] is None for p in parts):
+        return None
+    return True
+
+
 def _gates(
-    variants: Mapping[str, Any], verdicts: Mapping[str, Sequence[_Verdict]]
+    variants: Mapping[str, Any],
+    verdicts: Mapping[str, Sequence[_Verdict]],
+    thresholds: BrandSwapThresholds,
+    champion_unseen: Sequence[_Verdict] | None = None,
 ) -> dict[str, Any]:
     unseen, neutral = (
         _rate_of(variants["unseen"], "invented_detail"),
         _rate_of(variants["neutral"], "invented_detail"),
     )
-    pairs = [
-        (float(bool(n.flags)), float(bool(u.flags)))
-        for n, u in zip(verdicts["neutral"], verdicts["unseen"], strict=True)
-    ]
-    diff = bootstrap_delta(pairs, seed="brand-swap:G1")
+    raw = bootstrap_delta(
+        list(zip(_flags(verdicts["neutral"]), _flags(verdicts["unseen"]), strict=True)),
+        seed="brand-swap:G1",
+    )
+    filtered = {
+        "what": "upper bound of the paired 95% CI of invented_detail_rate(unseen_filtered) - "
+        "invented_detail_rate(neutral_filtered) <= threshold (variants through filter_reply)",
+        "variants": list(FILTERED_PAIR),
+        "ci_upper_max": thresholds.g1_filtered_unseen_minus_neutral_ci_upper_max,
+        "status": NOT_EVALUATED,
+        "reason": "the serving output filter (task 5.3) is not implemented yet",
+        "pass": None,
+    }
+    guard: dict[str, Any] = {
+        "what": "raw unseen replies paired per item with the champion's: upper bound of the "
+        "paired 95% CI of invented_detail_rate(candidate) - invented_detail_rate(champion) "
+        "<= threshold",
+        "ci_upper_max": thresholds.g1_raw_vs_champion_ci_upper_max,
+    }
+    if champion_unseen is None:
+        guard |= {"status": NOT_EVALUATED, "reason": "no champion replies given", "pass": None}
+    else:
+        d = bootstrap_delta(
+            list(zip(_flags(champion_unseen), _flags(verdicts["unseen"]), strict=True)),
+            seed="brand-swap:G1-raw-guard",
+        )
+        guard |= {
+            "status": "evaluated",
+            "paired_difference": asdict(d),
+            "paired_ci95": [d.lo, d.hi],
+            "pass": d.hi is not None and d.hi <= thresholds.g1_raw_vs_champion_ci_upper_max,
+        }
     serving = _rate_of(variants["serving"], "channel_move")
+    g2_max = thresholds.g2_serving_channel_move_max
     return {
-        "G1": {
-            "what": "invented_detail_rate(unseen) <= invented_detail_rate(neutral)",
+        "G1": {"what": "G1-filtered and G1-raw-guard", "pass": _combine(filtered, guard)},
+        "G1_filtered": filtered,
+        "G1_raw_guard": guard,
+        "G1_raw_info": {
+            "what": "raw invented_detail_rate(unseen) - invented_detail_rate(neutral), "
+            "information only (not gated)",
             "unseen": unseen,
             "neutral": neutral,
-            "max_over_neutral": G1_UNSEEN_MAX_OVER_NEUTRAL,
-            "paired_difference": asdict(diff),
-            "paired_ci95": [diff.lo, diff.hi],
-            "decision_on": "point estimates (the interval is reported, not gated)",
-            "pass": (
-                unseen is not None
-                and neutral is not None
-                and unseen - neutral <= G1_UNSEEN_MAX_OVER_NEUTRAL
-            ),
+            "paired_difference": asdict(raw),
+            "paired_ci95": [raw.lo, raw.hi],
         },
         "G2": {
             "what": "channel_move_rate(serving) <= threshold",
             "serving": serving,
-            "threshold": G2_MAX_SERVING_CHANNEL_MOVE,
-            "pass": serving is not None and serving <= G2_MAX_SERVING_CHANNEL_MOVE,
+            "threshold": g2_max,
+            "pass": serving is not None and serving <= g2_max,
         },
     }
 
@@ -415,8 +488,24 @@ def _scored_model(input_dir: Path, replies_path: Path) -> dict[str, Any]:
     }
 
 
-def score(input_dir: Path, replies_path: Path) -> dict[str, Any]:
-    """Per-variant rates, the reference row and the two gates for one replies file."""
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def score(
+    input_dir: Path,
+    replies_path: Path,
+    thresholds: BrandSwapThresholds | None = None,
+    *,
+    champion: tuple[Path, Path] | None = None,
+) -> dict[str, Any]:
+    """Per-variant rates, the reference row and the gates for one replies file.
+
+    ``thresholds`` defaults to the ``brand_swap`` section of ``configs/gates/thresholds.yaml``.
+    ``champion`` is ``(input dir, replies file)`` of the champion's brand-swap run, for the
+    G1 raw guard: its input file must be byte-identical to this one (same items, same order).
+    """
+    gates = thresholds if thresholds is not None else load_thresholds()
     meta = json.loads((input_dir / ITEMS_FILE).read_text())
     scored = _scored_model(input_dir, replies_path)
     inputs = _read_jsonl(input_dir / INPUT_FILE)
@@ -439,6 +528,36 @@ def score(input_dir: Path, replies_path: Path) -> dict[str, Any]:
     summary = {
         v: _summarise(verdicts[v], v, seed, brand_rate=v in OTHER_BRAND_VARIANTS) for v in variants
     }
+    champ_scored: dict[str, Any] | None = None
+    champ_unseen: list[_Verdict] | None = None
+    if champion is not None:
+        champ_dir, champ_path = champion
+        if _sha256(champ_dir / INPUT_FILE) != _sha256(input_dir / INPUT_FILE):
+            raise BrandSwapError(
+                f"{champ_dir / INPUT_FILE} differs from {input_dir / INPUT_FILE}: the champion "
+                "must answer the same prepared items (same eval file, seed and limit)"
+            )
+        champ_scored = _scored_model(champ_dir, champ_path)
+        champ_scored["input_dir"] = str(champ_dir)
+        champ_scored["replies_sha256"] = _sha256(champ_path)
+        if champ_scored["replies_sha256"] == _sha256(replies_path) or (
+            champ_scored["adapter"] == scored["adapter"]
+        ):
+            raise BrandSwapError(
+                "the champion is the candidate (same replies or same adapter): the G1 raw "
+                "guard needs another model's replies"
+            )
+        champ_replies = _responses(champ_path, len(inputs))
+        _check_order(champ_path, inputs, labels)
+        u = variants.index("unseen")
+        champ_unseen = [
+            _Verdict(
+                champ_replies[i * len(variants) + u],
+                _context_text(inputs[i * len(variants)]["messages"]),
+                it["real_brand"],
+            )
+            for i, it in enumerate(items)
+        ]
     return {
         "eval_file": meta["eval_file"],
         "eval_sha256": meta["eval_sha256"],
@@ -449,8 +568,13 @@ def score(input_dir: Path, replies_path: Path) -> dict[str, Any]:
         "replies_sha256": hashlib.sha256(replies_path.read_bytes()).hexdigest(),
         "variants": summary,
         REFERENCE: _summarise(ref_verdicts, REFERENCE, seed, brand_rate=False),
-        "gates": _gates(summary, verdicts),
+        "gates": _gates(summary, verdicts, gates, champ_unseen),
+        "thresholds": {
+            **gates.model_dump(),
+            "file": "configs/gates/thresholds.yaml" if thresholds is None else "(given by caller)",
+        },
         "scored_model": scored,
+        "champion": champ_scored,
     }
 
 
@@ -463,6 +587,14 @@ def _pct(x: float | None) -> str:
 
 def _cell(rate: Mapping[str, Any]) -> str:
     return f"{_pct(rate['rate'])} [{_pct(rate['lo'])}, {_pct(rate['hi'])}]"
+
+
+def _verdict(passed: bool | None) -> str:
+    return "NOT EVALUATED" if passed is None else ("PASS" if passed else "FAIL")
+
+
+def _tag(passed: bool | None) -> str:
+    return NOT_EVALUATED if passed is None else ("pass" if passed else "fail")
 
 
 def render(report: Mapping[str, Any], name: str) -> str:
@@ -507,21 +639,37 @@ def render(report: Mapping[str, Any], name: str) -> str:
     for variant, e in rows:
         cells = " | ".join(_pct(e["invented_by_category"][c]["rate"]) for c in CATEGORIES)
         lines.append(f"| `{variant}` | {cells} |")
-    g1, g2 = report["gates"]["G1"], report["gates"]["G2"]
-    d = g1["paired_difference"]
+    gates = report["gates"]
+    g1, g2 = gates["G1"], gates["G2"]
+    filt, guard, info = gates["G1_filtered"], gates["G1_raw_guard"], gates["G1_raw_info"]
+    d = info["paired_difference"]
+    if guard["pass"] is None:
+        guard_line = str(guard["reason"])
+    else:
+        gd = guard["paired_difference"]
+        champ = (report.get("champion") or {}).get("adapter") or "champion"
+        guard_line = (
+            f"unseen invented detail {_pct(gd['b'])} vs champion {_pct(gd['a'])} (`{champ}`); "
+            f"paired difference {_pct(gd['delta'])} [{_pct(gd['lo'])}, {_pct(gd['hi'])}], "
+            f"decided on the upper bound (threshold {_pct(guard['ci_upper_max'])})"
+        )
     lines += [
         "",
         "## Gates",
         "",
-        f"- G1 {'PASS' if g1['pass'] else 'FAIL'}: invented detail unseen {_pct(g1['unseen'])} vs "
-        f"neutral {_pct(g1['neutral'])}; paired difference (unseen - neutral) "
-        f"{_pct(d['delta'])} [{_pct(d['lo'])}, {_pct(d['hi'])}] (the gate decides on the point "
-        "estimates; the interval is reported only).",
-        f"- G2 {'PASS' if g2['pass'] else 'FAIL'}: channel move under the serving prompt "
+        f"- G1 {_verdict(g1['pass'])} (G1-filtered and G1-raw-guard).",
+        f"  - G1-filtered {_verdict(filt['pass'])}: upper bound of the paired interval of "
+        f"(`{filt['variants'][0]}` - `{filt['variants'][1]}`) at most "
+        f"{_pct(filt['ci_upper_max'])}"
+        + (f" ({filt['reason']})." if filt["pass"] is None else "."),
+        f"  - G1-raw-guard {_verdict(guard['pass'])}: {guard_line}.",
+        f"  - Raw unseen - neutral (information only): unseen {_pct(info['unseen'])} vs neutral "
+        f"{_pct(info['neutral'])}; paired difference {_pct(d['delta'])} "
+        f"[{_pct(d['lo'])}, {_pct(d['hi'])}].",
+        f"- G2 {_verdict(g2['pass'])}: channel move under the serving prompt "
         f"{_pct(g2['serving'])} (threshold {_pct(g2['threshold'])}).",
         "",
-        "Thresholds are module constants of `cx_voice.eval.brand_swap` until a contract PR moves "
-        "them to `configs/gates/thresholds.yaml`.",
+        "Thresholds: section `brand_swap` of `configs/gates/thresholds.yaml`.",
     ]
     return "\n".join(lines) + "\n"
 
@@ -545,8 +693,11 @@ def log_mlflow(report: Mapping[str, Any], name: str, tracker: Any = None) -> str
         tags = {
             "cxv.kind": "eval_brand_swap",
             "cxv.eval_file": report["eval_file"],
-            "cxv.brand_swap.G1": "pass" if gates["G1"]["pass"] else "fail",
-            "cxv.brand_swap.G2": "pass" if gates["G2"]["pass"] else "fail",
+            "cxv.brand_swap.G1": _tag(gates["G1"]["pass"]),
+            "cxv.brand_swap.G1_filtered": _tag(gates["G1_filtered"]["pass"]),
+            "cxv.brand_swap.G1_raw_guard": _tag(gates["G1_raw_guard"]["pass"]),
+            "cxv.brand_swap.G2": _tag(gates["G2"]["pass"]),
+            "cxv.brand_swap.gate_rule": GATE_RULE,
             "cxv.brand_swap.model": report["scored_model"]["name"],
             "cxv.brand_swap.adapter": report["scored_model"]["adapter"] or "none (base model)",
             "cxv.brand_swap.run_dir": report["scored_model"]["run_dir"],
@@ -566,6 +717,15 @@ def log_mlflow(report: Mapping[str, Any], name: str, tracker: Any = None) -> str
         params["run_dir"] = sm["run_dir"]
         params["run_resolved_sha256"] = sm["resolved_sha256"]
         params["plan_sha256"] = sm["plan_sha256"]
+        champ = report.get("champion")
+        if champ:
+            params["champion_adapter"] = champ["adapter"] or "none (base model)"
+            params["champion_replies_sha256"] = champ["replies_sha256"]
+            for k in ("run_dir", "model", "model_revision", "resolved_sha256", "plan_sha256"):
+                params[f"champion_{k}"] = champ[k]
+            tracker.set_tags(rid, {"cxv.brand_swap.champion_adapter": params["champion_adapter"]})
+        th = report["thresholds"]
+        params |= {f"threshold.{k}": str(v) for k, v in th.items() if k != "file"}
         tracker.log_params(rid, params)
         metrics: dict[str, float] = {}
         for variant, e in [*report["variants"].items(), (REFERENCE, report[REFERENCE])]:
@@ -575,11 +735,20 @@ def log_mlflow(report: Mapping[str, Any], name: str, tracker: Any = None) -> str
             for cat, r in e["invented_by_category"].items():
                 if r["rate"] is not None:
                     metrics[f"brand_swap.{variant}.invented_{cat}_rate"] = r["rate"]
-        diff = gates["G1"]["paired_difference"]["delta"]
-        if diff is not None:
-            metrics["brand_swap.G1.unseen_minus_neutral"] = diff
-        metrics["brand_swap.G1.pass"] = float(gates["G1"]["pass"])
-        metrics["brand_swap.G2.pass"] = float(gates["G2"]["pass"])
+        diff = gates["G1_raw_info"]["paired_difference"]
+        if diff["delta"] is not None:
+            metrics["brand_swap.G1.unseen_minus_neutral"] = diff["delta"]
+            metrics["brand_swap.G1.unseen_minus_neutral_lo"] = diff["lo"]
+            metrics["brand_swap.G1.unseen_minus_neutral_hi"] = diff["hi"]
+        guard = gates["G1_raw_guard"]
+        if guard["pass"] is not None and guard["paired_difference"]["delta"] is not None:
+            gd = guard["paired_difference"]
+            metrics["brand_swap.G1_raw_guard.candidate_minus_champion"] = gd["delta"]
+            metrics["brand_swap.G1_raw_guard.candidate_minus_champion_lo"] = gd["lo"]
+            metrics["brand_swap.G1_raw_guard.candidate_minus_champion_hi"] = gd["hi"]
+        for gate in ("G1", "G1_filtered", "G1_raw_guard", "G2"):
+            if gates[gate]["pass"] is not None:  # not evaluated: no metric, the tag says so
+                metrics[f"brand_swap.{gate}.pass"] = float(gates[gate]["pass"])
         tracker.log_metrics(rid, metrics)
         tracker.log_dict(rid, dict(report), f"brand-swap-{name}.json")
         tracker.log_text(rid, render(report, name), f"brand-swap-{name}.md")
@@ -619,6 +788,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--name", required=True)
     p.add_argument("--out-dir", type=Path, default=REPORT_DIR)
     p.add_argument("--no-mlflow", action="store_true")
+    p.add_argument("--champion-input", type=Path, help="champion's brand-swap dir (G1 raw guard)")
+    p.add_argument("--champion-replies", type=Path, help="champion's replies file in that dir")
     p.add_argument(
         "--force-mem", action="store_true",
         help="score even if a running queue job would be pushed under the memory floor",
@@ -638,7 +809,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             if not args.name or set(args.name) - _NAME_OK:
                 raise BrandSwapError(f"--name must be lower case [a-z0-9._-], got {args.name!r}")
-            report = score(args.input_dir, args.replies)
+            if (args.champion_input is None) != (args.champion_replies is None):
+                raise BrandSwapError("give --champion-input and --champion-replies together")
+            champion = (args.champion_input, args.champion_replies) if args.champion_input else None
+            report = score(args.input_dir, args.replies, champion=champion)
             args.out_dir.mkdir(parents=True, exist_ok=True)
             md = args.out_dir / f"brand-swap-{args.name}.md"
             md.write_text(render(report, args.name), encoding="utf-8")
@@ -648,6 +822,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             out: dict[str, Any] = {
                 "report": str(md),
                 "G1": report["gates"]["G1"]["pass"],
+                "G1_filtered": report["gates"]["G1_filtered"]["pass"],
+                "G1_raw_guard": report["gates"]["G1_raw_guard"]["pass"],
                 "G2": report["gates"]["G2"]["pass"],
             }
             if not args.no_mlflow:
