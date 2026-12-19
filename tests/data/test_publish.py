@@ -567,3 +567,45 @@ def test_token_is_not_in_card_manifest_or_mlflow(
         json.dumps(run.data.tags),
     ]
     assert not any(secret in b for b in blobs)
+
+
+def test_card_shows_the_voice_keep_mix() -> None:
+    from cx_voice.data.publish import _voice_keep_lines
+
+    assert _voice_keep_lines({}) == []
+    mix = {
+        "voice_keep": {
+            "twitter": {
+                "keep": 0.5,
+                "conversations": {"before": 40, "after": 20},
+                "rows": {
+                    "sft_train": {"before": 80, "after": 40},
+                    "opsd_voice": {"before": 40, "after": 20},
+                },
+            }
+        },
+        "voice_keep_mix": {
+            "before": {
+                "sft": {
+                    "rows": 100,
+                    "by_source": {
+                        "abcd": {"rows": 20, "share": 0.2},
+                        "twitter": {"rows": 80, "share": 0.8},
+                    },
+                },
+            },
+            "after": {
+                "sft": {
+                    "rows": 60,
+                    "by_source": {
+                        "abcd": {"rows": 20, "share": 0.3333},
+                        "twitter": {"rows": 40, "share": 0.6667},
+                    },
+                },
+            },
+        },
+    }
+    text = "\n".join(_voice_keep_lines(mix))
+    assert "keep 0.5 of train conversations (40 -> 20)" in text
+    assert "`sft/train` rows 80 -> 40" in text
+    assert "twitter 80.0% -> 66.7%" in text

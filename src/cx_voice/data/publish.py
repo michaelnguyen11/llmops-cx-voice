@@ -27,7 +27,7 @@ import json
 import re
 import shutil
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -333,6 +333,34 @@ class GroundedCard:
     eval: gp.GroundedEval | None
 
 
+def _voice_keep_lines(mix: Mapping[str, Any]) -> list[str]:
+    """Card lines for ``mix.voice_keep`` (spec 3.4): the keep share and the training mix before
+    and after, per source. Empty when the build kept every voice conversation."""
+    keep = mix.get("voice_keep") or {}
+    if not keep:
+        return []
+    lines = ["", "## Voice source share (`mix.voice_keep`)", ""]
+    for source, rec in keep.items():
+        conv, rows = rec["conversations"], rec["rows"]
+        lines.append(
+            f"- `{source}`: keep {rec['keep']:g} of train conversations "
+            f"({conv['before']} -> {conv['after']}); `sft/train` rows "
+            f"{rows['sft_train']['before']} -> {rows['sft_train']['after']}, `opsd/voice` rows "
+            f"{rows['opsd_voice']['before']} -> {rows['opsd_voice']['after']}"
+        )
+    tm = mix.get("voice_keep_mix") or {}
+    for name, label in (("sft", "`sft/train` + `sft/base`"), ("opsd_voice", "`opsd/voice`")):
+        b, a = tm.get("before", {}).get(name), tm.get("after", {}).get(name)
+        if not b or not a:
+            continue
+        shares = ", ".join(
+            f"{k} {v['share']:.1%} -> {a['by_source'].get(k, {}).get('share', 0.0):.1%}"
+            for k, v in b["by_source"].items()
+        )
+        lines.append(f"- {label}: {b['rows']} -> {a['rows']} rows; share {shares}")
+    return lines
+
+
 def render_card(
     cfg: DataConfig,
     result: BuildResult,
@@ -387,6 +415,7 @@ def render_card(
         f"- `student_system_sha256`: `{m['student_system_sha256']}`",
         *_persona_lines(m.get("persona")),
         *_mlflow_lines(m.get("build", {})),
+        *_voice_keep_lines(m.get("mix", {})),
         "",
         "## Sources and licences",
         "",
