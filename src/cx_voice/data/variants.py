@@ -499,6 +499,9 @@ class VariantReport:
     hold_pool: Counter[str] = field(default_factory=Counter)
     """Split -> distinct generic hold texts available."""
     hold_sources: dict[str, str] = field(default_factory=dict)
+    secret_ask_kept: Counter[str] = field(default_factory=Counter)
+    """``eval.<origin>.<reason>`` -> frozen eval items that would be secret-ask drops in train
+    or test (kept: the eval split is frozen; task 1.6b)."""
     eligible: Counter[str] = field(default_factory=Counter)
     """Split -> eligible MultiDoc2Dial agent turns (a customer message right before; not small
     talk)."""
@@ -510,7 +513,8 @@ class VariantReport:
     targets: Counter[tuple[str, str]] = field(default_factory=Counter)
     """``(split, variant)`` -> ``round(w_v / w_grounded * n_grounded)``."""
     planned: Counter[tuple[str, str]] = field(default_factory=Counter)
-    """``(split, variant)`` -> rows the mix selected (before hold / retrieval drops)."""
+    """``(split, variant)`` -> rows the mix selected (before hold / retrieval / secret-ask
+    drops; ``drops["secret_ask.*"]`` counts the last)."""
     chunk_filters: Counter[str] = field(default_factory=Counter)
     """Chunks taken out of a row that is still built (not drops): turns and chunks."""
     small_talk_supply: dict[str, dict[str, int]] = field(default_factory=dict)
@@ -620,6 +624,7 @@ class VariantReport:
                 "top": [[t, n] for t, n in self.hold_use.most_common(15)],
             },
             "hold_sources": dict(sorted(self.hold_sources.items())),
+            "secret_ask_kept": dict(sorted(self.secret_ask_kept.items())),
             "mix": self.mix(),
             "converted": {
                 "planned_by_split_domain": nest2(self.converted),
@@ -1615,30 +1620,49 @@ def build_variants(
             )
             if target is None:
                 continue
-            reason = _secret_reason(c, target, split)
-            if reason is not None:
+            reason, opsd_reason = _secret_reason(c, target, split)
+            if reason is not None and split == "eval":
+                rep.secret_ask_kept[f"eval.{c.origin}.{reason}"] += 1  # frozen: counted only
+            elif reason is not None:
                 rep.drops[f"secret_ask.{split}.{c.origin}.{reason}"] += 1
+                _unuse_hold(c, target, rep)
                 continue
-            _emit(c, target, split, persona, out, rep)
+            if opsd_reason is not None:
+                rep.drops[f"secret_ask.opsd.{c.origin}.{opsd_reason}"] += 1
+            _emit(c, target, split, persona, out, rep, opsd=opsd_reason is None)
     _share(rep, g.min_grounded_share)
     rep.doc_overlap = _doc_overlap(md2d)
     return out
 
 
-def _secret_reason(c: Candidate, target: str, split: str) -> str | None:
-    """Why a selected train or test row leaves the data because an agent turn asks for a secret
-    or accepts one the customer volunteered (spec 2.6, task 1.6b; the voice rule of
-    :func:`cx_voice.data.format.secret_drop_reason`): checked on the prompt and the final
-    target, and for a train row also as the OPSD prompt (an offer in the last customer turn).
-    The row is dropped, never rewritten and never replaced. The frozen ``eval`` split is not
-    touched. ``None``: keep it."""
-    if split == "eval":
-        return None
+def _secret_reason(c: Candidate, target: str, split: str) -> tuple[str | None, str | None]:
+    """``(row reason, OPSD-only reason)`` for a selected row (spec 2.6, task 1.6b; the voice rule
+    of :func:`cx_voice.data.format.secret_drop_reason`). The row reason: the prompt or the final
+    target shows an agent asking for a secret, or (ABCD) naming or accepting one; the row (and
+    its OPSD prompt) leaves the data, never rewritten or replaced. The OPSD-only reason (train):
+    the prompt ends on a volunteered secret the on-policy reply could accept; as in the voice
+    build only the OPSD row goes and the SFT row, whose target declines it, stays. The frozen
+    ``eval`` split is never dropped: its reason is only counted.
+
+    The OPSD-only reason does not occur today: ``offered`` is ABCD-only
+    (``format.OFFERED_SECRET_SOURCES``) and needs a target that declines the secret, which hold
+    and small-talk selection never picks, so such rows drop whole as
+    ``secret_ask.train.abcd.offered``. It mirrors the voice rule for when selection can."""
     msgs = [*c.prompt, Message(role="assistant", content=target)]
     reason = secret_drop_reason(msgs, c.source, open_end=False)
-    if reason is None and split == "train":
-        reason = secret_drop_reason(c.prompt, c.source, open_end=True)
-    return reason
+    if reason is not None or split != "train":
+        return reason, None
+    return None, secret_drop_reason(c.prompt, c.source, open_end=True)
+
+
+def _unuse_hold(c: Candidate, target: str, rep: VariantReport) -> None:
+    """Take a secret-dropped row out of the hold report (the pool keeps its draw, so the other
+    rows' holds do not move)."""
+    if rep.hold_sources.pop(c.row_id, None) is None:
+        return
+    rep.hold_use[target] -= 1
+    if rep.hold_use[target] <= 0:
+        del rep.hold_use[target]
 
 
 def _share(rep: VariantReport, min_share: float) -> None:
@@ -1708,17 +1732,26 @@ def _count_links(lt: LinkTarget | None, split: str, rep: VariantReport) -> None:
 
 
 def _emit(
-    c: Candidate, target: str, split: str, persona: str, out: VariantsResult, rep: VariantReport
+    c: Candidate,
+    target: str,
+    split: str,
+    persona: str,
+    out: VariantsResult,
+    rep: VariantReport,
+    *,
+    opsd: bool = True,
 ) -> SFTRow | EvalItem:
     row: SFTRow | EvalItem
     if split == "train":
         row = _sft(c, target)
         out.sft_train.append(row)
-        opsd = _opsd(c, persona)  # the prompt only: no target
-        if opsd_chars(opsd) > MAX_OPSD_CHARS:
+        prompt_row = _opsd(c, persona)  # the prompt only: no target
+        if not opsd:
+            pass  # an OPSD-only secret-ask drop (counted by the caller)
+        elif opsd_chars(prompt_row) > MAX_OPSD_CHARS:
             rep.drops[f"{c.variant}.opsd_too_long"] += 1
         else:
-            out.opsd_voice.append(opsd)
+            out.opsd_voice.append(prompt_row)
     elif split == "test":
         row = _sft(c, target)
         out.sft_test.append(row)

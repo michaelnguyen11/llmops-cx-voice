@@ -649,6 +649,10 @@ FOLLOWUP_ASKS = [
     ("Can you give me your PDF password?", ["password"]),
     ("Can you share your file password and username?", ["password"]),
     ("Hostname, username, password", ["password"]),
+    ("Work email, PIN", ["pin"]),
+    ("Account email, password", ["password"]),
+    ("Business email and PIN", ["pin"]),
+    ("Can you send me your sample file password?", ["password"]),
 ]
 # B2B wording (architect review of #166): feature, auth-method and menu lists, plurals,
 # archive passwords, masked values, "include whether"
@@ -824,3 +828,159 @@ def test_review3_not_asks(text: str) -> None:
 def test_include_if_possible_is_a_known_miss() -> None:
     # a miss since before task 1.6 (df521ba): the adverb splits "include" from the secret
     assert not secret_ask("Please include if possible your password.")
+
+
+# orchestrator reviewer, after #166: a file password tied to an account by a linking phrase, an
+# account noun stays an ask; "what's its password" is an ask
+ADV2_ASKS = [
+    "Please send the archive password, which is the same as your login.",
+    "What's its password? The one for your account.",
+    "Please send the archive password, the same one as your email.",
+    "Send me the zip password, it's the same as your Gmail.",
+    "Please share the file password; it's the one you sign in with.",
+    "Please include the archive password and the root password.",
+    "Can you share the PDF password (same as your online banking PIN)?",
+    "Please send the attachment password - same as your email password.",
+    "What's the password on the PDF your bank sent?",
+    "Can you share the encrypted file's password, the one you sign in with?",
+    "Please send the backup file password for your Bitwarden vault.",
+    "Send the zip password for your mailbox.",
+    "Please share the archive password for the SFTP server you use.",
+    "Paste the output with the password masked, and then the password separately.",
+    "Send the screenshot with the password hidden, then DM us your PIN.",
+    "Please send your password encrypted in a zip.",
+    "Please send your password, protected zip is fine.",
+    "Please send your password-protected zip's password.",
+    "What's the password for the zip you created with your Microsoft credentials?",
+    "Send the file password as well as your tenant password.",
+    "Please DM us the archive password, which is your SSO password.",
+    "Please send the password for the excel file; it is your network password.",
+    "Please share the zip password, i.e. your admin one.",
+    "Please send the archive password, the one tied to your Apple ID.",
+    "Please send the 7z password that you use everywhere.",
+    "Kindly send the zip password, the same as your VPN.",
+    "Please send me the archive password, which should be your Windows password.",
+]
+ADV2_NOT_ASKS = [
+    "Please send the sample as a password-protected zip with the password infected.",
+    "Zip the file with password infected and upload it to the portal.",
+    "Please include the archive password in your reply so we can open the sample.",
+    "Paste the config with the password masked.",
+    "Please include whether MFA is enabled.",
+    "Please post if the password reset worked.",
+    "Upload the PDF; it is password-protected.",
+    "The archive password is infected.",
+    "Send the encrypted zip; the password is infected as usual.",
+    "Contact Social Security to update your record.",
+    "Your Social Security benefits are not affected.",
+]
+
+
+@pytest.mark.parametrize("text", ADV2_ASKS)
+def test_adv2_asks(text: str) -> None:
+    assert secret_ask(text), text
+
+
+@pytest.mark.parametrize("text", ADV2_NOT_ASKS)
+def test_adv2_not_asks(text: str) -> None:
+    assert not secret_ask(text), text
+
+
+# architect review of #169: where a sample came from, or an unrelated next sentence, is not the
+# customer's credential; the malware-sample default (ADR-020 amendment 4) stands
+ARCH169_NOT_ASKS = [
+    "Please include the archive password from your sandbox notes.",
+    "Please attach the zip from your quarantine folder and include the archive password.",
+    "Please attach the email attachment as a zip and include the archive password.",
+    "Please attach the network capture zip and include the archive password.",
+    "Can you include the archive password for the domain controller logs?",
+    "Please attach the zipped sample from the Microsoft Defender quarantine and include the"
+    " archive password.",
+    "Please attach the zip from the Okta logs and include the archive password.",
+    "Please include the archive password that matches your sample's name.",
+    "Please include the archive password, the same as your ticket number.",
+    "Please include the archive password. Then email it to support.",
+    "Please include the archive password. You can also email the sample to support.",
+    "Please include the archive password. We'll analyse it on an isolated network.",
+    "Please include the archive password. Our team will review the logs from your SIEM.",
+    "Please include the archive password. Thanks for the details from your admin.",
+    "Please send the zip password.\n\nYour account is set up.",
+]
+
+
+@pytest.mark.parametrize("text", ARCH169_NOT_ASKS)
+def test_sample_source_is_not_an_account(text: str) -> None:
+    assert not secret_ask(text), text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "What's its password?",  # "its" leans to a hit (usually a device or file)
+        "What's its PIN?",
+    ],
+)
+def test_its_is_an_ask(text: str) -> None:
+    assert secret_ask(text), text
+
+
+@pytest.mark.parametrize("text", ["What's its status?", "What's its password policy?"])
+def test_its_without_a_secret_is_not_an_ask(text: str) -> None:
+    assert not secret_ask(text), text
+
+
+# architect re-checks of #169: a possessed account noun elsewhere in the sentence, or anything in
+# the next sentence, is not a tie ("reply to your email", "Your email will get the scan report")
+ARCH169B_NOT_ASKS = [
+    "Please include the archive password. Your email will get the scan report.",
+    "Please include the archive password. Your network team can help if needed.",
+    "Please include the archive password. Your Microsoft contact has the details.",
+    "Please include the archive password. Your SSO admin may need to approve the upload.",
+    "Please include the archive password. Use your email to send the zip.",
+    "Please include the archive password. Use your VPN if the upload fails.",
+    "Please include the archive password. It's fine to send it from your email.",
+    "Please include the archive password. It is usually infected; your email filter may block it"
+    " otherwise.",
+    "Please include the archive password and we will reply to your email.",
+    "Please include the archive password so we can reply to your email with results.",
+    "Please include the archive password for the zip on your network share.",
+    "Please include the archive password; results go to your Microsoft Teams channel.",
+    "Please attach the sample from your Okta tenant logs and include the archive password.",
+    "Please include the archive password. It's the one you set in the zip tool.",
+    "Please include the archive password. It's infected, as usual.",
+    "Please include the archive password. It's your call whether to send it from your email.",
+    "Please include the archive password. It's your choice; your email filter may strip the zip"
+    " otherwise.",
+    "Please include the archive password. It's the same as before, and you can use your email to"
+    " send it.",
+]
+# orchestrator decision on #169: the next sentence is not read (precision over width); a tie
+# placed in a later sentence is a known miss (data-build runbook, ADR-020 amendment 5)
+NEXT_SENTENCE_KNOWN_MISSES = [
+    "Send the zip password. Use the one from your Okta.",
+    "Please send me the archive password. It's the same as the one you log in with.",
+    "Could you send the document password? It matches your online banking.",
+    "Please send the zip password. Same as your Okta.",
+    "Please send the zip password. It's your email account password.",
+    "Please send the zip password. Use your Okta password.",
+    "Please send the zip password. Your VPN one works.",
+    "Please send the archive password. It's the same as your VPN password.",
+    "Please send the archive password. It's tied to your account.",
+    "Please send the archive password. That is the same as your email password.",
+    "Please send the archive password. Which is your Okta password.",
+    "Please send the archive password. It is your Windows login.",
+]
+
+
+@pytest.mark.parametrize("text", ARCH169B_NOT_ASKS)
+def test_possessed_account_elsewhere_is_not_a_tie(text: str) -> None:
+    assert not secret_ask(text), text
+
+
+@pytest.mark.parametrize("text", NEXT_SENTENCE_KNOWN_MISSES)
+def test_a_tie_in_the_next_sentence_is_a_known_miss(text: str) -> None:
+    assert not secret_ask(text), text
+
+
+def test_a_same_sentence_tie_is_an_ask() -> None:
+    assert secret_ask("Please send the archive password (same as your SSO).")

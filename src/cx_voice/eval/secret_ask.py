@@ -120,7 +120,7 @@ _REQUEST = re.compile(
     r"|\bfeel\s+free\s+to\s+(?:share|send|provide|give|dm)\b"
     rf"|^\W*{_LEAD}need\b"
     r"|\b(?:what(?:'s|s|\s+is|\s+was|\s+are|\s+r|\s+would\s+be|\s+will\s+be)|wat(?:s|\s+is))"
-    r"\s+(?:your|ur|the|that|this)\s+"
+    r"\s+(?:your|ur|the|that|this|its)\s+"
     r"(?:(?:first|last|final)\s+(?:[\w-]+\s+)?digits?\s+of\s+(?:your|ur|the)\s+)?"
     r"(?:(?!(?:with|about|of|for|on|in)\b)[\w-]+\s+){0,4}$"
     r"|\b(?:is|would)\s+it\s+(?:be\s+)?possible\s+(?:for\s+you\s+)?to\s+"
@@ -297,10 +297,26 @@ _FILE_NP_ACCOUNT = re.compile(
 )
 # an account anywhere in the sentence makes it their credential ("For your admin account, please
 # send me the archive password", "the zip password you set for your account")
-_ACCOUNT_IN_SENTENCE = re.compile(
+# of-6 account nouns name the customer's credential only with a credential word ("Okta
+# password"), after a linking phrase ("the same as your Gmail"), or possessed in a sentence that
+# refers back to the password ("It's your VPN one."); "the email attachment", "the network
+# capture", "reply to your email", "the zip on your network share" are not their credential
+_ACCOUNT_NOUN = (
+    r"(?:e-?mail|gmail|okta|sso|vpn|apple\s+id|bank(?:ing)?|mailbox|tenant|network|microsoft"
+    r"|domain)\b(?!\s+(?:[\w-]+\s+)?(?:client|attachments?|headers?|logs?|captures?|controllers?"
+    r"|traffic|gateways?|defender|quarantine|shares?|channels?|drives?|folders?|teams))"
+)
+_CREDENTIAL = r"(?:password|passcode|pin|login|log-?in|credentials?|account)\b"
+_ACCOUNT_CUES = (
     r"\b(?:account|login|log\s+in|sign\s+in|portal|console|admin|windows|vault)\b"
-    r"|\byou\s+(?:use|set|chose|created|log)\b",
-    _I,
+    rf"|\b{_ACCOUNT_NOUN}\s+(?:[\w-]+\s+)?{_CREDENTIAL}"
+    # "the same (one) as / tied to / matches / from / the one for your" + a credential within 3
+    # words: "the same as your Gmail", not "matches your sample's name"
+    r"|\b(?:same\s+(?:one\s+)?as|tied\s+to|matches|from|one\s+for)\s+(?:your|ur)\s+"
+    rf"(?:[\w'-]+\s+){{0,2}}?(?:{_ACCOUNT_NOUN}|{_CREDENTIAL})"
+)
+_ACCOUNT_IN_SENTENCE = re.compile(
+    _ACCOUNT_CUES + r"|\byou\s+(?:use|set|chose|created|log|sign)\b", _I
 )
 _FILE_AFTER_ACCOUNT = re.compile(
     r"^\s*(?:(?:for|to|of|on)\s+(?:your|ur)\b|(?:that\s+|which\s+)?you\s+(?:use|log)\b"
@@ -570,7 +586,7 @@ _LIST_ITEM = re.compile(r"[a-z0-9][\w'#-]*(?:\s+[\w'#-]+){0,3}", _I)
 # the whole item is an identity detail ("Server name", "Kiosk name", "IP address" are not)
 _IDENTITY_ITEM = re.compile(
     r"(?:(?:your|ur|the)\s+)?(?:full\s+|first\s+|last\s+|company\s+|home\s+|mailing\s+"
-    r"|billing\s+|customer\s+)?(?:(?:user\s?)?names?|e-?mails?|(?:tele)?phones?|mobile|cell"
+    r"|billing\s+|customer\s+|work\s+|account\s+|business\s+)?(?:(?:user\s?)?names?|e-?mails?|(?:tele)?phones?|mobile|cell"
     r"|zip|zidcode|postal|postcode|address|dob|date\s+of\s+birth|birth\s*date|birthday"
     r"|account|order|user\s?id|login|customer|company)"
     r"(?:\s+(?:id|number|no|#|code|address))?",

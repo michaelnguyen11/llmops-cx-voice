@@ -314,10 +314,19 @@ stripped). Slices of different rules are not comparable.
 
 Grounded rows (task 1.6b): selected train and test rows with a secret ask in the prompt or target
 (and, for ABCD, a named secret or an accepted offer) are dropped after selection, so every kept
-row is byte-identical. Preview on v3j's inputs (detector of main 37ef2af): `grounded/sft/train` 19,779 → 19,526 (md2d
-target 10, md2d history 55, ABCD history 172, ABCD mention 9, ABCD offered 7), `grounded/sft/test`
-1,164 → 1,133 (md2d target 3, md2d history 10, ABCD history 18), `grounded/opsd/voice` 19,778 →
-19,525; 0 kept rows with an agent ask. Must be in the build before any grounded training.
+row is byte-identical. Preview on v3j's inputs (detector of main 37ef2af):
+`grounded/sft/train` 19,779 → 19,526 (md2d target 10, md2d history 55, ABCD history 172, ABCD
+mention 9, ABCD offered 7), `grounded/sft/test` 1,164 → 1,133 (md2d target 3, md2d history 10,
+ABCD history 18), `grounded/opsd/voice` 19,778 → 19,525; 0 kept rows with an agent ask. Must be
+in the build before any grounded training. A train prompt that ends on a volunteered secret loses
+only its OPSD row (voice rule); frozen eval items that would be drops are counted in the grounded
+manifest's `secret_ask_kept`.
+
+Known cost of the file-password exemption (the malware-sample "infected" convention, ADR-020
+amendments 4-5): the detector reads only the sentence with the password for a tie to the
+customer's account, so a tie in a later sentence is a miss: "Send the zip password. Use the one
+from your Okta.", "Please send me the archive password. It's the same as the one you log in
+with." (pinned in `tests/eval/test_secret_ask.py`).
 
 ### v3g: B2B style filter
 

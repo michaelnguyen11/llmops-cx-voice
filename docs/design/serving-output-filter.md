@@ -74,7 +74,7 @@ lower the rate; the hard limits need a last line of defence at serving).
 
 ```python
 # src/cx_voice/eval/output_filter.py
-FILTER_VERSION: Final = "of-5"   # bump on any rule or template change; recorded everywhere
+FILTER_VERSION: Final = "of-6"   # bump on any rule or template change; recorded everywhere
 FilterRule = Literal["secret_ask", "channel_move", "url", "phone", "email", "fallback", "think_tag"]
 
 @dataclass(frozen=True)
@@ -369,6 +369,8 @@ Other risks:
 | 4 | "We will never ask for your password ..." line | Not added | Orchestrator default |
 | 5 | Fixed OPSWAT contact allowlist | None yet: grounding only; revisit when the owner supplies the official contacts | Orchestrator default |
 | 6 | "Enter your current password, then your new password." | Stays a `secret_ask` hit: known false positive (section 9); the exemption was reverted because it let real asks through | PR #157 review |
+
+**Amendment `of-6` (task 1.6 follow-up 2, 2026-12-19).** No rule or template change: in a list turn a work, account or business email counts as an identity detail; a file password tied to the customer's account (credential word or linking phrase, in the same sentence; a tie in a later sentence is a known miss) stays an ask; "What's its password?" is an ask. No stored reply or corpus result changes. See ADR-020 amendment 5.
 
 **Amendment `of-5` (task 1.6 follow-up, 2026-12-19).** No rule or template change: the `secret_ask` detector also reads the modal form of paste / post / include / attach ("Can you paste your PIN here?") and a turn that is only a list of details naming a secret ("Zip code, phone number, PIN."; an identity detail must be among the items, so feature and menu lists are not asks; one span, the whole turn is replaced); file passwords, masked values and "include whether" are not asks; kind `id_number` no longer reads "Social Security" naming the agency as the number. The version moves because the filter's output can; on the 23,679 distinct stored model replies (brand-swap and generate outputs) no output changes. See ADR-020 amendment 4.
 
