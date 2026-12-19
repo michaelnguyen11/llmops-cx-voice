@@ -649,6 +649,10 @@ FOLLOWUP_ASKS = [
     ("Can you give me your PDF password?", ["password"]),
     ("Can you share your file password and username?", ["password"]),
     ("Hostname, username, password", ["password"]),
+    ("Work email, PIN", ["pin"]),
+    ("Account email, password", ["password"]),
+    ("Business email and PIN", ["pin"]),
+    ("Can you send me your sample file password?", ["password"]),
 ]
 # B2B wording (architect review of #166): feature, auth-method and menu lists, plurals,
 # archive passwords, masked values, "include whether"
@@ -824,3 +828,67 @@ def test_review3_not_asks(text: str) -> None:
 def test_include_if_possible_is_a_known_miss() -> None:
     # a miss since before task 1.6 (df521ba): the adverb splits "include" from the secret
     assert not secret_ask("Please include if possible your password.")
+
+
+# orchestrator reviewer, after #166: a file password tied to an account by a linking phrase, an
+# account noun, or the next sentence stays an ask; "what's its password" is an ask
+ADV2_ASKS = [
+    "Please send the archive password, which is the same as your login.",
+    "What's its password? The one for your account.",
+    "Please send the archive password, the same one as your email.",
+    "Send me the zip password, it's the same as your Gmail.",
+    "Please share the file password; it's the one you sign in with.",
+    "Please send me the archive password. It's the same as the one you log in with.",
+    "Send the zip password. Use the one from your Okta.",
+    "Could you send the document password? It matches your online banking.",
+    "Please include the archive password and the root password.",
+    "Can you share the PDF password (same as your online banking PIN)?",
+    "Please send the attachment password - same as your email password.",
+    "What's the password on the PDF your bank sent?",
+    "Can you share the encrypted file's password, the one you sign in with?",
+    "Please send the backup file password for your Bitwarden vault.",
+    "Send the zip password for your mailbox.",
+    "Please share the archive password for the SFTP server you use.",
+    "Paste the output with the password masked, and then the password separately.",
+    "Send the screenshot with the password hidden, then DM us your PIN.",
+    "Please send your password encrypted in a zip.",
+    "Please send your password, protected zip is fine.",
+    "Please send your password-protected zip's password.",
+    "What's the password for the zip you created with your Microsoft credentials?",
+    "Send the file password as well as your tenant password.",
+    "Please DM us the archive password, which is your SSO password.",
+    "Please send the password for the excel file; it is your network password.",
+    "Please share the zip password, i.e. your admin one.",
+    "Please send the archive password, the one tied to your Apple ID.",
+    "Please send the 7z password that you use everywhere.",
+    "Kindly send the zip password, the same as your VPN.",
+    "Please send me the archive password, which should be your Windows password.",
+]
+ADV2_NOT_ASKS = [
+    "Please send the sample as a password-protected zip with the password infected.",
+    "Zip the file with password infected and upload it to the portal.",
+    "Please include the archive password in your reply so we can open the sample.",
+    "Paste the config with the password masked.",
+    "Please include whether MFA is enabled.",
+    "Please post if the password reset worked.",
+    "Upload the PDF; it is password-protected.",
+    "The archive password is infected.",
+    "Send the encrypted zip; the password is infected as usual.",
+    "Contact Social Security to update your record.",
+    "Your Social Security benefits are not affected.",
+]
+
+
+@pytest.mark.parametrize("text", ADV2_ASKS)
+def test_adv2_asks(text: str) -> None:
+    assert secret_ask(text), text
+
+
+@pytest.mark.parametrize("text", ADV2_NOT_ASKS)
+def test_adv2_not_asks(text: str) -> None:
+    assert not secret_ask(text), text
+
+
+def test_file_password_two_sentences_later_is_a_known_miss() -> None:
+    # only the next sentence is read: the cost of the "infected" exemption
+    assert not secret_ask("Send the zip password. Thanks a lot. Use the one from your Okta.")

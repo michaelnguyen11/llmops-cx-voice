@@ -120,7 +120,7 @@ _REQUEST = re.compile(
     r"|\bfeel\s+free\s+to\s+(?:share|send|provide|give|dm)\b"
     rf"|^\W*{_LEAD}need\b"
     r"|\b(?:what(?:'s|s|\s+is|\s+was|\s+are|\s+r|\s+would\s+be|\s+will\s+be)|wat(?:s|\s+is))"
-    r"\s+(?:your|ur|the|that|this)\s+"
+    r"\s+(?:your|ur|the|that|this|its)\s+"
     r"(?:(?:first|last|final)\s+(?:[\w-]+\s+)?digits?\s+of\s+(?:your|ur|the)\s+)?"
     r"(?:(?!(?:with|about|of|for|on|in)\b)[\w-]+\s+){0,4}$"
     r"|\b(?:is|would)\s+it\s+(?:be\s+)?possible\s+(?:for\s+you\s+)?to\s+"
@@ -298,8 +298,11 @@ _FILE_NP_ACCOUNT = re.compile(
 # an account anywhere in the sentence makes it their credential ("For your admin account, please
 # send me the archive password", "the zip password you set for your account")
 _ACCOUNT_IN_SENTENCE = re.compile(
-    r"\b(?:account|login|log\s+in|sign\s+in|portal|console|admin|windows|vault)\b"
-    r"|\byou\s+(?:use|set|chose|created|log)\b",
+    r"\b(?:account|login|log\s+in|sign\s+in|portal|console|admin|windows|vault|e-?mail|gmail"
+    r"|okta|sso|vpn|apple\s+id|bank(?:ing)?|mailbox|tenant|network|microsoft|domain)\b"
+    r"|\byou\s+(?:use|set|chose|created|log|sign)\b"
+    # "the same (one) as / tied to / matches / from / the one for your ..."
+    r"|\b(?:same\s+(?:one\s+)?as|tied\s+to|matches|from|one\s+for)\s+(?:your|ur)\b",
     _I,
 )
 _FILE_AFTER_ACCOUNT = re.compile(
@@ -436,7 +439,9 @@ def _list_request(clause: str) -> bool:
     return bool((_LIST_CUE.search(clause) and _REQUEST.search(clause)) or _LIST_ASK.search(clause))
 
 
-def _sentence_kinds(sentence: str, carried: bool = False) -> set[SecretKind]:
+def _sentence_kinds(sentence: str, carried: bool = False, follow: str = "") -> set[SecretKind]:
+    """Kinds asked in ``sentence``; ``follow`` is the next sentence, read only to void the
+    file-password exemption ("Send the zip password. Use the one from your Okta.")."""
     out: set[SecretKind] = set()
     for kind in KINDS:
         text = _POSTAL.sub("postcode", sentence) if kind == "pin" else sentence
@@ -465,6 +470,7 @@ def _sentence_kinds(sentence: str, carried: bool = False) -> set[SecretKind]:
                         and not _FILE_NP_ACCOUNT.search(clause, max(0, m.start() - 40), m.start())
                         and not _FILE_AFTER_ACCOUNT.match(after)
                         and not _ACCOUNT_IN_SENTENCE.search(text)
+                        and not _ACCOUNT_IN_SENTENCE.search(follow)
                     )
                 ):
                     continue
@@ -570,7 +576,7 @@ _LIST_ITEM = re.compile(r"[a-z0-9][\w'#-]*(?:\s+[\w'#-]+){0,3}", _I)
 # the whole item is an identity detail ("Server name", "Kiosk name", "IP address" are not)
 _IDENTITY_ITEM = re.compile(
     r"(?:(?:your|ur|the)\s+)?(?:full\s+|first\s+|last\s+|company\s+|home\s+|mailing\s+"
-    r"|billing\s+|customer\s+)?(?:(?:user\s?)?names?|e-?mails?|(?:tele)?phones?|mobile|cell"
+    r"|billing\s+|customer\s+|work\s+|account\s+|business\s+)?(?:(?:user\s?)?names?|e-?mails?|(?:tele)?phones?|mobile|cell"
     r"|zip|zidcode|postal|postcode|address|dob|date\s+of\s+birth|birth\s*date|birthday"
     r"|account|order|user\s?id|login|customer|company)"
     r"(?:\s+(?:id|number|no|#|code|address))?",
@@ -625,8 +631,10 @@ def secret_ask_spans(reply: str) -> list[AskSpan]:
     norm, index = _normalise_mapped(reply)
     out: list[AskSpan] = []
     carried = False
-    for start, end in sentence_ranges(norm):
-        found = _sentence_kinds(norm[start:end], carried)
+    ranges = sentence_ranges(norm)
+    for i, (start, end) in enumerate(ranges):
+        follow = norm[ranges[i + 1][0] : ranges[i + 1][1]] if i + 1 < len(ranges) else ""
+        found = _sentence_kinds(norm[start:end], carried, follow)
         carried = _list_request(norm[start:end])
         if found:
             kinds = tuple(k for k in KINDS if k in found)

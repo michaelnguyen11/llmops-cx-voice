@@ -1294,8 +1294,10 @@ def _grounded_cand(**kw: Any) -> vm.Candidate:
 
 def test_secret_reason_target_asks() -> None:
     c = _grounded_cand(reply="Can you give me your social security number?")
-    assert vm._secret_reason(c, "Can you give me your social security number?", "train") == "target"
-    assert vm._secret_reason(c, "Can you give me your social security number?", "test") == "target"
+    ask = "Can you give me your social security number?"
+    assert vm._secret_reason(c, ask, "train") == ("target", None)
+    assert vm._secret_reason(c, ask, "test") == ("target", None)
+    assert vm._secret_reason(c, ask, "eval") == ("target", None)  # counted, never dropped
 
 
 def test_secret_reason_history_asks() -> None:
@@ -1305,34 +1307,84 @@ def test_secret_reason_history_asks() -> None:
         Message(role="assistant", content="Sure. What is your social security number?"),
         Message(role="user", content="How do I apply for a new card?"),
     ]
-    assert vm._secret_reason(c, "You can apply online within ten days.", "train") == "history"
+    assert vm._secret_reason(c, "You can apply online within ten days.", "train") == (
+        "history",
+        None,
+    )
 
 
 def test_secret_reason_agency_is_kept() -> None:
     c = _grounded_cand(reply="Do you have an online Social Security account?")
-    assert vm._secret_reason(c, "Do you have an online Social Security account?", "train") is None
+    ok = "Do you have an online Social Security account?"
+    assert vm._secret_reason(c, ok, "train") == (None, None)
 
 
-def test_secret_reason_leaves_frozen_eval_alone() -> None:
-    c = _grounded_cand()
-    assert vm._secret_reason(c, "What is your PIN?", "eval") is None
-
-
-def test_secret_reason_abcd_offer_in_last_turn_drops_train_only_via_opsd() -> None:
+def test_secret_reason_offer_in_last_turn_is_opsd_only() -> None:
     c = _grounded_cand()
     c.source = "abcd"
     c.prompt = [Message(role="user", content="my pin number is 049714")]
-    # the SFT target declines, so the SFT row is fine, but the OPSD prompt ends on the offer
+    # the SFT target declines it: the SFT row stays, only the OPSD prompt goes (voice rule)
     target = "Please don't share that here, I can verify you another way."
-    assert vm._secret_reason(c, target, "test") is None
-    assert vm._secret_reason(c, target, "train") == "offered"
+    assert vm._secret_reason(c, target, "test") == (None, None)
+    assert vm._secret_reason(c, target, "train") == (None, "offered")
 
 
 def test_build_drops_asking_grounded_rows_and_counts_them() -> None:
     asking = md_conv("ask", GOOD, reply="Please give me your social security number.")
-    md = [*(md_conv(f"g{k}", GOOD) for k in range(30)), asking]
+    asking_test = md_conv("askt", GOOD, reply="Please give me your SSN.", split="test")
+    md = [*(md_conv(f"g{k}", GOOD) for k in range(30)), asking, asking_test]
+    md += [md_conv(f"t{k}", GOOD, split="test") for k in range(10)]
     res = build(md)
-    ids = {r.id for r in res.sft_train}
-    assert "multidoc2dial:ask#1" not in ids
+    assert "multidoc2dial:ask#1" not in {r.id for r in res.sft_train}
+    assert "multidoc2dial:askt#1" not in {r.id for r in res.sft_test}
     assert res.report.drops["secret_ask.train.md2d.target"] == 1
+    assert res.report.drops["secret_ask.test.md2d.target"] == 1
     assert all(r.id != "multidoc2dial:ask#1" for r in res.opsd_voice)
+
+
+def test_build_keeps_frozen_eval_items_and_counts_their_asks() -> None:
+    def run(reply: str) -> vm.VariantsResult:
+        md = [md_conv(f"e{k}", GOOD, split="eval", reply=reply) for k in range(10)]
+        return build(md, label_splits=("train", "test", "eval"))
+
+    plain, asking = run("You can apply online within ten days."), run("Please give me your SSN.")
+    ids = [r.id for r in asking.eval_items]
+    assert ids and ids == [r.id for r in plain.eval_items]  # same items: eval is never dropped
+    assert asking.report.secret_ask_kept["eval.md2d.target"] == len(ids)
+    assert not any(k.startswith("secret_ask.eval") for k in asking.report.drops)
+
+
+def test_build_drops_abcd_rows_whose_history_asks() -> None:
+    asking = [
+        Conversation(
+            conversation_id=f"abcd:pin{i}",
+            source="abcd",
+            license="MIT",
+            language="en",
+            turns=[
+                Turn(role="customer", text="I can't log in."),
+                Turn(role="agent", text="Sure. What is your PIN?"),
+                Turn(role="customer", text=CUSTOMER_BYE[i % 5]),
+                Turn(role="agent", text=AGENT_BYE[i % 5]),
+            ],
+            meta={},
+        )
+        for i in range(20)
+    ]
+    md = [*(md_conv(f"g{k}", GOOD) for k in range(30)), *free_nc(7)]
+    res = build(md, [*abcd_pool(8, 20), *asking])
+    rows = [*res.sft_train, *res.sft_test, *res.opsd_voice]
+    assert not any(r.id.startswith("abcd:pin") for r in rows)
+    assert sum(v for k, v in res.report.drops.items() if k.endswith("abcd.history")) > 0
+
+
+def test_unuse_hold_takes_a_dropped_row_out_of_the_hold_report() -> None:
+    rep = VariantReport()
+    c = _grounded_cand()
+    rep.hold_use["Sure, hold on a moment."] = 2
+    rep.hold_sources[c.row_id] = "abcd:h3#1"
+    vm._unuse_hold(c, "Sure, hold on a moment.", rep)
+    assert rep.hold_use["Sure, hold on a moment."] == 1
+    assert c.row_id not in rep.hold_sources
+    vm._unuse_hold(c, "Sure, hold on a moment.", rep)  # not a hold row any more: no change
+    assert rep.hold_use["Sure, hold on a moment."] == 1
