@@ -609,3 +609,4 @@ def test_card_shows_the_voice_keep_mix() -> None:
     assert "keep 0.5 of train conversations (40 -> 20)" in text
     assert "`sft/train` rows 80 -> 40" in text
     assert "twitter 80.0% -> 66.7%" in text
+    assert "**Experiment dataset:**" in text

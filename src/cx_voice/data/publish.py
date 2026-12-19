@@ -339,7 +339,14 @@ def _voice_keep_lines(mix: Mapping[str, Any]) -> list[str]:
     keep = mix.get("voice_keep") or {}
     if not keep:
         return []
-    lines = ["", "## Voice source share (`mix.voice_keep`)", ""]
+    lines = [
+        "",
+        "## Voice source share (`mix.voice_keep`)",
+        "",
+        "**Experiment dataset:** a voice source was down-sampled after scoring (ADR-021); not "
+        "for promotion without the owner's review.",
+        "",
+    ]
     for source, rec in keep.items():
         conv, rows = rec["conversations"], rec["rows"]
         lines.append(
