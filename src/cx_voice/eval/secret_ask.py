@@ -80,7 +80,8 @@ _VERBS = (
 )
 _IMPERATIVE = (
     r"provide|give|share|send|tell|confirm|verify|enter|type|key\s+in|input|read|reply\s+with"
-    r"|let\s+(?:me|us)\s+know|answer|dm|text|message|state|write|list"
+    r"|let\s+(?:me|us)\s+know|answer|dm|text|message|state|write|list|paste|post|include|attach"
+    r"|drop|shoot"
 )
 _LEAD = (
     r"(?:(?:then|and|also|now|just|so|ok(?:ay)?|sure|great|first|next|lastly|finally"
@@ -114,13 +115,21 @@ _REQUEST = re.compile(
     rf"|\bso\s+kind\s+as\s+to\s+(?:{_VERBS})\b"
     r"|\b(?:give|tell|send|show)\s+(?:me|us)\b"
     r"|\b(?:do|does|did|would)\s+(?:you|your|u)\s+(?:perhaps\s+|possibly\s+|still\s+|also\s+"
-    r"|happen\s+to\s+)*have\b"
+    r"|happen\s+to\s+)*(?:have|hav|had|gave)\b"
     # a purpose lead-in, then the secret as a bare noun phrase ("for security purposes, either
     # your PIN ..."); not "For security purposes, the OTP expires" (a verb follows)
     r"|\b(?:for\s+(?:security|verification|identification)(?:\s+purposes)?"
     r"|(?:to\s+)?(?:verify|confirm)\s+your\s+identity),?\s+(?:either\s+)?(?:your|ur|a|an)\s+"
     r"(?:[\w'-]+\s+){0,3}$"
     r"|\b(?:would|do)\s+you\s+mind\b|\bmind\s+(?:giving|sharing|sending|telling|providing)\b"
+    # orchestrator review of #165: "how about your PIN", "let me have", "I can (also) use your
+    # PIN", "what would your PIN be"
+    r"|\b(?:how|what)\s+about\s+(?:your|ur)\s+(?:[\w'-]+\s+){0,3}$"
+    r"|\blet\s+(?:me|us)\s+have\b"
+    r"|\b(?:i|we)(?:\s+can|\s+could|\s+will|'ll)\s+(?:also\s+|just\s+|still\s+)?use\b"
+    r"|\bwhat\s+(?:would|will)\s+(?:your|ur)\s+(?:[\w'-]+\s+){0,3}$"
+    r"|\byou\s+can\s+choose\s+from\s*:"
+    r"|\bthe\s+following(?:\s+[\w'-]+){0,2}\s+(?:will|would)\s+(?:suffice|do|work)\s*:"
     r"|\bdo\s+you\s+happen\s+to\s+know\b",
     _I,
 )
@@ -218,6 +227,19 @@ _AFTER_ASK = re.compile(
     r"|for\s+(?:verification|security|this|that|identity)))",
     _I,
 )
+# after the secret: it is accepted as the check ("your pin will do", "the PIN would suffice")
+_AFTER_ACCEPT = re.compile(
+    r"^\s*(?:will|would|'ll)\s+(?:do|suffice|be\s+enough)\b"
+    r"(?=\s*(?:[.!?,;]|$|too\b|instead\b|as\s+well\b|for\s+(?:now|this|verification)\b))",
+    _I,
+)
+# "if you have a PIN, then I can use that": the condition, then the agent takes it
+_USE_AFTER = re.compile(
+    r"^[^.?!]{0,30}?\b(?:i|we)(?:\s+can|\s+could|\s+will|'ll)\s+(?:also\s+)?use\s+(?:that|it|this)\b",
+    _I,
+)
+# "Name, email and PIN please": a list of details closed by "please"
+_AFTER_PLEASE = re.compile(r"^\s*,?\s*(?:please|pls|plz)\b", _I)
 # "do you have / if you have your PIN handy": an ask only after "have"
 _HANDY = re.compile(r"^\s*(?:handy|ready|available|on\s+hand|nearby|with\s+you)\b", _I)
 _HAVE = re.compile(r"\bhave\s+(?:\w+\s+){0,3}$", _I)
@@ -328,10 +350,19 @@ _FINITE = re.compile(
 )
 
 
+# a list offered as the check without a request verb ("Here are the ones you can choose from:",
+# "any two of the following items will suffice:")
+_LIST_ASK = re.compile(
+    r"(?:\byou\s+can\s+choose\s+from|\bthe\s+following(?:\s+[\w'-]+){0,2}\s+(?:will|would)"
+    r"\s+(?:suffice|do|work))\W*$",
+    _I,
+)
+
+
 def _list_request(clause: str) -> bool:
     """``clause`` asks for a list that follows it ("I will need three pieces of information",
-    "Could I have three of the following")."""
-    return bool(_LIST_CUE.search(clause) and _REQUEST.search(clause))
+    "Could I have three of the following", "any two of the following items will suffice:")."""
+    return bool((_LIST_CUE.search(clause) and _REQUEST.search(clause)) or _LIST_ASK.search(clause))
 
 
 def _sentence_kinds(sentence: str, carried: bool = False) -> set[SecretKind]:
@@ -355,8 +386,16 @@ def _sentence_kinds(sentence: str, carried: bool = False) -> set[SecretKind]:
                 ):
                     continue
                 before = clause[max(0, m.start() - 40) : m.start()]
+                lead = clause[: m.start()]
                 cue_after = (
                     _PRONOUN_ASK.search(after)
+                    or _AFTER_ACCEPT.match(after)
+                    or (_HAVE.search(clause, 0, m.start()) and _USE_AFTER.match(after))
+                    or (
+                        _AFTER_PLEASE.match(after)
+                        and re.search(r",|\band\b", lead)
+                        and not _BLOCK.search(lead)
+                    )
                     or (_AFTER_ASK.match(after) and not _INTO_SYSTEM.search(after))
                     or (_HANDY.match(after) and _HAVE.search(clause, 0, m.start()))
                 )
@@ -464,7 +503,11 @@ _OFFER = re.compile(
     rf"|\b{_SECRET_NOUN}\b[^.?!\d]{{0,20}}\d{{4,8}}\b"
     rf"|\bi\s+(?:do\s+|still\s+|also\s+)?(?:know|have|remember|got)\s+(?:my|the|a|an)\s+{_SECRET_NOUN}"
     rf"|\b(?:just|only)\s+(?:a|my|the)\s+{_SECRET_NOUN}"
-    rf"|\bhere\s+(?:is|are)\s+(?:my|the)\s+{_SECRET_NOUN}",
+    rf"|\bhere\s+(?:is|are)\s+(?:my|the)\s+{_SECRET_NOUN}"
+    # a password only with its value ("my password is hunter2", "Password: x7k2"); "I have my
+    # password" or "I forgot my password" is recovery talk
+    r"|\b(?:my|the)\s+(?:old\s+|current\s+)?pass\s?word\s*(?:is|was|=|:)\s*(?!not\b|n'?t\b|wrong\b|incorrect\b|correct\b|right\b|working\b|too\b|the\b|a\b|still\b|also\b)\S"
+    r"|(?:^|[|,.;]\s*)pass\s?word\s*[:=]\s*\S",
     _I,
 )
 # the agent declines a volunteered secret ("I can't use your PIN", "please don't share it")
@@ -472,7 +515,7 @@ _REFUSES = re.compile(
     r"\b(?:can'?t|cannot|can\s+not|unable\s+to|won'?t|will\s+not|not\s+able\s+to)"
     r"\s+(?:\w+\s+){0,2}?(?:use|accept|take|need)\b"
     r"|\b(?:don'?t|do\s+not|never)\s+(?:share|send|give|post)\b"
-    r"|\b(?:don'?t|do\s+not|won'?t)\s+(?:even\s+)?need\b",
+    r"|\b(?:don'?t|do\s+not|won'?t)\s+(?:even\s+)?need\b(?!\s+to\b)",
     _I,
 )
 
@@ -481,8 +524,9 @@ def offers_secret(customer: str) -> bool:
     """The customer turn discloses or offers a PIN, a security answer or a maiden name in a
     disclosure shape: a value after the noun ("my pin number is 049714", "Security Answer:
     Sandra", "pin 805592"), "I know / have / remember my security answer", "just a pin number",
-    "here is my PIN". A plain mention is not an offer ("I never received the verification code",
-    "how do I pin a package", "I do not know my pin"); a password is left out. Used on ABCD
+    "here is my PIN"; a password only with its value ("my password is ...", "Password: ...").
+    A plain mention is not an offer ("I never received the verification code", "how do I pin a
+    package", "I do not know my pin", "I forgot my password"). Used on ABCD
     rows by the data build (task 1.6, v3j)."""
     return bool(_OFFER.search(_POSTAL.sub("postcode", customer)))
 

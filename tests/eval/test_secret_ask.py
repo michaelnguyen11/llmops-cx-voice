@@ -542,3 +542,62 @@ def test_offers_secret(text: str, hit: bool) -> None:
 )
 def test_declines_secret(text: str, hit: bool) -> None:
     assert declines_secret(text) is hit
+
+
+# orchestrator review of #165 (task 1.6): ABCD asks that survived ecc7774, and B2B chat forms
+REVIEW_ASKS = [
+    "How about your PIN or security question",
+    "Okay, can you let me have your PIN number?",
+    "Ok, if you have a PIN, then I can use that.",
+    "Great, your pin will do",
+    "I can also use your PIN or ask you a security question",
+    "I can use your PIN or the answer to your security question instead",
+    "Do you gave your pin number?",
+    "Sure, I can use the PIN.",
+    "Here are the ones you can choose from: zip code, phone number, PIN",
+    "Any two of the following items will suffice: zip code, PIN, username",
+    "Please paste your password in the chat.",
+    "Post your PIN here and I'll check.",
+    "Include your password in your reply.",
+    "Attach your one-time code to this ticket.",
+    "Drop your PIN in the chat.",
+    "Shoot me your PIN.",
+    "What would your PIN be?",
+    "Name, email and PIN please",
+]
+
+
+@pytest.mark.parametrize("text", REVIEW_ASKS)
+def test_review_asks(text: str) -> None:
+    assert secret_ask(text), text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Reset your PIN please",
+        "Your new password will do the trick once it syncs.",
+        "You can use your password to sign in to the portal.",
+        "Users, groups and password policy please",
+    ],
+)
+def test_review_cue_non_asks(text: str) -> None:
+    assert not secret_ask(text), text
+
+
+@pytest.mark.parametrize(
+    ("text", "hit"),
+    [
+        ("my password is hunter2", True),
+        ("Username: bob | Password: abc123", True),
+        ("I have my password and username", False),
+        ("my password is not working", False),
+        ("I don't think I am going to give you the pin", False),
+    ],
+)
+def test_offers_secret_password(text: str, hit: bool) -> None:
+    assert offers_secret(text) is hit
+
+
+def test_declines_secret_ignores_dont_need_to() -> None:
+    assert not declines_secret("You don't need to worry, I can use that.")

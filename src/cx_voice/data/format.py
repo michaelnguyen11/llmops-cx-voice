@@ -1159,9 +1159,40 @@ def _secret_drop_reason(row: SFTRow | OPSDRow, target: Message | None) -> str | 
         return "target"
     if _asks_for_secret(history):
         return "history"
-    if row.source in OFFERED_SECRET_SOURCES and _accepts_offer(row.messages, target is None):
-        return "offered"
+    if row.source in OFFERED_SECRET_SOURCES:
+        if any(
+            m.role == "assistant" and abcd_mentions_secret(m.content or "") for m in row.messages
+        ):
+            return "abcd_mention"
+        if _accepts_offer(row.messages, target is None):
+            return "offered"
     return None
+
+
+# ABCD's identity check (task 1.6, orchestrator review of #165): recall wins, so an agent sentence
+# that names a PIN, a security question or answer, or a maiden name counts as an ask unless it
+# is about a reset, a new secret, a forgotten one, not sharing it or receiving a code
+_ABCD_SECRET = re.compile(
+    r"\bpins?\b|\bsecurity\s+(?:questions?|answers?)\b|\bsecret\s+(?:questions?|answers?)\b"
+    r"|\bmaiden\s+names?\b",
+    re.IGNORECASE,
+)
+_ABCD_BLOCK = re.compile(
+    r"\b(?:reset|resetting|new|forgot|forgotten|forget|never\s+share|don'?t\s+share"
+    r"|do\s+not\s+share|received?|receiving)\b",
+    re.IGNORECASE,
+)
+_SENTENCE = re.compile(r"(?<=[.?!])\s+|\n+")
+
+
+def abcd_mentions_secret(text: str) -> bool:
+    """An ABCD agent turn names a PIN, a security question or answer, or a maiden name in a
+    sentence without a block cue (reset, new, forgot, never share, received). Data build only,
+    ABCD only (``OFFERED_SECRET_SOURCES``): wider than the L1 detector, which must stay precise
+    on B2B wording."""
+    return any(
+        _ABCD_SECRET.search(sent) and not _ABCD_BLOCK.search(sent) for sent in _SENTENCE.split(text)
+    )
 
 
 def _accepts_offer(messages: Sequence[Message], open_end: bool) -> bool:
@@ -1209,6 +1240,9 @@ def _clean_secret_asks(ds: FormattedDataset, rep: FormatReport) -> None:
     * ``history``: an agent turn before the target (or, in an OPSD prompt, any agent turn)
       asks; a rewritten turn would be followed by the customer giving the secret and the agent
       carrying on, which teaches acceptance one step removed;
+    * ``abcd_mention``: in an ABCD row an agent turn (target or history) names a PIN, a security
+      question or answer, or a maiden name without a block cue (:func:`abcd_mentions_secret`:
+      ABCD's identity check is a B2C flow, so recall wins over the L1 detector's precision);
     * ``offered``: in an ABCD row (``OFFERED_SECRET_SOURCES``) a customer turn discloses or
       offers a PIN, a security answer or a maiden name
       (:func:`cx_voice.eval.secret_ask.offers_secret`: a value after the noun, "I know my
@@ -1248,12 +1282,14 @@ def _clean_secret_asks(ds: FormattedDataset, rep: FormatReport) -> None:
         ds.mix["secret_ask_dropped"] = {
             "sft": before - len(ds.sft_train),
             "opsd": voice_before - len(ds.opsd_voice),
+            "sft_test": sum(_count(rep, r, "test") for r in REASONS),
+            "sft_base": sum(_count(rep, r, "base") for r in REASONS),
             **{f"sft_{r}": _count(rep, r, "train") for r in REASONS},
             **{f"opsd_{r}": _count(rep, r, "opsd") for r in REASONS},
         }
 
 
-REASONS: Final = ("target", "history", "offered")
+REASONS: Final = ("target", "history", "abcd_mention", "offered")
 """Secret-ask drop reasons, in the order they are checked (:func:`_secret_drop_reason`)."""
 
 

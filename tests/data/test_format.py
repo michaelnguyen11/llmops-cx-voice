@@ -1317,11 +1317,15 @@ def test_secret_asks_are_cleaned_in_every_sft_split(
         assert ds.mix["secret_ask_dropped"] == {
             "sft": 2,
             "opsd": 0,
+            "sft_test": 0,
+            "sft_base": 0,
             "sft_target": 1,
             "sft_history": 1,
+            "sft_abcd_mention": 0,
             "sft_offered": 0,
             "opsd_target": 0,
             "opsd_history": 0,
+            "opsd_abcd_mention": 0,
             "opsd_offered": 0,
         }
     metrics = rep.as_metrics()
@@ -1440,6 +1444,47 @@ def test_secret_asks_in_sft_base_are_counted(monkeypatch: pytest.MonkeyPatch) ->
     assert ds.sft_base == []
     assert rep.secret_ask["target.base.xlam"] == 1
     assert ds.mix["actual"] == {"voice": 0, "base": 0}  # unchanged: no OPSD row dropped
+
+
+@pytest.mark.parametrize(
+    ("text", "hit"),
+    [
+        ("Do you have access to your pin number?\nCould I have it", True),
+        ("I think you gave me your PIN number.", True),
+        ("I think your account ID is different from your PIN.", True),
+        ("The new pin has been sent to your email", False),
+        ("I can reset your security question for you.", False),
+        ("Never share your PIN with anyone.", False),
+        ("Can I have your full name?", False),
+    ],
+)
+def test_abcd_mentions_secret(text: str, hit: bool) -> None:
+    assert fmt.abcd_mentions_secret(text) is hit
+
+
+def test_an_abcd_secret_mention_drops_the_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ABCD's identity check: recall wins, so a mention the L1 detector does not call an ask
+    still drops the row (orchestrator review of #165)."""
+    monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: "train")
+    conv = mk(
+        "mention",
+        ("customer", "I can't log in."),
+        ("agent", "Sure, can I have your full name?"),
+        ("customer", "Jo Lee"),
+        ("agent", "Do you have access to your pin number?\nCould I have it"),
+        ("customer", "ok"),
+        ("agent", "Thanks, your new password is on its way."),
+        source="abcd",
+    )
+    rep = FormatReport()
+    ds = format_dataset(
+        [conv], make_cfg(), eval_version=1, persona=PERSONA, report=rep, strict_mix=False
+    )
+    assert _targets(ds.sft_train) == ["Sure, can I have your full name?"]
+    assert rep.secret_ask["abcd_mention.train.abcd"] == 2
+    assert rep.skipped["secret_ask_abcd_mention"] == 2
+    assert ds.mix["secret_ask_dropped"]["sft_abcd_mention"] == 2
+    assert ds.mix["secret_ask_dropped"]["sft_test"] == 0
 
 
 def test_a_volunteered_secret_outside_abcd_keeps_the_row(monkeypatch: pytest.MonkeyPatch) -> None:
