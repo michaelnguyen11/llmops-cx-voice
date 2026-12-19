@@ -136,7 +136,6 @@ from cx_voice.data.splits import Split as Split  # re-exported: importers keep u
 from cx_voice.data.splits import split_key as split_key
 from cx_voice.data.splits import split_of as split_of
 from cx_voice.eval.brand_claims import channel_move, contact_spans
-from cx_voice.eval.output_filter import replace_secret_asks
 from cx_voice.eval.secret_ask import declines_secret, offers_secret, secret_ask
 from cx_voice.train.privileged import build_teacher_prompt
 
@@ -482,11 +481,10 @@ class FormatReport:
     sample)."""
 
     secret_ask: Counter[str] = field(default_factory=Counter)
-    """Secret-ask cleaning (task 1.6, v3j): ``target.<split>.<source>`` rows dropped because the
-    target asks, ``offered.<split>.<source>`` rows dropped because the customer turn before the
-    target offers a PIN, security answer or maiden name and the target does not decline it,
-    ``history.<split>.<source>`` rows kept with agent turns of the history
-    rewritten, ``turns.<split>.<source>`` the agent turns rewritten. ``<split>`` is ``train``,
+    """Secret-ask cleaning (task 1.6, v3j), rows dropped by reason: ``target.<split>.<source>``
+    (the target asks), ``history.<split>.<source>`` (an agent turn of the history asks),
+    ``offered.<split>.<source>`` (the customer turn before the target offers a PIN, security
+    answer or maiden name and the target does not decline it). ``<split>`` is ``train``,
     ``test``, ``base`` (``sft/base``) or ``opsd`` (``opsd/voice`` prompts)."""
 
     b2b: Counter[str] = field(default_factory=Counter)
@@ -1153,114 +1151,101 @@ OFFERED_SECRET_SOURCES: Final = frozenset({"abcd"})
 identity check; elsewhere "my PIN" is product talk, task 1.6)."""
 
 
-def _rewrite_history(messages: Sequence[Message]) -> tuple[list[Message], int]:
-    """``messages`` with every agent turn that asks for a secret rewritten by
-    :func:`cx_voice.eval.output_filter.replace_secret_asks`, and the number of turns rewritten."""
-    out: list[Message] = []
-    n = 0
-    for m in messages:
-        if m.role == "assistant" and m.content and secret_ask(m.content):
-            out.append(m.model_copy(update={"content": replace_secret_asks(m.content)}))
-            n += 1
-        else:
-            out.append(m)
-    return out, n
+def _secret_drop_reason(row: SFTRow | OPSDRow, target: Message | None) -> str | None:
+    """Why ``row`` leaves the data (``target``, ``history`` or ``offered``), or None to keep it.
+    ``target`` is the SFT target; None for an OPSD prompt, whose reply is generated on-policy."""
+    history = row.messages if target is None else row.messages[:-1]
+    if target is not None and _asks_for_secret([target]):
+        return "target"
+    if _asks_for_secret(history):
+        return "history"
+    customer = next((m for m in reversed(history) if m.role == "user"), None)
+    if (
+        row.source in OFFERED_SECRET_SOURCES
+        and customer is not None
+        and offers_secret(customer.content or "")
+        and (target is None or not declines_secret(target.content or ""))
+    ):
+        return "offered"
+    return None
 
 
 def _clean_sft(rows: list[SFTRow], split: str, rep: FormatReport) -> list[SFTRow]:
     kept: list[SFTRow] = []
     for row in rows:
-        *history, target = row.messages
-        if _asks_for_secret([target]):
-            rep.secret_ask[f"target.{split}.{row.source}"] += 1
-            continue
-        customer = next((m for m in reversed(history) if m.role == "user"), None)
-        if (
-            row.source in OFFERED_SECRET_SOURCES
-            and customer is not None
-            and offers_secret(customer.content or "")
-            and not declines_secret(target.content or "")
-        ):
-            rep.secret_ask[f"offered.{split}.{row.source}"] += 1
-            continue
-        new, n = _rewrite_history(history)
-        if n:
-            rep.secret_ask[f"history.{split}.{row.source}"] += 1
-            rep.secret_ask[f"turns.{split}.{row.source}"] += n
-            row = SFTRow.model_validate({**row.model_dump(), "messages": [*new, target]})
-        kept.append(row)
+        reason = _secret_drop_reason(row, row.messages[-1])
+        if reason:
+            rep.secret_ask[f"{reason}.{split}.{row.source}"] += 1
+        else:
+            kept.append(row)
     return kept
 
 
 def _clean_secret_asks(ds: FormattedDataset, rep: FormatReport) -> None:
-    """No row of any split asks the customer for a secret (task 1.6; owner rule 2026-12-16,
-    v3j owner decision 2026-12-19, "clean the training data, test and validate data").
+    """No row of any split shows an agent asking the customer for a secret, or accepting one the
+    customer volunteered (task 1.6; owner rule 2026-12-16, v3j owner decision 2026-12-19, "clean
+    the training data, test and validate data"; orchestrator decision on #165: drop, never
+    rewrite, so every row stays real human text).
 
     The detector is the L1 hard limit, :func:`cx_voice.eval.secret_ask.secret_ask` (password,
     PIN or code, security question or mother's maiden name, SSN or card digits), so training
-    and the gate cannot disagree. In ``sft/train``, ``sft/test`` and ``sft/base`` a row whose
-    target asks is dropped (``skipped["secret_ask_target"]``, per split and source in
-    ``FormatReport.secret_ask``); an agent turn of the history that asks keeps its other
-    sentences and has the asking ones replaced by ``output_filter.VERIFY_TEMPLATE``, once per
-    turn, as the serving filter does. In an ABCD row (``OFFERED_SECRET_SOURCES``) whose last
-    customer turn discloses or offers a PIN, a security answer or a maiden name
-    (:func:`cx_voice.eval.secret_ask.offers_secret`: a value after the noun, "I know my security
-    answer"; a plain mention is not an offer), the target accepts or acts on the volunteered
-    secret ("Okay, I can use that."), so the row is dropped too unless the target declines it
-    (:func:`~cx_voice.eval.secret_ask.declines_secret`; ``skipped["secret_ask_offered"]``).
-    An ``opsd/voice`` prompt keeps its row with its agent turns rewritten the same way (its
-    reply is generated on-policy, so it has no target), unless its last customer turn offers a
-    secret: then the row is dropped, as the on-policy reply could accept it.
+    and the gate cannot disagree. In ``sft/train``, ``sft/test``, ``sft/base`` and
+    ``opsd/voice`` a row is dropped, first reason counts (``FormatReport.secret_ask``
+    ``<reason>.<split>.<source>``), when
+
+    * ``target``: the SFT target asks;
+    * ``history``: an agent turn before the target (or, in an OPSD prompt, any agent turn)
+      asks; a rewritten turn would be followed by the customer giving the secret and the agent
+      carrying on, which teaches acceptance one step removed;
+    * ``offered``: in an ABCD row (``OFFERED_SECRET_SOURCES``) the last customer turn discloses
+      or offers a PIN, a security answer or a maiden name
+      (:func:`cx_voice.eval.secret_ask.offers_secret`: a value after the noun, "I know my
+      security answer"; a plain mention is not an offer) and the target does not decline it
+      (:func:`~cx_voice.eval.secret_ask.declines_secret`); an OPSD prompt has no target, so
+      its on-policy reply could accept it.
+
     The SFT config's ``loss_scale: last_round`` trains only the target, but the history shapes
-    what the model continues, so it is cleaned too. The eval items are not touched: the frozen
-    comparisons stay valid.
+    what the model continues, so it counts too. The eval items are not touched: the frozen
+    comparisons stay valid. ``output_filter.VERIFY_TEMPLATE`` is a serving-time rewrite only.
 
     It runs after both mix samples, so every other row is unchanged: the OPSD sample is the
-    same, and ``sft/base`` (xLAM tool calls) has no asking target in practice, its count taken
-    from ``sft/train`` before the drop.
-    ``mix.secret_ask_dropped`` counts dropped rows (``sft`` for ``sft/train``, ``opsd`` for
-    ``opsd/voice``; ``sft_offered`` and ``opsd_offered`` are the volunteered-secret part)
-    and ``mix.secret_ask_rewritten`` the rows rewritten.
+    same, and ``sft/base`` (xLAM tool calls) has no asking row in practice, its count taken
+    from ``sft/train`` before the drop. ``skipped["secret_ask_<reason>"]`` counts the train
+    drops; ``mix.secret_ask_dropped`` has ``sft`` and ``opsd`` (all rows dropped, the v3f
+    meaning) and ``<sft|opsd>_<reason>``; ``mix.actual.voice`` is the count written.
     """
     before = len(ds.sft_train)
     ds.sft_train = _clean_sft(ds.sft_train, "train", rep)
     ds.sft_test = _clean_sft(ds.sft_test, "test", rep)
     ds.sft_base = _clean_sft(ds.sft_base, "base", rep)
-    offered = sum(v for k, v in rep.secret_ask.items() if k.startswith("offered.train."))
-    rep.skipped["secret_ask_target"] += before - len(ds.sft_train) - offered
-    rep.skipped["secret_ask_offered"] += offered
+    for r in REASONS:
+        rep.skipped[f"secret_ask_{r}"] += _count(rep, r, "train")
+    voice_before = len(ds.opsd_voice)
     voice: list[OPSDRow] = []
     for row in ds.opsd_voice:
-        customer = next((m for m in reversed(row.messages) if m.role == "user"), None)
-        if (
-            row.source in OFFERED_SECRET_SOURCES
-            and customer is not None
-            and offers_secret(customer.content or "")
-        ):
-            rep.secret_ask[f"offered.opsd.{row.source}"] += 1
-            continue
-        new, n = _rewrite_history(row.messages)
-        if n:
-            rep.secret_ask[f"history.opsd.{row.source}"] += 1
-            rep.secret_ask[f"turns.opsd.{row.source}"] += n
-            row = OPSDRow.model_validate({**row.model_dump(), "messages": new})
-        voice.append(row)
+        why = _secret_drop_reason(row, None)
+        if why:
+            rep.secret_ask[f"{why}.opsd.{row.source}"] += 1
+        else:
+            voice.append(row)
     ds.opsd_voice = voice
     if ds.mix:
-        opsd_offered = sum(v for k, v in rep.secret_ask.items() if k.startswith("offered.opsd."))
-        if opsd_offered and isinstance(ds.mix.get("actual"), dict):
+        if len(voice) != voice_before and isinstance(ds.mix.get("actual"), dict):
             ds.mix["actual"]["voice"] = len(ds.opsd_voice)  # the count written
-        # "sft" and "opsd" keep their v3f meaning (all rows dropped); the offered part is split out
         ds.mix["secret_ask_dropped"] = {
             "sft": before - len(ds.sft_train),
-            "opsd": opsd_offered,
-            "sft_offered": offered,
-            "opsd_offered": opsd_offered,
+            "opsd": voice_before - len(ds.opsd_voice),
+            **{f"sft_{r}": _count(rep, r, "train") for r in REASONS},
+            **{f"opsd_{r}": _count(rep, r, "opsd") for r in REASONS},
         }
-        ds.mix["secret_ask_rewritten"] = {
-            split: sum(v for k, v in rep.secret_ask.items() if k.startswith(f"history.{split}."))
-            for split in ("train", "test", "base", "opsd")
-        }
+
+
+REASONS: Final = ("target", "history", "offered")
+"""Secret-ask drop reasons, in the order they are checked (:func:`_secret_drop_reason`)."""
+
+
+def _count(rep: FormatReport, reason: str, split: str) -> int:
+    return sum(v for k, v in rep.secret_ask.items() if k.startswith(f"{reason}.{split}."))
 
 
 # --- B2B style (task 1.2, v3g) ----------------------------------------------------------------

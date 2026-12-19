@@ -134,13 +134,6 @@ def _cut(text: str, start: int, end: int) -> str:
     return head + tail
 
 
-def replace_secret_asks(text: str) -> str:
-    """``text`` with each sentence that asks for a secret removed, the first one replaced by
-    :data:`VERIFY_TEMPLATE` (the filter's step 1 on its own; the data build rewrites agent turns
-    of the history with it, task 1.6)."""
-    return _replace_secret_asks(text)[0]
-
-
 def _replace_secret_asks(text: str) -> tuple[str, int, set[SecretKind]]:
     """Step 1: each asking sentence goes, the first one becomes the verification template."""
     count, kinds = 0, set[SecretKind]()
