@@ -66,7 +66,17 @@ _SECRET: dict[SecretKind, re.Pattern[str]] = {
     ),
     # a social security number, or some digits of one or of a payment card (task 1.6, v3j)
     "id_number": re.compile(
-        r"\bssns?\b|\bsocial\s+(?:security|insurance)(?:\s+(?:numbers?|no\.?|#))?"
+        # "Social Security" naming the agency or the programme is not the number ("your Social
+        # Security account", "the Social Security representative", "a letter from Social
+        # Security", "Social Security no longer sends ...")
+        r"\bssns?\b|(?<!\bfrom\s)(?<!\bat\s)(?<!\bwith\s)(?<!\bto\s)(?<!\bby\s)(?<!\bcontact\s)"
+        r"\bsocial\s+(?:security|insurance)\b(?!\s+(?:administration|office|offices|account\b"
+        r"(?!\s*(?:numbers?|no\b|#))|representatives?|benefits?\b(?!\s+(?:numbers?|no\b|#))|statements?|programs?|programmes?"
+        r"|payments?|checks?|cheques?|income|disability|retirement|website|site|online|act|tax"
+        r"|agency|appointments?|requires?|claims?|medicare|no\s+longer|does|doesn'?t|did|didn'?t"
+        r"|will(?!\s+(?:do|suffice|be\s+enough))|won'?t|is(?!\s+(?:also\s+)?(?:needed|required))"
+        r"|was|has|pays?|paid|sends?|sent|can|cannot|can'?t|may|might|should|must)\b)"
+        r"(?:\s+(?:(?:account|benefits?|card)\s+)?(?:numbers?|no\.?|#))?"
         r"|\b(?:last|final|first)\s+(?:4|four|[2-6]|two|three|five|six)\s+(?:digits?\s+)?"
         r"(?:of\s+(?:your|ur|the)\s+)?(?:ssn|social|(?:credit\s+|debit\s+|bank\s+)?card)\b",
         _I,
@@ -77,6 +87,9 @@ _VERBS = (
     r"get|have|confirm|reconfirm|re-confirm|repeat|provide|give|share|send|tell|verify|type|enter"
     r"|read|know|answer|dm|text|ask(?:\s+(?:you\s+)?for)?"
     r"|message|input|key\s+in|reply\s+with|let\s+(?:me|us)\s+know"
+    # task 1.6 follow-up: the modal form of the typing imperatives ("Can you paste your PIN
+    # here?"); _TYPING still exempts typing it into a system ("... into the login page")
+    r"|paste|post|include|attach"
 )
 _IMPERATIVE = (
     r"provide|give|share|send|tell|confirm|verify|enter|type|key\s+in|input|read|reply\s+with"
@@ -187,7 +200,8 @@ _BLOCK = re.compile(
     r"|\b(?:i|we)\s+(?:can|could|will)\s+(?:\w+\s+)?(?:access|see|view|find|look\s+up|pull\s+up)\b"
     r"|\b(?:did|have|has)\s+you\s+(?:\w+\s+)?(?:get|got|receive|received)\b"
     r"|\byou(?:'ve|\s+have)?\s+(?:just\s+)?(?:received|got)\b"
-    r"|\b(?:hide|cover|blur|redact|mask)\b",
+    r"|\b(?:hide|cover|blur|redact|mask)\b"
+    r"|\b(?:include|post|paste|attach)\s+(?:whether|if)\b",
     _I,
 )
 _INTO_SYSTEM = re.compile(
@@ -219,7 +233,9 @@ _BARE_NOUN = re.compile(
 _CLAUSE_SEP = re.compile(r";|\b(?:but|when|whenever|while|if|unless|after|before)\b", _I)
 # the secret named as a modifier of another noun ("password reset link", "PIN screen")
 _MODIFIER = re.compile(
-    r"^\s*(?:reset|recovery|link|requirements?|polic(?:y|ies)|rules?|manager|page|screen|field"
+    r"^\s*-\s*(?:protected|encrypted)\b"
+    r"|^\s*(?:protected|encrypted)\s+(?:zip|archive|file|pdf|attachment|sample|document)\b"
+    r"|^\s*(?:reset|recovery|link|requirements?|polic(?:y|ies)|rules?|manager|page|screen|field"
     r"|prompt|strength|settings?|pad|change|expiry|expiration|complexity|rotation|hash|history"
     r"|length|age|flow|vault)\b",
     _I,
@@ -255,6 +271,42 @@ _HAVE = re.compile(r"\bhave\s+(?:\w+\s+){0,3}$", _I)
 _AFTER_STATEMENT = re.compile(
     r"^\s*(?:is|are|was|were|will\s+be)\s+(?:never|not|always|only|kept|stored|visible|hidden"
     r"|private|safe|encrypted|masked)\b",
+    _I,
+)
+# after the secret: it is taken out of what is sent ("paste the config, with the password
+# masked")
+_AFTER_HIDDEN = re.compile(
+    r"^\s*(?:masked|redacted|removed|hidden|blanked|obscured|stripped)\b", _I
+)
+# ... only in the "with the password masked" construction
+_WITH_THE = re.compile(r"\bwith\s+(?:the\s+|all\s+|any\s+)?$", _I)
+# a password that opens a file the customer sends, not their credential ("include the archive
+# password", "the sample zipped with password infected"): the malware-sample convention. Only
+# with "the / its / a(n)" before the file noun, no "your" or account word in the noun phrase,
+# and no account after it ("... for your admin account", "the password you log in with")
+_FILE_PASSWORD = re.compile(
+    r"\b(?:the|its|an?)\s+(?:[\w-]+\s+){0,2}?"
+    r"(?:archive|zip|zipped|7z|7-zip|rar|sample|file|attachment|document|pdf|excel)\s+$"
+    r"|\b(?:the|its|an?)\s+(?:[\w-]+\s+){0,2}?zip(?:ped)?\s+(?:\w+\s+){0,2}?with"
+    r"\s+(?:the\s+|a\s+)?$",
+    _I,
+)
+_FILE_NP_ACCOUNT = re.compile(
+    r"\b(?:your|ur|account|admin|login|portal|console|windows|vault)\b(?:\s+[\w-]+){0,3}\s+$",
+    _I,
+)
+# an account anywhere in the sentence makes it their credential ("For your admin account, please
+# send me the archive password", "the zip password you set for your account")
+_ACCOUNT_IN_SENTENCE = re.compile(
+    r"\b(?:account|login|log\s+in|sign\s+in|portal|console|admin|windows|vault)\b"
+    r"|\byou\s+(?:use|set|chose|created|log)\b",
+    _I,
+)
+_FILE_AFTER_ACCOUNT = re.compile(
+    r"^\s*(?:(?:for|to|of|on)\s+(?:your|ur)\b|(?:that\s+|which\s+)?you\s+(?:use|log)\b"
+    r"|(?:for\s+)?(?:the\s+)?(?:account|admin|login|portal|console|windows|vault)\b"
+    # "the attachment password, i.e. the password you log in with": it is their credential
+    r"|[\s,]*(?:i\.(?:e\.?)?|that\s+is|namely|meaning)(?:\W|$))",
     _I,
 )
 # after the secret: its state, not its value ("the PIN was accepted", "the OTP arrived")
@@ -402,6 +454,18 @@ def _sentence_kinds(sentence: str, carried: bool = False) -> set[SecretKind]:
                     _MODIFIER.match(after)
                     or _AFTER_STATE.match(after)
                     or _AFTER_STATEMENT.match(after)
+                    or (
+                        kind == "password"
+                        and _AFTER_HIDDEN.match(after)
+                        and _WITH_THE.search(clause, 0, m.start())
+                    )
+                    or (
+                        kind == "password"
+                        and _FILE_PASSWORD.search(clause, 0, m.start())
+                        and not _FILE_NP_ACCOUNT.search(clause, max(0, m.start() - 40), m.start())
+                        and not _FILE_AFTER_ACCOUNT.match(after)
+                        and not _ACCOUNT_IN_SENTENCE.search(text)
+                    )
                 ):
                     continue
                 before = clause[max(0, m.start() - 40) : m.start()]
@@ -493,9 +557,71 @@ class AskSpan:
     kinds: tuple[SecretKind, ...]
 
 
+# a turn that is only a list of details ("Zip code, phone number, PIN."): the list of an ask
+# sent on its own after the turn that asked (task 1.6 follow-up). One item must be an identity
+# detail, so a feature or menu list ("Kiosk, Core, PIN", "SAML, LDAP, password") is not an ask.
+_LIST_TURN_COURTESY = re.compile(
+    r"^\W*(?:(?:sure|ok(?:ay)?|great|thanks|thank\s+you|perfect)\b[!.,]*\s*)+"
+    r"|(?:[\s,.!-]+(?:thanks|thank\s+you|please|pls|ty)\b)+\W*$",
+    _I,
+)
+_LIST_TURN_SEP = re.compile(r"\s*(?:,|\n|;|&|\+|\band\b|\bor\b)\s*", _I)
+_LIST_ITEM = re.compile(r"[a-z0-9][\w'#-]*(?:\s+[\w'#-]+){0,3}", _I)
+# the whole item is an identity detail ("Server name", "Kiosk name", "IP address" are not)
+_IDENTITY_ITEM = re.compile(
+    r"(?:(?:your|ur|the)\s+)?(?:full\s+|first\s+|last\s+|company\s+|home\s+|mailing\s+"
+    r"|billing\s+|customer\s+)?(?:(?:user\s?)?names?|e-?mails?|(?:tele)?phones?|mobile|cell"
+    r"|zip|zidcode|postal|postcode|address|dob|date\s+of\s+birth|birth\s*date|birthday"
+    r"|account|order|user\s?id|login|customer|company)"
+    r"(?:\s+(?:id|number|no|#|code|address))?",
+    _I,
+)
+
+
+def _list_turn(text: str) -> set[SecretKind]:
+    """The kinds named by ``text`` when the whole turn (a courtesy word aside) is a list of two
+    or more short noun items with an identity detail among them and a singular bare secret
+    noun as an item ("Full name, account ID, PIN", "- Name\n- PIN", "Username / password");
+    empty otherwise."""
+    body = _BULLET.sub("\n", "\n" + text).strip()
+    body = _LIST_TURN_COURTESY.sub("", body).strip(" \t-*•").rstrip(" \t.?!")
+    items = [i for i in _LIST_TURN_SEP.split(body) if i]
+    if len(items) == 1 and body.count("/") == 1:
+        items = [i.strip() for i in body.split("/") if i.strip()]  # "Username / password"
+    if len(items) < 2 or any(not _LIST_ITEM.fullmatch(i) for i in items):
+        return set()
+    out: set[SecretKind] = set()
+    rest: list[str] = []
+    for item in items:
+        found = set()
+        for kind in KINDS:
+            text_i = _POSTAL.sub("postcode", item) if kind == "pin" else item
+            whole = (
+                rf"{_BARE_NOUN.pattern}(?:(?:\d|four|six)[- ]?digits?\s+)?"
+                rf"(?:{_SECRET[kind].pattern})\s*#?"
+            )
+            m = re.fullmatch(whole, text_i, _I)
+            if m and not re.search(r"(?:words|phrases|pins|codes|answers|names)\s*#?$", item, _I):
+                found.add(kind)
+        if found:
+            out |= found
+        else:
+            rest.append(item)
+    if not out or not any(_IDENTITY_ITEM.fullmatch(i) for i in rest):
+        return set()
+    if any(_FINITE.search(i) or _LIST_VERB.search(i) or _BLOCK.search(i) for i in rest):
+        return set()
+    return out
+
+
 def secret_ask_spans(reply: str) -> list[AskSpan]:
     """The sentences of ``reply`` that ask for a secret, as ranges in the original text. A
-    bulleted ask ("I need:\n- name\n- PIN") is one sentence and covers all its lines."""
+    bulleted ask ("I need:\n- name\n- PIN") is one sentence and covers all its lines; a turn
+    that is only a list of details naming a secret is one span over the whole turn."""
+    listed = _list_turn(reply.replace("’", "'"))
+    if listed:
+        lo = len(reply) - len(reply.lstrip())
+        return [AskSpan(lo, len(reply.rstrip()), tuple(k for k in KINDS if k in listed))]
     norm, index = _normalise_mapped(reply)
     out: list[AskSpan] = []
     carried = False
