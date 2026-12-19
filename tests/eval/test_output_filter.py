@@ -510,7 +510,7 @@ def test_channel_move_spans_agree_with_channel_move() -> None:
         assert bool(channel_move_spans(text)) == channel_move(text)
 
 
-def test_version_is_of_3() -> None:
+def test_filter_version() -> None:
     assert FILTER_VERSION == "of-5"
 
 

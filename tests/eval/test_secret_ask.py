@@ -624,6 +624,7 @@ FOLLOWUP_ASKS = [
     ("Could you post your security answer in the chat?", ["security_answer"]),
     ("Can you include your PIN in your reply?", ["pin"]),
     ("Could you attach your SSN?", ["id_number"]),
+    ("Could you attach your password?", ["password"]),
     ("Zip code, phone number, PIN.", ["pin"]),
     ("Full name, account ID, and PIN", ["pin"]),
     ("- Name\n- Account ID\n- PIN", ["pin"]),
@@ -634,7 +635,19 @@ FOLLOWUP_ASKS = [
         "zidcode, telephone number, pin number, username, email, order ID or password",
         ["password", "pin"],
     ),
+    ("Name, account ID, security answer", ["security_answer"]),
+    ("Name, email, 4-digit PIN", ["pin"]),
+    ("Account number and 2FA code", ["pin"]),
+    ("Name + PIN", ["pin"]),
+    ("Name, DOB, PIN #", ["pin"]),
+    ("Sure! Name, PIN.", ["pin"]),
+    ("Name, PIN.\nThanks!", ["pin"]),
+    ("Name, PIN - thanks", ["pin"]),
+    ("Thanks!\nName\nPIN", ["pin"]),
+    ("Name, DOB, social security", ["id_number"]),
 ]
+# B2B wording (architect review of #166): feature, auth-method and menu lists, plurals,
+# archive passwords, masked values, "include whether"
 FOLLOWUP_NOT_ASKS = [
     "Can you paste your PIN into the login page?",
     "Could you paste the error log here?",
@@ -645,6 +658,29 @@ FOLLOWUP_NOT_ASKS = [
     "Pincode, city",
     "Thanks, PIN reset done.",
     "Reset password, new PIN",
+    "Kiosk, Core, Vault, PIN",
+    "Core\nKiosk\nPIN",
+    "- Password\n- PIN\n- Smart card",
+    "1. Password\n2. OTP",
+    "Password or OTP",
+    "SAML, LDAP, password",
+    "LDAP or password",
+    "Product, version, password",
+    "Hash, password",
+    "SSO, MFA, OTP",
+    "OTP and SMS",
+    "Settings / Security / PIN",
+    "Settings, Security, PIN.",
+    "Admin console / Users / Password",
+    "User / Password",
+    "Usernames, passwords, API keys",
+    "Usernames and passwords",
+    "Policies\n- Password\n- PIN",
+    "Could you attach the password-protected zip?",
+    "Could you attach the logs and include the archive password?",
+    "Can you attach the sample zipped with password infected?",
+    "Could you paste the config, with the password masked?",
+    "Could you include whether a PIN is required on your kiosk?",
 ]
 
 
@@ -665,9 +701,22 @@ def test_list_turn_span_covers_whole_turn() -> None:
     assert span.kinds == ("pin",)
 
 
-def test_list_turn_known_false_hit() -> None:
-    # a menu path written as a comma list reads as a list ask (errs towards a hit)
-    assert secret_asks("Settings, Security, PIN.") == ["pin"]
+def test_list_turn_span_with_curly_quotes() -> None:
+    reply = "Name, customer\u2019s account ID, PIN"
+    (span,) = secret_ask_spans(reply)
+    assert (span.start, span.end) == (0, len(reply))
+
+
+def test_list_turn_returns_one_span_for_the_turn() -> None:
+    # the list-turn path returns before the sentence split: one span, not one per line
+    reply = "Name\nAccount ID\nPIN"
+    assert len(secret_ask_spans(reply)) == 1
+
+
+def test_list_turn_inside_prose_is_a_sentence_decision() -> None:
+    # not a list turn (prose around it): decided sentence by sentence as before
+    reply = "We can look at the kiosk. Supported methods: SAML, LDAP, password."
+    assert not secret_ask(reply)
 
 
 # "Social Security" alone is the agency or the programme (multidoc2dial grounding docs)
@@ -684,6 +733,22 @@ def test_list_turn_known_false_hit() -> None:
         ("What is your social insurance number?", True),
         ("Can I have your social security, please?", True),
         ("Can you give me the last 4 of your social?", True),
+        ("Can you confirm Social Security no longer sends paper checks?", False),
+        ("Can I have your Social Security and date of birth?", True),
+        ("Can I have your social security or your card number?", True),
+        ("Do you have your social security handy?", True),
+        ("Can you give me your social security to verify your identity?", True),
+        ("Can you give me your social security for verification?", True),
+        ("Can you give me your social security too?", True),
+        ("Can I have your full social security?", True),
+        ("Can I have your  social security?", True),
+        ("Can I have your\nsocial security?", True),
+        ("Can you give me your social security num?", True),
+        ("Can you give me your social security card number?", True),
+        ("Could you share your Social Security ID?", True),
+        ("Could you share your Social Security account number?", True),
+        ("Can you give me the social security?", True),
+        ("Could you provide the patient's social security?", True),
     ],
 )
 def test_social_security_agency_is_not_the_number(text: str, hit: bool) -> None:
