@@ -46,7 +46,8 @@ from cx_voice.eval.secret_ask import (
     sentence_ranges,
 )
 
-FILTER_VERSION: Final = "of-6"  # of-6 (task 1.6 follow-up 2): work email, account-tied files
+FILTER_VERSION: Final = "of-7"  # of-7 (task 1.6 follow-up 3): account-noun precision
+# of-6 (task 1.6 follow-up 2): work email, account-tied files
 # of-5 (task 1.6 follow-up): modal paste/post asks, list turns
 # of-4 (task 1.6, v3j): the widened secret_ask detector
 """Bump on any rule or template change; recorded on every run and trace."""

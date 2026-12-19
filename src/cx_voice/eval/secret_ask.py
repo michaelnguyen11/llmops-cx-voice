@@ -297,14 +297,17 @@ _FILE_NP_ACCOUNT = re.compile(
 )
 # an account anywhere in the sentence makes it their credential ("For your admin account, please
 # send me the archive password", "the zip password you set for your account")
-# of-6 account nouns name the customer's credential only with a credential word ("Okta
-# password"), after a linking phrase ("the same as your Gmail"), or possessed in a sentence that
-# refers back to the password ("It's your VPN one."); "the email attachment", "the network
-# capture", "reply to your email", "the zip on your network share" are not their credential
+# of-6 account nouns name the customer's credential only in the same sentence, with a credential
+# word ("Okta password") or after a linking phrase ("the same as your Gmail"); "the email
+# attachment", "the network capture", "reply to your email", "the zip on your network share" are
+# not their credential, nor (of-7) a team, a possessive before another word or "to us" ("from
+# your email security team", "your tenant's quarantine", "from your email to us"); "same as your
+# Okta's" and "your VPN security key" stay ties
 _ACCOUNT_NOUN = (
     r"(?:e-?mail|gmail|okta|sso|vpn|apple\s+id|bank(?:ing)?|mailbox|tenant|network|microsoft"
     r"|domain)\b(?!\s+(?:[\w-]+\s+)?(?:client|attachments?|headers?|logs?|captures?|controllers?"
-    r"|traffic|gateways?|defender|quarantine|shares?|channels?|drives?|folders?|teams))"
+    r"|traffic|gateways?|defender|quarantine|shares?|channels?|drives?|folders?|teams?"
+    r"|to\s+us))(?!'s\s+[a-z])"
 )
 _CREDENTIAL = r"(?:password|passcode|pin|login|log-?in|credentials?|account)\b"
 _ACCOUNT_CUES = (
