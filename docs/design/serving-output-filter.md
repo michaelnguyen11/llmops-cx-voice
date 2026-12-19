@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | 5.3a, 5.3a' and 5.3b implemented (library, span APIs, private-host exemption); 5.3e (`of-2`, channel-move rewrite) implemented; 5.3f (`of-3`, channel-move precision) implemented; 5.3c brand-swap wiring done (#161: G1-filtered, F0, `secret_ask_rate`, filter hit rates); 5.3c' `l1.filtered.*` not started; 5.3d not started. `secret_ask` is unchanged (section 9). Owner decision "Filtered + raw guard" and orchestrator defaults of 2026-12-18 applied (section 10). Decision record: [ADR-020](../adr/020-serving-output-filter.md) |
+| Status | 5.3a, 5.3a' and 5.3b implemented (library, span APIs, private-host exemption); 5.3e (`of-2`, channel-move rewrite) implemented; 5.3f (`of-3`, channel-move precision) implemented; 5.3c brand-swap wiring done (#161: G1-filtered, F0, `secret_ask_rate`, filter hit rates); 5.3c' `l1.filtered.*` not started; 5.3d not started. `secret_ask` was unchanged through `of-3` (section 9); `of-4` (task 1.6) runs the widened detector (ADR-020 amendment 3). Owner decision "Filtered + raw guard" and orchestrator defaults of 2026-12-18 applied (section 10). Decision record: [ADR-020](../adr/020-serving-output-filter.md) |
 | Task | **5.3** (new, M5, workstream D, with C reviewing the detector changes) |
 | Serves | NFR-3 (safety), FR-P3 (serve), FR-U1/U2 (what reviewers see), FR-E1 (L1 on what the customer would see) |
 | Grounded in | [spec](../specs/specification.md) §2.2 Links, §2.6, §2.7, §5 (L1 `secret_ask`, `pii_new_rate`, brand-swap G1/G2); [architecture](../architecture/architecture.md) §3, §7.3; ADR-013, ADR-018 amendment 5 |

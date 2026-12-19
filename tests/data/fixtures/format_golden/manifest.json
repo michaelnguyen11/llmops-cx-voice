@@ -126,7 +126,9 @@
     "contact_target_dropped": {},
     "secret_ask_dropped": {
       "opsd": 0,
-      "sft": 0
+      "opsd_offered": 0,
+      "sft": 0,
+      "sft_offered": 0
     },
     "secret_ask_rewritten": {
       "base": 0,

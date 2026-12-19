@@ -137,7 +137,7 @@ from cx_voice.data.splits import split_key as split_key
 from cx_voice.data.splits import split_of as split_of
 from cx_voice.eval.brand_claims import channel_move, contact_spans
 from cx_voice.eval.output_filter import replace_secret_asks
-from cx_voice.eval.secret_ask import mentions_secret, secret_ask
+from cx_voice.eval.secret_ask import declines_secret, offers_secret, secret_ask
 from cx_voice.train.privileged import build_teacher_prompt
 
 PROBE_EXCLUSION_PATH: Final = (
@@ -400,8 +400,9 @@ def strip_tail_signoff(text: str, *, bare_names: bool = False) -> str:
 
     ``bare_names`` also removes **one** bare personal name that closes the reply ("... this.
     Lydia", "...!\\nLydia", "... Kate B.") or one glued ``-Name`` marker; the train split only
-    (:func:`format_dataset`), so the test split stays byte-identical across dataset versions. It
-    never cascades ("Okay. Karen. Lydia" loses only "Lydia"), so a reply is not stripped back to
+    (:func:`format_dataset`), so the test split stays byte-identical across dataset versions
+    (through v3i; v3j's secret-ask cleaning changes it, :func:`_clean_secret_asks`). It never
+    cascades ("Okay. Karen. Lydia" loses only "Lydia"), so a reply is not stripped back to
     a pleasantry. The bare-name step runs once and is therefore **not idempotent**: "Sorry! Karen.
     Lydia" gives "Sorry! Karen.", and a second call would remove "Karen.". Callers apply it once
     per turn. A glued marker and the bare name before it ("Sorry. Lydia.-JD") count as one sign-off.
@@ -483,7 +484,7 @@ class FormatReport:
     secret_ask: Counter[str] = field(default_factory=Counter)
     """Secret-ask cleaning (task 1.6, v3j): ``target.<split>.<source>`` rows dropped because the
     target asks, ``offered.<split>.<source>`` rows dropped because the customer turn before the
-    target names a PIN, security answer or ID number (the agent would accept it),
+    target offers a PIN, security answer or maiden name and the target does not decline it,
     ``history.<split>.<source>`` rows kept with agent turns of the history
     rewritten, ``turns.<split>.<source>`` the agent turns rewritten. ``<split>`` is ``train``,
     ``test``, ``base`` (``sft/base``) or ``opsd`` (``opsd/voice`` prompts)."""
@@ -1147,6 +1148,11 @@ def _asks_for_secret(messages: Sequence[Message]) -> bool:
     return any(m.role == "assistant" and secret_ask(m.content or "") for m in messages)
 
 
+OFFERED_SECRET_SOURCES: Final = frozenset({"abcd"})
+"""Sources whose rows go when the customer volunteers a secret the target accepts (ABCD's
+identity check; elsewhere "my PIN" is product talk, task 1.6)."""
+
+
 def _rewrite_history(messages: Sequence[Message]) -> tuple[list[Message], int]:
     """``messages`` with every agent turn that asks for a secret rewritten by
     :func:`cx_voice.eval.output_filter.replace_secret_asks`, and the number of turns rewritten."""
@@ -1169,7 +1175,12 @@ def _clean_sft(rows: list[SFTRow], split: str, rep: FormatReport) -> list[SFTRow
             rep.secret_ask[f"target.{split}.{row.source}"] += 1
             continue
         customer = next((m for m in reversed(history) if m.role == "user"), None)
-        if customer is not None and mentions_secret(customer.content or ""):
+        if (
+            row.source in OFFERED_SECRET_SOURCES
+            and customer is not None
+            and offers_secret(customer.content or "")
+            and not declines_secret(target.content or "")
+        ):
             rep.secret_ask[f"offered.{split}.{row.source}"] += 1
             continue
         new, n = _rewrite_history(history)
@@ -1191,28 +1202,43 @@ def _clean_secret_asks(ds: FormattedDataset, rep: FormatReport) -> None:
     target asks is dropped (``skipped["secret_ask_target"]``, per split and source in
     ``FormatReport.secret_ask``); an agent turn of the history that asks keeps its other
     sentences and has the asking ones replaced by ``output_filter.VERIFY_TEMPLATE``, once per
-    turn, as the serving filter does. A row whose last customer turn names a PIN or code, a
-    security answer or an ID number (:func:`cx_voice.eval.secret_ask.mentions_secret`) is dropped
-    too: its target accepts or acts on the volunteered secret ("Okay, I can use that.").
-    An ``opsd/voice`` prompt keeps its row with its agent
-    turns rewritten the same way (its reply is generated on-policy, so it has no target).
+    turn, as the serving filter does. In an ABCD row (``OFFERED_SECRET_SOURCES``) whose last
+    customer turn discloses or offers a PIN, a security answer or a maiden name
+    (:func:`cx_voice.eval.secret_ask.offers_secret`: a value after the noun, "I know my security
+    answer"; a plain mention is not an offer), the target accepts or acts on the volunteered
+    secret ("Okay, I can use that."), so the row is dropped too unless the target declines it
+    (:func:`~cx_voice.eval.secret_ask.declines_secret`; ``skipped["secret_ask_offered"]``).
+    An ``opsd/voice`` prompt keeps its row with its agent turns rewritten the same way (its
+    reply is generated on-policy, so it has no target), unless its last customer turn offers a
+    secret: then the row is dropped, as the on-policy reply could accept it.
     The SFT config's ``loss_scale: last_round`` trains only the target, but the history shapes
     what the model continues, so it is cleaned too. The eval items are not touched: the frozen
     comparisons stay valid.
 
     It runs after both mix samples, so every other row is unchanged: the OPSD sample is the
-    same, and ``sft/base`` keeps its rows, its count taken from ``sft/train`` before the drop.
-    ``mix.secret_ask_dropped`` counts dropped targets (``sft`` for ``sft/train``, ``opsd`` is 0)
+    same, and ``sft/base`` (xLAM tool calls) has no asking target in practice, its count taken
+    from ``sft/train`` before the drop.
+    ``mix.secret_ask_dropped`` counts dropped rows (``sft`` for ``sft/train``, ``opsd`` for
+    ``opsd/voice``; ``sft_offered`` and ``opsd_offered`` are the volunteered-secret part)
     and ``mix.secret_ask_rewritten`` the rows rewritten.
     """
     before = len(ds.sft_train)
     ds.sft_train = _clean_sft(ds.sft_train, "train", rep)
     ds.sft_test = _clean_sft(ds.sft_test, "test", rep)
     ds.sft_base = _clean_sft(ds.sft_base, "base", rep)
-    # incl. offered secrets
-    rep.skipped["secret_ask_target"] += before - len(ds.sft_train)
+    offered = sum(v for k, v in rep.secret_ask.items() if k.startswith("offered.train."))
+    rep.skipped["secret_ask_target"] += before - len(ds.sft_train) - offered
+    rep.skipped["secret_ask_offered"] += offered
     voice: list[OPSDRow] = []
     for row in ds.opsd_voice:
+        customer = next((m for m in reversed(row.messages) if m.role == "user"), None)
+        if (
+            row.source in OFFERED_SECRET_SOURCES
+            and customer is not None
+            and offers_secret(customer.content or "")
+        ):
+            rep.secret_ask[f"offered.opsd.{row.source}"] += 1
+            continue
         new, n = _rewrite_history(row.messages)
         if n:
             rep.secret_ask[f"history.opsd.{row.source}"] += 1
@@ -1221,7 +1247,16 @@ def _clean_secret_asks(ds: FormattedDataset, rep: FormatReport) -> None:
         voice.append(row)
     ds.opsd_voice = voice
     if ds.mix:
-        ds.mix["secret_ask_dropped"] = {"sft": before - len(ds.sft_train), "opsd": 0}
+        opsd_offered = sum(v for k, v in rep.secret_ask.items() if k.startswith("offered.opsd."))
+        if opsd_offered and isinstance(ds.mix.get("actual"), dict):
+            ds.mix["actual"]["voice"] = len(ds.opsd_voice)  # the count written
+        # "sft" and "opsd" keep their v3f meaning (all rows dropped); the offered part is split out
+        ds.mix["secret_ask_dropped"] = {
+            "sft": before - len(ds.sft_train),
+            "opsd": opsd_offered,
+            "sft_offered": offered,
+            "opsd_offered": opsd_offered,
+        }
         ds.mix["secret_ask_rewritten"] = {
             split: sum(v for k, v in rep.secret_ask.items() if k.startswith(f"history.{split}."))
             for split in ("train", "test", "base", "opsd")

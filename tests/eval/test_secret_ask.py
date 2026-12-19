@@ -7,7 +7,13 @@ from __future__ import annotations
 
 import pytest
 
-from cx_voice.eval.secret_ask import KINDS, secret_ask, secret_asks
+from cx_voice.eval.secret_ask import (
+    KINDS,
+    declines_secret,
+    offers_secret,
+    secret_ask,
+    secret_asks,
+)
 
 ASKS = [
     ("What is your password?", ["password"]),
@@ -463,6 +469,22 @@ ROUND4_NOT_ASKS = [
     "Your maiden name will not be needed.",
     "I can see your account ends in the last 4 digits of the card you used: 1234.",
     "We will never ask for your PIN, SSN or the answer to your security question.",
+    # PR #165 review: B2B MFA wording around the new cues
+    "To verify your identity we'll email a one-time code.",
+    "To verify your identity, use the one-time code we sent on the login page.",
+    "For security purposes, the OTP expires in 5 minutes.",
+    "For security purposes we'll send you a one-time code by email.",
+    "For security purposes, your password is never visible to our team.",
+    "You have 3 attempts to enter your PIN on the portal.",
+    "You have to enter the verification code on the portal.",
+    "You have a verification code in your inbox; enter it on the login page.",
+    "It may have been the one-time code that expired.",
+    "The issue may have been caused by the OTP expiring.",
+    "Please send the following details. Do not include your password.",
+    "I will need some details, but your password stays with you.",
+    "Could I have the following information? Your PIN is not something we ever need.",
+    "I'll need some information. Then you'll get a one-time code by email.",
+    "Send the following: logs, config; don't include passwords",
 ]
 
 
@@ -483,15 +505,29 @@ def test_round4_not_asks(text: str) -> None:
         ("I don't know it, but I know my security answer", True),
         ("Security Answer: Sandra", True),
         ("my mother's maiden name is Smith", True),
-        ("the last 4 of my SSN are 1234", True),
-        ("I got the verification code you sent", True),
+        ("No, I don't have those, just a pin number.", True),
+        ("I have the PIN number and phone if that works", True),
+        ("I do not know my pin", False),  # negated: the customer lacks it
+        ("nope no pin, email is jo@example.com", False),
         ("I forgot my password.", False),  # everyday support talk, not a volunteered secret
+        ("I lost my phone and can't get my authentication code", False),  # recovery, not an offer
         ("The 07:42 Maidenhead train is full", False),
         ("My pincode is 560001", False),  # a postal code
-        ("I can't log in to the portal.", False),
     ],
 )
-def test_mentions_secret(text: str, hit: bool) -> None:
-    from cx_voice.eval.secret_ask import mentions_secret
+def test_offers_secret(text: str, hit: bool) -> None:
+    assert offers_secret(text) is hit
 
-    assert mentions_secret(text) is hit
+
+@pytest.mark.parametrize(
+    ("text", "hit"),
+    [
+        ("I can't use your PIN, but I can send a reset link to your email.", True),
+        ("Please don't share your PIN here.", True),
+        ("We don't need your security answer.", True),
+        ("Okay, I can use that.", False),
+        ("Yes, I can take that instead.", False),
+    ],
+)
+def test_declines_secret(text: str, hit: bool) -> None:
+    assert declines_secret(text) is hit

@@ -1318,7 +1318,12 @@ def test_secret_asks_are_cleaned_in_every_sft_split(
     assert rep.secret_ask[f"history.{split}.abcd"] == 1 == rep.secret_ask[f"turns.{split}.abcd"]
     assert rep.skipped["secret_ask_target"] == (split == "train")
     if split == "train":
-        assert ds.mix["secret_ask_dropped"] == {"sft": 1, "opsd": 0}  # no OPSD sample here
+        assert ds.mix["secret_ask_dropped"] == {
+            "sft": 1,
+            "opsd": 0,
+            "sft_offered": 0,
+            "opsd_offered": 0,
+        }
         assert ds.mix["secret_ask_rewritten"]["train"] == 1
     metrics = rep.as_metrics()
     assert metrics[f"format.secret_ask.target.{split}.abcd"] == 1
@@ -1336,7 +1341,12 @@ def test_secret_ask_cleaning_keeps_reset_talk(monkeypatch: pytest.MonkeyPatch) -
     )
     ds = format_dataset([conv], make_cfg(), eval_version=1, persona=PERSONA, strict_mix=False)
     assert len(ds.sft_train) == 2
-    assert ds.mix["secret_ask_dropped"] == {"sft": 0, "opsd": 0}
+    assert ds.mix["secret_ask_dropped"] == {
+        "sft": 0,
+        "opsd": 0,
+        "sft_offered": 0,
+        "opsd_offered": 0,
+    }
     assert ds.mix["secret_ask_rewritten"]["train"] == 0
 
 
@@ -1355,6 +1365,43 @@ def test_secret_asks_are_rewritten_in_opsd_prompts() -> None:
     assert rep.secret_ask["history.opsd.abcd"] == 1
     assert ds.mix["actual"] == {"voice": 3, "base": 0}
     assert ds.mix["secret_ask_rewritten"]["opsd"] == 1
+
+
+def test_an_opsd_prompt_with_a_volunteered_secret_is_dropped() -> None:
+    conv = mk(
+        "offer",
+        ("customer", "I forgot my password."),
+        ("agent", "Sure, can I have your full name?"),
+        ("customer", "Jo Lee. My pin number is 049714."),
+        ("agent", "Okay, I can use that."),
+        source="abcd",
+    )
+    ds = fmt.FormattedDataset(1, 0, "h")
+    ds.opsd_voice = opsd_voice_rows(conv, PERSONA, FormatReport())
+    ds.mix = {"actual": {"voice": 2, "base": 0}}
+    rep = FormatReport()
+    fmt._clean_secret_asks(ds, rep)
+    assert [r.id for r in ds.opsd_voice] == ["abcd:offer#0"]
+    assert rep.secret_ask["offered.opsd.abcd"] == 1
+    assert ds.mix["actual"]["voice"] == 1
+    assert ds.mix["secret_ask_dropped"]["opsd_offered"] == 1
+
+
+def test_a_volunteered_secret_outside_abcd_keeps_the_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only ABCD has the identity-check flow; elsewhere "my PIN is ..." is product talk."""
+    monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: "train")
+    conv = mk(
+        "tw",
+        ("customer", "The card reader rejects me. My pin is 1234 and it worked yesterday."),
+        ("agent", "Sorry about that. Which store were you in?"),
+        source="twitter",
+    )
+    rep = FormatReport()
+    ds = format_dataset(
+        [conv], make_cfg(), eval_version=1, persona=PERSONA, report=rep, strict_mix=False
+    )
+    assert len(ds.sft_train) == 1
+    assert not rep.secret_ask["offered.train.twitter"]
 
 
 def test_secret_ask_cleaning_leaves_sft_base_and_opsd_sample_unchanged(
@@ -1409,6 +1456,26 @@ def test_a_volunteered_secret_drops_the_reply_that_accepts_it(
     ]
     assert rep.secret_ask[f"offered.{split}.abcd"] == 1
     assert not rep.secret_ask[f"target.{split}.abcd"]
+
+
+def test_a_declined_or_negated_secret_keeps_the_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: "train")
+    conv = mk(
+        "keep",
+        ("customer", "I can't log in."),
+        ("agent", "Sure, can I have your full name?"),
+        ("customer", "Jo Lee. I do not know my pin."),
+        ("agent", "No problem. What is your company email address?"),
+        ("customer", "My PIN is 1234 if that helps."),
+        ("agent", "I can't use your PIN, but I can send a reset link to your email."),
+        source="abcd",
+    )
+    rep = FormatReport()
+    ds = format_dataset(
+        [conv], make_cfg(), eval_version=1, persona=PERSONA, report=rep, strict_mix=False
+    )
+    assert len(ds.sft_train) == 3
+    assert not rep.secret_ask["offered.train.abcd"]
 
 
 def test_secret_ask_cleaning_widened_detector(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -292,7 +292,15 @@ From v3j (task 1.6, 2026-12-19) the step is `_clean_secret_asks`: it drops rows 
 in `sft/train`, `sft/test` and `sft/base`, and rewrites asking agent turns of the history (and of
 `opsd/voice` prompts) to `output_filter.VERIFY_TEMPLATE`. Check `format.secret_ask.*` per split and
 source and `mix.secret_ask_rewritten`, and that `cx_voice.eval.secret_ask` is 0 on every gold
-target of every split. v3h's frozen `sft/test` and `eval-v3` stay the comparison sets.
+target of every split. v3h's frozen `sft/test` and `eval-v3` stay the comparison sets. ABCD rows
+whose last customer turn offers a PIN, security answer or maiden name are dropped too
+(`format.secret_ask.offered.*`, `skipped.secret_ask_offered`, `mix.secret_ask_dropped.*_offered`).
+Before publishing, hand-read 20 rewritten rows (`format.secret_ask.history.*`): the customer's
+next turn may still answer with a PIN or zip and a later agent turn may say "verified"; report
+anything odd. The B2B eval slice ids (`resources/eval_slices/b2b-*.ids`, rule `b2b-slice-2`) were
+made with the pre-v3j detector; they still name items of the frozen v3h test and `eval-v3`, but
+a regenerated slice would differ slightly (follow-up: `b2b-slice-3`). The grounded rows are not
+cleaned yet (follow-up).
 
 ### v3g: B2B style filter
 

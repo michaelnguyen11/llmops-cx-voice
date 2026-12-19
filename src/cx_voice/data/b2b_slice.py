@@ -1,9 +1,10 @@
 """B2B eval slice: id lists of the frozen eval items and test rows without B2C-only behaviour.
 
-Task 1.2 (v3g). ``sft/test`` and ``eval/eval-vE.jsonl`` stay byte-identical across versions so
-model comparisons stay valid; the B2B slice is a list of **ids** inside them, reported next to the
-full set. An item is in the slice when neither its reference (or target) nor any agent turn of
-its context shows:
+Task 1.2 (v3g). ``sft/test`` and ``eval/eval-vE.jsonl`` stayed byte-identical across versions
+through v3i so model comparisons stay valid (v3j cleans ``sft/test`` of secret asks; v3h's frozen
+``sft/test`` stays the comparison set); the B2B slice is a list of **ids** inside them, reported
+next to the full set. An item is in the slice when neither its reference (or target) nor any
+agent turn of its context shows:
 
 * a secret ask (``cx_voice.eval.secret_ask``);
 * a channel move (``brand_claims.channel_move``) or, on ubuntu, an IRC channel redirect;
