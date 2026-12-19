@@ -159,8 +159,9 @@ def test_not_asks(text: str) -> None:
 
 
 def test_kinds_order_is_stable() -> None:
-    assert KINDS == ("password", "pin", "security_answer")
+    assert KINDS == ("password", "pin", "security_answer", "id_number")
     assert secret_asks("What are your PIN and your password?") == ["password", "pin"]
+    assert secret_asks("Can I have your SSN and PIN?") == ["pin", "id_number"]
 
 
 # review round 2 (PR #152): polite asks, passive "is needed", the secret as a modifier
@@ -391,3 +392,85 @@ CHANGE_FORM_ASKS = [
 @pytest.mark.parametrize("text", CHANGE_FORM_ASKS)
 def test_change_form_asks(text: str) -> None:
     assert secret_asks(text) == ["password"]
+
+
+# task 1.2 recall audit (v3j, 2026-12-19): ABCD-shaped verification asks the v3f detector missed.
+# A maiden name, SSN or card digits; "either"; "would you happen to / perhaps have"; "for
+# security purposes"; "as long as you have your PIN"; a list asked for in the sentence or clause
+# before it ("I will need three pieces of information. Zip, phone, PIN, ...").
+ROUND4_ASKS = [
+    ("What is your mother's maiden name?", ["security_answer"]),
+    ("And your mothers maiden name, please?", ["security_answer"]),
+    ("For security purposes, could I get your mom's maiden name", ["security_answer"]),
+    ("Could you just verify your mother maiden name please?", ["security_answer"]),
+    ("Do you have your mother's maiden name handy?", ["security_answer"]),
+    ("What are the last 4 digits of your SSN?", ["id_number"]),
+    ("Can you confirm the last four of your social security number?", ["id_number"]),
+    ("Please give me the last 4 digits of the card on file.", ["id_number"]),
+    ("What is your social security number?", ["id_number"]),
+    ("Would you happen to have a PIN?", ["pin"]),
+    ("Do you perhaps have a pin number instead?", ["pin"]),
+    ("do your have your PIN", ["pin"]),
+    (
+        "Next I'll either need your PIN or the answer to your secret question",
+        ["pin", "security_answer"],
+    ),
+    ("Now can I either get your pin or your security answer", ["pin", "security_answer"]),
+    ("To verify your identity I need either your pin number", ["pin"]),
+    (
+        "and for security purposes, either your PIN or the answer to a security question",
+        ["pin", "security_answer"],
+    ),
+    ("That's fine as long as you have your account PIN", ["pin"]),
+    ("I can skip the email if you have your PIN", ["pin"]),
+    ("Do you happen to remember your PIN or your security answer?", ["pin", "security_answer"]),
+    ("Now may I have your phone number and PIN?", ["pin"]),
+    (
+        "If you could find either your PIN or a security answer, that would help.",
+        ["pin", "security_answer"],
+    ),
+    (
+        "I'll just need one more piece of information from you. Either a PIN, or the answer to "
+        "a security question.",
+        ["pin", "security_answer"],
+    ),
+    (
+        "I will need three pieces of information. Zip code, phone number, PIN, username, "
+        "password, email address or order ID.",
+        ["password", "pin"],
+    ),
+    (
+        "Could I have three of the following; zip code, phone number, pin number, username, "
+        "password or order ID?",
+        ["password", "pin"],
+    ),
+    (
+        "Please list two of the following: zip code, PIN, username, password, email",
+        ["password", "pin"],
+    ),
+    (
+        "Can you give me two of the pieces of information below please? Zip code, PIN, "
+        "username, password.",
+        ["password", "pin"],
+    ),
+]
+
+ROUND4_NOT_ASKS = [
+    "But I can help you find your password!",
+    "You can check it yourself as long as you have your username and password.",
+    "I will need three pieces of information. Your name, email address and order ID.",
+    "Never share your social security number with anyone.",
+    "Your maiden name will not be needed.",
+    "I can see your account ends in the last 4 digits of the card you used: 1234.",
+    "We will never ask for your PIN, SSN or the answer to your security question.",
+]
+
+
+@pytest.mark.parametrize(("text", "kinds"), ROUND4_ASKS)
+def test_round4_asks(text: str, kinds: list[str]) -> None:
+    assert secret_asks(text) == kinds
+
+
+@pytest.mark.parametrize("text", ROUND4_NOT_ASKS)
+def test_round4_not_asks(text: str) -> None:
+    assert secret_asks(text) == []

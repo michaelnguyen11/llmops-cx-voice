@@ -128,6 +128,12 @@
       "opsd": 0,
       "sft": 0
     },
+    "secret_ask_rewritten": {
+      "base": 0,
+      "opsd": 0,
+      "test": 0,
+      "train": 0
+    },
     "weights": {
       "base": 0.3,
       "voice": 0.7

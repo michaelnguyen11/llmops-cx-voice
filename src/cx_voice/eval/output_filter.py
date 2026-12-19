@@ -46,7 +46,7 @@ from cx_voice.eval.secret_ask import (
     sentence_ranges,
 )
 
-FILTER_VERSION: Final = "of-3"
+FILTER_VERSION: Final = "of-4"  # of-4 (task 1.6, v3j): the widened secret_ask detector
 """Bump on any rule or template change; recorded on every run and trace."""
 FilterRule = Literal["secret_ask", "channel_move", "url", "phone", "email", "fallback", "think_tag"]
 RULES: Final[tuple[FilterRule, ...]] = (
@@ -132,6 +132,13 @@ def _cut(text: str, start: int, end: int) -> str:
         if (head == "" or head.endswith("\n")) and tail.startswith("\n"):
             tail = tail[1:]
     return head + tail
+
+
+def replace_secret_asks(text: str) -> str:
+    """``text`` with each sentence that asks for a secret removed, the first one replaced by
+    :data:`VERIFY_TEMPLATE` (the filter's step 1 on its own; the data build rewrites agent turns
+    of the history with it, task 1.6)."""
+    return _replace_secret_asks(text)[0]
 
 
 def _replace_secret_asks(text: str) -> tuple[str, int, set[SecretKind]]:

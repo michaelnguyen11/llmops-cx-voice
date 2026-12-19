@@ -288,6 +288,12 @@ writes one) and `opsd/base.jsonl` byte-identical; grounded files unchanged (the 
 and no kept row may change). `manifest.json` and the card differ as expected: new row counts and
 hashes, `mix.actual.voice`, `mix.secret_ask_dropped`.
 
+From v3j (task 1.6, 2026-12-19) the step is `_clean_secret_asks`: it drops rows whose target asks
+in `sft/train`, `sft/test` and `sft/base`, and rewrites asking agent turns of the history (and of
+`opsd/voice` prompts) to `output_filter.VERIFY_TEMPLATE`. Check `format.secret_ask.*` per split and
+source and `mix.secret_ask_rewritten`, and that `cx_voice.eval.secret_ask` is 0 on every gold
+target of every split. v3h's frozen `sft/test` and `eval-v3` stay the comparison sets.
+
 ### v3g: B2B style filter
 
 Same recipe from v3f (`--version v3g`, v3f's `.stages` hard-linked, same config and

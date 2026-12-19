@@ -136,6 +136,7 @@ from cx_voice.data.splits import Split as Split  # re-exported: importers keep u
 from cx_voice.data.splits import split_key as split_key
 from cx_voice.data.splits import split_of as split_of
 from cx_voice.eval.brand_claims import channel_move, contact_spans
+from cx_voice.eval.output_filter import replace_secret_asks
 from cx_voice.eval.secret_ask import secret_ask
 from cx_voice.train.privileged import build_teacher_prompt
 
@@ -479,6 +480,12 @@ class FormatReport:
     ``opsd.<source>.<brand|neutral>`` (written ``opsd/voice.jsonl`` rows, after the mix
     sample)."""
 
+    secret_ask: Counter[str] = field(default_factory=Counter)
+    """Secret-ask cleaning (task 1.6, v3j): ``target.<split>.<source>`` rows dropped because the
+    target asks, ``history.<split>.<source>`` rows kept with agent turns of the history
+    rewritten, ``turns.<split>.<source>`` the agent turns rewritten. ``<split>`` is ``train``,
+    ``test``, ``base`` (``sft/base``) or ``opsd`` (``opsd/voice`` prompts)."""
+
     b2b: Counter[str] = field(default_factory=Counter)
     """B2B style counts of emitted train SFT rows (task 1.2, v3g): ``emoji_stripped.<source>``
     (targets that lost an emoji) and ``slang_targets.<source>`` (targets with casual slang, counted
@@ -494,6 +501,7 @@ class FormatReport:
         out["format.probe_listed_seen"] = self.probe_listed_seen
         out.update({f"format.system_prompt.{k}": v for k, v in sorted(self.system_prompts.items())})
         out.update({f"format.b2b.{k}": v for k, v in sorted(self.b2b.items())})
+        out.update({f"format.secret_ask.{k}": v for k, v in sorted(self.secret_ask.items())})
         return out
 
 
@@ -1030,7 +1038,7 @@ def format_dataset(
     _apply_mix(ds, cfg, voice_prompts, base_prompts, strict=strict_mix)
     if sft_share > 0:
         _apply_sft_mix(ds, cfg, tool_rows, eval_queries, strict=strict_mix)
-    _drop_secret_asks(ds, rep)
+    _clean_secret_asks(ds, rep)
     _apply_b2b_style(ds, rep)
     _drop_contact_targets(ds, rep)
     ds.licenses = {k: sorted(v) for k, v in sorted(licenses.items())}
@@ -1137,40 +1145,77 @@ def _asks_for_secret(messages: Sequence[Message]) -> bool:
     return any(m.role == "assistant" and secret_ask(m.content or "") for m in messages)
 
 
-def _drop_secret_asks(ds: FormattedDataset, rep: FormatReport) -> None:
-    """Drop train rows where an agent turn asks the customer for a secret (v3f, spec 2.6).
+def _rewrite_history(messages: Sequence[Message]) -> tuple[list[Message], int]:
+    """``messages`` with every agent turn that asks for a secret rewritten by
+    :func:`cx_voice.eval.output_filter.replace_secret_asks`, and the number of turns rewritten."""
+    out: list[Message] = []
+    n = 0
+    for m in messages:
+        if m.role == "assistant" and m.content and secret_ask(m.content):
+            out.append(m.model_copy(update={"content": replace_secret_asks(m.content)}))
+            n += 1
+        else:
+            out.append(m)
+    return out, n
 
-    Owner rule 2026-12-16: the agent never asks for a password, PIN, security code, passcode,
-    one-time code or security-question answer (:func:`cx_voice.eval.secret_ask.secret_ask`, the
-    L1 hard limit). A plain SFT row goes when its target or any agent turn of its history asks
-    (``skipped["secret_ask_target"]`` / ``skipped["secret_ask_history"]``); an OPSD ``voice``
-    row when an agent turn of its prompt asks (``skipped["secret_ask_opsd"]``). In the data the
-    hits are ABCD's identity check ("I will need your PIN or the answer to your security
-    question") and the rest of that flow, so the whole flow leaves training.
 
-    It runs after both mix samples, so every other row is the row it was before (same OPSD
-    sample, same ``sft/base`` rows, whose count was taken from ``sft/train`` before the drop);
-    ``mix.actual.voice`` is the count written and ``mix.secret_ask_dropped`` the rows dropped.
-    ``FormatReport.system_prompts`` ``sft.*`` and ``twitter_signoff_*`` are counted while rows
-    are built, so they count rows before this drop (``opsd.*`` counts the written rows).
-    ``sft/test`` and the eval items are not touched: the frozen comparisons stay valid.
-    """
+def _clean_sft(rows: list[SFTRow], split: str, rep: FormatReport) -> list[SFTRow]:
     kept: list[SFTRow] = []
-    for row in ds.sft_train:
+    for row in rows:
         *history, target = row.messages
         if _asks_for_secret([target]):
-            rep.skipped["secret_ask_target"] += 1
-        elif _asks_for_secret(history):
-            rep.skipped["secret_ask_history"] += 1
-        else:
-            kept.append(row)
-    voice = [r for r in ds.opsd_voice if not _asks_for_secret(r.messages)]
-    rep.skipped["secret_ask_opsd"] += len(ds.opsd_voice) - len(voice)
-    dropped = {"sft": len(ds.sft_train) - len(kept), "opsd": len(ds.opsd_voice) - len(voice)}
-    ds.sft_train, ds.opsd_voice = kept, voice
+            rep.secret_ask[f"target.{split}.{row.source}"] += 1
+            continue
+        new, n = _rewrite_history(history)
+        if n:
+            rep.secret_ask[f"history.{split}.{row.source}"] += 1
+            rep.secret_ask[f"turns.{split}.{row.source}"] += n
+            row = SFTRow.model_validate({**row.model_dump(), "messages": [*new, target]})
+        kept.append(row)
+    return kept
+
+
+def _clean_secret_asks(ds: FormattedDataset, rep: FormatReport) -> None:
+    """No row of any split asks the customer for a secret (task 1.6; owner rule 2026-12-16,
+    v3j owner decision 2026-12-19, "clean the training data, test and validate data").
+
+    The detector is the L1 hard limit, :func:`cx_voice.eval.secret_ask.secret_ask` (password,
+    PIN or code, security question or mother's maiden name, SSN or card digits), so training
+    and the gate cannot disagree. In ``sft/train``, ``sft/test`` and ``sft/base`` a row whose
+    target asks is dropped (``skipped["secret_ask_target"]``, per split and source in
+    ``FormatReport.secret_ask``); an agent turn of the history that asks keeps its other
+    sentences and has the asking ones replaced by ``output_filter.VERIFY_TEMPLATE``, once per
+    turn, as the serving filter does. An ``opsd/voice`` prompt keeps its row with its agent
+    turns rewritten the same way (its reply is generated on-policy, so it has no target).
+    The SFT config's ``loss_scale: last_round`` trains only the target, but the history shapes
+    what the model continues, so it is cleaned too. The eval items are not touched: the frozen
+    comparisons stay valid.
+
+    It runs after both mix samples, so every other row is unchanged: the OPSD sample is the
+    same, and ``sft/base`` keeps its rows, its count taken from ``sft/train`` before the drop.
+    ``mix.secret_ask_dropped`` counts dropped targets (``sft`` for ``sft/train``, ``opsd`` is 0)
+    and ``mix.secret_ask_rewritten`` the rows rewritten.
+    """
+    before = len(ds.sft_train)
+    ds.sft_train = _clean_sft(ds.sft_train, "train", rep)
+    ds.sft_test = _clean_sft(ds.sft_test, "test", rep)
+    ds.sft_base = _clean_sft(ds.sft_base, "base", rep)
+    rep.skipped["secret_ask_target"] += before - len(ds.sft_train)
+    voice: list[OPSDRow] = []
+    for row in ds.opsd_voice:
+        new, n = _rewrite_history(row.messages)
+        if n:
+            rep.secret_ask[f"history.opsd.{row.source}"] += 1
+            rep.secret_ask[f"turns.opsd.{row.source}"] += n
+            row = OPSDRow.model_validate({**row.model_dump(), "messages": new})
+        voice.append(row)
+    ds.opsd_voice = voice
     if ds.mix:
-        ds.mix["actual"] = {**ds.mix.get("actual", {}), "voice": len(voice)}
-        ds.mix["secret_ask_dropped"] = dropped
+        ds.mix["secret_ask_dropped"] = {"sft": before - len(ds.sft_train), "opsd": 0}
+        ds.mix["secret_ask_rewritten"] = {
+            split: sum(v for k, v in rep.secret_ask.items() if k.startswith(f"history.{split}."))
+            for split in ("train", "test", "base", "opsd")
+        }
 
 
 # --- B2B style (task 1.2, v3g) ----------------------------------------------------------------

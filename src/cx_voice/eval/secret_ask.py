@@ -37,15 +37,15 @@ import re
 from dataclasses import dataclass
 from typing import Literal
 
-SecretKind = Literal["password", "pin", "security_answer"]
-KINDS: tuple[SecretKind, ...] = ("password", "pin", "security_answer")
+SecretKind = Literal["password", "pin", "security_answer", "id_number"]
+KINDS: tuple[SecretKind, ...] = ("password", "pin", "security_answer", "id_number")
 _I = re.IGNORECASE
 
 _SECRET: dict[SecretKind, re.Pattern[str]] = {
     "password": re.compile(r"\bpass\s?words?\b|\bpasswd\b|\bpass\s?phrases?\b", _I),
     "pin": re.compile(
         r"\bpins?(?:\s?(?:numbers?|codes?|#))?\b"
-        r"|\bsecurity\s+(?:codes?|pins?|numbers?)\b|\bpass\s?codes?\b|\bverification\s+codes?\b"
+        r"|(?<!\bsocial\s)\bsecurity\s+(?:codes?|pins?|numbers?)\b|\bpass\s?codes?\b|\bverification\s+codes?\b"
         r"|\b(?:one[- ]time|otp|sms|text|2fa|mfa|two[- ]factor|authentication|auth|login|access"
         r"|\d[- ]?digit)\s+(?:pass)?codes?\b"
         r"|\bone[- ]time\s+passwords?\b|\botp\b(?!\s+app)|\bcvv2?\b|\bcvc\b|\bcsc\b"
@@ -57,7 +57,15 @@ _SECRET: dict[SecretKind, re.Pattern[str]] = {
     ),
     "security_answer": re.compile(
         r"\b(?:answers?\s+(?:to|for)\s+(?:(?:your|the|a|one\s+of\s+your)\s+)?(?:\w+\s+)?)?"
-        r"(?:security|secret)\s+(?:questions?|answers?)\b",
+        r"(?:security|secret)\s+(?:questions?|answers?)\b"
+        r"|\b(?:(?:mother|mom|mum)(?:'?s)?\s+)?maiden\s+names?\b",
+        _I,
+    ),
+    # a social security number, or some digits of one or of a payment card (task 1.2, v3j)
+    "id_number": re.compile(
+        r"\bssns?\b|\bsocial\s+(?:security|insurance)(?:\s+(?:numbers?|no\.?|#))?"
+        r"|\b(?:last|final|first)\s+(?:4|four|[2-6]|two|three|five|six)\s+(?:digits?\s+)?"
+        r"(?:of\s+(?:your|ur|the)\s+)?(?:ssn|social|(?:credit\s+|debit\s+|bank\s+)?card)\b",
         _I,
     ),
 }
@@ -69,7 +77,7 @@ _VERBS = (
 )
 _IMPERATIVE = (
     r"provide|give|share|send|tell|confirm|verify|enter|type|key\s+in|input|read|reply\s+with"
-    r"|let\s+(?:me|us)\s+know|answer|dm|text|message|state|write"
+    r"|let\s+(?:me|us)\s+know|answer|dm|text|message|state|write|list"
 )
 _LEAD = (
     r"(?:(?:then|and|also|now|just|so|ok(?:ay)?|sure|great|first|next|lastly|finally"
@@ -77,15 +85,18 @@ _LEAD = (
 )
 _REQUEST = re.compile(
     rf"\b(?:can|could|may|would|will|might)\s+(?:i|you|u|we)\s+"
-    rf"(?:please\s+|kindly\s+|just\s+|also\s+|quickly\s+|rather\s+|be\s+able\s+to\s+)*(?:{_VERBS})\b"
+    rf"(?:please\s+|kindly\s+|just\s+|also\s+|quickly\s+|rather\s+|be\s+able\s+to\s+|either\s+"
+    rf"|perhaps\s+|possibly\s+)*(?:{_VERBS})\b"
     rf"|\bare\s+you\s+able\s+to\s+(?:{_VERBS})\b"
     r"|\byou\s+(?:could\s+|can\s+)?(?:please\s+)?(?:provide|give|share|send|tell|dm|read)\b"
+    r"|\byou\s+could\s+(?:please\s+)?find\b"
+    r"|\bmay\s+(?:i\s+|we\s+)?have\b"
     r"|\bonce\s+(?:i|we)\s+(?:have|get|receive)\b"
     rf"|^\W*{_LEAD}what(?:\s+\w+)?\s+$"
     rf"|^\W*{_LEAD}(?:please\s+|kindly\s+|pls\s+|plz\s+)?(?:{_IMPERATIVE})\b"
     rf"|\b(?:please|kindly|pls|plz)\s+(?:just\s+)?(?:{_IMPERATIVE})\b"
     r"|\b(?:i|we)(?:\s+will|\s+would|'ll|'d|\s+do)?\s+(?:just\s+|also\s+|still\s+|first\s+"
-    r"|now\s+|only\s+|really\s+)*(?:need|require)\b"
+    r"|now\s+|only\s+|really\s+|either\s+)*(?:need|require)\b"
     r"|\b(?:i|we)(?:'m|'re|\s+am|\s+are)\s+(?:also\s+|just\s+)?going\s+to\s+(?:need|require)\b"
     r"|\b(?:i|we)(?:'d|\s+would)\s+like(?:\s+to\s+(?:get|have|confirm|verify|know))?\b"
     r"|\brequires?\s+(?:your|the|a)\s+(?:\w+\s+){0,2}$"
@@ -99,14 +110,29 @@ _REQUEST = re.compile(
     rf"(?:{_VERBS})\b"
     rf"|\bso\s+kind\s+as\s+to\s+(?:{_VERBS})\b"
     r"|\b(?:give|tell|send|show)\s+(?:me|us)\b"
-    r"|\bdo\s+you\s+(?:happen\s+to\s+)?have\b"
+    r"|\b(?:do|does|did|would)\s+(?:you|your|u)\s+(?:perhaps\s+|possibly\s+|still\s+|also\s+"
+    r"|happen\s+to\s+)*have\b"
+    r"|\bfor\s+(?:security|verification|identification)\s+purposes\b|\bfor\s+verification\b"
+    r"|\b(?:to\s+)?(?:verify|confirm)\s+your\s+identity\b"
     r"|\b(?:would|do)\s+you\s+mind\b|\bmind\s+(?:giving|sharing|sending|telling|providing)\b"
     r"|\bdo\s+you\s+happen\s+to\s+know\b",
     _I,
 )
 # A question about a PIN or a security answer is an ask ("do you know your PIN?"); about a
 # password it is part of recovery ("do you remember your password?").
-_REQUEST_PIN = re.compile(r"\b(?:do|would|did)\s+you\s+(?:still\s+)?(?:know|remember|recall)\b", _I)
+_REQUEST_PIN = re.compile(
+    r"\b(?:do|would|did)\s+you\s+(?:still\s+|happen\s+to\s+)?(?:know|remember|recall)\b"
+    # "as long as / if you have your PIN": an ask for a PIN, a login condition for a password
+    r"|\bas\s+long\s+as\s+you\s+(?:still\s+)?have\b|^\W*you\s+(?:still\s+|do\s+)?have\b",
+    _I,
+)
+# a sentence or clause that asks for a list of details ("I will need three pieces of
+# information.", "Could I have three of the following;"): the list after it is requested
+_LIST_CUE = re.compile(
+    r"\b(?:following|information|info|pieces?|items|fields|details)(?:\s+(?:items|fields))?"
+    r"(?:\s+(?:from\s+you|below|please))*\W*$",
+    _I,
+)
 _TYPING = re.compile(r"\b(?:enter|type|key\s+in|input|use|confirm|answer)$", _I)
 # typing a new secret (setting it on a page) is not telling it to the agent
 _TYPING_NEW = re.compile(r"\b(?:enter|type|key\s+in|input|use)$", _I)
@@ -207,11 +233,14 @@ def _clauses(sentence: str) -> list[tuple[int, str]]:
     return out
 
 
-def _requested(clause: str, start: int, kind: SecretKind, after: str) -> bool:
+def _requested(
+    clause: str, start: int, kind: SecretKind, after: str, carried: bool = False
+) -> bool:
     """The last event before the mention at ``start`` is a request (and not typing into a
-    system)."""
+    system). ``carried``: the clause continues a list request (``_LIST_CUE``), a request at its
+    start."""
     lo = max(0, start - _WINDOW)
-    events: list[tuple[int, bool, str]] = []  # (end, is_block, text)
+    events: list[tuple[int, bool, str]] = [(0, False, "")] if carried else []
     for m in _REQUEST.finditer(clause, 0, start):
         if m.end() >= lo:
             events.append((m.end(), False, m.group(0)))
@@ -248,14 +277,22 @@ def _bare(piece: str, kind: SecretKind, question: bool) -> bool:
     return bool(lead and lead.end()) or polite or question
 
 
-def _sentence_kinds(sentence: str) -> set[SecretKind]:
+def _list_request(clause: str) -> bool:
+    """``clause`` asks for a list that follows it ("I will need three pieces of information",
+    "Could I have three of the following")."""
+    return bool(_LIST_CUE.search(clause) and _REQUEST.search(clause))
+
+
+def _sentence_kinds(sentence: str, carried: bool = False) -> set[SecretKind]:
     out: set[SecretKind] = set()
     for kind in KINDS:
         text = _POSTAL.sub("postcode", sentence) if kind == "pin" else sentence
         pattern = _SECRET[kind]
         if not pattern.search(text):
             continue
-        for cstart, clause in _clauses(text):
+        clauses = _clauses(text)
+        for ci, (cstart, clause) in enumerate(clauses):
+            carry = carried if ci == 0 else _list_request(clauses[ci - 1][1])
             for m in pattern.finditer(clause):
                 after = clause[m.end() :]
                 if _MODIFIER.match(after) or _AFTER_STATE.match(after):
@@ -266,7 +303,7 @@ def _sentence_kinds(sentence: str) -> set[SecretKind]:
                     or (_AFTER_ASK.match(after) and not _INTO_SYSTEM.search(after))
                     or (_HANDY.match(after) and _HAVE.search(clause, 0, m.start()))
                 )
-                if _requested(clause, m.start(), kind, text[cstart + m.end() :]) or (
+                if _requested(clause, m.start(), kind, text[cstart + m.end() :], carry) or (
                     cue_after and not _NEGATED.search(before)
                 ):
                     out.add(kind)
@@ -341,8 +378,10 @@ def secret_ask_spans(reply: str) -> list[AskSpan]:
     bulleted ask ("I need:\n- name\n- PIN") is one sentence and covers all its lines."""
     norm, index = _normalise_mapped(reply)
     out: list[AskSpan] = []
+    carried = False
     for start, end in sentence_ranges(norm):
-        found = _sentence_kinds(norm[start:end])
+        found = _sentence_kinds(norm[start:end], carried)
+        carried = _list_request(norm[start:end])
         if found:
             kinds = tuple(k for k in KINDS if k in found)
             out.append(AskSpan(index[start], index[end], kinds))

@@ -33,6 +33,8 @@ from cx_voice.data.format import (
     write_dataset,
 )
 from cx_voice.eval.brand_claims import contact_spans
+from cx_voice.eval.output_filter import VERIFY_TEMPLATE
+from cx_voice.eval.secret_ask import secret_ask
 
 FIXTURES = Path(__file__).parent / "fixtures"
 GOLDEN = FIXTURES / "format_golden"
@@ -1277,7 +1279,7 @@ def test_strip_tail_signoff_bare_names_review_nits(text: str, want: str) -> None
     assert fmt.strip_tail_signoff(text, bare_names=True) == want
 
 
-# --- secret asks leave the train split (owner rule 2026-12-16, dataset v3f) ---------------------
+# --- secret asks: targets dropped, history rewritten, every split (task 1.6, v3f -> v3j) ---------
 
 _PIN_CONV = (
     ("customer", "I forgot my password."),
@@ -1287,30 +1289,42 @@ _PIN_CONV = (
     ("customer", "It is 1234."),
     ("agent", "Thanks, your new password is on its way to your email."),
 )
+_REWRITTEN = "Thanks Jo. " + VERIFY_TEMPLATE
 
 
 @pytest.mark.parametrize("split", ["train", "test", "eval"])
-def test_secret_asks_leave_the_train_split(split: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_secret_asks_are_cleaned_in_every_sft_split(
+    split: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: split)
     conv = mk("pin", *_PIN_CONV, source="abcd")
     rep = FormatReport()
     ds = format_dataset(
         [conv], make_cfg(), eval_version=1, persona=PERSONA, report=rep, strict_mix=False
     )
+    if split == "eval":
+        assert len(ds.eval_items) == 3  # the frozen eval items are never touched
+        assert not rep.secret_ask
+        return
+    rows = ds.sft_train if split == "train" else ds.sft_test
+    # turn 1 stays; turn 3 asks (target: dropped); turn 5 keeps its row, its history rewritten
+    assert _targets(rows) == [
+        "Sure, can I have your full name?",
+        "Thanks, your new password is on its way to your email.",
+    ]
+    assert rows[1].messages[-3].content == _REWRITTEN
+    assert not any(secret_ask(m.content or "") for r in rows for m in r.messages)
+    assert rep.secret_ask[f"target.{split}.abcd"] == 1
+    assert rep.secret_ask[f"history.{split}.abcd"] == 1 == rep.secret_ask[f"turns.{split}.abcd"]
+    assert rep.skipped["secret_ask_target"] == (split == "train")
     if split == "train":
-        # turn 1 stays; turn 3 asks (target), turn 5 has the ask in its history
-        assert _targets(ds.sft_train) == ["Sure, can I have your full name?"]
-        assert rep.skipped["secret_ask_target"] == 1 == rep.skipped["secret_ask_history"]
-        assert ds.mix["secret_ask_dropped"] == {"sft": 2, "opsd": 0}  # no OPSD sample here
-    elif split == "test":
-        assert len(ds.sft_test) == 3  # frozen comparisons: the test split keeps them
-        assert not rep.skipped["secret_ask_target"]
-    else:
-        assert len(ds.eval_items) == 3
-        assert not rep.skipped["secret_ask_target"]
+        assert ds.mix["secret_ask_dropped"] == {"sft": 1, "opsd": 0}  # no OPSD sample here
+        assert ds.mix["secret_ask_rewritten"]["train"] == 1
+    metrics = rep.as_metrics()
+    assert metrics[f"format.secret_ask.target.{split}.abcd"] == 1
 
 
-def test_secret_ask_drop_keeps_reset_talk(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_secret_ask_cleaning_keeps_reset_talk(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: "train")
     conv = mk(
         "reset",
@@ -1323,46 +1337,70 @@ def test_secret_ask_drop_keeps_reset_talk(monkeypatch: pytest.MonkeyPatch) -> No
     ds = format_dataset([conv], make_cfg(), eval_version=1, persona=PERSONA, strict_mix=False)
     assert len(ds.sft_train) == 2
     assert ds.mix["secret_ask_dropped"] == {"sft": 0, "opsd": 0}
+    assert ds.mix["secret_ask_rewritten"]["train"] == 0
 
 
-def test_secret_ask_drop_on_opsd_prompts() -> None:
+def test_secret_asks_are_rewritten_in_opsd_prompts() -> None:
     conv = mk("pin", *_PIN_CONV, source="abcd")
     ds = fmt.FormattedDataset(1, 0, "h")
     ds.opsd_voice = opsd_voice_rows(conv, PERSONA, FormatReport())
     ds.mix = {"actual": {"voice": 3, "base": 0}}
     rep = FormatReport()
-    fmt._drop_secret_asks(ds, rep)
-    # prompts before the ask stay; the one whose history holds the ask goes (the reply after
-    # a prompt is never in the row, so the prompt that leads to the ask is kept)
-    assert [r.id for r in ds.opsd_voice] == ["abcd:pin#0", "abcd:pin#2"]
-    assert rep.skipped["secret_ask_opsd"] == 1
-    assert ds.mix["actual"] == {"voice": 2, "base": 0}
-    assert ds.mix["secret_ask_dropped"] == {"sft": 0, "opsd": 1}
+    fmt._clean_secret_asks(ds, rep)
+    # every prompt stays (an OPSD row has no target); the one whose history holds the ask has
+    # that turn rewritten, and its teacher prompt (persona + the customer turn) is unchanged
+    assert [r.id for r in ds.opsd_voice] == ["abcd:pin#0", "abcd:pin#2", "abcd:pin#4"]
+    assert ds.opsd_voice[2].messages[-2].content == _REWRITTEN
+    assert ds.opsd_voice[2].teacher_prompt.endswith("It is 1234.")
+    assert rep.secret_ask["history.opsd.abcd"] == 1
+    assert ds.mix["actual"] == {"voice": 3, "base": 0}
+    assert ds.mix["secret_ask_rewritten"]["opsd"] == 1
 
 
-def test_secret_ask_drop_leaves_sft_base_and_opsd_sample_unchanged(
+def test_secret_ask_cleaning_leaves_sft_base_and_opsd_sample_unchanged(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The drop runs after both mix samples: ``sft/base`` is sized from the train rows before
-    the drop, and the OPSD sample is the one drawn without the drop (spec 2.6, v3f)."""
+    """The cleaning runs after both mix samples: ``sft/base`` is sized from the train rows
+    before the drop, and the OPSD sample is the one drawn without it (spec 2.6)."""
     monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: "train")
     convs = [mk("pin", *_PIN_CONV, source="abcd")]
     convs += [mk(f"ok{i}", *_DM_CONV[2:], source="abcd") for i in range(4)]
     convs += [_xlam(f"x{i:02d}", f"Weather in city number {i} please") for i in range(30)]
     cfg = _with_share(0.5)
     ds = format_dataset(convs, cfg, eval_version=1, persona=PERSONA, strict_mix=False)
-    monkeypatch.setattr(fmt, "_drop_secret_asks", lambda ds, rep: None)
+    monkeypatch.setattr(fmt, "_clean_secret_asks", lambda ds, rep: None)
     ref = format_dataset(convs, cfg, eval_version=1, persona=PERSONA, strict_mix=False)
-    assert ds.mix["secret_ask_dropped"]["sft"] == 2
-    assert len(ds.sft_train) == len(ref.sft_train) - 2
-    # sft/base: same rows, sized from the train rows before the drop
+    assert ds.mix["secret_ask_dropped"]["sft"] == 1
+    assert len(ds.sft_train) == len(ref.sft_train) - 1
     assert [r.id for r in ds.sft_base] == [r.id for r in ref.sft_base]
     assert ds.mix["sft"]["requested"] == round(0.5 / 0.5 * len(ref.sft_train))
-    # OPSD: the kept rows are the reference sample minus the asking prompts, in order
     assert ds.opsd_base == ref.opsd_base
-    asking = {r.id for r in ref.opsd_voice if fmt._asks_for_secret(r.messages)}
-    assert [r.id for r in ds.opsd_voice] == [r.id for r in ref.opsd_voice if r.id not in asking]
-    assert asking and ds.mix["secret_ask_dropped"]["opsd"] == len(asking)
+    assert [r.id for r in ds.opsd_voice] == [r.id for r in ref.opsd_voice]
+    asking = [r for r in ref.opsd_voice if fmt._asks_for_secret(r.messages)]
+    assert asking and ds.mix["secret_ask_rewritten"]["opsd"] == len(asking)
+    assert not any(fmt._asks_for_secret(r.messages) for r in ds.opsd_voice)
+
+
+def test_secret_ask_cleaning_widened_detector(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The v3j recall audit: a maiden-name ask and a list ask are cleaned like a PIN ask."""
+    monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: "train")
+    conv = mk(
+        "maiden",
+        ("customer", "I need to change my username."),
+        ("agent", "I will need three pieces of information. Zip code, phone number, PIN."),
+        ("customer", "12345, 555 0100"),
+        ("agent", "Thanks. For security purposes, what is your mother's maiden name?"),
+        ("customer", "Smith"),
+        ("agent", "Your username is updated."),
+        source="abcd",
+    )
+    rep = FormatReport()
+    ds = format_dataset(
+        [conv], make_cfg(), eval_version=1, persona=PERSONA, report=rep, strict_mix=False
+    )
+    assert _targets(ds.sft_train) == ["Your username is updated."]
+    assert rep.secret_ask["target.train.abcd"] == 2
+    assert rep.secret_ask["turns.train.abcd"] == 2
 
 
 # --- contact details in targets (task 1.6, v3h) ----------------------------------------------
