@@ -71,11 +71,12 @@ _SECRET: dict[SecretKind, re.Pattern[str]] = {
         # Security", "Social Security no longer sends ...")
         r"\bssns?\b|(?<!\bfrom\s)(?<!\bat\s)(?<!\bwith\s)(?<!\bto\s)(?<!\bby\s)(?<!\bcontact\s)"
         r"\bsocial\s+(?:security|insurance)\b(?!\s+(?:administration|office|offices|account\b"
-        r"(?!\s*(?:numbers?|no\b|#))|representatives?|benefits?|statements?|programs?|programmes?"
+        r"(?!\s*(?:numbers?|no\b|#))|representatives?|benefits?\b(?!\s+(?:numbers?|no\b|#))|statements?|programs?|programmes?"
         r"|payments?|checks?|cheques?|income|disability|retirement|website|site|online|act|tax"
         r"|agency|appointments?|requires?|claims?|medicare|no\s+longer|does|doesn'?t|did|didn'?t"
         r"|will(?!\s+(?:do|suffice|be\s+enough))|won'?t|is(?!\s+(?:also\s+)?(?:needed|required))"
         r"|was|has|pays?|paid|sends?|sent|can|cannot|can'?t|may|might|should|must)\b)"
+        r"(?:\s+(?:(?:account|benefits?|card)\s+)?(?:numbers?|no\.?|#))?"
         r"|\b(?:last|final|first)\s+(?:4|four|[2-6]|two|three|five|six)\s+(?:digits?\s+)?"
         r"(?:of\s+(?:your|ur|the)\s+)?(?:ssn|social|(?:credit\s+|debit\s+|bank\s+)?card)\b",
         _I,
@@ -232,8 +233,8 @@ _BARE_NOUN = re.compile(
 _CLAUSE_SEP = re.compile(r";|\b(?:but|when|whenever|while|if|unless|after|before)\b", _I)
 # the secret named as a modifier of another noun ("password reset link", "PIN screen")
 _MODIFIER = re.compile(
-    r"^\s*-?\s*protected\b|^\s*-\s*encrypted\b"
-    r"|^\s*encrypted\s+(?:zip|archive|file|pdf|attachment)\b"
+    r"^\s*-\s*(?:protected|encrypted)\b"
+    r"|^\s*(?:protected|encrypted)\s+(?:zip|archive|file|pdf|attachment|sample|document)\b"
     r"|^\s*(?:reset|recovery|link|requirements?|polic(?:y|ies)|rules?|manager|page|screen|field"
     r"|prompt|strength|settings?|pad|change|expiry|expiration|complexity|rotation|hash|history"
     r"|length|age|flow|vault)\b",
@@ -277,12 +278,28 @@ _AFTER_STATEMENT = re.compile(
 _AFTER_HIDDEN = re.compile(
     r"^\s*(?:masked|redacted|removed|hidden|blanked|obscured|stripped)\b", _I
 )
+# ... only in the "with the password masked" construction
+_WITH_THE = re.compile(r"\bwith\s+(?:the\s+|all\s+|any\s+)?$", _I)
 # a password that opens a file the customer sends, not their credential ("include the archive
-# password", "the sample zipped with password infected"): the malware-sample convention
+# password", "the sample zipped with password infected"): the malware-sample convention. Only
+# with "the / its / a(n)" before the file noun, no "your" or account word in the noun phrase,
+# and no account after it ("... for your admin account", "the password you log in with")
 _FILE_PASSWORD = re.compile(
-    r"(?<!\byour\s)(?<!\bur\s)"
-    r"\b(?:archive|zip|zipped|7z|7-zip|rar|sample|file|attachment|document|pdf|excel)\s+$"
-    r"|\bzip(?:ped)?\s+(?:\w+\s+){0,2}?with\s+(?:the\s+|a\s+)?$",
+    r"\b(?:the|its|an?)\s+(?:[\w-]+\s+){0,2}?"
+    r"(?:archive|zip|zipped|7z|7-zip|rar|sample|file|attachment|document|pdf|excel)\s+$"
+    r"|\b(?:the|its|an?)\s+(?:[\w-]+\s+){0,2}?zip(?:ped)?\s+(?:\w+\s+){0,2}?with"
+    r"\s+(?:the\s+|a\s+)?$",
+    _I,
+)
+_FILE_NP_ACCOUNT = re.compile(
+    r"\b(?:your|ur|account|admin|login|portal|console|windows|vault)\b(?:\s+[\w-]+){0,3}\s+$",
+    _I,
+)
+_FILE_AFTER_ACCOUNT = re.compile(
+    r"^\s*(?:(?:for|to|of|on)\s+(?:your|ur)\b|(?:that\s+|which\s+)?you\s+(?:use|log)\b"
+    r"|(?:for\s+)?(?:the\s+)?(?:account|admin|login|portal|console|windows|vault)\b"
+    # "the attachment password, i.e. the password you log in with": it is their credential
+    r"|[\s,]*(?:i\.(?:e\.?)?|that\s+is|namely|meaning)(?:\W|$))",
     _I,
 )
 # after the secret: its state, not its value ("the PIN was accepted", "the OTP arrived")
@@ -430,8 +447,17 @@ def _sentence_kinds(sentence: str, carried: bool = False) -> set[SecretKind]:
                     _MODIFIER.match(after)
                     or _AFTER_STATE.match(after)
                     or _AFTER_STATEMENT.match(after)
-                    or _AFTER_HIDDEN.match(after)
-                    or (kind == "password" and _FILE_PASSWORD.search(clause, 0, m.start()))
+                    or (
+                        kind == "password"
+                        and _AFTER_HIDDEN.match(after)
+                        and _WITH_THE.search(clause, 0, m.start())
+                    )
+                    or (
+                        kind == "password"
+                        and _FILE_PASSWORD.search(clause, 0, m.start())
+                        and not _FILE_NP_ACCOUNT.search(clause, max(0, m.start() - 40), m.start())
+                        and not _FILE_AFTER_ACCOUNT.match(after)
+                    )
                 ):
                     continue
                 before = clause[max(0, m.start() - 40) : m.start()]

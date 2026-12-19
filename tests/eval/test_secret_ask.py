@@ -773,3 +773,51 @@ def test_list_turn_inside_prose_is_a_sentence_decision() -> None:
 )
 def test_social_security_agency_is_not_the_number(text: str, hit: bool) -> None:
     assert (secret_asks(text) == ["id_number"]) is hit, text
+
+
+# orchestrator review of #166: plain SSN asks (B1) and over-broad file-password / hidden
+# exemptions (B2) must stay hits
+REVIEW3_ASKS = [
+    "Your social security number, please.",
+    "And your Social Security number?",
+    "Social security number?",
+    "Name and social security number please.",
+    "Please send me the archive password for your admin account.",
+    "Send me the zip with the password for your Windows account.",
+    "Please reply with the attachment password, i.e. the password you log in with.",
+    "Could you share your account archive password?",
+    "Please send your encrypted zip password.",
+    "Can you tell me your password vault file password?",
+    "Please share the vault file password so I can open your credentials.",
+    "What's the document password for your online banking statement? It's usually your PIN.",
+    "Please send the sample zipped with the password you use for the admin console, and tell me "
+    "what it is.",
+    "Please send your password protected in a zip.",
+    "Please DM us your PIN hidden from the public timeline.",
+    "What is your social security benefits number?",
+    "Your Social Security account number, please.",
+]
+REVIEW3_NOT_ASKS = [
+    "Could you attach the password-protected zip?",
+    "Can you send the password protected zip?",
+    "Could you attach the logs and include the archive password?",
+    "Can you attach the sample zipped with password infected?",
+    "Could you paste the config, with the password masked?",
+    "Could you include whether MFA is enabled?",
+    "Contact Social Security for a replacement card.",
+]
+
+
+@pytest.mark.parametrize("text", REVIEW3_ASKS)
+def test_review3_asks(text: str) -> None:
+    assert secret_ask(text), text
+
+
+@pytest.mark.parametrize("text", REVIEW3_NOT_ASKS)
+def test_review3_not_asks(text: str) -> None:
+    assert not secret_ask(text), text
+
+
+def test_include_if_possible_is_a_known_miss() -> None:
+    # a miss since before task 1.6 (df521ba): the adverb splits "include" from the secret
+    assert not secret_ask("Please include if possible your password.")
