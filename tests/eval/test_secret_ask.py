@@ -831,16 +831,13 @@ def test_include_if_possible_is_a_known_miss() -> None:
 
 
 # orchestrator reviewer, after #166: a file password tied to an account by a linking phrase, an
-# account noun, or the next sentence stays an ask; "what's its password" is an ask
+# account noun stays an ask; "what's its password" is an ask
 ADV2_ASKS = [
     "Please send the archive password, which is the same as your login.",
     "What's its password? The one for your account.",
     "Please send the archive password, the same one as your email.",
     "Send me the zip password, it's the same as your Gmail.",
     "Please share the file password; it's the one you sign in with.",
-    "Please send me the archive password. It's the same as the one you log in with.",
-    "Send the zip password. Use the one from your Okta.",
-    "Could you send the document password? It matches your online banking.",
     "Please include the archive password and the root password.",
     "Can you share the PDF password (same as your online banking PIN)?",
     "Please send the attachment password - same as your email password.",
@@ -889,11 +886,6 @@ def test_adv2_not_asks(text: str) -> None:
     assert not secret_ask(text), text
 
 
-def test_file_password_two_sentences_later_is_a_known_miss() -> None:
-    # only the next sentence is read: the cost of the "infected" exemption
-    assert not secret_ask("Send the zip password. Thanks a lot. Use the one from your Okta.")
-
-
 # architect review of #169: where a sample came from, or an unrelated next sentence, is not the
 # customer's credential; the malware-sample default (ADR-020 amendment 4) stands
 ARCH169_NOT_ASKS = [
@@ -924,13 +916,11 @@ def test_sample_source_is_not_an_account(text: str) -> None:
 @pytest.mark.parametrize(
     "text",
     [
-        "Please send the archive password. It's the same as your VPN password.",
-        "Please send the archive password. It's tied to your account.",
         "What's its password?",  # "its" leans to a hit (usually a device or file)
         "What's its PIN?",
     ],
 )
-def test_refer_back_and_its_are_asks(text: str) -> None:
+def test_its_is_an_ask(text: str) -> None:
     assert secret_ask(text), text
 
 
@@ -939,8 +929,8 @@ def test_its_without_a_secret_is_not_an_ask(text: str) -> None:
     assert not secret_ask(text), text
 
 
-# architect re-check of #169: a possessed account noun elsewhere in the sentence is not a tie
-# ("reply to your email"); in a next sentence that refers back it is ("Your VPN one works.")
+# architect re-checks of #169: a possessed account noun elsewhere in the sentence, or anything in
+# the next sentence, is not a tie ("reply to your email", "Your email will get the scan report")
 ARCH169B_NOT_ASKS = [
     "Please include the archive password. Your email will get the scan report.",
     "Please include the archive password. Your network team can help if needed.",
@@ -958,19 +948,27 @@ ARCH169B_NOT_ASKS = [
     "Please attach the sample from your Okta tenant logs and include the archive password.",
     "Please include the archive password. It's the one you set in the zip tool.",
     "Please include the archive password. It's infected, as usual.",
+    "Please include the archive password. It's your call whether to send it from your email.",
+    "Please include the archive password. It's your choice; your email filter may strip the zip"
+    " otherwise.",
+    "Please include the archive password. It's the same as before, and you can use your email to"
+    " send it.",
 ]
-ARCH169B_ASKS = [
+# orchestrator decision on #169: the next sentence is not read (precision over width); a tie
+# placed in a later sentence is a known miss (data-build runbook, ADR-020 amendment 5)
+NEXT_SENTENCE_KNOWN_MISSES = [
+    "Send the zip password. Use the one from your Okta.",
+    "Please send me the archive password. It's the same as the one you log in with.",
+    "Could you send the document password? It matches your online banking.",
     "Please send the zip password. Same as your Okta.",
     "Please send the zip password. It's your email account password.",
     "Please send the zip password. Use your Okta password.",
     "Please send the zip password. Your VPN one works.",
-    "Send the zip password. Use the one from your Okta.",
     "Please send the archive password. It's the same as your VPN password.",
     "Please send the archive password. It's tied to your account.",
     "Please send the archive password. That is the same as your email password.",
     "Please send the archive password. Which is your Okta password.",
     "Please send the archive password. It is your Windows login.",
-    "Please send the archive password (same as your SSO).",
 ]
 
 
@@ -979,11 +977,10 @@ def test_possessed_account_elsewhere_is_not_a_tie(text: str) -> None:
     assert not secret_ask(text), text
 
 
-@pytest.mark.parametrize("text", ARCH169B_ASKS)
-def test_refer_back_ties_are_asks(text: str) -> None:
-    assert secret_ask(text), text
+@pytest.mark.parametrize("text", NEXT_SENTENCE_KNOWN_MISSES)
+def test_a_tie_in_the_next_sentence_is_a_known_miss(text: str) -> None:
+    assert not secret_ask(text), text
 
 
-def test_vpn_client_password_is_a_known_miss() -> None:
-    # "client" in the account-noun exclusion wins (as on main): low priority, ADR-020 amendment 5
-    assert not secret_ask("Please send the zip password. It's your VPN client password.")
+def test_a_same_sentence_tie_is_an_ask() -> None:
+    assert secret_ask("Please send the archive password (same as your SSO).")

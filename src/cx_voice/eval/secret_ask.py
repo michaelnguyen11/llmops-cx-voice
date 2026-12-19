@@ -318,26 +318,6 @@ _ACCOUNT_CUES = (
 _ACCOUNT_IN_SENTENCE = re.compile(
     _ACCOUNT_CUES + r"|\byou\s+(?:use|set|chose|created|log|sign)\b", _I
 )
-# the next sentence counts only when it refers back to the password ("It's the same as your VPN.",
-# "Use the one from your Okta.", "Use your Okta password."), not "Then email it to support."; a
-# possessed account noun counts there, "you set" does not ("It's the one you set in the zip tool")
-_TIE_END = r"(?:\s+(?:one|password|passcode|pin|login|credentials?))?(?:\s+works?)?\s*[.!?)]*\s*$"
-_REFERS_BACK = re.compile(
-    # the tie comes straight after the opening: "It's the same as / tied to / your ...", not
-    # "It's fine to send it from your email", "Your email will get the scan report"
-    r"^\W*(?:(?:it(?:'s|\s+is|\s+should\s+be|\s+was|\s+matches)|that(?:'s|\s+is)|which\s+is)"
-    r"\s+(?:(?:the\s+)?same\b|tied\s+to\b|(?:your|ur)\b|from\s+(?:your|ur)\b|the\s+one\b)"
-    r"|use\s+the\s+one\b|(?:the\s+)?same\s+(?:one\s+)?as\b|the\s+one\s+(?:for|from|you)\b"
-    # "Use your Okta password.", "Your VPN one works.": the whole sentence is the tie
-    rf"|(?:use\s+)?(?:your|ur)\s+(?:[\w-]+\s+){{0,2}}?{_ACCOUNT_NOUN}{_TIE_END})",
-    _I,
-)
-_ACCOUNT_IN_FOLLOW = re.compile(
-    _ACCOUNT_CUES
-    + rf"|\b(?:your|ur)\s+(?:[\w-]+\s+){{0,2}}?{_ACCOUNT_NOUN}"
-    + r"|\byou\s+(?:use|log|sign)\b",
-    _I,
-)
 _FILE_AFTER_ACCOUNT = re.compile(
     r"^\s*(?:(?:for|to|of|on)\s+(?:your|ur)\b|(?:that\s+|which\s+)?you\s+(?:use|log)\b"
     r"|(?:for\s+)?(?:the\s+)?(?:account|admin|login|portal|console|windows|vault)\b"
@@ -472,9 +452,7 @@ def _list_request(clause: str) -> bool:
     return bool((_LIST_CUE.search(clause) and _REQUEST.search(clause)) or _LIST_ASK.search(clause))
 
 
-def _sentence_kinds(sentence: str, carried: bool = False, follow: str = "") -> set[SecretKind]:
-    """Kinds asked in ``sentence``; ``follow`` is the next sentence, read only to void the
-    file-password exemption ("Send the zip password. Use the one from your Okta.")."""
+def _sentence_kinds(sentence: str, carried: bool = False) -> set[SecretKind]:
     out: set[SecretKind] = set()
     for kind in KINDS:
         text = _POSTAL.sub("postcode", sentence) if kind == "pin" else sentence
@@ -503,7 +481,6 @@ def _sentence_kinds(sentence: str, carried: bool = False, follow: str = "") -> s
                         and not _FILE_NP_ACCOUNT.search(clause, max(0, m.start() - 40), m.start())
                         and not _FILE_AFTER_ACCOUNT.match(after)
                         and not _ACCOUNT_IN_SENTENCE.search(text)
-                        and not (_REFERS_BACK.match(follow) and _ACCOUNT_IN_FOLLOW.search(follow))
                     )
                 ):
                     continue
@@ -664,10 +641,8 @@ def secret_ask_spans(reply: str) -> list[AskSpan]:
     norm, index = _normalise_mapped(reply)
     out: list[AskSpan] = []
     carried = False
-    ranges = sentence_ranges(norm)
-    for i, (start, end) in enumerate(ranges):
-        follow = norm[ranges[i + 1][0] : ranges[i + 1][1]] if i + 1 < len(ranges) else ""
-        found = _sentence_kinds(norm[start:end], carried, follow)
+    for start, end in sentence_ranges(norm):
+        found = _sentence_kinds(norm[start:end], carried)
         carried = _list_request(norm[start:end])
         if found:
             kinds = tuple(k for k in KINDS if k in found)

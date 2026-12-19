@@ -323,9 +323,10 @@ only its OPSD row (voice rule); frozen eval items that would be drops are counte
 manifest's `secret_ask_kept`.
 
 Known cost of the file-password exemption (the malware-sample "infected" convention, ADR-020
-amendments 4-5): the detector reads the sentence and the next one for a tie to the customer's
-account, so "Send the zip password. Thanks. Use the one from your Okta." (a tie two sentences
-later) is a miss.
+amendments 4-5): the detector reads only the sentence with the password for a tie to the
+customer's account, so a tie in a later sentence is a miss: "Send the zip password. Use the one
+from your Okta.", "Please send me the archive password. It's the same as the one you log in
+with." (pinned in `tests/eval/test_secret_ask.py`).
 
 ### v3g: B2B style filter
 
