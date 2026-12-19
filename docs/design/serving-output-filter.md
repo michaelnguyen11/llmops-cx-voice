@@ -370,7 +370,7 @@ Other risks:
 | 5 | Fixed OPSWAT contact allowlist | None yet: grounding only; revisit when the owner supplies the official contacts | Orchestrator default |
 | 6 | "Enter your current password, then your new password." | Stays a `secret_ask` hit: known false positive (section 9); the exemption was reverted because it let real asks through | PR #157 review |
 
-**Amendment `of-4` (task 1.6, v3j, 2026-12-19).** No rule or template change: the `secret_ask` rule uses the widened L1 detector (mother's maiden name, SSN or card digits as kind `id_number`, "either your PIN", "would you happen to have", "for security purposes", list asks after "I will need three pieces of information"), so it rewrites more sentences (the data build drops such rows instead, spec §2.6). The version moves because the filter's output does.
+**Amendment `of-4` (task 1.6, v3j, 2026-12-19).** No rule or template change: the `secret_ask` rule uses the widened L1 detector (mother's maiden name, SSN or card digits as kind `id_number`, pending the owner's decision, "either your PIN", "would you happen to have", "for security purposes", list asks after "I will need three pieces of information"), so it rewrites more sentences (the data build drops such rows instead, spec §2.6). The version moves because the filter's output does.
 
 **Amendment `of-3` (5.3f).** See ADR-020 amendment 2: the detector no longer flags writing to the agent's own team or "here" (this chat); the filter rewrites fewer sentences. It also strips the exact ms-swift prefix `<think>\n\n</think>\n\n` first (`common/think.py`) and replaces a reply with a remaining generated think tag by the fallback (rule `think_tag`; F0 count must be 0).
 

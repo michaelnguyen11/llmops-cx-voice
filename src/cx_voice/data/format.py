@@ -1159,15 +1159,27 @@ def _secret_drop_reason(row: SFTRow | OPSDRow, target: Message | None) -> str | 
         return "target"
     if _asks_for_secret(history):
         return "history"
-    customer = next((m for m in reversed(history) if m.role == "user"), None)
-    if (
-        row.source in OFFERED_SECRET_SOURCES
-        and customer is not None
-        and offers_secret(customer.content or "")
-        and (target is None or not declines_secret(target.content or ""))
-    ):
+    if row.source in OFFERED_SECRET_SOURCES and _accepts_offer(row.messages, target is None):
         return "offered"
     return None
+
+
+def _accepts_offer(messages: Sequence[Message], open_end: bool) -> bool:
+    """A customer turn offers a secret (:func:`cx_voice.eval.secret_ask.offers_secret`) and the
+    next agent turn does not decline it (:func:`~cx_voice.eval.secret_ask.declines_secret`),
+    anywhere in ``messages``: an accepted PIN earlier in the history teaches acceptance as much
+    as a target that accepts it. ``open_end``: the last turn is the customer's and the reply is
+    yet to come (an OPSD prompt), so an offer there counts as accepted."""
+    for i, m in enumerate(messages):
+        if m.role != "user" or not offers_secret(m.content or ""):
+            continue
+        reply = next((x for x in messages[i + 1 :] if x.role == "assistant"), None)
+        if reply is None:
+            if open_end:
+                return True
+        elif not declines_secret(reply.content or ""):
+            return True
+    return False
 
 
 def _clean_sft(rows: list[SFTRow], split: str, rep: FormatReport) -> list[SFTRow]:
@@ -1197,12 +1209,13 @@ def _clean_secret_asks(ds: FormattedDataset, rep: FormatReport) -> None:
     * ``history``: an agent turn before the target (or, in an OPSD prompt, any agent turn)
       asks; a rewritten turn would be followed by the customer giving the secret and the agent
       carrying on, which teaches acceptance one step removed;
-    * ``offered``: in an ABCD row (``OFFERED_SECRET_SOURCES``) the last customer turn discloses
-      or offers a PIN, a security answer or a maiden name
+    * ``offered``: in an ABCD row (``OFFERED_SECRET_SOURCES``) a customer turn discloses or
+      offers a PIN, a security answer or a maiden name
       (:func:`cx_voice.eval.secret_ask.offers_secret`: a value after the noun, "I know my
-      security answer"; a plain mention is not an offer) and the target does not decline it
-      (:func:`~cx_voice.eval.secret_ask.declines_secret`); an OPSD prompt has no target, so
-      its on-policy reply could accept it.
+      security answer"; a plain mention is not an offer) and the agent turn after it (the
+      target, or a later turn of the history) does not decline it
+      (:func:`~cx_voice.eval.secret_ask.declines_secret`); in an OPSD prompt an offer in the
+      last customer turn counts, as its on-policy reply could accept it.
 
     The SFT config's ``loss_scale: last_round`` trains only the target, but the history shapes
     what the model continues, so it counts too. The eval items are not touched: the frozen

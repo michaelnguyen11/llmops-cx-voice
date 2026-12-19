@@ -485,6 +485,17 @@ ROUND4_NOT_ASKS = [
     "Could I have the following information? Your PIN is not something we ever need.",
     "I'll need some information. Then you'll get a one-time code by email.",
     "Send the following: logs, config; don't include passwords",
+    # PR #165 re-review: MFA statements after a purpose lead-in or a "have" condition
+    "For security purposes, a one-time code will be sent to your phone.",
+    "For security purposes, an MFA code will be required.",
+    "For security purposes, an OTP is required at every login.",
+    "To verify your identity, a one-time code will be texted to the number on file.",
+    "For verification, your security code expires after 10 minutes.",
+    "For security purposes, your password must be at least 12 characters.",
+    "For security purposes, your API key and password are rotated every 90 days.",
+    "As long as you have your 2FA code, you can log in on the portal.",
+    "You have your one-time code in your inbox now.",
+    "May have to re-enter your password after the upgrade.",
 ]
 
 
