@@ -1388,3 +1388,25 @@ def test_unuse_hold_takes_a_dropped_row_out_of_the_hold_report() -> None:
     assert c.row_id not in rep.hold_sources
     vm._unuse_hold(c, "Sure, hold on a moment.", rep)  # not a hold row any more: no change
     assert rep.hold_use["Sure, hold on a moment."] == 1
+
+
+def test_build_keeps_the_sft_row_when_only_the_opsd_prompt_offers_a_secret(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # "offered" is ABCD-only and needs a target that declines the secret, which hold and
+    # small-talk selection never picks, so the reason is forced for one row: this checks the
+    # build plumbing (SFT row kept, OPSD row dropped, counted), _secret_reason is tested above
+    real = vm._secret_reason
+
+    def fake(c: vm.Candidate, target: str, split: str) -> tuple[str | None, str | None]:
+        if c.row_id == "multidoc2dial:off#1":
+            return None, "offered"
+        return real(c, target, split)
+
+    monkeypatch.setattr(vm, "_secret_reason", fake)
+    md = [*(md_conv(f"g{k}", GOOD) for k in range(30)), md_conv("off", GOOD)]
+    md += [md_conv(f"t{k}", GOOD, split="test") for k in range(10)]
+    res = build(md)
+    assert "multidoc2dial:off#1" in {r.id for r in res.sft_train}  # voice rule: SFT row stays
+    assert "multidoc2dial:off#1" not in {r.id for r in res.opsd_voice}
+    assert res.report.drops["secret_ask.opsd.md2d.offered"] == 1

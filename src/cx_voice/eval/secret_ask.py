@@ -297,12 +297,31 @@ _FILE_NP_ACCOUNT = re.compile(
 )
 # an account anywhere in the sentence makes it their credential ("For your admin account, please
 # send me the archive password", "the zip password you set for your account")
+# of-6 account nouns count only when possessed ("your VPN") or naming a credential ("Okta
+# password"): "the email attachment", "the network capture", "the Okta logs" are where a sample
+# came from, not the customer's credential
+_ACCOUNT_NOUN = (
+    r"(?:e-?mail|gmail|okta|sso|vpn|apple\s+id|bank(?:ing)?|mailbox|tenant|network|microsoft"
+    r"|domain)\b(?!\s+(?:client|attachments?|headers?|logs?|captures?|controllers?|traffic"
+    r"|gateways?|defender|quarantine))"
+)
+_CREDENTIAL = r"(?:password|passcode|pin|login|log-?in|credentials?|account)\b"
 _ACCOUNT_IN_SENTENCE = re.compile(
-    r"\b(?:account|login|log\s+in|sign\s+in|portal|console|admin|windows|vault|e-?mail|gmail"
-    r"|okta|sso|vpn|apple\s+id|bank(?:ing)?|mailbox|tenant|network|microsoft|domain)\b"
+    r"\b(?:account|login|log\s+in|sign\s+in|portal|console|admin|windows|vault)\b"
     r"|\byou\s+(?:use|set|chose|created|log|sign)\b"
-    # "the same (one) as / tied to / matches / from / the one for your ..."
-    r"|\b(?:same\s+(?:one\s+)?as|tied\s+to|matches|from|one\s+for)\s+(?:your|ur)\b",
+    rf"|\b(?:your|ur)\s+(?:[\w-]+\s+){{0,2}}?{_ACCOUNT_NOUN}"
+    rf"|\b{_ACCOUNT_NOUN}\s+(?:[\w-]+\s+)?{_CREDENTIAL}"
+    # "the same (one) as / tied to / matches / from / the one for your" + a credential within 3
+    # words: "the same as your Gmail", not "matches your sample's name"
+    r"|\b(?:same\s+(?:one\s+)?as|tied\s+to|matches|from|one\s+for)\s+(?:your|ur)\s+"
+    rf"(?:[\w'-]+\s+){{0,2}}?(?:{_ACCOUNT_NOUN}|{_CREDENTIAL})",
+    _I,
+)
+# the next sentence is read only when it refers back to the password ("It's the same as your
+# VPN.", "Use the one from your Okta."), not "Then email it to support."
+_REFERS_BACK = re.compile(
+    r"^\W*(?:it(?:'s|\s+is|\s+should\s+be|\s+matches|\s+was)|use\s+the\s+one|(?:the\s+)?same"
+    r"\s+(?:one\s+)?as|that(?:'s|\s+is)|which\s+is|the\s+one\s+(?:for|from|you))\b",
     _I,
 )
 _FILE_AFTER_ACCOUNT = re.compile(
@@ -470,7 +489,7 @@ def _sentence_kinds(sentence: str, carried: bool = False, follow: str = "") -> s
                         and not _FILE_NP_ACCOUNT.search(clause, max(0, m.start() - 40), m.start())
                         and not _FILE_AFTER_ACCOUNT.match(after)
                         and not _ACCOUNT_IN_SENTENCE.search(text)
-                        and not _ACCOUNT_IN_SENTENCE.search(follow)
+                        and not (_REFERS_BACK.match(follow) and _ACCOUNT_IN_SENTENCE.search(follow))
                     )
                 ):
                     continue

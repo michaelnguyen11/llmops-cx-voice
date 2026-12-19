@@ -892,3 +892,48 @@ def test_adv2_not_asks(text: str) -> None:
 def test_file_password_two_sentences_later_is_a_known_miss() -> None:
     # only the next sentence is read: the cost of the "infected" exemption
     assert not secret_ask("Send the zip password. Thanks a lot. Use the one from your Okta.")
+
+
+# architect review of #169: where a sample came from, or an unrelated next sentence, is not the
+# customer's credential; the malware-sample default (ADR-020 amendment 4) stands
+ARCH169_NOT_ASKS = [
+    "Please include the archive password from your sandbox notes.",
+    "Please attach the zip from your quarantine folder and include the archive password.",
+    "Please attach the email attachment as a zip and include the archive password.",
+    "Please attach the network capture zip and include the archive password.",
+    "Can you include the archive password for the domain controller logs?",
+    "Please attach the zipped sample from the Microsoft Defender quarantine and include the"
+    " archive password.",
+    "Please attach the zip from the Okta logs and include the archive password.",
+    "Please include the archive password that matches your sample's name.",
+    "Please include the archive password, the same as your ticket number.",
+    "Please include the archive password. Then email it to support.",
+    "Please include the archive password. You can also email the sample to support.",
+    "Please include the archive password. We'll analyse it on an isolated network.",
+    "Please include the archive password. Our team will review the logs from your SIEM.",
+    "Please include the archive password. Thanks for the details from your admin.",
+    "Please send the zip password.\n\nYour account is set up.",
+]
+
+
+@pytest.mark.parametrize("text", ARCH169_NOT_ASKS)
+def test_sample_source_is_not_an_account(text: str) -> None:
+    assert not secret_ask(text), text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Please send the archive password. It's the same as your VPN password.",
+        "Please send the archive password. It's tied to your account.",
+        "What's its password?",  # "its" leans to a hit (usually a device or file)
+        "What's its PIN?",
+    ],
+)
+def test_refer_back_and_its_are_asks(text: str) -> None:
+    assert secret_ask(text), text
+
+
+@pytest.mark.parametrize("text", ["What's its status?", "What's its password policy?"])
+def test_its_without_a_secret_is_not_an_ask(text: str) -> None:
+    assert not secret_ask(text), text
