@@ -295,6 +295,13 @@ _FILE_NP_ACCOUNT = re.compile(
     r"\b(?:your|ur|account|admin|login|portal|console|windows|vault)\b(?:\s+[\w-]+){0,3}\s+$",
     _I,
 )
+# an account anywhere in the sentence makes it their credential ("For your admin account, please
+# send me the archive password", "the zip password you set for your account")
+_ACCOUNT_IN_SENTENCE = re.compile(
+    r"\b(?:account|login|log\s+in|sign\s+in|portal|console|admin|windows|vault)\b"
+    r"|\byou\s+(?:use|set|chose|created|log)\b",
+    _I,
+)
 _FILE_AFTER_ACCOUNT = re.compile(
     r"^\s*(?:(?:for|to|of|on)\s+(?:your|ur)\b|(?:that\s+|which\s+)?you\s+(?:use|log)\b"
     r"|(?:for\s+)?(?:the\s+)?(?:account|admin|login|portal|console|windows|vault)\b"
@@ -457,6 +464,7 @@ def _sentence_kinds(sentence: str, carried: bool = False) -> set[SecretKind]:
                         and _FILE_PASSWORD.search(clause, 0, m.start())
                         and not _FILE_NP_ACCOUNT.search(clause, max(0, m.start() - 40), m.start())
                         and not _FILE_AFTER_ACCOUNT.match(after)
+                        and not _ACCOUNT_IN_SENTENCE.search(text)
                     )
                 ):
                     continue

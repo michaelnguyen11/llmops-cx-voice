@@ -796,6 +796,9 @@ REVIEW3_ASKS = [
     "Please DM us your PIN hidden from the public timeline.",
     "What is your social security benefits number?",
     "Your Social Security account number, please.",
+    "Please send the zip password you set for your account.",
+    "Can you send the archive password, the one you use for the portal?",
+    "For your admin account, please send me the archive password.",
 ]
 REVIEW3_NOT_ASKS = [
     "Could you attach the password-protected zip?",
