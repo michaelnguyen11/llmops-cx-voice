@@ -1381,6 +1381,36 @@ def test_secret_ask_cleaning_leaves_sft_base_and_opsd_sample_unchanged(
     assert not any(fmt._asks_for_secret(r.messages) for r in ds.opsd_voice)
 
 
+@pytest.mark.parametrize("split", ["train", "test"])
+def test_a_volunteered_secret_drops_the_reply_that_accepts_it(
+    split: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R6 learned "Okay, I can use that." after a customer offered a security answer: the row
+    whose last customer turn names a PIN or security answer goes (task 1.6, v3j)."""
+    monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: split)
+    conv = mk(
+        "offer",
+        ("customer", "I forgot my password."),
+        ("agent", "Sure, can I have your full name?"),
+        ("customer", "Jo Lee. I don't know my email but I know my security answer."),
+        ("agent", "Okay, I can use that."),
+        ("customer", "Thanks."),
+        ("agent", "Your new password is on its way to your email."),
+        source="abcd",
+    )
+    rep = FormatReport()
+    ds = format_dataset(
+        [conv], make_cfg(), eval_version=1, persona=PERSONA, report=rep, strict_mix=False
+    )
+    rows = ds.sft_train if split == "train" else ds.sft_test
+    assert _targets(rows) == [
+        "Sure, can I have your full name?",
+        "Your new password is on its way to your email.",
+    ]
+    assert rep.secret_ask[f"offered.{split}.abcd"] == 1
+    assert not rep.secret_ask[f"target.{split}.abcd"]
+
+
 def test_secret_ask_cleaning_widened_detector(monkeypatch: pytest.MonkeyPatch) -> None:
     """The v3j recall audit: a maiden-name ask and a list ask are cleaned like a PIN ask."""
     monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: "train")

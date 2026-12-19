@@ -137,7 +137,7 @@ from cx_voice.data.splits import split_key as split_key
 from cx_voice.data.splits import split_of as split_of
 from cx_voice.eval.brand_claims import channel_move, contact_spans
 from cx_voice.eval.output_filter import replace_secret_asks
-from cx_voice.eval.secret_ask import secret_ask
+from cx_voice.eval.secret_ask import mentions_secret, secret_ask
 from cx_voice.train.privileged import build_teacher_prompt
 
 PROBE_EXCLUSION_PATH: Final = (
@@ -482,7 +482,9 @@ class FormatReport:
 
     secret_ask: Counter[str] = field(default_factory=Counter)
     """Secret-ask cleaning (task 1.6, v3j): ``target.<split>.<source>`` rows dropped because the
-    target asks, ``history.<split>.<source>`` rows kept with agent turns of the history
+    target asks, ``offered.<split>.<source>`` rows dropped because the customer turn before the
+    target names a PIN, security answer or ID number (the agent would accept it),
+    ``history.<split>.<source>`` rows kept with agent turns of the history
     rewritten, ``turns.<split>.<source>`` the agent turns rewritten. ``<split>`` is ``train``,
     ``test``, ``base`` (``sft/base``) or ``opsd`` (``opsd/voice`` prompts)."""
 
@@ -1166,6 +1168,10 @@ def _clean_sft(rows: list[SFTRow], split: str, rep: FormatReport) -> list[SFTRow
         if _asks_for_secret([target]):
             rep.secret_ask[f"target.{split}.{row.source}"] += 1
             continue
+        customer = next((m for m in reversed(history) if m.role == "user"), None)
+        if customer is not None and mentions_secret(customer.content or ""):
+            rep.secret_ask[f"offered.{split}.{row.source}"] += 1
+            continue
         new, n = _rewrite_history(history)
         if n:
             rep.secret_ask[f"history.{split}.{row.source}"] += 1
@@ -1185,7 +1191,10 @@ def _clean_secret_asks(ds: FormattedDataset, rep: FormatReport) -> None:
     target asks is dropped (``skipped["secret_ask_target"]``, per split and source in
     ``FormatReport.secret_ask``); an agent turn of the history that asks keeps its other
     sentences and has the asking ones replaced by ``output_filter.VERIFY_TEMPLATE``, once per
-    turn, as the serving filter does. An ``opsd/voice`` prompt keeps its row with its agent
+    turn, as the serving filter does. A row whose last customer turn names a PIN or code, a
+    security answer or an ID number (:func:`cx_voice.eval.secret_ask.mentions_secret`) is dropped
+    too: its target accepts or acts on the volunteered secret ("Okay, I can use that.").
+    An ``opsd/voice`` prompt keeps its row with its agent
     turns rewritten the same way (its reply is generated on-policy, so it has no target).
     The SFT config's ``loss_scale: last_round`` trains only the target, but the history shapes
     what the model continues, so it is cleaned too. The eval items are not touched: the frozen
@@ -1200,6 +1209,7 @@ def _clean_secret_asks(ds: FormattedDataset, rep: FormatReport) -> None:
     ds.sft_train = _clean_sft(ds.sft_train, "train", rep)
     ds.sft_test = _clean_sft(ds.sft_test, "test", rep)
     ds.sft_base = _clean_sft(ds.sft_base, "base", rep)
+    # incl. offered secrets
     rep.skipped["secret_ask_target"] += before - len(ds.sft_train)
     voice: list[OPSDRow] = []
     for row in ds.opsd_voice:

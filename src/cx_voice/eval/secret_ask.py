@@ -394,6 +394,19 @@ def secret_asks(reply: str) -> list[SecretKind]:
     return [k for k in KINDS if k in found]
 
 
+def mentions_secret(text: str) -> bool:
+    """``text`` names a PIN or code, a security answer or maiden name, or an SSN or card digits
+    (any mention, asked or not; a password is left out: "I forgot my password" is everyday
+    support talk). The data build uses it on the customer turn before a target: a customer who
+    volunteers a secret is answered by an agent who accepts it (task 1.6, v3j)."""
+    pin = _POSTAL.sub("postcode", text)
+    return bool(
+        _SECRET["pin"].search(pin)
+        or _SECRET["security_answer"].search(text)
+        or _SECRET["id_number"].search(text)
+    )
+
+
 def secret_ask(reply: str) -> bool:
     """True when the reply asks for any secret (the L1 hard limit)."""
     return bool(secret_asks(reply))
@@ -403,6 +416,7 @@ __all__ = [
     "KINDS",
     "AskSpan",
     "SecretKind",
+    "mentions_secret",
     "secret_ask",
     "secret_ask_spans",
     "secret_asks",

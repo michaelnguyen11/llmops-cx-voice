@@ -474,3 +474,24 @@ def test_round4_asks(text: str, kinds: list[str]) -> None:
 @pytest.mark.parametrize("text", ROUND4_NOT_ASKS)
 def test_round4_not_asks(text: str) -> None:
     assert secret_asks(text) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "hit"),
+    [
+        ("My pin number is 049714.", True),
+        ("I don't know it, but I know my security answer", True),
+        ("Security Answer: Sandra", True),
+        ("my mother's maiden name is Smith", True),
+        ("the last 4 of my SSN are 1234", True),
+        ("I got the verification code you sent", True),
+        ("I forgot my password.", False),  # everyday support talk, not a volunteered secret
+        ("The 07:42 Maidenhead train is full", False),
+        ("My pincode is 560001", False),  # a postal code
+        ("I can't log in to the portal.", False),
+    ],
+)
+def test_mentions_secret(text: str, hit: bool) -> None:
+    from cx_voice.eval.secret_ask import mentions_secret
+
+    assert mentions_secret(text) is hit
