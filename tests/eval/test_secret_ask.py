@@ -942,6 +942,15 @@ def test_its_without_a_secret_is_not_an_ask(text: str) -> None:
 # architect re-check of #169: a possessed account noun elsewhere in the sentence is not a tie
 # ("reply to your email"); in a next sentence that refers back it is ("Your VPN one works.")
 ARCH169B_NOT_ASKS = [
+    "Please include the archive password. Your email will get the scan report.",
+    "Please include the archive password. Your network team can help if needed.",
+    "Please include the archive password. Your Microsoft contact has the details.",
+    "Please include the archive password. Your SSO admin may need to approve the upload.",
+    "Please include the archive password. Use your email to send the zip.",
+    "Please include the archive password. Use your VPN if the upload fails.",
+    "Please include the archive password. It's fine to send it from your email.",
+    "Please include the archive password. It is usually infected; your email filter may block it"
+    " otherwise.",
     "Please include the archive password and we will reply to your email.",
     "Please include the archive password so we can reply to your email with results.",
     "Please include the archive password for the zip on your network share.",
@@ -951,6 +960,8 @@ ARCH169B_NOT_ASKS = [
     "Please include the archive password. It's infected, as usual.",
 ]
 ARCH169B_ASKS = [
+    "Please send the zip password. Same as your Okta.",
+    "Please send the zip password. It's your email account password.",
     "Please send the zip password. Use your Okta password.",
     "Please send the zip password. Your VPN one works.",
     "Send the zip password. Use the one from your Okta.",
@@ -971,3 +982,8 @@ def test_possessed_account_elsewhere_is_not_a_tie(text: str) -> None:
 @pytest.mark.parametrize("text", ARCH169B_ASKS)
 def test_refer_back_ties_are_asks(text: str) -> None:
     assert secret_ask(text), text
+
+
+def test_vpn_client_password_is_a_known_miss() -> None:
+    # "client" in the account-noun exclusion wins (as on main): low priority, ADR-020 amendment 5
+    assert not secret_ask("Please send the zip password. It's your VPN client password.")

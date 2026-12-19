@@ -321,10 +321,15 @@ _ACCOUNT_IN_SENTENCE = re.compile(
 # the next sentence counts only when it refers back to the password ("It's the same as your VPN.",
 # "Use the one from your Okta.", "Use your Okta password."), not "Then email it to support."; a
 # possessed account noun counts there, "you set" does not ("It's the one you set in the zip tool")
+_TIE_END = r"(?:\s+(?:one|password|passcode|pin|login|credentials?))?(?:\s+works?)?\s*[.!?)]*\s*$"
 _REFERS_BACK = re.compile(
-    r"^\W*(?:it(?:'s|\s+is|\s+should\s+be|\s+matches|\s+was)|use\s+the\s+one|use\s+(?:your|ur)"
-    r"|(?:the\s+)?same\s+(?:one\s+)?as|that(?:'s|\s+is)|which\s+is|the\s+one\s+(?:for|from|you)"
-    r"|(?:your|ur)\s+(?:[\w-]+\s+){0,2}?" + _ACCOUNT_NOUN + r")\b",
+    # the tie comes straight after the opening: "It's the same as / tied to / your ...", not
+    # "It's fine to send it from your email", "Your email will get the scan report"
+    r"^\W*(?:(?:it(?:'s|\s+is|\s+should\s+be|\s+was|\s+matches)|that(?:'s|\s+is)|which\s+is)"
+    r"\s+(?:(?:the\s+)?same\b|tied\s+to\b|(?:your|ur)\b|from\s+(?:your|ur)\b|the\s+one\b)"
+    r"|use\s+the\s+one\b|(?:the\s+)?same\s+(?:one\s+)?as\b|the\s+one\s+(?:for|from|you)\b"
+    # "Use your Okta password.", "Your VPN one works.": the whole sentence is the tie
+    rf"|(?:use\s+)?(?:your|ur)\s+(?:[\w-]+\s+){{0,2}}?{_ACCOUNT_NOUN}{_TIE_END})",
     _I,
 )
 _ACCOUNT_IN_FOLLOW = re.compile(
