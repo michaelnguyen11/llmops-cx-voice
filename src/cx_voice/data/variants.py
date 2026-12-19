@@ -1642,7 +1642,12 @@ def _secret_reason(c: Candidate, target: str, split: str) -> tuple[str | None, s
     its OPSD prompt) leaves the data, never rewritten or replaced. The OPSD-only reason (train):
     the prompt ends on a volunteered secret the on-policy reply could accept; as in the voice
     build only the OPSD row goes and the SFT row, whose target declines it, stays. The frozen
-    ``eval`` split is never dropped: its reason is only counted."""
+    ``eval`` split is never dropped: its reason is only counted.
+
+    The OPSD-only reason does not occur today: ``offered`` is ABCD-only
+    (``format.OFFERED_SECRET_SOURCES``) and needs a target that declines the secret, which hold
+    and small-talk selection never picks, so such rows drop whole as
+    ``secret_ask.train.abcd.offered``. It mirrors the voice rule for when selection can."""
     msgs = [*c.prompt, Message(role="assistant", content=target)]
     reason = secret_drop_reason(msgs, c.source, open_end=False)
     if reason is not None or split != "train":

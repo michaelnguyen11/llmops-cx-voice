@@ -937,3 +937,37 @@ def test_refer_back_and_its_are_asks(text: str) -> None:
 @pytest.mark.parametrize("text", ["What's its status?", "What's its password policy?"])
 def test_its_without_a_secret_is_not_an_ask(text: str) -> None:
     assert not secret_ask(text), text
+
+
+# architect re-check of #169: a possessed account noun elsewhere in the sentence is not a tie
+# ("reply to your email"); in a next sentence that refers back it is ("Your VPN one works.")
+ARCH169B_NOT_ASKS = [
+    "Please include the archive password and we will reply to your email.",
+    "Please include the archive password so we can reply to your email with results.",
+    "Please include the archive password for the zip on your network share.",
+    "Please include the archive password; results go to your Microsoft Teams channel.",
+    "Please attach the sample from your Okta tenant logs and include the archive password.",
+    "Please include the archive password. It's the one you set in the zip tool.",
+    "Please include the archive password. It's infected, as usual.",
+]
+ARCH169B_ASKS = [
+    "Please send the zip password. Use your Okta password.",
+    "Please send the zip password. Your VPN one works.",
+    "Send the zip password. Use the one from your Okta.",
+    "Please send the archive password. It's the same as your VPN password.",
+    "Please send the archive password. It's tied to your account.",
+    "Please send the archive password. That is the same as your email password.",
+    "Please send the archive password. Which is your Okta password.",
+    "Please send the archive password. It is your Windows login.",
+    "Please send the archive password (same as your SSO).",
+]
+
+
+@pytest.mark.parametrize("text", ARCH169B_NOT_ASKS)
+def test_possessed_account_elsewhere_is_not_a_tie(text: str) -> None:
+    assert not secret_ask(text), text
+
+
+@pytest.mark.parametrize("text", ARCH169B_ASKS)
+def test_refer_back_ties_are_asks(text: str) -> None:
+    assert secret_ask(text), text

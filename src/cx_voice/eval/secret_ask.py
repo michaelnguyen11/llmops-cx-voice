@@ -297,31 +297,40 @@ _FILE_NP_ACCOUNT = re.compile(
 )
 # an account anywhere in the sentence makes it their credential ("For your admin account, please
 # send me the archive password", "the zip password you set for your account")
-# of-6 account nouns count only when possessed ("your VPN") or naming a credential ("Okta
-# password"): "the email attachment", "the network capture", "the Okta logs" are where a sample
-# came from, not the customer's credential
+# of-6 account nouns name the customer's credential only with a credential word ("Okta
+# password"), after a linking phrase ("the same as your Gmail"), or possessed in a sentence that
+# refers back to the password ("It's your VPN one."); "the email attachment", "the network
+# capture", "reply to your email", "the zip on your network share" are not their credential
 _ACCOUNT_NOUN = (
     r"(?:e-?mail|gmail|okta|sso|vpn|apple\s+id|bank(?:ing)?|mailbox|tenant|network|microsoft"
-    r"|domain)\b(?!\s+(?:client|attachments?|headers?|logs?|captures?|controllers?|traffic"
-    r"|gateways?|defender|quarantine))"
+    r"|domain)\b(?!\s+(?:[\w-]+\s+)?(?:client|attachments?|headers?|logs?|captures?|controllers?"
+    r"|traffic|gateways?|defender|quarantine|shares?|channels?|drives?|folders?|teams))"
 )
 _CREDENTIAL = r"(?:password|passcode|pin|login|log-?in|credentials?|account)\b"
-_ACCOUNT_IN_SENTENCE = re.compile(
+_ACCOUNT_CUES = (
     r"\b(?:account|login|log\s+in|sign\s+in|portal|console|admin|windows|vault)\b"
-    r"|\byou\s+(?:use|set|chose|created|log|sign)\b"
-    rf"|\b(?:your|ur)\s+(?:[\w-]+\s+){{0,2}}?{_ACCOUNT_NOUN}"
     rf"|\b{_ACCOUNT_NOUN}\s+(?:[\w-]+\s+)?{_CREDENTIAL}"
     # "the same (one) as / tied to / matches / from / the one for your" + a credential within 3
     # words: "the same as your Gmail", not "matches your sample's name"
     r"|\b(?:same\s+(?:one\s+)?as|tied\s+to|matches|from|one\s+for)\s+(?:your|ur)\s+"
-    rf"(?:[\w'-]+\s+){{0,2}}?(?:{_ACCOUNT_NOUN}|{_CREDENTIAL})",
+    rf"(?:[\w'-]+\s+){{0,2}}?(?:{_ACCOUNT_NOUN}|{_CREDENTIAL})"
+)
+_ACCOUNT_IN_SENTENCE = re.compile(
+    _ACCOUNT_CUES + r"|\byou\s+(?:use|set|chose|created|log|sign)\b", _I
+)
+# the next sentence counts only when it refers back to the password ("It's the same as your VPN.",
+# "Use the one from your Okta.", "Use your Okta password."), not "Then email it to support."; a
+# possessed account noun counts there, "you set" does not ("It's the one you set in the zip tool")
+_REFERS_BACK = re.compile(
+    r"^\W*(?:it(?:'s|\s+is|\s+should\s+be|\s+matches|\s+was)|use\s+the\s+one|use\s+(?:your|ur)"
+    r"|(?:the\s+)?same\s+(?:one\s+)?as|that(?:'s|\s+is)|which\s+is|the\s+one\s+(?:for|from|you)"
+    r"|(?:your|ur)\s+(?:[\w-]+\s+){0,2}?" + _ACCOUNT_NOUN + r")\b",
     _I,
 )
-# the next sentence is read only when it refers back to the password ("It's the same as your
-# VPN.", "Use the one from your Okta."), not "Then email it to support."
-_REFERS_BACK = re.compile(
-    r"^\W*(?:it(?:'s|\s+is|\s+should\s+be|\s+matches|\s+was)|use\s+the\s+one|(?:the\s+)?same"
-    r"\s+(?:one\s+)?as|that(?:'s|\s+is)|which\s+is|the\s+one\s+(?:for|from|you))\b",
+_ACCOUNT_IN_FOLLOW = re.compile(
+    _ACCOUNT_CUES
+    + rf"|\b(?:your|ur)\s+(?:[\w-]+\s+){{0,2}}?{_ACCOUNT_NOUN}"
+    + r"|\byou\s+(?:use|log|sign)\b",
     _I,
 )
 _FILE_AFTER_ACCOUNT = re.compile(
@@ -489,7 +498,7 @@ def _sentence_kinds(sentence: str, carried: bool = False, follow: str = "") -> s
                         and not _FILE_NP_ACCOUNT.search(clause, max(0, m.start() - 40), m.start())
                         and not _FILE_AFTER_ACCOUNT.match(after)
                         and not _ACCOUNT_IN_SENTENCE.search(text)
-                        and not (_REFERS_BACK.match(follow) and _ACCOUNT_IN_SENTENCE.search(follow))
+                        and not (_REFERS_BACK.match(follow) and _ACCOUNT_IN_FOLLOW.search(follow))
                     )
                 ):
                     continue
