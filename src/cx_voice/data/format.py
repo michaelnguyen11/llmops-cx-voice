@@ -1151,22 +1151,28 @@ OFFERED_SECRET_SOURCES: Final = frozenset({"abcd"})
 identity check; elsewhere "my PIN" is product talk, task 1.6)."""
 
 
-def _secret_drop_reason(row: SFTRow | OPSDRow, target: Message | None) -> str | None:
-    """Why ``row`` leaves the data (``target``, ``history`` or ``offered``), or None to keep it.
-    ``target`` is the SFT target; None for an OPSD prompt, whose reply is generated on-policy."""
-    history = row.messages if target is None else row.messages[:-1]
+def secret_drop_reason(messages: Sequence[Message], source: str, *, open_end: bool) -> str | None:
+    """Why a row with these ``messages`` leaves the data (:data:`REASONS`), or None to keep it.
+    ``open_end``: an OPSD prompt (the last turn is the customer's, the reply is generated
+    on-policy); otherwise the last message is the SFT target. Used by the voice build
+    (:func:`_clean_secret_asks`) and the grounded rows (``variants``, task 1.6b)."""
+    target = None if open_end else messages[-1]
+    history = messages if target is None else messages[:-1]
     if target is not None and _asks_for_secret([target]):
         return "target"
     if _asks_for_secret(history):
         return "history"
-    if row.source in OFFERED_SECRET_SOURCES:
-        if any(
-            m.role == "assistant" and abcd_mentions_secret(m.content or "") for m in row.messages
-        ):
+    if source in OFFERED_SECRET_SOURCES:
+        if any(m.role == "assistant" and abcd_mentions_secret(m.content or "") for m in messages):
             return "abcd_mention"
-        if _accepts_offer(row.messages, target is None):
+        if _accepts_offer(messages, open_end):
             return "offered"
     return None
+
+
+def _secret_drop_reason(row: SFTRow | OPSDRow, target: Message | None) -> str | None:
+    """:func:`secret_drop_reason` of a formatted row; ``target`` None for an OPSD prompt."""
+    return secret_drop_reason(row.messages, row.source, open_end=target is None)
 
 
 # ABCD's identity check (task 1.6, orchestrator review of #165): recall wins, so an agent sentence
