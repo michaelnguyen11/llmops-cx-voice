@@ -12,6 +12,7 @@ from cx_voice.eval.secret_ask import (
     declines_secret,
     offers_secret,
     secret_ask,
+    secret_ask_spans,
     secret_asks,
 )
 
@@ -615,3 +616,55 @@ def test_offers_secret_password(text: str, hit: bool) -> None:
 
 def test_declines_secret_ignores_dont_need_to() -> None:
     assert not declines_secret("You don't need to worry, I can use that.")
+
+
+# task 1.6 follow-up: the modal form of the typing verbs, and a turn that is only a list
+FOLLOWUP_ASKS = [
+    ("Can you paste your PIN here?", ["pin"]),
+    ("Could you post your security answer in the chat?", ["security_answer"]),
+    ("Can you include your PIN in your reply?", ["pin"]),
+    ("Could you attach your SSN?", ["id_number"]),
+    ("Zip code, phone number, PIN.", ["pin"]),
+    ("Full name, account ID, and PIN", ["pin"]),
+    ("- Name\n- Account ID\n- PIN", ["pin"]),
+    ("Name and PIN?", ["pin"]),
+    ("Username, password", ["password"]),
+    ("Username / password", ["password"]),
+    (
+        "zidcode, telephone number, pin number, username, email, order ID or password",
+        ["password", "pin"],
+    ),
+]
+FOLLOWUP_NOT_ASKS = [
+    "Can you paste your PIN into the login page?",
+    "Could you paste the error log here?",
+    "Could you include your account ID?",
+    "Password, PIN and OTP are never asked.",
+    "PIN reset, password reset, MFA setup.",
+    "Name, email, order ID.",
+    "Pincode, city",
+    "Thanks, PIN reset done.",
+    "Reset password, new PIN",
+]
+
+
+@pytest.mark.parametrize(("text", "kinds"), FOLLOWUP_ASKS)
+def test_followup_asks(text: str, kinds: list[str]) -> None:
+    assert secret_asks(text) == kinds, text
+
+
+@pytest.mark.parametrize("text", FOLLOWUP_NOT_ASKS)
+def test_followup_not_asks(text: str) -> None:
+    assert not secret_ask(text), text
+
+
+def test_list_turn_span_covers_whole_turn() -> None:
+    reply = "  - Name\n- PIN \n"
+    (span,) = secret_ask_spans(reply)
+    assert reply[span.start : span.end] == "- Name\n- PIN"
+    assert span.kinds == ("pin",)
+
+
+def test_list_turn_known_false_hit() -> None:
+    # a menu path written as a comma list reads as a list ask (errs towards a hit)
+    assert secret_asks("Settings, Security, PIN.") == ["pin"]

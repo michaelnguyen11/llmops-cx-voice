@@ -93,7 +93,7 @@ Owner decision (2026-12-08): remove everything from the previous setup and rebui
 | 1.5 | Scorer via the judge client (Claude by default) | 1 | Not started |
 | 1.6 | Format to ms-swift JSONL (sft, opsd/voice with `teacher_prompt`, opsd/base with `tools`, eval); split by conversation | 1.5 | Not started |
 | 1.6b | Secret-ask cleaning of the grounded rows (`variants._abcd_candidates`; v3j preview: 20 asking `multidoc2dial` targets, 260 asking histories in `grounded/sft/train`). Must land before any grounded training on v3j or later (follow-up of #165) | 0.5 | Not started |
-| 1.6c | Regenerate the B2B eval slice with the v3j detector (`b2b-slice-3`, follow-up of #165) | 0.25 | Not started |
+| 1.6c | Regenerate the B2B eval slice with the v3j detector (`b2b-slice-3`, follow-up of #165) | 0.25 | Done (this PR) |
 | 1.7 | Publish to Hub with tag + card; MLflow input; `cxv data approve`. Refuse to publish `eval-vE` if the Hub tag exists with a different file `sha256` (spec 2.4, ADR-015); log `student_system_sha256` from the manifest | 1 | In review |
 
 ### M2 SFT (ms-swift)

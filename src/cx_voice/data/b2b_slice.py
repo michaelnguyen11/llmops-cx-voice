@@ -40,7 +40,7 @@ from cx_voice.data import b2b_style
 from cx_voice.eval.brand_claims import channel_move
 from cx_voice.eval.secret_ask import secret_ask
 
-RULE_VERSION: Final = "b2b-slice-2"
+RULE_VERSION: Final = "b2b-slice-3"
 """Bump when a rule changes: slices of different versions are not comparable."""
 
 

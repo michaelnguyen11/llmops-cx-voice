@@ -302,9 +302,13 @@ Known detector issues, not fixed in task 1.6: false hits that predate it on B2B 
 wording ("The kiosk requires a PIN for each scan session.", "We require a password of at least
 12 characters.", "Please enter the OTP on the sign-in screen to finish enrollment.", "Do you have
 a PIN set up on the kiosk?" by design); and list-span granularity: a list ask is reported
-as one span over the whole list, so the serving filter replaces the whole list sentence. The B2B eval slice ids (`resources/eval_slices/b2b-*.ids`, rule `b2b-slice-2`) were
-made with the pre-v3j detector; they still name items of the frozen v3h test and `eval-v3`, but
-a regenerated slice would differ slightly (follow-up: `b2b-slice-3`). The grounded rows are not
+as one span over the whole list, so the serving filter replaces the whole list sentence. The B2B eval slice ids (`resources/eval_slices/b2b-*.ids`) were regenerated as rule
+`b2b-slice-3` (task 1.6c) from the same frozen inputs (v3h `sft/test` 2acbb674, `eval-v3`
+3e454e1f) with the v3j detector plus the #165 follow-up cues: `sft-test` 773 → 765 items
+(8 ABCD items with a secret ask in the reference or history left), `eval-v3` 1,422 → 1,418
+(4 ABCD and 2 Twitter items left on secret asks; 2 Twitter items joined because the of-3
+channel-move precision change in #161 no longer flags "send us a note here;" with its link
+stripped). Slices of different rules are not comparable. The grounded rows are not
 cleaned yet (follow-up).
 
 ### v3g: B2B style filter

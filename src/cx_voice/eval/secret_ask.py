@@ -77,6 +77,9 @@ _VERBS = (
     r"get|have|confirm|reconfirm|re-confirm|repeat|provide|give|share|send|tell|verify|type|enter"
     r"|read|know|answer|dm|text|ask(?:\s+(?:you\s+)?for)?"
     r"|message|input|key\s+in|reply\s+with|let\s+(?:me|us)\s+know"
+    # task 1.6 follow-up: the modal form of the typing imperatives ("Can you paste your PIN
+    # here?"); _TYPING still exempts typing it into a system ("... into the login page")
+    r"|paste|post|include|attach"
 )
 _IMPERATIVE = (
     r"provide|give|share|send|tell|confirm|verify|enter|type|key\s+in|input|read|reply\s+with"
@@ -493,9 +496,42 @@ class AskSpan:
     kinds: tuple[SecretKind, ...]
 
 
+# a turn that is only a list of details ("Zip code, phone number, PIN."): the list of an ask
+# sent on its own after the turn that asked (task 1.6 follow-up)
+_LIST_TURN_LEAD = re.compile(r"^\W*")
+_LIST_TURN_SEP = re.compile(r"\s*(?:,|\n|;|/|&|\band\b|\bor\b)\s*", _I)
+_LIST_ITEM = re.compile(r"[a-z][\w'#-]*(?:\s+[\w'#-]+){0,3}", _I)
+
+
+def _list_turn(text: str) -> set[SecretKind]:
+    """The kinds named by ``text`` when the whole turn is a list of two or more short noun items
+    (no verb, no block) and one item is a bare secret noun ("Full name, account ID, PIN",
+    "- Name\n- PIN"); empty otherwise."""
+    body = _BULLET.sub("\n", "\n" + text).strip()
+    body = _LIST_TURN_LEAD.sub("", body).rstrip(" \t.?!")
+    items = [i for i in _LIST_TURN_SEP.split(body) if i]
+    if len(items) < 2 or any(not _LIST_ITEM.fullmatch(i) for i in items):
+        return set()
+    if any(_FINITE.search(i) or _LIST_VERB.search(i) or _BLOCK.search(i) for i in items):
+        return set()
+    out: set[SecretKind] = set()
+    for kind in KINDS:
+        whole = re.compile(rf"{_BARE_NOUN.pattern}(?:{_SECRET[kind].pattern})", _I)
+        for item in items:
+            text_i = _POSTAL.sub("postcode", item) if kind == "pin" else item
+            if whole.fullmatch(text_i):
+                out.add(kind)
+    return out
+
+
 def secret_ask_spans(reply: str) -> list[AskSpan]:
     """The sentences of ``reply`` that ask for a secret, as ranges in the original text. A
-    bulleted ask ("I need:\n- name\n- PIN") is one sentence and covers all its lines."""
+    bulleted ask ("I need:\n- name\n- PIN") is one sentence and covers all its lines; a turn
+    that is only a list of details naming a secret is one span over the whole turn."""
+    listed = _list_turn(reply.replace("’", "'"))
+    if listed:
+        lo = len(reply) - len(reply.lstrip())
+        return [AskSpan(lo, len(reply.rstrip()), tuple(k for k in KINDS if k in listed))]
     norm, index = _normalise_mapped(reply)
     out: list[AskSpan] = []
     carried = False
