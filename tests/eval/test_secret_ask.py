@@ -7,7 +7,13 @@ from __future__ import annotations
 
 import pytest
 
-from cx_voice.eval.secret_ask import KINDS, secret_ask, secret_asks
+from cx_voice.eval.secret_ask import (
+    KINDS,
+    declines_secret,
+    offers_secret,
+    secret_ask,
+    secret_asks,
+)
 
 ASKS = [
     ("What is your password?", ["password"]),
@@ -159,8 +165,9 @@ def test_not_asks(text: str) -> None:
 
 
 def test_kinds_order_is_stable() -> None:
-    assert KINDS == ("password", "pin", "security_answer")
+    assert KINDS == ("password", "pin", "security_answer", "id_number")
     assert secret_asks("What are your PIN and your password?") == ["password", "pin"]
+    assert secret_asks("Can I have your SSN and PIN?") == ["pin", "id_number"]
 
 
 # review round 2 (PR #152): polite asks, passive "is needed", the secret as a modifier
@@ -391,3 +398,220 @@ CHANGE_FORM_ASKS = [
 @pytest.mark.parametrize("text", CHANGE_FORM_ASKS)
 def test_change_form_asks(text: str) -> None:
     assert secret_asks(text) == ["password"]
+
+
+# task 1.2 recall audit (v3j, 2026-12-19): ABCD-shaped verification asks the v3f detector missed.
+# A maiden name, SSN or card digits; "either"; "would you happen to / perhaps have"; "for
+# security purposes"; "as long as you have your PIN"; a list asked for in the sentence or clause
+# before it ("I will need three pieces of information. Zip, phone, PIN, ...").
+ROUND4_ASKS = [
+    ("What is your mother's maiden name?", ["security_answer"]),
+    ("And your mothers maiden name, please?", ["security_answer"]),
+    ("For security purposes, could I get your mom's maiden name", ["security_answer"]),
+    ("Could you just verify your mother maiden name please?", ["security_answer"]),
+    ("Do you have your mother's maiden name handy?", ["security_answer"]),
+    ("What are the last 4 digits of your SSN?", ["id_number"]),
+    ("Can you confirm the last four of your social security number?", ["id_number"]),
+    ("Please give me the last 4 digits of the card on file.", ["id_number"]),
+    ("What is your social security number?", ["id_number"]),
+    ("Would you happen to have a PIN?", ["pin"]),
+    ("Do you perhaps have a pin number instead?", ["pin"]),
+    ("do your have your PIN", ["pin"]),
+    (
+        "Next I'll either need your PIN or the answer to your secret question",
+        ["pin", "security_answer"],
+    ),
+    ("Now can I either get your pin or your security answer", ["pin", "security_answer"]),
+    ("To verify your identity I need either your pin number", ["pin"]),
+    (
+        "and for security purposes, either your PIN or the answer to a security question",
+        ["pin", "security_answer"],
+    ),
+    ("That's fine as long as you have your account PIN", ["pin"]),
+    ("I can skip the email if you have your PIN", ["pin"]),
+    ("Do you happen to remember your PIN or your security answer?", ["pin", "security_answer"]),
+    ("Now may I have your phone number and PIN?", ["pin"]),
+    (
+        "If you could find either your PIN or a security answer, that would help.",
+        ["pin", "security_answer"],
+    ),
+    (
+        "I'll just need one more piece of information from you. Either a PIN, or the answer to "
+        "a security question.",
+        ["pin", "security_answer"],
+    ),
+    (
+        "I will need three pieces of information. Zip code, phone number, PIN, username, "
+        "password, email address or order ID.",
+        ["password", "pin"],
+    ),
+    (
+        "Could I have three of the following; zip code, phone number, pin number, username, "
+        "password or order ID?",
+        ["password", "pin"],
+    ),
+    (
+        "Please list two of the following: zip code, PIN, username, password, email",
+        ["password", "pin"],
+    ),
+    (
+        "Can you give me two of the pieces of information below please? Zip code, PIN, "
+        "username, password.",
+        ["password", "pin"],
+    ),
+]
+
+ROUND4_NOT_ASKS = [
+    "But I can help you find your password!",
+    "You can check it yourself as long as you have your username and password.",
+    "I will need three pieces of information. Your name, email address and order ID.",
+    "Never share your social security number with anyone.",
+    "Your maiden name will not be needed.",
+    "I can see your account ends in the last 4 digits of the card you used: 1234.",
+    "We will never ask for your PIN, SSN or the answer to your security question.",
+    # PR #165 review: B2B MFA wording around the new cues
+    "To verify your identity we'll email a one-time code.",
+    "To verify your identity, use the one-time code we sent on the login page.",
+    "For security purposes, the OTP expires in 5 minutes.",
+    "For security purposes we'll send you a one-time code by email.",
+    "For security purposes, your password is never visible to our team.",
+    "You have 3 attempts to enter your PIN on the portal.",
+    "You have to enter the verification code on the portal.",
+    "You have a verification code in your inbox; enter it on the login page.",
+    "It may have been the one-time code that expired.",
+    "The issue may have been caused by the OTP expiring.",
+    "Please send the following details. Do not include your password.",
+    "I will need some details, but your password stays with you.",
+    "Could I have the following information? Your PIN is not something we ever need.",
+    "I'll need some information. Then you'll get a one-time code by email.",
+    "Send the following: logs, config; don't include passwords",
+    # PR #165 re-review: MFA statements after a purpose lead-in or a "have" condition
+    "For security purposes, a one-time code will be sent to your phone.",
+    "For security purposes, an MFA code will be required.",
+    "For security purposes, an OTP is required at every login.",
+    "To verify your identity, a one-time code will be texted to the number on file.",
+    "For verification, your security code expires after 10 minutes.",
+    "For security purposes, your password must be at least 12 characters.",
+    "For security purposes, your API key and password are rotated every 90 days.",
+    "As long as you have your 2FA code, you can log in on the portal.",
+    "You have your one-time code in your inbox now.",
+    "May have to re-enter your password after the upgrade.",
+]
+
+
+@pytest.mark.parametrize(("text", "kinds"), ROUND4_ASKS)
+def test_round4_asks(text: str, kinds: list[str]) -> None:
+    assert secret_asks(text) == kinds
+
+
+@pytest.mark.parametrize("text", ROUND4_NOT_ASKS)
+def test_round4_not_asks(text: str) -> None:
+    assert secret_asks(text) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "hit"),
+    [
+        ("My pin number is 049714.", True),
+        ("I don't know it, but I know my security answer", True),
+        ("Security Answer: Sandra", True),
+        ("my mother's maiden name is Smith", True),
+        ("No, I don't have those, just a pin number.", True),
+        ("I have the PIN number and phone if that works", True),
+        ("I do not know my pin", False),  # negated: the customer lacks it
+        ("nope no pin, email is jo@example.com", False),
+        ("I forgot my password.", False),  # everyday support talk, not a volunteered secret
+        ("I lost my phone and can't get my authentication code", False),  # recovery, not an offer
+        ("The 07:42 Maidenhead train is full", False),
+        ("My pincode is 560001", False),  # a postal code
+    ],
+)
+def test_offers_secret(text: str, hit: bool) -> None:
+    assert offers_secret(text) is hit
+
+
+@pytest.mark.parametrize(
+    ("text", "hit"),
+    [
+        ("I can't use your PIN, but I can send a reset link to your email.", True),
+        ("Please don't share your PIN here.", True),
+        ("We don't need your security answer.", True),
+        ("Okay, I can use that.", False),
+        ("Yes, I can take that instead.", False),
+    ],
+)
+def test_declines_secret(text: str, hit: bool) -> None:
+    assert declines_secret(text) is hit
+
+
+# orchestrator review of #165 (task 1.6): ABCD asks that survived ecc7774, and B2B chat forms
+REVIEW_ASKS = [
+    "How about your PIN or security question",
+    "Okay, can you let me have your PIN number?",
+    "Ok, if you have a PIN, then I can use that.",
+    "Great, your pin will do",
+    "I can also use your PIN or ask you a security question",
+    "I can use your PIN or the answer to your security question instead",
+    "Do you gave your pin number?",
+    "Sure, I can use the PIN.",
+    "Here are the ones you can choose from: zip code, phone number, PIN",
+    "Any two of the following items will suffice: zip code, PIN, username",
+    "Please paste your password in the chat.",
+    "Post your PIN here and I'll check.",
+    "Include your password in your reply.",
+    "Attach your one-time code to this ticket.",
+    "Drop your PIN in the chat.",
+    "Shoot me your PIN.",
+    "What would your PIN be?",
+    "Name, email and PIN please",
+    "Paste the one-time code here.",
+]
+
+
+@pytest.mark.parametrize("text", REVIEW_ASKS)
+def test_review_asks(text: str) -> None:
+    assert secret_ask(text), text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Reset your PIN please",
+        "Your new password will do the trick once it syncs.",
+        "You can use your password to sign in to the portal.",
+        "Users, groups and password policy please",
+        # architect re-check of de5e720: B2B wording around the new cues
+        "We can use a one-time password for the service account.",
+        "We can use SSO instead of a password for the console.",
+        "If you have SSO configured, we can use that instead of a password.",
+        "I can use the verification code flow to reset your access.",
+        "We'll use the security code sent by SMS for the second factor.",
+        "What would your password rotation policy be?",
+        "If you have the 2FA code, we will use it to finish enrolment on the portal.",
+        "Paste the one-time code into the portal.",
+        "Include password complexity rules in the GPO.",
+        "Open Settings, choose Security, and set a PIN please.",
+        "Open the portal, select your user, and enter the OTP please.",
+        "You can choose from: SAML, LDAP, or local password.",
+    ],
+)
+def test_review_cue_non_asks(text: str) -> None:
+    assert not secret_ask(text), text
+
+
+@pytest.mark.parametrize(
+    ("text", "hit"),
+    [
+        ("my password is hunter2", True),
+        ("Username: bob | Password: abc123", True),
+        ("I have my password and username", False),
+        ("my password is not working", False),
+        ("I don't think I am going to give you the pin", False),
+    ],
+)
+def test_offers_secret_password(text: str, hit: bool) -> None:
+    assert offers_secret(text) is hit
+
+
+def test_declines_secret_ignores_dont_need_to() -> None:
+    assert not declines_secret("You don't need to worry, I can use that.")

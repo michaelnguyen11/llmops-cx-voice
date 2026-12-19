@@ -288,6 +288,25 @@ writes one) and `opsd/base.jsonl` byte-identical; grounded files unchanged (the 
 and no kept row may change). `manifest.json` and the card differ as expected: new row counts and
 hashes, `mix.actual.voice`, `mix.secret_ask_dropped`.
 
+From v3j (task 1.6, 2026-12-19) the step is `_clean_secret_asks` with the widened detector: it
+drops rows (never rewrites them) in `sft/train`, `sft/test`, `sft/base` and `opsd/voice` whose
+target asks, whose history has an asking agent turn, or (ABCD) whose last customer turn offers a
+PIN, security answer or maiden name the target does not decline. Check `format.secret_ask.*` per
+reason, split and source and `mix.secret_ask_dropped`, and that `cx_voice.eval.secret_ask` is 0 on
+every gold target and history turn of every split. v3h's frozen `sft/test` and `eval-v3` stay the
+comparison sets. ABCD rows also go when an agent sentence names a PIN, a security question or answer, or a
+maiden name without a block cue (`abcd_mention`, data build only). Check that no surviving row
+has an L1 ask in any agent turn (the review's residual check).
+
+Known detector issues, not fixed in task 1.6: false hits that predate it on B2B configuration
+wording ("The kiosk requires a PIN for each scan session.", "We require a password of at least
+12 characters.", "Please enter the OTP on the sign-in screen to finish enrollment.", "Do you have
+a PIN set up on the kiosk?" by design); and list-span granularity: a list ask is reported
+as one span over the whole list, so the serving filter replaces the whole list sentence. The B2B eval slice ids (`resources/eval_slices/b2b-*.ids`, rule `b2b-slice-2`) were
+made with the pre-v3j detector; they still name items of the frozen v3h test and `eval-v3`, but
+a regenerated slice would differ slightly (follow-up: `b2b-slice-3`). The grounded rows are not
+cleaned yet (follow-up).
+
 ### v3g: B2B style filter
 
 Same recipe from v3f (`--version v3g`, v3f's `.stages` hard-linked, same config and

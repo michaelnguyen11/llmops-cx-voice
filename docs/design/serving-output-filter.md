@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | 5.3a, 5.3a' and 5.3b implemented (library, span APIs, private-host exemption); 5.3e (`of-2`, channel-move rewrite) implemented; 5.3f (`of-3`, channel-move precision) implemented; 5.3c brand-swap wiring done (#161: G1-filtered, F0, `secret_ask_rate`, filter hit rates); 5.3c' `l1.filtered.*` not started; 5.3d not started. `secret_ask` is unchanged (section 9). Owner decision "Filtered + raw guard" and orchestrator defaults of 2026-12-18 applied (section 10). Decision record: [ADR-020](../adr/020-serving-output-filter.md) |
+| Status | 5.3a, 5.3a' and 5.3b implemented (library, span APIs, private-host exemption); 5.3e (`of-2`, channel-move rewrite) implemented; 5.3f (`of-3`, channel-move precision) implemented; 5.3c brand-swap wiring done (#161: G1-filtered, F0, `secret_ask_rate`, filter hit rates); 5.3c' `l1.filtered.*` not started; 5.3d not started. `secret_ask` was unchanged through `of-3` (section 9); `of-4` (task 1.6) runs the widened detector (ADR-020 amendment 3). Owner decision "Filtered + raw guard" and orchestrator defaults of 2026-12-18 applied (section 10). Decision record: [ADR-020](../adr/020-serving-output-filter.md) |
 | Task | **5.3** (new, M5, workstream D, with C reviewing the detector changes) |
 | Serves | NFR-3 (safety), FR-P3 (serve), FR-U1/U2 (what reviewers see), FR-E1 (L1 on what the customer would see) |
 | Grounded in | [spec](../specs/specification.md) §2.2 Links, §2.6, §2.7, §5 (L1 `secret_ask`, `pii_new_rate`, brand-swap G1/G2); [architecture](../architecture/architecture.md) §3, §7.3; ADR-013, ADR-018 amendment 5 |
@@ -74,7 +74,7 @@ lower the rate; the hard limits need a last line of defence at serving).
 
 ```python
 # src/cx_voice/eval/output_filter.py
-FILTER_VERSION: Final = "of-3"   # bump on any rule or template change; recorded everywhere
+FILTER_VERSION: Final = "of-4"   # bump on any rule or template change; recorded everywhere
 FilterRule = Literal["secret_ask", "channel_move", "url", "phone", "email", "fallback", "think_tag"]
 
 @dataclass(frozen=True)
@@ -369,6 +369,8 @@ Other risks:
 | 4 | "We will never ask for your password ..." line | Not added | Orchestrator default |
 | 5 | Fixed OPSWAT contact allowlist | None yet: grounding only; revisit when the owner supplies the official contacts | Orchestrator default |
 | 6 | "Enter your current password, then your new password." | Stays a `secret_ask` hit: known false positive (section 9); the exemption was reverted because it let real asks through | PR #157 review |
+
+**Amendment `of-4` (task 1.6, v3j, 2026-12-19).** No rule or template change: the `secret_ask` rule uses the widened L1 detector (mother's maiden name, SSN or card digits as kind `id_number`, pending the owner's decision, "either your PIN", "would you happen to have", "for security purposes", list asks after "I will need three pieces of information"), so it rewrites more sentences (the data build drops such rows instead, spec §2.6). The version moves because the filter's output does.
 
 **Amendment `of-3` (5.3f).** See ADR-020 amendment 2: the detector no longer flags writing to the agent's own team or "here" (this chat); the filter rewrites fewer sentences. It also strips the exact ms-swift prefix `<think>\n\n</think>\n\n` first (`common/think.py`) and replaces a reply with a remaining generated think tag by the fallback (rule `think_tag`; F0 count must be 0).
 
