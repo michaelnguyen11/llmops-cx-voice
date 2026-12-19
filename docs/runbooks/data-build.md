@@ -310,8 +310,14 @@ channel-move precision); every change below comes from those two, not from the #
 (8 ABCD items with a secret ask in the reference or history left), `eval-v3` 1,422 → 1,418
 (4 ABCD and 2 Twitter items left on secret asks; 2 Twitter items joined because the of-3
 channel-move precision change in #161 no longer flags "send us a note here;" with its link
-stripped). Slices of different rules are not comparable. The grounded rows are not
-cleaned yet (follow-up).
+stripped). Slices of different rules are not comparable.
+
+Grounded rows (task 1.6b): selected train and test rows with a secret ask in the prompt or target
+(and, for ABCD, a named secret or an accepted offer) are dropped after selection, so every kept
+row is byte-identical. Preview on v3j's inputs (detector of main 37ef2af): `grounded/sft/train` 19,779 → 19,526 (md2d
+target 10, md2d history 55, ABCD history 172, ABCD mention 9, ABCD offered 7), `grounded/sft/test`
+1,164 → 1,133 (md2d target 3, md2d history 10, ABCD history 18), `grounded/opsd/voice` 19,778 →
+19,525; 0 kept rows with an agent ask. Must be in the build before any grounded training.
 
 ### v3g: B2B style filter
 
