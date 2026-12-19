@@ -66,7 +66,10 @@ _SECRET: dict[SecretKind, re.Pattern[str]] = {
     ),
     # a social security number, or some digits of one or of a payment card (task 1.6, v3j)
     "id_number": re.compile(
-        r"\bssns?\b|\bsocial\s+(?:security|insurance)(?:\s+(?:numbers?|no\.?|#))?"
+        # "Social Security" alone is the agency or the programme ("your Social Security
+        # account", "the Social Security representative"): only the number is a secret
+        r"\bssns?\b|\bsocial\s+(?:security|insurance)\s+(?:numbers?|no\b\.?|#)"
+        r"|(?:(?<=\byour\s)|(?<=\bur\s))social\s+(?:security|insurance)(?=\s*(?:[,.?!;]|$|please\b))"
         r"|\b(?:last|final|first)\s+(?:4|four|[2-6]|two|three|five|six)\s+(?:digits?\s+)?"
         r"(?:of\s+(?:your|ur|the)\s+)?(?:ssn|social|(?:credit\s+|debit\s+|bank\s+)?card)\b",
         _I,

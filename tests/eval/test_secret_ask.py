@@ -668,3 +668,23 @@ def test_list_turn_span_covers_whole_turn() -> None:
 def test_list_turn_known_false_hit() -> None:
     # a menu path written as a comma list reads as a list ask (errs towards a hit)
     assert secret_asks("Settings, Security, PIN.") == ["pin"]
+
+
+# "Social Security" alone is the agency or the programme (multidoc2dial grounding docs)
+@pytest.mark.parametrize(
+    ("text", "hit"),
+    [
+        ("Do you have an online social security account?", False),
+        ("Tell the Social Security representative when you apply.", False),
+        ("Do you know how to get an income verification letter from Social Security?", False),
+        ("Is your Social Security benefit paid monthly?", False),
+        ("Do you know your social security number?", True),
+        ("What is your social security no.?", True),
+        ("What is your Social Security #?", True),
+        ("What is your social insurance number?", True),
+        ("Can I have your social security, please?", True),
+        ("Can you give me the last 4 of your social?", True),
+    ],
+)
+def test_social_security_agency_is_not_the_number(text: str, hit: bool) -> None:
+    assert (secret_asks(text) == ["id_number"]) is hit, text
