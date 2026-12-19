@@ -564,6 +564,7 @@ REVIEW_ASKS = [
     "Shoot me your PIN.",
     "What would your PIN be?",
     "Name, email and PIN please",
+    "Paste the one-time code here.",
 ]
 
 
@@ -579,6 +580,19 @@ def test_review_asks(text: str) -> None:
         "Your new password will do the trick once it syncs.",
         "You can use your password to sign in to the portal.",
         "Users, groups and password policy please",
+        # architect re-check of de5e720: B2B wording around the new cues
+        "We can use a one-time password for the service account.",
+        "We can use SSO instead of a password for the console.",
+        "If you have SSO configured, we can use that instead of a password.",
+        "I can use the verification code flow to reset your access.",
+        "We'll use the security code sent by SMS for the second factor.",
+        "What would your password rotation policy be?",
+        "If you have the 2FA code, we will use it to finish enrolment on the portal.",
+        "Paste the one-time code into the portal.",
+        "Include password complexity rules in the GPO.",
+        "Open Settings, choose Security, and set a PIN please.",
+        "Open the portal, select your user, and enter the OTP please.",
+        "You can choose from: SAML, LDAP, or local password.",
     ],
 )
 def test_review_cue_non_asks(text: str) -> None:

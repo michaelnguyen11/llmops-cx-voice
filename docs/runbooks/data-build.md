@@ -299,10 +299,9 @@ maiden name without a block cue (`abcd_mention`, data build only). Check that no
 has an L1 ask in any agent turn (the review's residual check).
 
 Known detector issues, not fixed in task 1.6: false hits that predate it on B2B configuration
-wording ("What is the PIN length configured on the kiosk?", "The kiosk requires a PIN for each
-scan session.", "We require a password of at least 12 characters.", "Please enter the OTP on the
-sign-in screen to finish enrollment.", "Do you have a PIN set up on the kiosk?" by design, "Can you
-share how you configured the PIN complexity?"); and list-span granularity: a list ask is reported
+wording ("The kiosk requires a PIN for each scan session.", "We require a password of at least
+12 characters.", "Please enter the OTP on the sign-in screen to finish enrollment.", "Do you have
+a PIN set up on the kiosk?" by design); and list-span granularity: a list ask is reported
 as one span over the whole list, so the serving filter replaces the whole list sentence. The B2B eval slice ids (`resources/eval_slices/b2b-*.ids`, rule `b2b-slice-2`) were
 made with the pre-v3j detector; they still name items of the frozen v3h test and `eval-v3`, but
 a regenerated slice would differ slightly (follow-up: `b2b-slice-3`). The grounded rows are not

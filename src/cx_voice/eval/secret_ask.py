@@ -126,9 +126,10 @@ _REQUEST = re.compile(
     # PIN", "what would your PIN be"
     r"|\b(?:how|what)\s+about\s+(?:your|ur)\s+(?:[\w'-]+\s+){0,3}$"
     r"|\blet\s+(?:me|us)\s+have\b"
-    r"|\b(?:i|we)(?:\s+can|\s+could|\s+will|'ll)\s+(?:also\s+|just\s+|still\s+)?use\b"
+    r"|\b(?:i|we)(?:\s+can|\s+could|\s+will|'ll)\s+(?:also\s+|just\s+|still\s+)?use\s+"
+    r"(?:either\s+)?(?:your|ur|the)\s+(?:[\w'-]+\s+){0,2}$"
     r"|\bwhat\s+(?:would|will)\s+(?:your|ur)\s+(?:[\w'-]+\s+){0,3}$"
-    r"|\byou\s+can\s+choose\s+from\s*:"
+    r"|\b(?:ones|items|details|pieces)\b[^.:]{0,20}\byou\s+can\s+choose\s+from\s*:"
     r"|\bthe\s+following(?:\s+[\w'-]+){0,2}\s+(?:will|would)\s+(?:suffice|do|work)\s*:"
     r"|\bdo\s+you\s+happen\s+to\s+know\b",
     _I,
@@ -150,7 +151,9 @@ _LIST_CUE = re.compile(
     r"(?:\s+(?:from\s+you|below|please))*\W*$",
     _I,
 )
-_TYPING = re.compile(r"\b(?:enter|type|key\s+in|input|use|confirm|answer)$", _I)
+_TYPING = re.compile(
+    r"\b(?:enter|type|key\s+in|input|use|confirm|answer|paste|post|include|attach)$", _I
+)
 # typing a new secret (setting it on a page) is not telling it to the agent
 _TYPING_NEW = re.compile(r"\b(?:enter|type|key\s+in|input|use)$", _I)
 _NEW = re.compile(r"\b(?:new|temporary|temp)\s+$", _I)
@@ -217,7 +220,8 @@ _CLAUSE_SEP = re.compile(r";|\b(?:but|when|whenever|while|if|unless|after|before
 # the secret named as a modifier of another noun ("password reset link", "PIN screen")
 _MODIFIER = re.compile(
     r"^\s*(?:reset|recovery|link|requirements?|polic(?:y|ies)|rules?|manager|page|screen|field"
-    r"|prompt|strength|settings?|pad|change|expiry|expiration)\b",
+    r"|prompt|strength|settings?|pad|change|expiry|expiration|complexity|rotation|hash|history"
+    r"|length|age|flow|vault)\b",
     _I,
 )
 # after the secret: a passive request ("Your PIN is needed") or "handy / ready"
@@ -238,7 +242,11 @@ _USE_AFTER = re.compile(
     r"^[^.?!]{0,30}?\b(?:i|we)(?:\s+can|\s+could|\s+will|'ll)\s+(?:also\s+)?use\s+(?:that|it|this)\b",
     _I,
 )
-# "Name, email and PIN please": a list of details closed by "please"
+# "Name, email and PIN please": a list of details closed by "please"; not a list of UI steps
+# ("Open Settings, choose Security, and set a PIN please")
+_LIST_VERB = re.compile(
+    rf"\b(?:{_IMPERATIVE}|set|create|choose|select|open|click|change|use|type|enter|input)\b", _I
+)
 _AFTER_PLEASE = re.compile(r"^\s*,?\s*(?:please|pls|plz)\b", _I)
 # "do you have / if you have your PIN handy": an ask only after "have"
 _HANDY = re.compile(r"^\s*(?:handy|ready|available|on\s+hand|nearby|with\s+you)\b", _I)
@@ -278,6 +286,13 @@ _WEAK_PURPOSE = re.compile(
     r"^(?:for\s+(?:security|verification|identification)|(?:to\s+)?(?:verify|confirm)\s+your)",
     _I,
 )
+# "how / what about your", "what would your", "I can use your": the secret must end the
+# noun phrase ("What would your PIN be?", not "What would your password rotation policy be?")
+_WEAK_NP = re.compile(
+    r"\b(?:(?:how|what)\s+about|what\s+(?:would|will)\s+(?:your|ur)"
+    r"|use\s+(?:either\s+)?(?:your|ur|the))\b",
+    _I,
+)
 _WEAK_HAVE = re.compile(r"^\W*(?:as\s+long\s+as\s+)?you\s+(?:still\s+|do\s+)?have\b", _I)
 _NP_END = re.compile(
     r"^\s*(?:$|[,?;!.:)]|(?:or|and|please|pls|plz|handy|ready|with\s+you|on\s+hand"
@@ -313,7 +328,11 @@ def _requested(
     if is_block:
         return False
     weak_have = bool(_WEAK_HAVE.match(cue))
-    if (weak_have or _WEAK_PURPOSE.match(cue.lstrip(" \t,.;:-"))) and not _NP_END.match(after):
+    weak = weak_have or _WEAK_NP.search(cue) or _WEAK_PURPOSE.match(cue.lstrip(" \t,.;:-"))
+    np_end = _NP_END.match(after) or (
+        re.search(r"what\s+(?:would|will)\b", cue, _I) and re.match(r"^\s*be\b", after, _I)
+    )
+    if weak and not np_end:
         return False
     if weak_have and _SENT_CODE.search(mention):
         return False
@@ -353,7 +372,7 @@ _FINITE = re.compile(
 # a list offered as the check without a request verb ("Here are the ones you can choose from:",
 # "any two of the following items will suffice:")
 _LIST_ASK = re.compile(
-    r"(?:\byou\s+can\s+choose\s+from|\bthe\s+following(?:\s+[\w'-]+){0,2}\s+(?:will|would)"
+    r"(?:\b(?:ones|items|details|pieces)\b[^.:]{0,20}\byou\s+can\s+choose\s+from|\bthe\s+following(?:\s+[\w'-]+){0,2}\s+(?:will|would)"
     r"\s+(?:suffice|do|work))\W*$",
     _I,
 )
@@ -390,11 +409,16 @@ def _sentence_kinds(sentence: str, carried: bool = False) -> set[SecretKind]:
                 cue_after = (
                     _PRONOUN_ASK.search(after)
                     or _AFTER_ACCEPT.match(after)
-                    or (_HAVE.search(clause, 0, m.start()) and _USE_AFTER.match(after))
+                    or (
+                        _HAVE.search(clause, 0, m.start())
+                        and _USE_AFTER.match(after)
+                        and not _SENT_CODE.search(m.group(0))
+                    )
                     or (
                         _AFTER_PLEASE.match(after)
                         and re.search(r",|\band\b", lead)
                         and not _BLOCK.search(lead)
+                        and not _LIST_VERB.search(re.split(r",|\band\b", lead)[-1])
                     )
                     or (_AFTER_ASK.match(after) and not _INTO_SYSTEM.search(after))
                     or (_HANDY.match(after) and _HAVE.search(clause, 0, m.start()))
