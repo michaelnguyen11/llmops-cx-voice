@@ -984,3 +984,18 @@ def test_a_tie_in_the_next_sentence_is_a_known_miss(text: str) -> None:
 
 def test_a_same_sentence_tie_is_an_ask() -> None:
     assert secret_ask("Please send the archive password (same as your SSO).")
+
+
+# orchestrator reviewer after #169 (of-7): a team, "security", "to us" or a possessive after the
+# account noun is where the sample comes from, not the customer's credential
+OF7_NOT_ASKS = [
+    "Please include the zip password from your email security team.",
+    "Please include the zip password from your network team's ticket.",
+    "Please include the zip password from your tenant's quarantine download.",
+    "Please include the zip password from your email to us so we can open the sample.",
+]
+
+
+@pytest.mark.parametrize("text", OF7_NOT_ASKS)
+def test_account_noun_team_or_possessive_is_not_a_tie(text: str) -> None:
+    assert not secret_ask(text), text
