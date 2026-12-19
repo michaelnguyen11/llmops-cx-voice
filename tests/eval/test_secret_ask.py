@@ -999,3 +999,16 @@ OF7_NOT_ASKS = [
 @pytest.mark.parametrize("text", OF7_NOT_ASKS)
 def test_account_noun_team_or_possessive_is_not_a_tie(text: str) -> None:
     assert not secret_ask(text), text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Please send the zip password, same as your VPN security key.",
+        "Please send the zip password, same as your network security key.",
+        "Please send the zip password, same as your Okta's.",
+        "Please send the zip password, same as your Gmail\u2019s.",
+    ],
+)
+def test_of7_keeps_security_keys_and_bare_possessives_as_ties(text: str) -> None:
+    assert secret_ask(text), text
