@@ -126,6 +126,7 @@ from cx_voice.data.format import (
     _macro_turns,
     _skip_reason,
     history_messages,
+    secret_drop_reason,
     split_of,
 )
 from cx_voice.data.link_mining import RESOURCE as LINK_PHRASES_PATH
@@ -1612,11 +1613,32 @@ def build_variants(
             target = _finalise(
                 c, pools.get(split), seed, retriever, g.retriever.top_k, stamp, rep, licenses
             )
-            if target is not None:
-                _emit(c, target, split, persona, out, rep)
+            if target is None:
+                continue
+            reason = _secret_reason(c, target, split)
+            if reason is not None:
+                rep.drops[f"secret_ask.{split}.{c.origin}.{reason}"] += 1
+                continue
+            _emit(c, target, split, persona, out, rep)
     _share(rep, g.min_grounded_share)
     rep.doc_overlap = _doc_overlap(md2d)
     return out
+
+
+def _secret_reason(c: Candidate, target: str, split: str) -> str | None:
+    """Why a selected train or test row leaves the data because an agent turn asks for a secret
+    or accepts one the customer volunteered (spec 2.6, task 1.6b; the voice rule of
+    :func:`cx_voice.data.format.secret_drop_reason`): checked on the prompt and the final
+    target, and for a train row also as the OPSD prompt (an offer in the last customer turn).
+    The row is dropped, never rewritten and never replaced. The frozen ``eval`` split is not
+    touched. ``None``: keep it."""
+    if split == "eval":
+        return None
+    msgs = [*c.prompt, Message(role="assistant", content=target)]
+    reason = secret_drop_reason(msgs, c.source, open_end=False)
+    if reason is None and split == "train":
+        reason = secret_drop_reason(c.prompt, c.source, open_end=True)
+    return reason
 
 
 def _share(rep: VariantReport, min_share: float) -> None:

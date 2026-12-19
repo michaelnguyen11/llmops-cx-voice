@@ -19,6 +19,7 @@ from cx_voice.common.schemas import (
     GROUNDED_JSONL_KEYS,
     Conversation,
     EvalItem,
+    Message,
     OPSDRow,
     RagChunk,
     RetrievalRecord,
@@ -1282,3 +1283,56 @@ def test_link_counts_are_over_written_rows() -> None:
     assert (lk["mapped"], lk["appended"], lk["rows_with_mapped_link"]) == (2, 1, 1)
     assert lk["appended_by_phrase"] == {"L {{link:n}}": 1} and lk["main_not_linkable"] == 1
     assert lk["by_split"] == {"test": {"appended": 1}, "train": {"mapped": 1, "none": 2}}
+
+
+# --- secret asks (task 1.6b) -------------------------------------------------------------------
+
+
+def _grounded_cand(**kw: Any) -> vm.Candidate:
+    return next(c for c in candidates(md_conv("s", GOOD, **kw)) if c.variant == "grounded")
+
+
+def test_secret_reason_target_asks() -> None:
+    c = _grounded_cand(reply="Can you give me your social security number?")
+    assert vm._secret_reason(c, "Can you give me your social security number?", "train") == "target"
+    assert vm._secret_reason(c, "Can you give me your social security number?", "test") == "target"
+
+
+def test_secret_reason_history_asks() -> None:
+    c = _grounded_cand()
+    c.prompt = [
+        Message(role="user", content="I need a new card."),
+        Message(role="assistant", content="Sure. What is your social security number?"),
+        Message(role="user", content="How do I apply for a new card?"),
+    ]
+    assert vm._secret_reason(c, "You can apply online within ten days.", "train") == "history"
+
+
+def test_secret_reason_agency_is_kept() -> None:
+    c = _grounded_cand(reply="Do you have an online Social Security account?")
+    assert vm._secret_reason(c, "Do you have an online Social Security account?", "train") is None
+
+
+def test_secret_reason_leaves_frozen_eval_alone() -> None:
+    c = _grounded_cand()
+    assert vm._secret_reason(c, "What is your PIN?", "eval") is None
+
+
+def test_secret_reason_abcd_offer_in_last_turn_drops_train_only_via_opsd() -> None:
+    c = _grounded_cand()
+    c.source = "abcd"
+    c.prompt = [Message(role="user", content="my pin number is 049714")]
+    # the SFT target declines, so the SFT row is fine, but the OPSD prompt ends on the offer
+    target = "Please don't share that here, I can verify you another way."
+    assert vm._secret_reason(c, target, "test") is None
+    assert vm._secret_reason(c, target, "train") == "offered"
+
+
+def test_build_drops_asking_grounded_rows_and_counts_them() -> None:
+    asking = md_conv("ask", GOOD, reply="Please give me your social security number.")
+    md = [*(md_conv(f"g{k}", GOOD) for k in range(30)), asking]
+    res = build(md)
+    ids = {r.id for r in res.sft_train}
+    assert "multidoc2dial:ask#1" not in ids
+    assert res.report.drops["secret_ask.train.md2d.target"] == 1
+    assert all(r.id != "multidoc2dial:ask#1" for r in res.opsd_voice)
