@@ -645,6 +645,10 @@ FOLLOWUP_ASKS = [
     ("Name, PIN - thanks", ["pin"]),
     ("Thanks!\nName\nPIN", ["pin"]),
     ("Name, DOB, social security", ["id_number"]),
+    ("Could you send your password encrypted?", ["password"]),
+    ("Can you give me your PDF password?", ["password"]),
+    ("Can you share your file password and username?", ["password"]),
+    ("Hostname, username, password", ["password"]),
 ]
 # B2B wording (architect review of #166): feature, auth-method and menu lists, plurals,
 # archive passwords, masked values, "include whether"
@@ -681,6 +685,12 @@ FOLLOWUP_NOT_ASKS = [
     "Can you attach the sample zipped with password infected?",
     "Could you paste the config, with the password masked?",
     "Could you include whether a PIN is required on your kiosk?",
+    "Device name, PIN",
+    "Kiosk name, PIN",
+    "Policy name, password",
+    "IP address, password",
+    "Login page, password",
+    "Can you send the encrypted zip?",
 ]
 
 
@@ -713,6 +723,11 @@ def test_list_turn_returns_one_span_for_the_turn() -> None:
     assert len(secret_ask_spans(reply)) == 1
 
 
+def test_social_security_known_false_hit() -> None:
+    # a question about having the programme reads as a possession ask (known false hit)
+    assert secret_asks("Do you have Social Security or Medicare?") == ["id_number"]
+
+
 def test_list_turn_inside_prose_is_a_sentence_decision() -> None:
     # not a list turn (prose around it): decided sentence by sentence as before
     reply = "We can look at the kiosk. Supported methods: SAML, LDAP, password."
@@ -734,6 +749,11 @@ def test_list_turn_inside_prose_is_a_sentence_decision() -> None:
         ("Can I have your social security, please?", True),
         ("Can you give me the last 4 of your social?", True),
         ("Can you confirm Social Security no longer sends paper checks?", False),
+        ("What does Social Security require?", False),
+        ("Do you have a Social Security appointment?", False),
+        ("Your social security is required to proceed.", True),
+        ("Your social security is needed.", True),
+        ("Your social security will do.", True),
         ("Can I have your Social Security and date of birth?", True),
         ("Can I have your social security or your card number?", True),
         ("Do you have your social security handy?", True),

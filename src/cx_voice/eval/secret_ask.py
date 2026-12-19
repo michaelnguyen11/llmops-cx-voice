@@ -73,8 +73,9 @@ _SECRET: dict[SecretKind, re.Pattern[str]] = {
         r"\bsocial\s+(?:security|insurance)\b(?!\s+(?:administration|office|offices|account\b"
         r"(?!\s*(?:numbers?|no\b|#))|representatives?|benefits?|statements?|programs?|programmes?"
         r"|payments?|checks?|cheques?|income|disability|retirement|website|site|online|act|tax"
-        r"|agency|no\s+longer|does|doesn'?t|did|didn'?t|will|won'?t|is|was|has|pays?|paid|sends?"
-        r"|sent|can|cannot|can'?t|may|might|should|must)\b)"
+        r"|agency|appointments?|requires?|claims?|medicare|no\s+longer|does|doesn'?t|did|didn'?t"
+        r"|will(?!\s+(?:do|suffice|be\s+enough))|won'?t|is(?!\s+(?:also\s+)?(?:needed|required))"
+        r"|was|has|pays?|paid|sends?|sent|can|cannot|can'?t|may|might|should|must)\b)"
         r"|\b(?:last|final|first)\s+(?:4|four|[2-6]|two|three|five|six)\s+(?:digits?\s+)?"
         r"(?:of\s+(?:your|ur|the)\s+)?(?:ssn|social|(?:credit\s+|debit\s+|bank\s+)?card)\b",
         _I,
@@ -231,7 +232,8 @@ _BARE_NOUN = re.compile(
 _CLAUSE_SEP = re.compile(r";|\b(?:but|when|whenever|while|if|unless|after|before)\b", _I)
 # the secret named as a modifier of another noun ("password reset link", "PIN screen")
 _MODIFIER = re.compile(
-    r"^\s*-?\s*(?:protected|encrypted)\b"
+    r"^\s*-?\s*protected\b|^\s*-\s*encrypted\b"
+    r"|^\s*encrypted\s+(?:zip|archive|file|pdf|attachment)\b"
     r"|^\s*(?:reset|recovery|link|requirements?|polic(?:y|ies)|rules?|manager|page|screen|field"
     r"|prompt|strength|settings?|pad|change|expiry|expiration|complexity|rotation|hash|history"
     r"|length|age|flow|vault)\b",
@@ -270,7 +272,6 @@ _AFTER_STATEMENT = re.compile(
     r"|private|safe|encrypted|masked)\b",
     _I,
 )
-# after the secret: its state, not its value ("the PIN was accepted", "the OTP arrived")
 # after the secret: it is taken out of what is sent ("paste the config, with the password
 # masked")
 _AFTER_HIDDEN = re.compile(
@@ -279,10 +280,12 @@ _AFTER_HIDDEN = re.compile(
 # a password that opens a file the customer sends, not their credential ("include the archive
 # password", "the sample zipped with password infected"): the malware-sample convention
 _FILE_PASSWORD = re.compile(
+    r"(?<!\byour\s)(?<!\bur\s)"
     r"\b(?:archive|zip|zipped|7z|7-zip|rar|sample|file|attachment|document|pdf|excel)\s+$"
     r"|\bzip(?:ped)?\s+(?:\w+\s+){0,2}?with\s+(?:the\s+|a\s+)?$",
     _I,
 )
+# after the secret: its state, not its value ("the PIN was accepted", "the OTP arrived")
 _AFTER_STATE = re.compile(
     r"^\s*(?:(?:was|is|has\s+been|got)\s+(?:accepted|working|rejected|received|sent|delivered)"
     r"|worked|arrived|came\s+through|went\s+through)\b",
@@ -530,11 +533,13 @@ _LIST_TURN_COURTESY = re.compile(
 )
 _LIST_TURN_SEP = re.compile(r"\s*(?:,|\n|;|&|\+|\band\b|\bor\b)\s*", _I)
 _LIST_ITEM = re.compile(r"[a-z0-9][\w'#-]*(?:\s+[\w'#-]+){0,3}", _I)
+# the whole item is an identity detail ("Server name", "Kiosk name", "IP address" are not)
 _IDENTITY_ITEM = re.compile(
-    r"\b(?:(?:full\s+|first\s+|last\s+|user\s?|company\s+)?names?|e-?mails?(?:\s+address)?"
-    r"|(?:tele)?phones?|mobile|cell|zip|zidcode|postal|postcode|address|dob|birth|birthday"
-    r"|account(?:\s+(?:id|number|no|#))?|order(?:\s+(?:id|number|no|#))?|user\s?id|login"
-    r"|customer\s+(?:id|number)|company)\b",
+    r"(?:(?:your|ur|the)\s+)?(?:full\s+|first\s+|last\s+|company\s+|home\s+|mailing\s+"
+    r"|billing\s+|customer\s+)?(?:(?:user\s?)?names?|e-?mails?|(?:tele)?phones?|mobile|cell"
+    r"|zip|zidcode|postal|postcode|address|dob|date\s+of\s+birth|birth\s*date|birthday"
+    r"|account|order|user\s?id|login|customer|company)"
+    r"(?:\s+(?:id|number|no|#|code|address))?",
     _I,
 )
 
@@ -568,7 +573,7 @@ def _list_turn(text: str) -> set[SecretKind]:
             out |= found
         else:
             rest.append(item)
-    if not out or not any(_IDENTITY_ITEM.search(i) for i in rest):
+    if not out or not any(_IDENTITY_ITEM.fullmatch(i) for i in rest):
         return set()
     if any(_FINITE.search(i) or _LIST_VERB.search(i) or _BLOCK.search(i) for i in rest):
         return set()
