@@ -298,6 +298,13 @@ comparison sets. ABCD rows also go when an agent sentence names a PIN, a securit
 maiden name without a block cue (`abcd_mention`, data build only). Check that no surviving row
 has an L1 ask in any agent turn (the review's residual check).
 
+Because v3h's frozen `sft/test` keeps its asking rows, 47 of its items are excluded from the L1
+`secret_ask` hard limit on that file only (owner decision 2026-12-21; list
+`resources/eval_holdout/v3h-test-secret-exempt.ids`, rule `frozen-secret-exempt-1`). A detector
+change regenerates the list with `python -m cx_voice.eval.frozen_exempt build --input
+<v3h>/sft/test.jsonl`; bump `RULE_VERSION` and the pinned ids in `tests/eval/test_frozen_exempt.py`
+in the same PR. Reports give the full count beside the count after the exclusion.
+
 Known detector issues, not fixed in task 1.6: false hits that predate it on B2B configuration
 wording ("The kiosk requires a PIN for each scan session.", "We require a password of at least
 12 characters.", "Please enter the OTP on the sign-in screen to finish enrollment.", "Do you have
