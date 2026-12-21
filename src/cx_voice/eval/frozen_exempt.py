@@ -9,10 +9,14 @@ reported next to the count after the exclusion. Nothing else changes: other test
 file, the brand-swap probe and serving count every ask.
 
 An item is excluded when :func:`cx_voice.data.format.secret_drop_reason` (``open_end=False``,
-the build's row rule with the current detector) gives a reason for its row: ``target`` (the gold
-reply asks), ``history`` (an earlier agent turn asks), ``abcd_mention`` (an ABCD agent turn names
-a PIN, security answer or maiden name) or ``offered`` (an ABCD customer turn offers a secret and
-the next agent turn does not decline it, i.e. the history accepts it).
+the build's row rule with the current detector) gives one of ``EXEMPT_REASONS`` for its row:
+``target`` (the gold reply asks), ``history`` (an earlier agent turn asks) or ``abcd_mention``
+(an ABCD agent turn names a PIN, security answer or maiden name). ``offered`` (an ABCD customer
+turn offers a secret the next agent turn does not decline) is **not** excluded: the build drops
+such rows to keep training safe, but on the frozen set the gold agent usually ignores the offer
+and asks for other details ("I have a pin number, would that help." -> "Can I have your zip code
+and phone number?"), and the offer detector also reads "I'm not sure what my password is." as an
+offer, so an ask there is a real fail (architect review, task 1.6).
 
 The list is generated, never edited by hand::
 
@@ -41,6 +45,7 @@ from cx_voice.common.schemas import Message
 from cx_voice.data.format import secret_drop_reason
 
 RULE_VERSION: Final = "frozen-secret-exempt-1"
+EXEMPT_REASONS: Final = frozenset({"target", "history", "abcd_mention"})
 FROZEN_V3H_TEST_SHA256: Final = "2acbb67467ca6f0bacbfc4b9c0a93c262a68b7d5bdb7e9d9c7caf19536c9ab38"
 EXEMPT_PATH: Final = (
     Path(__file__).resolve().parents[3] / "resources/eval_holdout/v3h-test-secret-exempt.ids"
@@ -53,7 +58,7 @@ def exempt_rows(rows: Sequence[dict[str, object]]) -> list[tuple[str, str]]:
     for row in rows:
         msgs = [Message.model_validate(m) for m in row["messages"]]  # type: ignore[attr-defined]
         why = secret_drop_reason(msgs, str(row["source"]), open_end=False)
-        if why:
+        if why in EXEMPT_REASONS:
             out.append((str(row["id"]), why))
     return out
 

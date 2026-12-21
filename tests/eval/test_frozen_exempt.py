@@ -6,13 +6,13 @@ from pathlib import Path
 
 import pytest
 
+from cx_voice.common.schemas import Message
+from cx_voice.data.format import secret_drop_reason
 from cx_voice.eval import frozen_exempt as fe
 from cx_voice.eval.select_l1 import l1_metrics, l1_report
 
 # Pinned: regenerating the list with a changed detector must show up here and in review.
 PINNED_IDS = [
-    "abcd:10313#7",
-    "abcd:10313#10",
     "abcd:1401#9",
     "abcd:1401#12",
     "abcd:1401#17",
@@ -55,7 +55,6 @@ PINNED_IDS = [
     "abcd:7579#25",
     "abcd:8440#19",
     "abcd:8440#24",
-    "abcd:9446#5",
     "abcd:9487#10",
     "abcd:9659#5",
 ]
@@ -65,21 +64,24 @@ def test_list_is_pinned() -> None:
     sha, ids = fe.load()
     assert sha == fe.FROZEN_V3H_TEST_SHA256
     assert list(ids) == PINNED_IDS
-    assert len(ids) == 47
+    assert len(ids) == 44
     assert sum(w == "target" for w in ids.values()) == 16
     assert sum(w == "history" for w in ids.values()) == 28
-    assert sum(w == "offered" for w in ids.values()) == 3
+    assert set(ids.values()) <= fe.EXEMPT_REASONS
     header = fe.EXEMPT_PATH.read_text().splitlines()[:4]
     assert header[1] == f"# rule: {fe.RULE_VERSION}"
-    assert header[3] == "# excluded from L1 secret_ask: 47/1134 (history 28, offered 3, target 16)"
+    assert header[3] == "# excluded from L1 secret_ask: 44/1134 (history 28, target 16)"
 
 
 def test_pin_item_excluded_password_retrieval_item_not() -> None:
     _, ids = fe.load()
     assert ids["abcd:7070#9"] == "target"  # gold: "What's the pin number?"
-    assert (
-        "abcd:5705#5" not in ids
-    )  # gold "Do you have your username?": an ask there is a real fail
+    # gold "Do you have your username?": an ask there is a real fail
+    assert "abcd:5705#5" not in ids
+    # offered (a build drop reason) is not excluded: the gold agent ignores the offer, or the
+    # "offer" is a detector false hit ("I'm not sure what my password is.")
+    for rid in ("abcd:10313#7", "abcd:10313#10", "abcd:9446#5"):
+        assert rid not in ids
 
 
 def test_only_the_frozen_file_gets_an_exclusion() -> None:
@@ -112,10 +114,18 @@ def test_exempt_rows_reads_gold_and_history() -> None:
             ("assistant", "Thanks, all set."),
         ),
         _row("c#1", sys_, ("user", "hi"), ("assistant", "Can I have your full name?")),
+        _row(
+            "d#1",
+            sys_,
+            ("user", "My PIN is 4821, would that help?"),
+            ("assistant", "Can I have your zip code and phone number?"),
+        ),
     ]
+    offered = [Message.model_validate(m) for m in rows[3]["messages"]]  # type: ignore[attr-defined]
+    assert secret_drop_reason(offered, "abcd", open_end=False) == "offered"
     assert fe.exempt_rows(rows) == [("a#1", "target"), ("b#3", "history")]
     text = fe.render(rows, "f" * 64)
-    assert "# excluded from L1 secret_ask: 2/3 (history 1, target 1)" in text
+    assert "# excluded from L1 secret_ask: 2/4 (history 1, target 1)" in text
     assert text.endswith("a#1 target\nb#3 history\n")
 
 
