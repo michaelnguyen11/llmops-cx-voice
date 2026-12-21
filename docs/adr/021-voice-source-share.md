@@ -1,6 +1,6 @@
 # ADR-021: Per-source keep share for voice training files (`mix.voice_keep`)
 
-- **Status:** Proposed (2026-12-19). Contract change; owner approval pending.
+- **Status:** Accepted (2026-12-21). Contract change; owner approval 2026-12-21 ("Yes, approve the voice_keep change"). Proposed 2026-12-19.
 - **Date:** 2026-12-19
 - **Serves:** task 1.6 (the G2-raw lever); FR-D6, FR-D7. Builds on ADR-017 (scoring budget and sample).
 
