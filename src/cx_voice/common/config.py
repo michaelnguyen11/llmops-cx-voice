@@ -205,15 +205,31 @@ class MixConfig(ConfigModel):
     """Share of OPSD prompt rows per ``teacher_id`` (spec 2.3)."""
     sft: SFTMixConfig = Field(default_factory=SFTMixConfig)
     """SFT tool-row share (task 3.2)."""
+    voice_keep: dict[str, float] = Field(default_factory=dict)
+    """Per voice source, the share of its ``train`` conversations kept in ``sft/train.jsonl``
+    and ``opsd/voice.jsonl`` after scoring and every drop (task 1.6, G2-raw lever; spec 3.4):
+    whole conversations, stratified by score bin, seeded by ``split.seed``. In ``(0, 1]``; a
+    source not listed keeps everything. ``sft/test``, eval and ``sft/base`` are untouched."""
 
     @model_serializer(mode="wrap")
     def _omit_default_sft(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        """``sft`` at its default (``base: 0``) is left out of the dump, so every config written
-        before task 3.2 keeps its ``config_hash`` (plain ``v1``: ``b1dd078fc9f2``)."""
+        """``sft`` at its default (``base: 0``) and an empty ``voice_keep`` are left out of the
+        dump, so every config written before them keeps its ``config_hash`` (plain ``v1``:
+        ``b1dd078fc9f2``)."""
         out: dict[str, Any] = handler(self)
         if self.sft.base == 0.0:
             out.pop("sft", None)
+        if not self.voice_keep:
+            out.pop("voice_keep", None)
         return out
+
+    @field_validator("voice_keep")
+    @classmethod
+    def _keep_in_range(cls, v: dict[str, float]) -> dict[str, float]:
+        bad = {k: x for k, x in v.items() if not 0.0 < x <= 1.0}
+        if bad:
+            raise ValueError(f"data.mix.voice_keep values must be in (0, 1], got {bad}")
+        return v
 
     @field_validator("opd_prompts")
     @classmethod
@@ -438,6 +454,17 @@ class DataConfig(ConfigModel):
         sampled = sorted(name for name, src in self.sources.items() if src.sample)
         if sampled and self.score.max_turns is None:
             raise ValueError(f"sources {sampled} set sample: true but score.max_turns is not set")
+        return self
+
+    @model_validator(mode="after")
+    def _voice_keep_sources(self) -> DataConfig:
+        """``mix.voice_keep`` names only ``voice``-role sources of this config."""
+        voice = {k for k, src in self.sources.items() if src.role == "voice"}
+        bad = sorted(set(self.mix.voice_keep) - voice)
+        if bad:
+            raise ValueError(
+                f"data.mix.voice_keep names {bad}, which are not voice sources ({sorted(voice)})"
+            )
         return self
 
     @model_validator(mode="after")

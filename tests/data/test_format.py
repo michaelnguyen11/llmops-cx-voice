@@ -9,8 +9,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
-from cx_voice.common.config import DataConfig, SplitConfig
+from cx_voice.common.config import DataConfig, SplitConfig, load_data_config
 from cx_voice.common.prompts import student_system, student_system_for, student_system_sha256
 from cx_voice.common.schemas import Conversation, EvalItem, Message, OPSDRow, SFTRow, Turn
 from cx_voice.data import clean as clean_mod
@@ -36,6 +37,7 @@ from cx_voice.eval.brand_claims import contact_spans
 from cx_voice.eval.output_filter import VERIFY_TEMPLATE
 
 FIXTURES = Path(__file__).parent / "fixtures"
+ROOT = Path(__file__).resolve().parents[2]
 GOLDEN = FIXTURES / "format_golden"
 
 
@@ -1719,3 +1721,107 @@ def test_probe_exclusion_list_is_checked_in_and_parsed(tmp_path: Path) -> None:
     assert fmt.probe_excluded_ids(f) == frozenset({"twitter:a", "twitter:b"})
     with pytest.raises(FileNotFoundError):
         fmt.probe_excluded_ids(tmp_path / "missing.txt")
+
+
+# --- voice source share (mix.voice_keep, task 1.6) ---------------------------------------------
+
+
+def keep_cfg(keep: dict[str, float]) -> DataConfig:
+    raw = make_cfg().model_dump(mode="json")
+    raw["mix"]["voice_keep"] = keep
+    return DataConfig.model_validate(raw)
+
+
+def keep_convs(n: int = 40) -> list[Conversation]:
+    def one(i: int, source: str) -> Conversation:
+        return mk(
+            f"k{i}",
+            ("customer", f"My order {i} has not arrived yet, can you check it?"),
+            ("agent", f"I'm sorry about the delay with order {i}, I'm checking the status now."),
+            ("customer", "Thanks, I have been waiting for a week."),
+            ("agent", "It is on its way and should reach you by Friday this week."),
+            source=source,
+        )
+
+    return [*(one(i, "twitter") for i in range(n)), *(one(i, "abcd") for i in range(10))]
+
+
+def keep_run(
+    monkeypatch: pytest.MonkeyPatch, keep: dict[str, float], convs: list[Conversation]
+) -> FormattedDataset:
+    monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: "train")
+    return format_dataset(convs, keep_cfg(keep), eval_version=1, persona=PERSONA, strict_mix=False)
+
+
+def test_voice_keep_default_leaves_the_config_hash_alone() -> None:
+    assert "voice_keep" not in make_cfg().model_dump()["mix"]
+    assert keep_cfg({"twitter": 0.5}).model_dump()["mix"]["voice_keep"] == {"twitter": 0.5}
+
+
+@pytest.mark.parametrize("keep", [{"twitter": 0.0}, {"twitter": 1.5}, {"xlam": 0.5}, {"nope": 1.0}])
+def test_voice_keep_refuses_bad_values_and_non_voice_sources(keep: dict[str, float]) -> None:
+    with pytest.raises(ValidationError):
+        keep_cfg(keep)
+
+
+def test_voice_keep_keeps_whole_conversations_of_the_source_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    full = keep_run(monkeypatch, {"twitter": 1.0}, keep_convs())
+    half = keep_run(monkeypatch, {"twitter": 0.5}, keep_convs())
+    tw = {conv_of(r.id) for r in half.sft_train if r.source == "twitter"}
+    assert len(tw) == 20
+    # a conversation keeps all its rows, in both files
+    assert {conv_of(r.id) for r in half.opsd_voice if r.source == "twitter"} <= tw
+    assert [r.id for r in half.sft_train if conv_of(r.id) in tw] == [
+        r.id for r in full.sft_train if conv_of(r.id) in tw
+    ]
+    # other sources are untouched
+    assert [r.id for r in half.sft_train if r.source == "abcd"] == [
+        r.id for r in full.sft_train if r.source == "abcd"
+    ]
+    rec = half.mix["voice_keep"]["twitter"]
+    assert rec["keep"] == 0.5 and rec["conversations"] == {"before": 40, "after": 20}
+    assert rec["rows"]["sft_train"]["after"] == sum(r.source == "twitter" for r in half.sft_train)
+    mix = half.mix["voice_keep_mix"]
+    assert (
+        mix["after"]["sft"]["by_source"]["twitter"]["share"]
+        < (mix["before"]["sft"]["by_source"]["twitter"]["share"])
+    )
+
+
+def test_voice_keep_is_deterministic_and_input_order_free(monkeypatch: pytest.MonkeyPatch) -> None:
+    a = keep_run(monkeypatch, {"twitter": 0.5}, keep_convs())
+    b = keep_run(monkeypatch, {"twitter": 0.5}, list(reversed(keep_convs())))
+    assert sorted(r.id for r in a.sft_train) == sorted(r.id for r in b.sft_train)
+    assert sorted(r.id for r in a.opsd_voice) == sorted(r.id for r in b.opsd_voice)
+
+
+@pytest.mark.parametrize("split", ["test", "eval"])
+def test_voice_keep_leaves_test_and_eval_alone(monkeypatch: pytest.MonkeyPatch, split: str) -> None:
+    monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: split)
+    args: dict[str, Any] = {"eval_version": 1, "persona": PERSONA, "strict_mix": False}
+    full = format_dataset(keep_convs(), make_cfg(), **args)
+    half = format_dataset(keep_convs(), keep_cfg({"twitter": 0.5}), **args)
+    assert [r.id for r in half.sft_test] == [r.id for r in full.sft_test]
+    assert len(half.eval_items) == len(full.eval_items)
+
+
+def test_no_voice_keep_records_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: "train")
+    ds = format_dataset(keep_convs(), make_cfg(), eval_version=1, persona=PERSONA, strict_mix=False)
+    assert "voice_keep" not in ds.mix and "voice_keep_mix" not in ds.mix
+
+
+def test_real_config_hashes_do_not_move() -> None:
+    # pinned with a fixed env: a serializer change (e.g. a new mix field) must not move them
+    env = {"HF_ORG": "org", "CXV_JUDGE_MODEL": "m"}
+    got = {
+        name: fmt.data_config_hash(load_data_config(ROOT / "configs/data" / name, env=env))
+        for name in ("phase-minus-1.yaml", "grounded-pilot.yaml", "grounded-pilot-tw50.yaml")
+    }
+    assert got == {
+        "phase-minus-1.yaml": "971e9bc17fa8",
+        "grounded-pilot.yaml": "ee3827662253",
+        "grounded-pilot-tw50.yaml": "9ec671d048dc",
+    }

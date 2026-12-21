@@ -1042,6 +1042,7 @@ def format_dataset(
     _clean_secret_asks(ds, rep)
     _apply_b2b_style(ds, rep)
     _drop_contact_targets(ds, rep)
+    _apply_voice_keep(ds, cfg, rep)
     ds.licenses = {k: sorted(v) for k, v in sorted(licenses.items())}
     _count_opsd_prompts(ds.opsd_voice, rep)
     _count_rows(ds, rep)
@@ -1428,6 +1429,95 @@ def _drop_contact_targets(ds: FormattedDataset, rep: FormatReport) -> None:
             kept.append(row)
     ds.sft_train = kept
     ds.mix["contact_target_dropped"] = dict(sorted(dropped.items()))
+
+
+# --- voice source share (task 1.6, G2-raw lever) -------------------------------------------------
+
+
+def _conversation_of(row_id: str) -> str:
+    """``twitter:<key>#<turn>`` -> ``twitter:<key>`` (the rows of one conversation)."""
+    return row_id.rsplit("#", 1)[0]
+
+
+def _score_bin(scores: Sequence[float]) -> str:
+    """Stratum of a conversation: its mean SFT score in tenths, ``none`` with no SFT row."""
+    if not scores:
+        return "none"
+    return f"{min(int(sum(scores) / len(scores) * 10), 9) / 10:.1f}"
+
+
+def _apply_voice_keep(ds: FormattedDataset, cfg: DataConfig, rep: FormatReport) -> None:
+    """Keep ``mix.voice_keep[source]`` of a source's train conversations (spec 3.4, task 1.6).
+
+    Runs last, after the mix samples and the secret-ask, B2B-style and contact-target drops, on
+    ``sft/train`` and ``opsd/voice`` only. Whole conversations: a conversation keeps or loses all
+    its rows in both files. Strata are the mean SFT score of the conversation's ``sft/train`` rows
+    in tenths (``none`` for a conversation with OPSD rows only); within a stratum the
+    conversations are ordered by ``sha256("<split.seed>:voice_keep:<conversation>")`` and the first
+    ``round(keep * n)`` are kept, so the result is deterministic and input-order free. Counted
+    ``skipped["voice_keep.<file>.<source>"]``; ``ds.mix["voice_keep"]`` records, per source, the
+    keep share and the conversations and rows before and after, and ``ds.mix["voice_keep_mix"]``
+    the per-source row shares of the training files (``sft/train`` + ``sft/base``, and
+    ``opsd/voice``) before and after. ``sft/test``, eval, ``sft/base`` and ``opsd/base`` are
+    untouched; ``sft/base`` keeps its count, so the tool share of the written files rises.
+    """
+    keep_share = cfg.mix.voice_keep
+    if not keep_share:
+        return
+    before = _training_mix(ds)
+    seed = cfg.split.seed
+    record: dict[str, Any] = {}
+    for source, share in sorted(keep_share.items()):
+        scores: dict[str, list[float]] = {}
+        for r in ds.sft_train:
+            if r.source == source:
+                scores.setdefault(_conversation_of(r.id), []).append(r.score or 0.0)
+        convs = scores.keys() | {
+            _conversation_of(r.id) for r in ds.opsd_voice if r.source == source
+        }
+        strata: dict[str, list[str]] = {}
+        for c in convs:
+            strata.setdefault(_score_bin(scores.get(c, [])), []).append(c)
+        kept: set[str] = set()
+        for members in strata.values():
+            members.sort(
+                key=lambda c: hashlib.sha256(f"{seed}:voice_keep:{c}".encode()).hexdigest()
+            )
+            kept.update(members[: round(share * len(members))])
+        rows: dict[str, dict[str, int]] = {}
+        for name in ("sft_train", "opsd_voice"):
+            old = getattr(ds, name)
+            new = [r for r in old if r.source != source or _conversation_of(r.id) in kept]
+            setattr(ds, name, new)
+            n_old = sum(r.source == source for r in old)
+            n_new = sum(r.source == source for r in new)
+            rows[name] = {"before": n_old, "after": n_new}
+            rep.skipped[f"voice_keep.{name}.{source}"] += n_old - n_new
+        record[source] = {
+            "keep": share,
+            "conversations": {"before": len(convs), "after": len(kept)},
+            "rows": rows,
+            "strata": {k: len(v) for k, v in sorted(strata.items())},
+        }
+    ds.mix["voice_keep"] = record
+    ds.mix["voice_keep_mix"] = {"before": before, "after": _training_mix(ds)}
+    if isinstance(ds.mix.get("actual"), dict):
+        ds.mix["actual"]["voice"] = len(ds.opsd_voice)  # the count written
+
+
+def _training_mix(ds: FormattedDataset) -> dict[str, dict[str, Any]]:
+    """Rows and share per source of the SFT training files and of ``opsd/voice``."""
+    out: dict[str, dict[str, Any]] = {}
+    for name, rows in (("sft", [*ds.sft_train, *ds.sft_base]), ("opsd_voice", ds.opsd_voice)):
+        counts = Counter(r.source for r in rows)
+        total = len(rows)
+        out[name] = {
+            "rows": total,
+            "by_source": {
+                k: {"rows": v, "share": round(v / total, 4)} for k, v in sorted(counts.items())
+            },
+        }
+    return out
 
 
 def _count_opsd_prompts(rows: Sequence[OPSDRow], rep: FormatReport) -> None:
