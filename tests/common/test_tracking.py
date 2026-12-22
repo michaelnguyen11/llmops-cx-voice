@@ -79,6 +79,17 @@ def test_child_run_parent_explicit_and_env(
         tracker.create_child_run("x", parent_run_id="does-not-exist")
 
 
+def test_child_run_can_ignore_the_env_parent(
+    tracker: Tracker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_parent, own = tracker.start_cycle("env-cycle"), tracker.start_cycle("own-cycle")
+    monkeypatch.setenv(PARENT_RUN_ENV, env_parent)
+    top = tracker.create_child_run("stock", inherit_env=False)
+    assert "mlflow.parentRunId" not in tracker.client.get_run(top).data.tags
+    child = tracker.create_child_run("l2", own, inherit_env=False)
+    assert tracker.client.get_run(child).data.tags["mlflow.parentRunId"] == own
+
+
 def test_run_rejects_hash_mismatch(tracker: Tracker, lineage: LineageRecord) -> None:
     with pytest.raises(ValueError), tracker.run("sft", CFG, "other", lineage):
         pass

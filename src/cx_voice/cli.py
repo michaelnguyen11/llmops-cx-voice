@@ -452,13 +452,126 @@ def eval_l1(candidate: Annotated[str, typer.Option()]) -> None:
     _todo("eval l1", "4.1")
 
 
+class ReplyViewChoice(StrEnum):
+    raw = "raw"
+    filtered = "filtered"
+
+
 @eval_app.command("l2")
 def eval_l2(
-    candidate: Annotated[str, typer.Option()],
-    baseline: Annotated[str, typer.Option()],
+    candidate: Annotated[
+        str,
+        typer.Option(
+            help="Candidate train run id, or `base` for the stock baseline report (with "
+            "--base-of and no --baseline)"
+        ),
+    ],
+    eval_file: Annotated[
+        Path, typer.Option("--eval", help="The eval of record (eval-vE.jsonl); sha256 recorded")
+    ],
+    baseline: Annotated[
+        str | None,
+        typer.Option(
+            help="Baseline train run id, or `base` for the candidate's stock base model (no "
+            "adapter). Omit only with --candidate base"
+        ),
+    ] = None,
+    base_of: Annotated[
+        str | None,
+        typer.Option(help="--candidate base: the train run whose base model and revision to judge"),
+    ] = None,
+    judge: Annotated[
+        bool, typer.Option("--judge/--no-judge", help="Run the judge (else replies only)")
+    ] = True,
+    max_calls: Annotated[
+        int | None,
+        typer.Option(
+            min=1,
+            help="Hard cap on real judge calls of this run; required for any judge call "
+            "(refused, exit 3, without it; the cost estimate is printed first)",
+        ),
+    ] = None,
+    extra_calls: Annotated[
+        int,
+        typer.Option(
+            min=0,
+            help="Owner-approved judge calls over each judged side's ledger ceiling, this run "
+            "only (at most one side ceiling, else exit 3); --max-calls still caps the run",
+        ),
+    ] = 0,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Sample and cost estimate only: no jobs, no calls")
+    ] = False,
+    batch: Annotated[
+        bool, typer.Option("--batch/--sync", help="Message Batches API (default) or sync calls")
+    ] = True,
+    wait: Annotated[bool, typer.Option("--wait/--no-wait", help="Wait for the infer jobs")] = True,
+    seed: Annotated[int, typer.Option(help="Sample seed")] = 42,
+    n: Annotated[int, typer.Option("--n", min=1, help="Prompts in the sample")] = 320,
+    eval_sha256: Annotated[
+        str | None, typer.Option(help="Refuse unless the eval file has this sha256 (pin)")
+    ] = None,
+    stock_superiority: Annotated[
+        bool,
+        typer.Option(
+            "--stock-superiority/--no-stock-superiority",
+            help="Vs the stock model, HL must also be significantly better (owner Q4 default)",
+        ),
+    ] = True,
+    drop_rule_vs_stock: Annotated[
+        bool,
+        typer.Option(
+            "--drop-rule-vs-stock/--no-drop-rule-vs-stock",
+            help="Apply the correctness / policy drop rules vs the stock model too (owner Q5 "
+            "default); off: report only",
+        ),
+    ] = True,
+    reply_view: Annotated[
+        ReplyViewChoice,
+        typer.Option(help="Judge the raw replies (default, owner Q6) or the output-filtered view"),
+    ] = ReplyViewChoice.raw,
+    temperature: Annotated[
+        float, typer.Option(help="Decoding temperature of both sides (0 = greedy, the default)")
+    ] = 0.0,
+    top_p: Annotated[float | None, typer.Option(help="top_p (needs --temperature > 0)")] = None,
+    engine_seed: Annotated[
+        int | None, typer.Option(help="vLLM engine seed (required with --temperature > 0)")
+    ] = None,
+    force_mem: Annotated[bool, FORCE_MEM] = False,
 ) -> None:
-    """Pairwise LLM judge, both orders."""
-    _todo("eval l2", "4.2")
+    """Gate L2 judge: candidate and baseline each vs the gold reply on a seeded eval sample.
+
+    Human-likeness (pairwise, both orders) and correctness / policy (1-5) per reply, a joint
+    paired bootstrap of baseline - candidate, and the decision per check. Replies come from one
+    queued greedy `swift infer` per model (never regenerated). Verdicts live only under
+    `$CXV_RUNS_DIR/eval-gate/`; every call is traced. Exit 0 passed / finished / submitted,
+    1 incomplete or error, 2 a gate check failed (incl. insufficient_pairs), 3 refused.
+    """
+    from cx_voice.eval import gate_l2
+    from cx_voice.ops.hostmem import BUDGET_EVAL_SELECT_GB
+
+    _mem_gate(_settings(), "eval l2", BUDGET_EVAL_SELECT_GB, force_mem)
+    opts = gate_l2.GateL2Options(
+        candidate=candidate,
+        baseline=baseline,
+        eval_file=eval_file,
+        judge=judge,
+        max_calls=max_calls,
+        extra_calls=extra_calls,
+        dry_run=dry_run,
+        batch=batch,
+        wait=wait,
+        seed=seed,
+        n=n,
+        base_of=base_of,
+        eval_sha256=eval_sha256,
+        stock_superiority=stock_superiority,
+        drop_rule_vs_stock=drop_rule_vs_stock,
+        reply_view="filtered" if reply_view == ReplyViewChoice.filtered else "raw",
+        decoding=_decoding(temperature, top_p, engine_seed),
+    )
+    code, payload = gate_l2.run_gate_l2(_train_deps(_settings()), opts, _err)
+    _emit(payload, code)
 
 
 def _decoding(temperature: float, top_p: float | None, seed: int | None) -> Any:
