@@ -35,8 +35,8 @@ uv run cxv serve set-stage champion <vK>
 1. Preconditions, exit 3 with nothing changed: MLflow reachable; exactly one registry version has
    `hub_tag=vK`; `check_promotable`; the Hub commit of `vK` holds `README.md`, `merged/config.json`
    and a `merged/*.safetensors`, and Hub tag `vK` is that commit; the filter certification below.
-2. Under the queue claim lock (`JobQueue.hold_claims`, so the worker cannot claim; `cxv queue
-   submit|cancel` wait meanwhile): exit 3 if a job is RUNNING (serve and a job never overlap).
+2. Under the queue claim lock (`JobQueue.hold_claims`, so the worker cannot claim; the lock holder is
+   written to `<CXV_CACHE_DIR>/queue/claims.holder`, removed on exit): exit 3 if a job is RUNNING (serve and a job never overlap).
 3. Save the current `serve.env` and `uat` version; write the new `serve.env` atomically, mode 600:
    `CXV_SERVE_MODEL=<org>/cx-voice-<base>:merged`, `CXV_SERVE_REVISION=<vK commit sha>`,
    `CXV_SERVE_TAG`, `CXV_SERVE_FILTER_VERSION`. The served name stays `cx-voice-uat`.
@@ -58,6 +58,12 @@ Output: JSON with `status`, `stage`, `tag`, `version`, `previous {tag, version}`
 `run_id`. MLflow run `serve-set-stage-<stage>-<vK>` in experiment `cx-voice` (tags `cxv.task=5.2`,
 `cxv.session`, `cxv.pr`; params incl. `previous_tag`, `revision`, both filter versions; metrics
 `duration_s`, `ready_s`, `smoke.passed`).
+
+Queue lock wait is bounded. While a stage change holds the lock, `cxv queue submit|cancel` print
+once on stderr that a serve stage change holds the queue lock (with the holder from
+`claims.holder`), retry for up to `CXV_QUEUE_LOCK_TIMEOUT_S` seconds (default 900, `.env` or
+process env), then exit 3 naming the holder. The worker's claim does not wait: it skips the poll.
+A second `set-stage uat` that cannot get the lock in that time also exits 3.
 
 Filter certification (ADR-020, `uat` only): the version tag `cxv.filter_version` (set by the gate)
 is the filter that G1/G2 were scored with. Refused when it is missing, not `of-<N>`, below

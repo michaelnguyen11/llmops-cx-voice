@@ -22,6 +22,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -30,8 +31,9 @@ from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field, fields
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import IO
 
-from cx_voice.common.env import Settings, context_tags
+from cx_voice.common.env import Settings, context_tags, get_env_value
 from cx_voice.ops.jobtrack import (
     SAMPLE_INTERVAL_S,
     TRACK_DEADLINE_S,
@@ -75,6 +77,30 @@ the job FAILED or was CANCELLED. ``CXV_PARENT_RUN_ID`` alone (generate, drift) i
 CLOSED, CLOSE_FAILED, MLFLOW_DOWN = "closed", "failed", "down"  # outcome of closing runs
 NOT_CLOSED = re.compile(r"(?:; )?mlflow run \S+ not closed \(\w+\)")
 CLOSE_RETRY_S = 60.0  # after a failed close, wait this long before the worker loop tries again
+
+
+class QueueLockTimeout(RuntimeError):
+    """The queue lock stayed busy for ``CXV_QUEUE_LOCK_TIMEOUT_S`` (a serve stage change)."""
+
+
+LOCK_TIMEOUT_ENV = "CXV_QUEUE_LOCK_TIMEOUT_S"
+LOCK_TIMEOUT_S = 900.0
+LOCK_POLL_S = 0.2
+HOLDER_FILE = "claims.holder"
+
+
+def lock_timeout_s() -> float:
+    """``CXV_QUEUE_LOCK_TIMEOUT_S`` (process env over ``.env``); default 900 s."""
+    raw = get_env_value(LOCK_TIMEOUT_ENV)
+    if raw is None:
+        return LOCK_TIMEOUT_S
+    try:
+        value = float(raw)
+    except ValueError:
+        value = 0.0
+    if not value > 0:
+        raise ValueError(f"{LOCK_TIMEOUT_ENV} must be a positive number of seconds, got {raw!r}")
+    return value
 
 
 class WorkerBusy(RuntimeError):
@@ -267,6 +293,7 @@ class JobQueue:
         self.unreadable: builtins.list[str] = []
         self._sampler: JobSampler | None = None
         self._clock: Callable[[], float] = time.monotonic  # injectable for tests
+        self._sleep: Callable[[float], None] = time.sleep  # injectable for tests
         self._scan_after: str | None = None  # job id a stopped close scan resumes after
         self._close_retry_at = 0.0  # monotonic time before which the loop does not retry a close
 
@@ -280,24 +307,92 @@ class JobQueue:
     def _cancel_path(self, job_id: str) -> Path:
         return self._job_dir(job_id) / "cancel"
 
+    def _lock_file(self) -> Path:
+        return self.root / "queue.lock"
+
+    def _holder_path(self) -> Path:
+        return self.root / HOLDER_FILE
+
+    def holder_text(self) -> str:
+        """Who holds the claim lock, from the marker ``hold_claims`` writes (no secrets)."""
+        try:
+            info = json.loads(self._holder_path().read_text(encoding="utf-8"))
+            started = datetime.fromtimestamp(float(info["started_at"]), UTC)
+            when = started.isoformat(timespec="seconds")
+            return f"{info['holder']} (pid {info['pid']}, since {when})"
+        except (OSError, ValueError, KeyError, TypeError):
+            return "unknown holder"
+
     @contextmanager
     def _locked(self) -> Iterator[None]:
-        with (self.root / "queue.lock").open("w") as fh:
-            fcntl.flock(fh, fcntl.LOCK_EX)
+        """The queue lock, waiting at most ``CXV_QUEUE_LOCK_TIMEOUT_S`` (default 900 s) and saying
+        once on stderr who holds it. Raises ``QueueLockTimeout``; never waits forever."""
+        timeout = lock_timeout_s()
+        with self._lock_file().open("w") as fh:
+            self._acquire(fh, timeout)
             try:
                 yield
             finally:
                 fcntl.flock(fh, fcntl.LOCK_UN)
 
+    def _acquire(self, fh: IO[str], timeout_s: float) -> None:
+        if self._flock_nb(fh):
+            return
+        sys.stderr.write(
+            f"queue lock is held by {self.holder_text()}: a serve stage change holds the queue "
+            f"lock; waiting up to {timeout_s:g} s\n"
+        )
+        deadline = self._clock() + timeout_s
+        while True:
+            self._sleep(LOCK_POLL_S)
+            if self._flock_nb(fh):
+                return
+            if self._clock() >= deadline:
+                raise QueueLockTimeout(
+                    f"queue lock still held by {self.holder_text()} after {timeout_s:g} s "
+                    f"(CXV_QUEUE_LOCK_TIMEOUT_S)"
+                )
+
+    @staticmethod
+    def _flock_nb(fh: IO[str]) -> bool:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+
     @contextmanager
-    def hold_claims(self) -> Iterator[None]:
-        """Hold the claim lock: the worker cannot claim a job, and submit/cancel wait, meanwhile.
+    def _try_locked(self) -> Iterator[bool]:
+        """The queue lock without waiting; yields False when it is busy (the worker polls again)."""
+        with self._lock_file().open("w") as fh:
+            if not self._flock_nb(fh):
+                yield False
+                return
+            try:
+                yield True
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+
+    @contextmanager
+    def hold_claims(self, holder: str = "serve set-stage") -> Iterator[None]:
+        """Hold the claim lock: the worker cannot claim a job (it polls again), and submit/cancel
+        wait, bounded by ``CXV_QUEUE_LOCK_TIMEOUT_S``, meanwhile.
 
         ``cxv serve set-stage uat`` uses it so that serve and a GPU job never overlap (unified
-        memory). ``list()`` and ``status()`` read without the lock, so they work inside.
+        memory). A marker file ``claims.holder`` (holder, pid, start time) names the holder for
+        those who wait; it is removed on exit. ``list()`` and ``status()`` read without the lock.
         """
         with self._locked():
-            yield
+            marker = self._holder_path()
+            marker.write_text(
+                json.dumps({"holder": holder, "pid": os.getpid(), "started_at": time.time()}),
+                encoding="utf-8",
+            )
+            try:
+                yield
+            finally:
+                with suppress(FileNotFoundError):
+                    marker.unlink()
 
     def _save(self, job: Job) -> None:
         path = self._job_dir(job.job_id) / "job.json"
@@ -375,8 +470,11 @@ class JobQueue:
             return job
 
     def _claim_next(self) -> Job | None:
-        """Mark the oldest queued job running (under the lock, so cancel cannot race it)."""
-        with self._locked():
+        """Mark the oldest queued job running (under the lock, so cancel cannot race it). A busy
+        lock (a serve stage change) returns None: the worker polls again, it never blocks."""
+        with self._try_locked() as got:
+            if not got:
+                return None
             for job in self.list():
                 if job.status == QUEUED:
                     job.status, job.started_at = RUNNING, time.time()

@@ -318,3 +318,13 @@ def test_parse_filter_version() -> None:
 def test_load_smoke_file() -> None:
     cfg = ss.load_smoke(Path(__file__).resolve().parents[2] / ss.SMOKE_PATH, "sys")
     assert 3 <= len(cfg.prompts) <= 5 and cfg.temperature == 0 and cfg.max_tokens == 256
+
+
+def test_queue_lock_timeout_is_a_refusal(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    from cx_voice.ops.queue import QueueLockTimeout
+
+    def busy() -> None:
+        raise QueueLockTimeout("queue lock still held by serve set-stage (pid 1)")
+
+    monkeypatch.setattr(rig.queue, "hold_claims", busy)
+    assert "queue lock still held" in refused(rig)

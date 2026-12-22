@@ -22,7 +22,7 @@ from cx_voice.common.config import load_serve_config
 from cx_voice.common.env import Settings, SettingsError, load_settings
 from cx_voice.ops.jobtrack import nvidia_smi_gpu_mem_gb, nvidia_smi_util
 from cx_voice.ops.launcher import capture_job_vars
-from cx_voice.ops.queue import Job, JobQueue, WorkerBusy, WorkerDeps
+from cx_voice.ops.queue import Job, JobQueue, QueueLockTimeout, WorkerBusy, WorkerDeps
 from cx_voice.ops.serve import ComposeServe
 
 EXIT_OK, EXIT_ERROR, EXIT_GATE_FAILED, EXIT_REFUSED = 0, 1, 2, 3
@@ -805,8 +805,8 @@ def queue_submit(
     settings = _settings()
     try:
         job = _queue(settings).submit(command, image, capture_job_vars(os.environ), max_seconds)
-    except ValueError as exc:
-        _emit({"status": "refused", "error": str(exc)}, 3)
+    except (ValueError, QueueLockTimeout) as exc:
+        _emit({"status": "refused", "error": str(exc)}, EXIT_REFUSED)
     out: dict[str, object] = {"job_id": job.job_id, "status": job.status, "image": job.image}
     if max_seconds is not None:
         out["max_seconds"] = max_seconds
@@ -836,6 +836,8 @@ def queue_cancel(job_id: str) -> None:
         job = _queue(_settings()).cancel(job_id)
     except KeyError as exc:
         _emit({"status": "error", "error": str(exc.args[0])}, EXIT_ERROR)
+    except (ValueError, QueueLockTimeout) as exc:
+        _emit({"status": "refused", "error": str(exc)}, EXIT_REFUSED)
     _emit(_job_json(job))
 
 

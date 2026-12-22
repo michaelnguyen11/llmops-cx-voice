@@ -42,7 +42,7 @@ from cx_voice.common.tracking import (
 from cx_voice.eval import output_filter
 from cx_voice.eval.output_filter import Grounding, filter_reply
 from cx_voice.eval.select_l1 import claims_human
-from cx_voice.ops.queue import RUNNING, Job
+from cx_voice.ops.queue import RUNNING, Job, QueueLockTimeout
 from cx_voice.ops.serve import ServeControl
 
 EXIT_OK, EXIT_ERROR, EXIT_REFUSED, EXIT_ROLLBACK_FAILED = 0, 1, 3, 4
@@ -211,7 +211,7 @@ def run_set_stage(
     (nothing changed); 4 the stage failed and the rollback failed too (serve state unknown)."""
     try:
         return _set_stage(deps, stage, tag, opts, log)
-    except (Refused, PromotionRefused, TrackingServerError) as exc:
+    except (Refused, PromotionRefused, TrackingServerError, QueueLockTimeout) as exc:
         return EXIT_REFUSED, {"status": "refused", "stage": stage, "tag": tag, "error": str(exc)}
     except TrackingError as exc:
         return EXIT_ERROR, {"status": "error", "stage": stage, "tag": tag, "error": str(exc)}

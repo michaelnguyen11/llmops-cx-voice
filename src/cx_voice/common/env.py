@@ -234,3 +234,12 @@ def get_secret(
     environ = os.environ if environ is None else environ
     value = environ.get(name) or _read_file(env_file, environ).get(name)
     return SecretStr(value) if value else None
+
+
+def get_env_value(
+    name: str, env_file: Path | None = None, environ: Mapping[str, str] | None = None
+) -> str | None:
+    """One optional non-secret knob that is not part of :class:`Settings` (process env over the
+    repo ``.env``), read at call time. ``None`` when unset or empty."""
+    environ = os.environ if environ is None else environ
+    return environ.get(name) or _read_file(env_file, environ).get(name) or None
