@@ -1,15 +1,21 @@
-# User-level unit (systemctl --user). Template: deploy/systemd/install.sh fills in @REPO@.
-# Runs the one-GPU queue worker (ADR-011). The worker filters the environment before it starts a
-# job, so loading the whole .env here does not leak server-side secrets into jobs.
+# User-level unit (systemctl --user). Template: deploy/systemd/install.sh fills in @CHECKOUT@
+# (the stable worker checkout, never a session worktree) and @ENV_FILE@ (the repo-root .env).
+# Runs the one-GPU queue worker and its memory watchdog (ADR-011). The worker mounts @CHECKOUT@
+# as /workspace for container jobs, so jobs run the checkout's code (job.json worker_git_sha).
+# Settings and secrets come only from @ENV_FILE@: CXV_ENV_FILE makes cxv read it, and
+# EnvironmentFile exposes the non-settings knobs the worker reads from its environment
+# (CXV_DOCKER_CMD). The worker filters the environment before it starts a job, so loading the
+# whole .env here does not leak server-side secrets into jobs.
 [Unit]
-Description=CX Voice one-GPU job queue worker
+Description=CX Voice one-GPU job queue worker (with memory watchdog)
 After=network-online.target
 
 [Service]
 Type=simple
-EnvironmentFile=@REPO@/.env
-WorkingDirectory=@REPO@
-ExecStart=@REPO@/.venv/bin/cxv queue worker
+EnvironmentFile=@ENV_FILE@
+Environment=CXV_ENV_FILE=@ENV_FILE@
+WorkingDirectory=@CHECKOUT@
+ExecStart=@CHECKOUT@/.venv/bin/cxv queue worker
 # mixed: SIGTERM the worker only (it stops the running job gracefully and restores serve),
 # then SIGKILL the whole cgroup on timeout, so job process groups never outlive the service.
 KillMode=mixed

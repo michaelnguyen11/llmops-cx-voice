@@ -106,15 +106,15 @@ CXV_SMOKE_REQUIRED=1 CXV_DOCKER_CMD="sg docker -c" uv run pytest -m smoke tests/
 
 - The queue must be idle. The CPU smoke runs outside `cxv queue`, so no memory watchdog guards it, and its `--memory 16g` cap is not proven to hold on unified memory (see "Memory caps on unified memory" below, `queue-and-watchdog.md` "Checks"). The test refuses to start each container (fails) while a container labelled `cxv.job` runs (`ops/launcher.py` `JOB_LABEL`) or a `job.json` under `$CXV_CACHE_DIR/queue/jobs/` is in status `running` (`ops/queue.py`). Don't submit jobs while it runs: the check happens at each container start, not throughout.
 - `CXV_SMOKE_REQUIRED=1` turns "docker or the image unavailable" from a skip (exit 0, the gate silently passing) into a failure. Always set it when the smoke is used as the gate.
-- What it runs: `scripts/gb10/smoke_opsd_tiny.py` in `cx-voice-swift:latest`, the real `swift rlhf` GKD path with the keys of `configs/swift/opsd-qwen35-4b.yaml` (plugins, `callbacks`, `log_completions`, LoRA, no `deepspeed`) and only sizes changed: a tiny random Qwen3.5 (4 layers, 3:1 linear/full attention like the 4B, real tokenizer from the HF cache, no download, `--network none`), 2 steps, the KL probe at start and every step (`probe_n: 2`, `gen_batch: 2`; the script writes these settings to its work dir and points the plugin at them with `CXV_OPSD_METRICS_SETTINGS`, so nothing under `configs/` is replaced; the queue never passes that variable, `tests/ops/test_launcher.py::test_opsd_settings_override_never_reaches_a_job`). Rows are v3d-shaped `opsd/voice` rows: the per-source system prompt (`student_system_for`), earlier user/assistant turns on some rows, `teacher_prompt` from `resources/persona.md`. Passes when both steps finish, `cxv/probe_kl`, `cxv/completion_*` and `cxv/completion_len_ratio` (completion length over the step-0 probe length, task 3.5; with `cxv/len_collapse_flag` in the real runs, which the smoke does not require) are in `logging.jsonl`, and the step-0 probe KL (`kl_step0` in `<output_dir>/cxv_probe.json`, written by the plugin) is below 1e-4. The checkout under test is mounted read-only at `/workspace` (never the queue's `worker-main`); all writes go to the pytest work dir; env files are masked as in the queue.
+- What it runs: `scripts/gb10/smoke_opsd_tiny.py` in `cx-voice-swift:latest`, the real `swift rlhf` GKD path with the keys of `configs/swift/opsd-qwen35-4b.yaml` (plugins, `callbacks`, `log_completions`, LoRA, no `deepspeed`) and only sizes changed: a tiny random Qwen3.5 (4 layers, 3:1 linear/full attention like the 4B, real tokenizer from the HF cache, no download, `--network none`), 2 steps, the KL probe at start and every step (`probe_n: 2`, `gen_batch: 2`; the script writes these settings to its work dir and points the plugin at them with `CXV_OPSD_METRICS_SETTINGS`, so nothing under `configs/` is replaced; the queue never passes that variable, `tests/ops/test_launcher.py::test_opsd_settings_override_never_reaches_a_job`). Rows are v3d-shaped `opsd/voice` rows: the per-source system prompt (`student_system_for`), earlier user/assistant turns on some rows, `teacher_prompt` from `resources/persona.md`. Passes when both steps finish, `cxv/probe_kl`, `cxv/completion_*` and `cxv/completion_len_ratio` (completion length over the step-0 probe length, task 3.5; with `cxv/len_collapse_flag` in the real runs, which the smoke does not require) are in `logging.jsonl`, and the step-0 probe KL (`kl_step0` in `<output_dir>/cxv_probe.json`, written by the plugin) is below 1e-4. The checkout under test is mounted read-only at `/workspace` (never the queue's worker checkout); all writes go to the pytest work dir; env files are masked as in the queue.
 - `test_opsd_smoke_mixed_rows` is an expected-failure test (it fails if it starts passing) that pins the mixed voice+base crash at the pinned ms-swift; `cxv train run` refuses a plain OPSD run with `opsd/base.jsonl` for the same reason (`MIXED_BASE_BROKEN` in `src/cx_voice/train/swift_compat.py`, task 3.1). The set holds the literal hash, so bumping `MSWIFT_PIN` lifts the refusal by itself: bump only after the test passes on the new commit, and invert or remove `tests/train/test_swift_compat.py::test_pinned_commit_is_marked_broken_for_mixed_rows` in the same PR.
 - `test_plugin_tests_in_image` runs `tests/test_opsd_metrics_plugin.py` inside the image with the same mounts and no network (torch, transformers and Qwen3.5 are there; on the host those tests skip). It fails if any test skips, and requires `test_completion_logits_qwen35_after_generate` (the 3.1 probe crash regression) to pass. The image has no pytest: every top-level entry the host venv's pure-Python `pytest`, `pluggy` and `iniconfig` distributions install (`pytest`, `_pytest`, `py.py`, `pluggy`, `iniconfig`, their `*.dist-info`) is mounted read-only (same CPython 3.12.3 in both).
-- GPU (colocate vLLM, CUDA kernels, the RANK env) runs as a queue job, never a direct `docker run --gpus` (one GPU, one job; the worker stops `cx-voice-serve` and runs the watchdog). The job's `/workspace` is the worker's checkout: the worker mounts the repo its `cxv` package was loaded from (`src/cx_voice/cli.py` `_worker_deps`, `repo = Path(__file__).resolve().parents[2]`), here `.claude/worktrees/worker-main`, a detached checkout with its own `.venv`, where a long-running `uv run cxv queue worker` was started (with `CXV_ENV_FILE=<repo root>/.env` and `CXV_DOCKER_CMD="sg docker -c"`). Put the worker on the commit under test first, only while no job is running:
+- GPU (colocate vLLM, CUDA kernels, the RANK env) runs as a queue job, never a direct `docker run --gpus` (one GPU, one job; the worker stops `cx-voice-serve` and runs the watchdog). The job's `/workspace` is the worker's checkout: the worker mounts the repo its `cxv` package was loaded from (`src/cx_voice/cli.py` `_worker_deps`, `repo = Path(__file__).resolve().parents[2]`), here the stable worker checkout `~/Desktop/workspace/llmops-cx-voice-worker` (a detached git worktree with its own `.venv`, run by the `cxv-queue` user service; see "Queue worker as a systemd user service" below; before 2026-12-22 it was `.claude/worktrees/worker-main` or a session worktree, started by hand). Put the worker on the commit under test first, only while no job is running:
 
   1. Wait until no job is `running` (`uv run cxv queue list`). Queued jobs will run on the new commit too: cancel or hold them if that matters.
-  2. Stop the worker: `systemctl --user stop cxv-queue` if it runs as the unit, else SIGTERM its `cxv queue worker` process (it would also stop a running job, hence step 1). To make sure it does not claim a queued job meanwhile, send the signal while holding `~/.cache/cx-voice/queue/queue.lock` (`flock`), after re-checking that nothing is `running`.
-  3. Move the checkout: `cd .claude/worktrees/worker-main && git status --short` (must be clean), `git fetch origin && git checkout --detach <sha under test> && uv sync --extra dev`.
-  4. Start the worker again the same way (`systemctl --user start cxv-queue`, or from `worker-main`: `CXV_ENV_FILE=<repo root>/.env CXV_DOCKER_CMD="sg docker -c" uv run cxv queue worker`, long-running, in its own terminal). Check `git -C .claude/worktrees/worker-main rev-parse HEAD` is the commit under test.
+  2. Stop the worker: `systemctl --user stop cxv-queue` (it would also stop a running job, hence step 1). To make sure it does not claim a queued job meanwhile, send the signal while holding `~/.cache/cx-voice/queue/queue.lock` (`flock`), after re-checking that nothing is `running`.
+  3. Move the checkout: `cd ~/Desktop/workspace/llmops-cx-voice-worker && git status --short` (must be clean), `git fetch origin && git checkout --detach <sha under test> && uv sync --extra dev`.
+  4. Start the worker again: `systemctl --user start cxv-queue`, then `systemctl --user is-active cxv-queue`. Check `git -C ~/Desktop/workspace/llmops-cx-voice-worker rev-parse HEAD` is the commit under test.
   5. Submit the smoke:
 
      ```bash
@@ -122,13 +122,62 @@ CXV_SMOKE_REQUIRED=1 CXV_DOCKER_CMD="sg docker -c" uv run pytest -m smoke tests/
      ```
 
      Pass: the job is `done` and its `output.log` ends with `smoke: PASS` (including the step-0 KL line). The mixed-rows case is checked on CPU only (the known gap fails the same way on both).
-  6. Afterwards put `worker-main` back on the commit the queue should run (usually `origin/main`) with steps 1-4.
+  6. Afterwards put the worker checkout back on the commit the queue should run (usually `origin/main`) with steps 1-4.
 
 - **The queued GPU smoke is a hard precondition before the next probe**, not only the CPU smoke. The CPU run blocks the CUDA kernels (`smoke_cpu_kernels.py`), so the GPU code paths of the probe forward are exercised only there.
 - Probe vs trainer forward inputs: the probe scores one sequence at a time through the template's `data_collator` in the trainer's template context, like the GKD trainer (`gkd_trainer.py:282-286`). For a one-sequence batch the Qwen-VL collator also adds packed-sequence keys `cu_seq_lens_q/k`, `max_length_q/k` (`swift/template/templates/qwen.py:559-561`, `swift/utils/transformers_utils.py:358-374`), which the trainer's batches (`per_device_train_batch_size` 4) never get, and `pre_forward_hook` passes them on (`swift/template/base.py:1872-1888`). On the GPU the linear-attention layers would then run fla's varlen kernel (`modeling_qwen3_5.py:518,531` pass `cu_seq_lens_q` as `cu_seqlens`), a path the training forwards never take and the CPU smoke cannot see (fla is blocked; the torch path ignores `cu_seqlens`). The plugin drops those keys (`PACKED_KEYS`, `tests/test_opsd_metrics_plugin.py::test_forward_inputs_drop_labels_and_packed_keys`): one sequence with `cu_seqlens = [0, T]` is the same computation, and the probe then runs the trainer's non-varlen kernels. Still unverified on the GPU until the queued smoke passes.
 - `test_opsd_smoke_voice_rows` and `test_plugin_tests_in_image` must pass. `test_opsd_smoke_mixed_rows` (one voice row and one `opsd/base.jsonl`-style row at batch 2, so every batch is mixed whatever the seed) is expected to fail on a known ms-swift gap and xfails only on that error: a micro-batch with both kinds encodes a teacher view for every sample (`swift/rlhf_trainers/gkd_helpers.py:65-76`); a base row has `teacher_messages=None` (`swift/rl_core/data.py:97-98,117`) and `replace_assistant_response_with_ids` raises `'NoneType' object is not reversible` (`swift/rlhf_trainers/utils.py:903`). The plain OPSD run feeds `opsd/base.jsonl` (`cx_voice/train/run.py:304`; 6,235 of 20,782 rows in the 3.1 probe) with batch 4, so it would hit this at step 1. Open: how base rows enter OPSD (spec 2.3, M3). [verified on CPU]
 - CPU differences (`--mode cpu`): `use_vllm: false` (vLLM needs the GPU), `use_cpu: true`, `ddp_backend: gloo` (accelerate chose MPI for the one-rank group and DDP's first broadcast failed with `IndexError: map::at`), and `scripts/gb10/smoke_cpu_kernels.py` blocks the CUDA-only `causal_conv1d` / `fla` kernels so transformers uses its torch paths. Not covered on CPU: colocate vLLM (rollouts, weight sync, `sleep_level`, the RANK env from `single_process_dist.py`), the CUDA kernels, bf16 GPU numerics, memory.
-- What the CPU smoke does not catch: a file missing from the queue worker's checkout (it mounts the checkout under test, not `worker-main`). The queued GPU smoke does catch it, since it runs from `worker-main`; check that `worker-main` is at the commit you tested.
+- What the CPU smoke does not catch: a file missing from the queue worker's checkout (it mounts the checkout under test, not the worker checkout). The queued GPU smoke does catch it, since it runs from the worker checkout; check that the worker checkout is at the commit you tested.
+
+## Queue worker as a systemd user service (R.13, 2026-12-22)
+
+The queue worker and its memory watchdog run as the `cxv-queue` systemd **user** unit, with linger on, so they survive a logout, a session ending and a reboot. Before this the worker ran by hand in a session shell (last in `.claude/worktrees/v3k-build`) and died with that session: then nothing guarded the next job against an OOM, which hangs the whole box.
+
+Setup on this box (no sudo, nothing in /etc):
+
+| What | Where |
+|---|---|
+| Unit (rendered) | `~/.config/systemd/user/cxv-queue.service` (template `deploy/systemd/cxv-queue.service`), enabled under `default.target` |
+| Code the worker runs | `~/Desktop/workspace/llmops-cx-voice-worker`: a detached git worktree of this repo, own `.venv` (`uv sync --extra dev --extra data`, same packages as the earlier hand-run worker). Container jobs mount it as `/workspace` |
+| Config and secrets | the repo-root `.env` only (`~/Desktop/workspace/llmops-cx-voice/.env`, mode 600): `EnvironmentFile=` plus `CXV_ENV_FILE=`. `CXV_DOCKER_CMD`, `CXV_MEM_FLOOR_GB=18` come from there |
+| Linger | `loginctl enable-linger user`: worked without sudo (polkit allows it for your own account) |
+| Logs | `journalctl --user -u cxv-queue`; per-job logs under `~/.cache/cx-voice/queue/jobs/<id>/` |
+
+Install or re-render (refuses a checkout under `.claude/worktrees/`, an env file under `/etc`, an env file others can read, and `CXV_MEM_FLOOR_GB` below 18):
+
+```bash
+deploy/systemd/install.sh ~/Desktop/workspace/llmops-cx-voice-worker            # enable + start
+deploy/systemd/install.sh --no-start ~/Desktop/workspace/llmops-cx-voice-worker # enable only
+```
+
+Daily checks:
+
+```bash
+systemctl --user status cxv-queue                       # active (running), NRestarts 0
+ls -l /proc/$(systemctl --user show cxv-queue -p MainPID --value)/fd | grep worker.lock
+git -C ~/Desktop/workspace/llmops-cx-voice-worker rev-parse --short HEAD   # code jobs run
+```
+
+Never start a second `cxv queue worker` by hand while the unit runs: it exits 3 (`worker.lock` held). To run different code, move the worker checkout (steps 1-4 under "Pre-probe gate" above), not a session worktree.
+
+Cut-over from a hand-run worker (done 2026-12-22): install with `--no-start`; check the unit's environment with a probe (`systemd-run --user --pipe -p EnvironmentFile=<.env> -p Environment=CXV_ENV_FILE=<.env> -p WorkingDirectory=<checkout> <checkout>/.venv/bin/cxv queue list`); take `~/.cache/cx-voice/queue/queue.lock` with `flock`, check that no `job.json` is `running`, SIGTERM the old worker's python process and release the lock; wait for it to exit; `systemctl --user start cxv-queue`; check it is active and holds `worker.lock`.
+
+### Reboot drill (do not reboot just to test it)
+
+Before a planned reboot:
+
+1. `uv run cxv queue list`: no job `running`. Hold or cancel queued jobs you do not want started right after boot (they start as soon as the worker comes up).
+2. `loginctl show-user "$USER" -p Linger` is `Linger=yes`, and `systemctl --user is-enabled cxv-queue` is `enabled`.
+3. `systemctl --user stop cxv-queue` (clean stop; it does not restart serve).
+
+After the reboot, before submitting anything (no login needed for the worker to start, but check):
+
+1. `systemctl --user is-active cxv-queue` is `active`; `journalctl --user -u cxv-queue -b` has no errors; `NRestarts` is 0.
+2. The worker holds `worker.lock` (daily check above) and runs from the worker checkout at the expected commit.
+3. A job that was `running` at a crash or power loss is marked failed when the worker starts (it fails leftovers under the worker lock). Check `cxv queue list` and resubmit if needed.
+4. The docker group applies (the user manager starts with the user's groups); if a job fails with a docker permission error, keep `CXV_DOCKER_CMD="sg docker -c"` in the `.env`.
+5. Serve and MLflow: MLflow compose comes up on its own (`restart` policy); serve stays down until the next job ends with a `uat` alias, or `make serve-up`.
 
 ## Unverified reports
 

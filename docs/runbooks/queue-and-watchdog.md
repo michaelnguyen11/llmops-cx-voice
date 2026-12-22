@@ -66,16 +66,24 @@ silently drops `max_seconds` (its `Job` does not know the field) and runs the jo
 
 ## Install the worker
 
-Needs `make setup` (so `.venv/bin/cxv` exists) and a `.env` (mode 600).
+The worker runs as the `cxv-queue` systemd user unit from a stable checkout (a detached git
+worktree outside `.claude/worktrees/`, with its own `.venv` from `make setup`), never from a
+session worktree, which goes away with its session. Config and secrets come only from the
+repo-root `.env` (mode 600): the unit loads it with `EnvironmentFile=` and sets `CXV_ENV_FILE`
+to it. Nothing goes in `/etc`.
 
 ```bash
-deploy/systemd/install.sh            # installs and starts the user unit cxv-queue
+deploy/systemd/install.sh [--env-file <repo root>/.env] [--no-start] <stable checkout>
 systemctl --user status cxv-queue
 journalctl --user -u cxv-queue -n 50
 ```
 
-The unit uses `EnvironmentFile=.env`; the worker filters the environment before each job.
-Running after logout or at boot needs linger, once (may need sudo):
+The installer refuses a checkout under `.claude/worktrees/`, an env file under `/etc` or readable
+by others, and `CXV_MEM_FLOOR_GB` below 18. `--no-start` enables the unit without starting it
+(cut-over from a hand-run worker; see `gb10-notes.md`, "Queue worker as a systemd user service",
+for the GB10 setup, the cut-over and the reboot drill). The worker filters the environment before
+each job. Running after logout or at boot needs linger, once (on the GB10 this worked without
+sudo):
 
 ```bash
 loginctl enable-linger "$USER"
