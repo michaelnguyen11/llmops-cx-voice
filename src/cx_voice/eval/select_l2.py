@@ -63,6 +63,7 @@ from cx_voice.common.judge import (
     JudgeItem,
     JudgeSpec,
     JudgeStore,
+    Mode,
     Scorer,
     Verdict,
     make_client,
@@ -267,8 +268,10 @@ class CallLedger:
     (any comparison) is refused while one holds it.
     """
 
-    def __init__(self, runs_dir: Path) -> None:
-        self.root = runs_dir / "eval-select"
+    def __init__(self, runs_dir: Path, subdir: str = "eval-select") -> None:
+        """``subdir``: the ledger's directory under ``runs_dir`` (``eval-gate`` for the gate L2
+        judge, task 4.2: its own ledger, never shared with selection)."""
+        self.root = runs_dir / subdir
         self.path = self.root / LEDGER_FILE
         self._lock_path = self.root / "calls.lock"
 
@@ -279,7 +282,7 @@ class CallLedger:
             try:
                 fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise JudgeError("another selection judge run holds the call ledger") from None
+                raise JudgeError(f"another judge run holds the call ledger {self.path}") from None
             try:
                 yield
             finally:
@@ -451,6 +454,98 @@ class Judging:
         }
 
 
+@dataclass(frozen=True)
+class ItemRun:
+    """What :func:`run_items` returns: verdicts by ``custom_id`` and the call usage."""
+
+    verdicts: dict[str, Verdict]
+    items: int
+    items_judged: int
+    """Items answered by a call made in this run (stored verdicts excluded)."""
+    items_stored: int
+    calls: int
+    """Real invocations this run (retries included)."""
+    calls_total: int
+    """Real invocations for the ledger key across all runs."""
+    capped: frozenset[str]
+    """``custom_id`` of the items left unjudged because the next chunk could pass the ceiling."""
+
+
+def run_items(
+    items: Sequence[JudgeItem],
+    scorer: Scorer,
+    ledger: CallLedger,
+    key: str,
+    *,
+    observer: JudgeObserver,
+    ceiling: int,
+    mode: Mode = "sync",
+) -> ItemRun:
+    """Judge ``items`` under the ledger ``key``: never more than ``ceiling`` real invocations
+    for that key across runs, every call traced.
+
+    The store is the scorer's own (``scorer.store``); stored verdicts cost nothing. Items are
+    judged in chunks sized so that even if every item used its worst case (``MAX_ATTEMPTS``
+    invocations for ``claude_cli``, 1 for the API) the ceiling holds; each chunk is reserved at
+    that worst case and reconciled to the real count in a ``finally`` (a usage-limit pause, a
+    login error or a crash gives back what was not used; only a SIGKILL leaves an over-count).
+    Items left when the next chunk could pass the ceiling stay unjudged (``capped``). Refuses
+    before any call when the ceiling leaves no room for one item. ``mode`` is the scorer's run
+    mode (``sync``, or ``batch`` for the Message Batches API).
+    """
+    if observer.sample < 1.0 or observer.sink is None:
+        raise JudgeError("L2 traces every call: the observer needs a sink and sample 1.0")
+    spec: JudgeSpec | None = getattr(scorer, "spec", None)
+    if spec is not None and spec.batch_size != 1:
+        raise JudgeError("L2 needs batch_size 1 (one call per judge item)")
+    store: JudgeStore | None = getattr(scorer, "store", None)
+    worst = CLI_MAX_ATTEMPTS if isinstance(scorer, ClaudeCliJudge) else 1
+    digest = spec.digest() if spec is not None else None
+    previous = getattr(scorer, "observer", None)
+    if hasattr(scorer, "observer"):
+        scorer.observer = observer
+    verdicts: dict[str, Verdict] = {}
+    calls = judged = 0
+    try:
+        with ledger.hold():
+            todo: list[JudgeItem] = []
+            for it in items:
+                hit = store.get(it) if store is not None else None
+                if hit is None:
+                    todo.append(it)
+                else:
+                    verdicts[it.custom_id] = hit
+            stored = len(verdicts)
+            if todo and ledger.made(key) + worst > ceiling:
+                raise CapExceeded(
+                    f"comparison {key}: {ledger.made(key)} real calls made, ceiling "
+                    f"{ceiling}: {len(todo)} judge items cannot be run"
+                )
+            while todo:
+                k = min(len(todo), (ceiling - ledger.made(key)) // worst)
+                if k <= 0:
+                    break
+                chunk, todo = todo[:k], todo[k:]
+                ledger.add(key, k * worst, digest)
+                before, snap = observer.calls, _snapshot(scorer)
+                try:
+                    got = scorer.run(chunk, mode=mode)
+                    verdicts |= got
+                    judged += sum(1 for it in chunk if it.custom_id in got)
+                finally:
+                    real = _real_calls(scorer, observer, snap, before, k * worst)
+                    if worst == 1 and sys.exc_info()[0] is not None:
+                        real += 1  # the API call that raised is never recorded by the observer
+                    ledger.add(key, real - k * worst)
+                    calls += real
+            capped = frozenset(it.custom_id for it in todo)
+            total = ledger.made(key)
+    finally:
+        if hasattr(scorer, "observer"):
+            scorer.observer = previous
+    return ItemRun(verdicts, len(items), judged, stored, calls, total, capped)
+
+
 def judge_pairs(
     pairs: Sequence[Pair],
     scorer: Scorer,
@@ -461,15 +556,11 @@ def judge_pairs(
     item_budget: int = ITEM_BUDGET,
     ceiling: int = CALL_CEILING,
     prompt_version: int = PROMPT_VERSION,
+    mode: Mode = "sync",
 ) -> Judging:
     """Both orders of every pair: at most ``item_budget`` items, never more than ``ceiling`` real
-    invocations for the ledger key ``candidate`` (the comparison) across runs.
+    invocations for the ledger key ``candidate`` (the comparison) across runs (:func:`run_items`).
 
-    The store is the scorer's own (``scorer.store``); stored verdicts cost nothing. Items are
-    judged in chunks sized so that even if every item used its worst case (``MAX_ATTEMPTS``
-    invocations for ``claude_cli``, 1 for the API) the ceiling holds; each chunk is reserved at
-    that worst case and reconciled to the real count in a ``finally`` (a usage-limit pause, a
-    login error or a crash gives back what was not used; only a SIGKILL leaves an over-count).
     Items left when the next chunk could pass the ceiling stay unjudged (``reason: ceiling``) and
     the report is incomplete. Refuses before any call when the pairs need more than
     ``item_budget`` items, or when the ceiling leaves no room for one item. ``prompt_version``
@@ -478,67 +569,26 @@ def judge_pairs(
     """
     if len({p.item_id for p in pairs}) != len(pairs):
         raise JudgeError("pair item ids must be unique")
-    if observer.sample < 1.0 or observer.sink is None:
-        raise JudgeError("selection L2 traces every call: the observer needs a sink and sample 1.0")
-    spec: JudgeSpec | None = getattr(scorer, "spec", None)
-    if spec is not None and spec.batch_size != 1:
-        raise JudgeError("selection L2 needs batch_size 1 (one call per judge item)")
-    store: JudgeStore | None = getattr(scorer, "store", None)
-    worst = CLI_MAX_ATTEMPTS if isinstance(scorer, ClaudeCliJudge) else 1
     plan = _items(pairs, prompt_version)
     if len(plan) > item_budget:
         raise CapExceeded(
             f"{len(plan)} judge items for {len(pairs)} prompts > item budget {item_budget}"
         )
-    digest = spec.digest() if spec is not None else None
-    previous = getattr(scorer, "observer", None)
-    if hasattr(scorer, "observer"):
-        scorer.observer = observer
-    verdicts: dict[str, Verdict] = {}
-    calls = judged = 0
-    try:
-        with ledger.hold():
-            todo: list[JudgeItem] = []
-            for _, _, it in plan:
-                hit = store.get(it) if store is not None else None
-                if hit is None:
-                    todo.append(it)
-                else:
-                    verdicts[it.custom_id] = hit
-            stored = len(verdicts)
-            if todo and ledger.made(candidate) + worst > ceiling:
-                raise CapExceeded(
-                    f"comparison {candidate}: {ledger.made(candidate)} real calls made, ceiling "
-                    f"{ceiling}: {len(todo)} judge items cannot be run"
-                )
-            while todo:
-                k = min(len(todo), (ceiling - ledger.made(candidate)) // worst)
-                if k <= 0:
-                    break
-                chunk, todo = todo[:k], todo[k:]
-                ledger.add(candidate, k * worst, digest)
-                before, snap = observer.calls, _snapshot(scorer)
-                try:
-                    got = scorer.run(chunk, mode="sync")
-                    verdicts |= got
-                    judged += sum(1 for it in chunk if it.custom_id in got)
-                finally:
-                    real = _real_calls(scorer, observer, snap, before, k * worst)
-                    if worst == 1 and sys.exc_info()[0] is not None:
-                        real += 1  # the API call that raised is never recorded by the observer
-                    ledger.add(candidate, real - k * worst)
-                    calls += real
-            capped = {it.custom_id for it in todo}
-            total = ledger.made(candidate)
-    finally:
-        if hasattr(scorer, "observer"):
-            scorer.observer = previous
+    run = run_items(
+        [it for _, _, it in plan],
+        scorer,
+        ledger,
+        candidate,
+        observer=observer,
+        ceiling=ceiling,
+        mode=mode,
+    )
     answers: dict[tuple[str, str], Answer] = {}
     for p, order, it in plan:
-        if it.custom_id in capped:
+        if it.custom_id in run.capped:
             answers[(p.item_id, order)] = Answer(reason="ceiling", retryable=False)
         else:
-            answers[(p.item_id, order)] = _answer(verdicts.get(it.custom_id))
+            answers[(p.item_id, order)] = _answer(run.verdicts.get(it.custom_id))
     none = Answer()
     results = [
         PairResult(
@@ -550,7 +600,15 @@ def judge_pairs(
         )
         for p in pairs
     ]
-    return Judging(results, len(plan), judged, stored, calls, total, len(capped))
+    return Judging(
+        results,
+        len(plan),
+        run.items_judged,
+        run.items_stored,
+        run.calls,
+        run.calls_total,
+        len(run.capped),
+    )
 
 
 # --- report ----------------------------------------------------------------------------------
@@ -686,6 +744,7 @@ __all__ = [
     "FLIP_WARN",
     "PROMPT_VERSION",
     "ITEM_BUDGET",
+    "ItemRun",
     "Judging",
     "CallLedger",
     "CapExceeded",
@@ -701,5 +760,6 @@ __all__ = [
     "load_system",
     "sign_test_p",
     "make_judge",
+    "run_items",
     "system_sha256",
 ]

@@ -431,11 +431,18 @@ def _submit_lock(root: Path) -> Iterator[None]:
 
 
 def submit_replies(
-    deps: RunDeps, side: Side, selection: Path, manifest: Mapping[str, Any], parent: str, log: Log
+    deps: RunDeps,
+    side: Side,
+    selection: Path,
+    manifest: Mapping[str, Any],
+    parent: str,
+    log: Log,
+    task: str = TASK,
 ) -> None:
     """Submit (once) the ``swift infer`` job for one side. A queued or running job is reused, a
     done one when its replies are complete; a failed, cancelled, unknown or done-but-short job is
-    resubmitted."""
+    resubmitted. ``task`` is the job's ``cxv.task`` unless the environment sets one (the gate L2
+    judge, task 4.2, passes its own)."""
     prior = _gen_state(side)
     if prior is not None and side.resolved is not None:
         params = prior.get("params") or {}
@@ -474,7 +481,7 @@ def submit_replies(
         raise Refused("selection file changed while preparing inputs")
     (side.gen_dir / REPLIES_FILE).unlink(missing_ok=True)  # ms-swift appends to result_path
     ctx = context_tags()
-    ctx.setdefault("cxv.task", TASK)
+    ctx.setdefault("cxv.task", task)
     env = {k: v for k, v in capture_job_vars(_environ()).items() if k != "MLFLOW_RUN_ID"}
     env.update(job_context_env(ctx))
     env["CXV_PARENT_RUN_ID"] = parent
