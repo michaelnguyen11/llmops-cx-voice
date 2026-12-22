@@ -40,14 +40,15 @@ counted ``low_score_target``). When a conversation carries score meta (``turn_sc
 ``unscored_target``). Conversations without any score meta keep every target with
 ``score: None``. This mirrors ``score.sft_target_indices`` (not imported: ``score`` pulls in the
 anthropic SDK, which host-side formatting must not need). ``SFTRow.score`` is the turn's own score.
-Post-action replies (agent, tool, agent): the row holds the whole assistant run since the last
-user message, with the action as a ``tool`` message, and the target is the last reply. ms-swift
-treats a tool message as a round start for ``last_round`` (``swift/template/utils.py:181-186``)
-and pairs it with the preceding assistant message (``swift/template/base.py:1439``), so the
-pre-action reply is context there and has its own row. Tool turns elsewhere and turns without
-text are not context. History always starts with a customer message (ms-swift pairs
-``messages[2i]`` with ``messages[2i + 1]``, ``swift/loss_scale/base.py:100``), so leading agent
-turns are dropped from it. No reasoning fields (thinking off).
+Post-action replies (tool, agent): every tool turn after the first customer message is in the
+history as a ``tool_call`` message plus its ``tool`` result (:func:`history_messages`), and the
+target is the reply after it. ms-swift treats a tool message as a round start for ``last_round``
+(``swift/template/utils.py:181-186``) and pairs it with the assistant message before it, here the
+call (``swift/template/base.py:1439``), so the call and any pre-action reply are context there; a
+pre-action reply has its own row. Turns without text are not context. History always starts with
+a customer message (ms-swift pairs ``messages[2i]`` with ``messages[2i + 1]``,
+    ``swift/loss_scale/base.py:100``), so leading agent turns are dropped from it. No reasoning
+    fields (thinking off).
 
 The student system message (spec 2.6) depends on the row kind. Plain SFT rows and ``voice`` eval
 items, and OPSD ``voice`` rows (from dataset v3d, so OPSD trains from the SFT model's own
@@ -221,28 +222,54 @@ def _macro_turns(conv: Conversation) -> frozenset[int]:
 
 
 def history_messages(turns: Sequence[Turn], system: str | None = None) -> list[Message]:
-    """Chat messages for ``turns``: empty turns dropped, same-role turns merged.
+    """Chat messages for ``turns``: empty turns dropped, same-role chat turns merged.
 
-    The history starts with a customer message (leading agent turns are dropped). A ``tool``
-    turn (an ABCD action) becomes a ``tool`` message only right after an assistant or tool
-    message, the order ms-swift's agent template pairs (``swift/template/base.py:1439``);
-    elsewhere it is dropped. ``system`` defaults to the shared student prompt
+    The history starts with a customer message (earlier agent and tool turns are dropped). Every
+    later ``tool`` turn (an ABCD action) becomes a ``tool_call`` message (:func:`_history_call`)
+    and the ``tool`` message with its result, wherever it stands. ms-swift would also accept a
+    bare ``tool`` message after a customer message (it folds it into the query,
+    ``swift/template/base.py:389``); the call is kept because a served tool result always follows
+    a call, and because the action name and values often say what the result text does not. The
+    call is context only: ``last_round`` starts after the last ``tool`` message
+    (``swift/template/utils.py:181``).
+    ``system`` defaults to the shared student prompt
     (:func:`~cx_voice.common.prompts.student_system`); ``""`` means no system message.
     """
     if system is None:
         system = student_system()
-    merged: list[tuple[MessageRole, str]] = []
+    out: list[Message] = []
     for t in turns:
-        role = _ROLE.get(t.role, "tool" if t.role == "tool" else None)
         text = t.text.strip()
-        if role is None or not text:
+        if not text:
             continue
-        if merged and merged[-1][0] == role:
-            merged[-1] = (role, merged[-1][1] + "\n" + text)
-        elif role == "user" or (merged and (role == "assistant" or merged[-1][0] == "assistant")):
-            merged.append((role, text))
-    out = [Message(role=r, content=c) for r, c in merged]
+        if t.role == "tool":
+            if out:
+                out += [_history_call(t), Message(role="tool", content=text)]
+            continue
+        role = _ROLE[t.role]
+        if out and out[-1].role == role:
+            out[-1] = Message(role=role, content=f"{out[-1].content}\n{text}")
+        elif out or role == "user":
+            out.append(Message(role=role, content=text))
     return [Message(role="system", content=system), *out] if system else out
+
+
+_ACTION_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+UNKNOWN_ACTION = "support-action"
+"""Call name of a tool turn without a usable action name: no ``action``, or a name that redaction
+rewrote ("pull-up-Sanchez")."""
+
+
+def _history_call(turn: Turn) -> Message:
+    """The ``tool_call`` message of a ``tool`` turn: the action name and its values."""
+    action = turn.action or {}
+    name = str(action.get("name") or "")
+    values = [str(v).strip() for v in action.get("values") or [] if str(v).strip()]
+    call = {
+        "name": name if _ACTION_NAME.fullmatch(name) else UNKNOWN_ACTION,
+        "arguments": {"values": values} if values else {},
+    }
+    return Message(role="tool_call", content=json.dumps(call, sort_keys=True, ensure_ascii=False))
 
 
 def _starts_round(msgs: Sequence[Message]) -> bool:
@@ -546,14 +573,13 @@ def _voice_contexts(
 ) -> list[tuple[int, list[Message]]]:
     """``(target turn index, student-view history)`` for each usable agent target.
 
-    The history ends on a user message or, for a post-action reply (agent, tool, agent), on the
-    tool message: the whole assistant run since the last user message is in the row and the
-    target is its last reply (``last_round``, see :func:`_starts_round`). ``min_score`` drops
-    targets scored below it (``None``: no score filter, used for eval). ``system`` overrides the
-    per-source system prompt (``None``: :func:`student_system_for`). ``drop_channel_move`` drops a
-    target of a :data:`CHANNEL_MOVE_FILTER_SOURCES` source that is a channel move (checked last,
-    counted ``channel_move_target`` and ``channel_move_target.<source>``; earlier turns stay
-    context).
+    The history ends on a user message or, for a post-action reply (tool, agent), on the tool
+    message: everything since the last user message is in the row and the target is its last reply
+    (``last_round``, see :func:`_starts_round`). ``min_score`` drops targets scored below it
+    (``None``: no score filter, used for eval). ``system`` overrides the per-source system prompt
+    (``None``: :func:`student_system_for`). ``drop_channel_move`` drops a target of a
+    :data:`CHANNEL_MOVE_FILTER_SOURCES` source that is a channel move (checked last, counted
+    ``channel_move_target`` and ``channel_move_target.<source>``; earlier turns stay context).
     """
     out: list[tuple[int, list[Message]]] = []
     if system is None:
