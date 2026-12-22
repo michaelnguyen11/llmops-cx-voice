@@ -327,7 +327,7 @@ def test_pass_registers_and_sets_candidate(world: World) -> None:
     assert all(c["pass"] is True for c in out["checks"])
     t = world.tracker
     assert t.get_alias("qwen35-4b", "candidate") == out["version"]
-    tags = t.get_version_tags("qwen35-4b", out["version"])
+    tags = t.get_version("qwen35-4b", out["version"]).tags
     assert tags["cxv.train.run_id"] == CAND
     assert tags["cxv.adapter_path"] == f"runs/{CAND}"
     assert tags["cxv.filter_version"] == FILTER_VERSION
@@ -356,7 +356,7 @@ def test_rerun_registers_nothing_and_is_logged(world: World) -> None:
     tags = world.tracker.get_run_tags(second["gate_run_id"])
     assert tags["cxv.gate.rerun_of"] == first["gate_run_id"]
     # the version still names the first gate run
-    version_tags = world.tracker.get_version_tags("qwen35-4b", first["version"])
+    version_tags = world.tracker.get_version("qwen35-4b", first["version"]).tags
     assert version_tags["cxv.gate.run_id"] == first["gate_run_id"]
 
 
@@ -366,7 +366,7 @@ def test_alias_elsewhere_logs_a_new_gate_run_then_moves_alias(world: World) -> N
     code, second = run(world)
     assert code == 0 and second["rerun_of"] is None
     assert world.tracker.get_alias("qwen35-4b", "candidate") == first["version"]
-    tags = world.tracker.get_version_tags("qwen35-4b", first["version"])
+    tags = world.tracker.get_version("qwen35-4b", first["version"]).tags
     assert tags["cxv.gate.run_id"] == second["gate_run_id"] != first["gate_run_id"]
 
 
@@ -655,7 +655,7 @@ def test_version_tag_is_the_reports_filter_version(world: World) -> None:
     _edit_brand(world, lambda d: d["filter"].update({"version": floor}))
     code, out = run(world)
     assert code == 0
-    tags = world.tracker.get_version_tags("qwen35-4b", out["version"])
+    tags = world.tracker.get_version("qwen35-4b", out["version"]).tags
     assert tags["cxv.filter_version"] == floor
 
 

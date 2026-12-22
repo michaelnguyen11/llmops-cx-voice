@@ -817,7 +817,7 @@ def register_candidate(
         ADAPTER_TAG: path,
         "cxv.filter_version": str(report["filter_version"]),
     }
-    existing = tracker.get_version_tags(deps.base_name, version)
+    existing = tracker.get_version(deps.base_name, version).tags
     differs = [k for k, v in expected.items() if k in existing and existing[k] != v]
     if differs:
         raise Refused(f"version {version} already carries different tags: {', '.join(differs)}")
@@ -877,7 +877,7 @@ def champion_source(deps: RunDeps, champion: str) -> str:
     version = tracker.get_alias(deps.base_name, "champion")
     if version is None:
         return "declared"
-    found = tracker.get_version_tags(deps.base_name, version).get("cxv.train.run_id")
+    found = tracker.get_version(deps.base_name, version).tags.get("cxv.train.run_id")
     if found != champion:
         raise Refused(
             f"--champion {champion} is not the registry champion (version {version}, "

@@ -46,11 +46,6 @@ from cx_voice.eval.secret_ask import (
     sentence_ranges,
 )
 
-MIN_CERTIFIED_FILTER_VERSION: Final = "of-7"
-"""The oldest ``FILTER_VERSION`` whose ``filter_reply`` output still equals the current one: the
-gate (``cxv gate run``) accepts a brand-swap report certified by this version or a newer one.
-Any bump that changes ``filter_reply`` output must raise it to the new version."""
-
 FILTER_VERSION: Final = "of-8"  # of-8 (task 1.6): offers_secret precision (data build only)
 # of-7 (task 1.6 follow-up 3): account-noun precision
 # of-6 (task 1.6 follow-up 2): work email, account-tied files
