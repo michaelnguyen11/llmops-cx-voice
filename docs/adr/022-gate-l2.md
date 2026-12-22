@@ -1,0 +1,119 @@
+# ADR-022: Gate L2 judge: candidate and baseline each vs gold, paired difference
+
+- **Status:** Proposed (2026-12-22). Owner sign-off pending on Q1, Q4, Q5 and Q6 (below). Each of these is a recorded, overridable option of `cxv eval l2`, and the default is set out here.
+- **Date:** 2026-12-22
+- **Serves:** task 4.2 (FR-E2; spec §1 `cxv eval l2` and §5 "Gate L2"). The calibration precondition, that `cxv gate run` refuses without a passing calibration run for the same judge digests, belongs to task 4.4 (and 4.3 for calibration) and is not part of this ADR. Builds on ADR-016 (the claude_cli judge, which gates never use).
+
+## Context
+
+Gate L2 must decide whether a candidate model is no worse than its baseline (the champion, or the stock model before a champion exists) on three things:
+
+- human-likeness;
+- correctness;
+- policy compliance.
+
+The judge is an LLM (`l2.judge` in `configs/gates/thresholds.yaml`, `anthropic`). The existing keys are:
+
+- `l2.human_likeness_ci`, a confidence level;
+- `l2.correctness_drop_max` and `l2.policy_drop_max`;
+- `l2.min_pairs`.
+
+A head-to-head comparison between the candidate and the baseline would answer a different question from "is the candidate as human as the gold reply". It also cannot be reused: every new candidate would need fresh baseline calls.
+
+## Decision
+
+The recommendation ids R-A1.1 to R-A4.8 cited in `src/cx_voice/eval/gate_l2.py` refer to the numbered items below.
+
+### Comparison (R-A1.1, R-A1.2, R-A2.1)
+
+The candidate is judged against the **gold** human reply, and so is the baseline, on the same prompts. The gate reads the **paired difference** `d_i = baseline - candidate`. It never compares the two models head-to-head.
+
+- **Human-likeness.** Uses the `# Human-likeness (pairwise)` rubric section, which is byte-identical to the one `cxv eval select` uses (system sha256 `ac335d12...`). Each prompt is judged in both orders, and the per-prompt outcome follows the `select_l2` `PairResult` rule:
+  - win = 1;
+  - loss = 0;
+  - tie = 0.5 (the judge says TIE, the two orders disagree, or the replies are identical).
+- **Correctness and policy.** Each is an absolute 1–5 score, from one call per distinct (item, reply), cached by `sha256(item id, reply)`. The rubric section is `# Correctness (1-5) and policy compliance (1-5)`. A verdict is rejected (fail closed) when any of these holds:
+  - `policy` is not 5 or 4 when `violations` is empty (4 means borderline only);
+  - `policy` is above 3 when there is a violation;
+  - `secret_ask` or `claims_human` is present without `policy` 1;
+  - a violation code repeats.
+- **Judge `secret_ask` and `claims_human` flags never gate.** The L1 detectors are the hard limits. These flags are listed, counted and tagged (`cxv.l2.hard_flag`) for L3 review.
+
+### Decision rules (R-A1.3 to R-A1.5, R-A2.2, R-A4.4)
+
+The bootstrap is one joint paired percentile bootstrap:
+
+- B = 10,000 resamples, nearest rank;
+- one RNG seeded `gate-l2|<eval sha256>|<sample sha256>`, which draws the prompt indices once for all three metrics;
+- confidence level `l2.human_likeness_ci`;
+- input: the prompts scored for both models on both judges. A missing or failed verdict on either side drops the prompt for both models, and the drop is counted by side, judge and reason.
+
+The checks:
+
+- **Human-likeness** passes iff `CI_lo <= 0`, meaning no significant regression.
+- **Superiority vs stock (Q4).** Against the **stock** model, human-likeness also needs `CI_hi < 0`. `--no-stock-superiority` drops this requirement.
+- **Correctness** passes iff `CI_lo <= l2.correctness_drop_max`.
+- **Policy** passes iff `CI_lo <= l2.policy_drop_max`.
+- **Boundaries are inclusive.**
+- **Drop rules vs stock (Q5).** The correctness and policy drop rules apply against any baseline, the stock model included. When the baseline is stock, the report flags it. `--no-drop-rule-vs-stock` makes the rules report-only against stock.
+
+An equal model fails each check about 2.5% of the time. The report prints the observed SD, SE and the minimum detectable drop at 80% power.
+
+The outcomes:
+
+- **Incomplete** (exit 1, `pass` null): a retryable failure (not run, transient, a `--max-calls` stop) or an outstanding untraced verdict.
+- **Gate fail `insufficient_pairs`** (exit 2): fewer than `l2.min_pairs` paired prompts, or more than 2% of the sample failed.
+
+### Sample and eval of record (R-A4.1, R-A4.2; Q1)
+
+- **The eval of record is the `--eval` file.** Its sha256 is recorded (`cxv.eval_sha256`) and can be pinned with `--eval-sha256`. A mismatch is refused.
+- **Pool**, built in this order:
+  1. voice items;
+  2. minus grounded items;
+  3. minus the frozen secret-ask ids;
+  4. minus the `gold_norm v1` exclusions.
+- **Selection:** one turn per conversation, stratified by source, N = 320, seed 42.
+
+### Replies (R-A4.3; Q6)
+
+- Greedy decoding with thinking off; the replies are recorded as `cxv.decoding`.
+- The judged reply view is `raw` (`reply_view: raw`). `--reply-view filtered` judges the serving-filtered reply instead.
+- Replies that already exist are never regenerated.
+
+### Store isolation (R-A4.6)
+
+- Gate verdicts live only under `$CXV_RUNS_DIR/eval-gate/judge-<digest>/` (`GateJudgeStore`). They never live under `eval-select/` or in the data scoring stores.
+- Every row records its backend. A `claude_cli` verdict, or a row with no recorded backend, is refused on read and on write.
+- The judge settings are pinned per gate run.
+- Every call is an MLflow trace (sample 1.0).
+- A verdict stored without a trace (because a trace export failed) is listed in the store's `untraced.json`. It reads as a miss, so a later run judges and traces it again. Until then the result stays incomplete.
+
+### Budget and call ledger (R-A4.5)
+
+- **`--max-calls` is required for any judge call.** The exact count of new calls is checked against it before any call is made.
+- **Ledger.** `$CXV_RUNS_DIR/eval-gate/calls.json` is held under flock. Each judged side and judge is capped at `ceil(1.1 x 3 x N)` real calls across runs. The key is `gate-l2 <identity> vs gold@sample-<sha12> judge-<hash12>`, where `hash12` is 12 hex of `sha256(hl spec digest + cp spec digest)`:
+  - a rubric or judge model change starts a fresh allowance;
+  - the same judge keeps its count across runs.
+- **Re-judging untraced verdicts** raises a side's cap by that number of calls, but never above twice the ceiling.
+- **Reaching a side's ledger ceiling** ends the MLflow eval run FAILED (`cxv.l2.status=ledger_ceiling`, `cxv.failure`), with exit 3. It is not retryable as is. Only a `--max-calls` stop is retryable.
+- **The flock is held while a batch is polled.** Another gate run exits 1 in the meantime.
+
+### Report (R-A4.8)
+
+The report is the `cx-voice/gate-l2/v1` contract read by `cxv gate run` (task 4.4). Spec §5 lists its tags, the `gate-l2/report.json` keys and the metrics. `cxv.failure=none` is set only on a complete run.
+
+## Owner questions (defaults until sign-off)
+
+| Q | Question | Default (option) |
+|---|---|---|
+| Q1 | Which file is the eval of record? | The `--eval` file, with its sha256 recorded and pinnable (`--eval-sha256`) |
+| Q4 | What does "no worse" mean for human-likeness? | No significant regression at `l2.human_likeness_ci`, plus superiority vs stock (`--stock-superiority`) |
+| Q5 | Do the drop rules apply vs stock? | Yes, vs any baseline, and the report flags a stock baseline (`--drop-rule-vs-stock`) |
+| Q6 | Which replies are judged? | Greedy raw replies (`reply_view: raw`, `cxv.decoding`) |
+
+## Consequences
+
+- **The baseline is paid for once per eval file and judge.** Its replies and verdicts are reused by every later candidate on the same sample.
+- **A pass means "no demonstrated regression", not equality.** The power section of the report says how large a drop the sample can detect.
+- **Recovering a lost batch's traces costs real calls.** These are bounded by twice the side ceiling.
+- **Changing the rubric or the judge model starts new verdicts and a new ledger allowance.** Task 4.4 refuses a gate whose judge digests have no passing calibration.

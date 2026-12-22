@@ -55,9 +55,12 @@ instead of the Batch API (twice the price).
 | Code | Meaning |
 |---|---|
 | 0 | Gate passed, stock report finished, dry run, jobs submitted or replies ready |
-| 1 | Incomplete (retryable judge failures, budget stop, untraced calls), jobs failed, or an error: re-run |
+| 1 | Incomplete (retryable judge failures, a `--max-calls` stop, untraced verdicts), jobs failed, another judge run holds the ledger, or an error: re-run |
 | 2 | A gate check failed, including `insufficient_pairs` (fewer than `l2.min_pairs` paired prompts, or over 2% of the sample failed); also Typer usage errors |
-| 3 | Refused: no `--max-calls`, too few calls allowed, eval sha256 mismatch, a `claude_cli` verdict in the gate store, changed judge settings, bad options |
+| 3 | Refused: no `--max-calls`, too few calls allowed, eval sha256 mismatch, a `claude_cli` verdict in the gate store, changed judge settings, bad options, or a side's **ledger ceiling** reached (the eval run ends FAILED, `cxv.l2.status=ledger_ceiling`; not retryable as is, ask the owner) |
+
+Only a `--max-calls` stop is retryable by re-running with a larger `--max-calls`. A ledger ceiling
+stop is the per-side spend cap across runs: re-running with the same judge hits it again.
 
 ## Where things are
 
@@ -67,8 +70,17 @@ instead of the Batch API (twice the price).
 - Verdicts: `$CXV_RUNS_DIR/eval-gate/judge-<digest>/` (one store for the pairwise judge, one for
   the scores). Never copy verdicts from `eval-select/` or a data scoring store: the gate refuses
   `claude_cli` verdicts and rows without a recorded backend.
-- Call ledger: `$CXV_RUNS_DIR/eval-gate/calls.json` (per judged side, `ceil(1.1 x 3 x N)` across
-  runs).
+- Call ledger: `$CXV_RUNS_DIR/eval-gate/calls.json`, key
+  `gate-l2 <identity> vs gold@sample-<sha12> judge-<hash12>` (`hash12` from both judge spec
+  digests): `ceil(1.1 x 3 x N)` real calls per judged side and judge across runs. A rubric or
+  judge model change starts a new key with a fresh allowance; the same judge keeps its count.
+  The ledger flock is held for the whole judging of a side, **including while a batch is
+  polled** (minutes to hours): any other gate run (or `cxv eval select` L2 on the same ledger
+  directory) exits 1 with "another judge run holds the call ledger" meanwhile. Wait and re-run.
+- Untraced verdicts: when a trace export fails, the verdicts already stored without a trace are
+  listed in `judge-<digest>/untraced.json`; they read as misses, so the next run judges and traces
+  them again (allowed over the side's ceiling by that many calls, never above twice it). The
+  result stays incomplete (exit 1, `untraced_total` > 0) until then.
 - MLflow: eval run `l2-<cand>-vs-<base>` under the candidate's training run, or
   `baseline-stock-<model>-<eval sha8>` (top level, `cxv.kind=eval_baseline`); artifacts
   `gate-l2/report.json`, `gate-l2/summary.md`, `gate-l2/exemplars.json`; one trace per judge call.

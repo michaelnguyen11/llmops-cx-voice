@@ -121,7 +121,7 @@ Owner decision (2026-12-08): remove everything from the previous setup and rebui
 | # | Task | Est. | Status |
 |---|---|---|---|
 | 4.1 | L1 checks; replies via queued `swift infer`; IFEval via `swift eval`. Sweep selection set (`cx_voice.eval.select_set`, owner-delegated sweep) | 2.5 | In progress |
-| 4.2 | L2 pairwise judge (Claude), both orders, traces, bootstrap intervals. Sweep selection L2 (`select_l2`, `cxv eval select`). Gate L2 (`gate_l2`, `cxv eval l2`): candidate and baseline vs gold, correctness / policy rubric, joint paired bootstrap, isolated `eval-gate/` store, `--max-calls` spend guard, stock baseline report mode | 2.5 | In review (gate L2 built and tested with fakes; no real judge call yet, owner questions Q1, Q4-Q6 defaulted as options) |
+| 4.2 | L2 pairwise judge (Claude), both orders, traces, bootstrap intervals. Sweep selection L2 (`select_l2`, `cxv eval select`). Gate L2 (`gate_l2`, `cxv eval l2`): candidate and baseline vs gold, correctness / policy rubric, joint paired bootstrap, isolated `eval-gate/` store, `--max-calls` spend guard, stock baseline report mode (ADR-022, Proposed) | 2.5 | In review (gate L2 built and tested with fakes; no real judge call yet, owner questions Q1, Q4-Q6 defaulted as options) |
 | 4.3 | Calibration: ~100 labelled pairs, kappa, position bias. `cxv eval calibrate` (`cx_voice.eval.calibrate`, runbook `judge-calibration.md`) | 1.5 | In progress: pairwise done; score calibration follows 4.2 |
 | 4.4 | `cxv gate run`; stock Qwen3.5-4B baseline report | 1.5 | In progress: `eval/gate.py` collects evidence, decides, registers and sets `candidate` (needs the 4.2 L2 and 4.3 calibration runs to pass); the stock baseline L2 report is the 4.2 run's `baseline` identity |
 
