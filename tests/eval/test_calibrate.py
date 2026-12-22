@@ -456,7 +456,9 @@ def test_zero_cost_full_store_makes_no_call_and_writes_the_contract(
     assert jv["confusion"]["matrix"] == [[2, 0, 0], [1, 1, 0], [0, 0, 2]]
     want = cal.cohen_kappa([1, 0, 0, 0.5, 1, 0.5], [1, 0, 0, 0.5, 1, 0])
     assert jv["kappa_w"] == pytest.approx(want)
-    assert rep["pass"] is (jv["kappa_w"] >= 0.61)
+    assert rep["pass"] is False  # 6 pairs < MIN_CALIBRATION_PAIRS, whatever kappa says
+    assert any("6 judged pairs < 100" in r for r in rep["fail_reasons"])
+    assert any("no missing verdict" in r for r in rep["pass_reasons"])
     for key in ("human", "judge_vs_human", "position"):
         assert key in rep
     json.dumps(rep, allow_nan=False)  # no NaN anywhere
@@ -724,6 +726,64 @@ def test_low_human_alpha_is_reported_as_ceiling_limited(tmp_path: Path) -> None:
     h = cal.analyse(labels, results, seed="s", resamples=20)["human"]
     assert h["alpha"] is not None and h["alpha"] < 0.61
     assert h["ceiling_limited"] is True and "ceiling-limited" in h["note"]
+
+
+# --- pass rule: kappa, no missing, minimum pairs ---------------------------------------------
+
+
+def perfect(n: int, tmp_path: Path, store: JudgeStore, *, skip: int = 0) -> Path:
+    """``n`` pairs on which the judge and all three annotators agree (kappa_w = 1); the last
+    ``skip`` pairs have no stored verdict."""
+    rows = [pair(f"p{i}", three(["cand" if i % 2 else "ref"] * 3)) for i in range(n)]
+    for i, r in enumerate(rows[: n - skip]):
+        put(store, r, *(("A", "B") if i % 2 else ("B", "A")))
+    return write(tmp_path / f"perfect-{n}-{skip}.jsonl", rows)
+
+
+def test_decide_rule() -> None:
+    ok, why, bad = cal.decide(0.61, 100, 0)
+    assert ok and not bad and len(why) == 3
+    assert cal.decide(0.61, 99, 0)[0] is False
+    assert cal.decide(0.95, 150, 1)[0] is False
+    assert cal.decide(0.6099, 100, 0)[0] is False
+    ok, _, bad = cal.decide(None, 0, 3)
+    assert not ok and len(bad) == 3 and "kappa_w undefined" in bad
+    assert cal.MIN_CALIBRATION_PAIRS == 100
+
+
+@pytest.mark.parametrize(
+    ("n", "skip", "passed", "reason"),
+    [
+        (99, 0, False, "99 judged pairs < 100"),
+        (100, 0, True, None),
+        (101, 1, False, "1 pairs missing a judge verdict"),
+    ],
+)
+def test_pass_boundary_on_pairs_and_missing(
+    settings: Settings,
+    tracker: Tracker,
+    tmp_path: Path,
+    n: int,
+    skip: int,
+    passed: bool,
+    reason: str | None,
+) -> None:
+    labels = perfect(n, tmp_path, gate_store(settings), skip=skip)
+    code, out = run(settings, tracker, labels, resamples=50)
+    assert code == 0, out
+    rep = report_of(out)
+    assert rep["judge_vs_human"]["kappa_w"] == pytest.approx(1.0)
+    assert rep["pass"] is passed and out["pass"] is passed
+    assert rep["n_pairs"] == n - skip and rep["n_missing"] == skip
+    assert rep["rule"]["min_pairs"] == 100 and rep["rule"]["n_missing_max"] == 0
+    if reason is None:
+        assert rep["fail_reasons"] == []
+    else:
+        assert any(reason in r for r in rep["fail_reasons"])
+    r = tracker.client.get_run(out["mlflow_run_id"])
+    assert r.data.tags["cxv.calibrate.pass"] == str(passed).lower()
+    assert r.data.metrics["calibrate.n_pairs"] == float(n - skip)
+    assert r.data.metrics["calibrate.n_missing"] == float(skip)
 
 
 # --- CLI -------------------------------------------------------------------------------------

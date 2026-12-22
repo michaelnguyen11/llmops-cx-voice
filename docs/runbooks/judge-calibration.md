@@ -14,7 +14,7 @@ Scope today: the **pairwise human-likeness** judge only. Score rows (correctness
 There is no sheet generator yet. A `--prepare` step is open question Q7 for the owner. Until then, build the file by hand or with a one-off script, outside git, under `$CXV_RUNS_DIR/calibration/`.
 
 Recommended composition (design B.1):
-- **100 pairs**, all candidate vs gold. These are the gate's comparison type.
+- **At least 100 distinct pairs** (the pass rule needs 100 judged non-repeat pairs), all candidate vs gold. These are the gate's comparison type.
   - Draw them from stored `vs human@gold-v1` select comparisons, so their verdicts are already in a judge store.
   - Stratify by source (proportional) and spread them across candidates.
 - **About 10 repeat pairs.** Each one shows a pair again in the swapped slot order. It sets `repeat_of` to the original `pair_id` and copies its item, context, replies and prompt version byte for byte.
@@ -63,7 +63,7 @@ uv run cxv eval calibrate --labels $CXV_RUNS_DIR/calibration/labels-v1.jsonl \
 - Without `--store`, the default store is the `eval-select` store for `claude_cli`, and the gate store `$CXV_RUNS_DIR/eval-gate/judge-<digest>/` for `anthropic` (the default backend).
 - The store is opened **read-only**: nothing is written to it and no judge is called.
   - A verdict the store lacks is listed under `missing_by_reason` and lowers `n_pairs`.
-  - Read `n_pairs` and `n_missing` before you trust the kappa.
+  - Any missing verdict fails the run (`fail_reasons`); fill the gaps from the store or with an approved API run (section 3).
 - Exit codes: 0 when the report is written (pass or fail), 1 on an error or an incomplete run, 3 when refused.
 - Output:
   - the MLflow run `calibrate-<labels sha8>` (top-level, tag `cxv.calibrate.pass`);
@@ -98,9 +98,11 @@ uv run cxv eval calibrate --labels $CXV_RUNS_DIR/calibration/labels-v1.jsonl \
 - **Human-human first.** Check Krippendorff's alpha and the mean pairwise kappa_w.
   - If alpha is below 0.61, the report sets `ceiling_limited: true`: the judge cannot reliably beat noisy humans.
   - The fallback criterion is the owner's decision (design Q2). Do not change the threshold yourself.
-- **Pass rule.** The judge passes if `judge_vs_human.kappa_w` (linear-weighted, judge's both-orders outcome vs human majority-else-tie) is at least 0.61.
-  - This is a point estimate, and 0.61 itself passes.
-  - The CI is shown but does not gate. At n = 100 it spans about ±0.13.
+- **Pass rule.** `pass` is true only when every check holds; `fail_reasons` lists the ones that did not:
+  - `judge_vs_human.kappa_w` (linear-weighted, judge's both-orders outcome vs human majority-else-tie) is at least 0.61. This is a point estimate, and 0.61 itself passes. The CI is shown but does not gate; at n = 100 it spans about ±0.13.
+  - `n_missing` is 0: every non-repeat pair has a judge outcome. A zero-cost run with gaps can still be read for the numbers, but it does not pass.
+  - `n_pairs` (judged non-repeat pairs) is at least 100 (`MIN_CALIBRATION_PAIRS`). Repeat rows do not count, so label at least 100 distinct pairs plus the repeats.
+  - The run is complete: no retryable failure, every call traced.
 - **Below 0.61.** Iterate on the rubric (spec §5), then re-run. A rubric change changes the HL system sha256, which means new verdicts and new calls (owner approval).
 - **Win-rate bias** is judge minus human win rate. The gate consumes win rates, so a large bias matters even when kappa passes.
 - **Position bias** is reported, never failed: the both-orders rule is order-symmetric. Compare the judge's flip rate with the human flip rate from the repeats.

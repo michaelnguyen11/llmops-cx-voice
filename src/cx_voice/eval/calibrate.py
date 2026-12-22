@@ -18,7 +18,10 @@ categories).
   linear-weighted Cohen's kappa of every annotator pair and their mean, the flip rate on repeats.
 - Judge-human (primary): linear-weighted kappa between the judge's **both-orders combined
   outcome** (``PairResult.kind``: win 1, loss 0, judge_tie / disagree / identical 0.5, the exact
-  gate rule) and the human consensus. **Pass iff kappa_w >= 0.61** (point estimate, inclusive).
+  gate rule) and the human consensus, threshold 0.61 (point estimate, inclusive).
+- **Pass** (:func:`decide`) iff kappa_w >= 0.61 **and** no pair misses a judge verdict **and**
+  at least ``MIN_CALIBRATION_PAIRS`` (100) judged non-repeat pairs **and** the run is complete;
+  the report lists ``pass_reasons`` and ``fail_reasons``.
   Also: unweighted 3-class kappa, decisive-only 2-class kappa, raw agreement, 3x3 confusion, the
   judge as one more rater, the per-order kappa (one judge call in the slot order each annotator
   saw, vs that annotator), the win-rate bias (judge minus consensus) and detection accuracy.
@@ -86,6 +89,9 @@ TASK: Final = "4.3"
 FORMAT: Final = "cx-voice/calibrate/v1"
 KAPPA_MIN: Final = 0.61
 """Judge-human linear-weighted kappa needed to pass (spec 5, "iterate while < 0.61"); inclusive."""
+MIN_CALIBRATION_PAIRS: Final = 100
+"""Judged non-repeat pairs needed to pass (design B.1 composition: 100 pairs). A module constant,
+not a thresholds key: it is part of what "a passing calibration" means."""
 ALPHA_CEILING: Final = 0.61
 """Human-human alpha below this makes the judge criterion ceiling-limited (owner decides, Q2)."""
 RESAMPLES: Final = 10_000
@@ -451,6 +457,31 @@ def passes(kappa: float | None, threshold: float = KAPPA_MIN) -> bool:
     return kappa is not None and kappa >= threshold - _EPS
 
 
+def decide(
+    kappa: float | None, n_pairs: int, n_missing: int, *, min_pairs: int = MIN_CALIBRATION_PAIRS
+) -> tuple[bool, list[str], list[str]]:
+    """The pass rule: kappa_w >= :data:`KAPPA_MIN` (inclusive) **and** no missing verdict **and**
+    at least ``min_pairs`` judged non-repeat pairs. Returns ``(pass, pass_reasons,
+    fail_reasons)``; ``pass`` is true iff ``fail_reasons`` is empty."""
+    ok: list[str] = []
+    bad: list[str] = []
+    if kappa is None:
+        bad.append("kappa_w undefined")
+    elif passes(kappa):
+        ok.append(f"kappa_w {kappa:.4f} >= {KAPPA_MIN}")
+    else:
+        bad.append(f"kappa_w {kappa:.4f} < {KAPPA_MIN}")
+    if n_missing == 0:
+        ok.append("no missing verdict")
+    else:
+        bad.append(f"{n_missing} pairs missing a judge verdict (n_missing must be 0)")
+    if n_pairs >= min_pairs:
+        ok.append(f"{n_pairs} judged pairs >= {min_pairs}")
+    else:
+        bad.append(f"{n_pairs} judged pairs < {min_pairs}")
+    return not bad, ok, bad
+
+
 def percentile_ci(stats: Sequence[float], level: float = CI_LEVEL) -> list[float] | None:
     """Nearest-rank percentile interval, the rule of ``select_l2.bootstrap_mean``."""
     if not stats:
@@ -718,7 +749,8 @@ def analyse(
     }
     judge_vs_human = {
         "rule": f"kappa_w (linear) of the judge's combined outcome vs the human consensus >= "
-        f"{KAPPA_MIN} (point estimate, inclusive)",
+        f"{KAPPA_MIN} (point estimate, inclusive); overall pass also needs n_missing 0 and "
+        f">= {MIN_CALIBRATION_PAIRS} judged pairs",
         "threshold": KAPPA_MIN,
         "n": len(js),
         "kappa_w": kappa_w,
@@ -763,8 +795,11 @@ def analyse(
     }
     position = position_stats([it.result for it in items])
     position["human_flip_rate"] = human["flip"]["rate"]
+    passed, pass_reasons, fail_reasons = decide(kappa_w, len(scored), len(items) - len(scored))
     return {
-        "pass": passes(kappa_w),
+        "pass": passed,
+        "pass_reasons": pass_reasons,
+        "fail_reasons": fail_reasons,
         "n_pairs": len(scored),
         "n_missing": len(items) - len(scored),
         "human": human,
@@ -1025,6 +1060,8 @@ def summary_md(report: Mapping[str, Any]) -> str:
         f"- Pairs scored {report['n_pairs']}, missing {report['n_missing']} "
         f"({_counts(report['missing_by_reason']) or 'none'}).",
         f"- Status: {report['status']}.",
+        f"- Pass reasons: {'; '.join(report['pass_reasons']) or 'none'}.",
+        f"- Fail reasons: {'; '.join(report['fail_reasons']) or 'none'}.",
         "",
         "## Human-human",
         "",
@@ -1042,7 +1079,8 @@ def summary_md(report: Mapping[str, Any]) -> str:
         "## Judge vs human consensus",
         "",
         f"- **kappa_w (linear) {_fmt(jv['kappa_w'])}** {_ci(jv['kappa_w_ci95'])}, threshold "
-        f"{KAPPA_MIN} (point estimate, inclusive): **{'pass' if report['pass'] else 'fail'}**.",
+        f"{KAPPA_MIN} (point estimate, inclusive): "
+        f"**{'met' if passes(jv['kappa_w']) else 'not met'}**.",
         f"- Unweighted kappa {_fmt(jv['kappa_unweighted'])}; decisive-only kappa "
         f"{_fmt(jv['kappa_decisive'])} (n {jv['n_decisive']}); raw agreement "
         f"{_fmt(jv['raw_agreement'])}; per-order kappa_w {_fmt(jv['per_order']['kappa_w'])} "
@@ -1313,6 +1351,12 @@ def _finish(
     untraced = usage.verdicts_seen - usage.traced if usage else 0
     complete = usage is None or (usage.retryable == 0 and untraced == 0)
     passed = bool(stats["pass"]) and complete
+    pass_reasons = list(stats["pass_reasons"])
+    fail_reasons = list(stats["fail_reasons"])
+    if complete:
+        pass_reasons.append("run complete (no retryable failure, every call traced)")
+    else:
+        fail_reasons.append("run incomplete (retryable failure or untraced call)")
     notes: list[str] = []
     backends = dict(sorted(read.backends.items()))
     if any(b != opts.judge_backend for b in backends):
@@ -1334,6 +1378,14 @@ def _finish(
         "task": TASK,
         "status": "finished" if complete else "incomplete",
         "pass": passed,
+        "pass_reasons": pass_reasons,
+        "fail_reasons": fail_reasons,
+        "rule": {
+            "kappa_w_min": KAPPA_MIN,
+            "min_pairs": MIN_CALIBRATION_PAIRS,
+            "n_missing_max": 0,
+            "complete": True,
+        },
         "mlflow_run_id": run_id,
         "labels": {
             "file": labels.path.name,
@@ -1410,6 +1462,7 @@ __all__ = [
     "ALPHA_CEILING",
     "FORMAT",
     "KAPPA_MIN",
+    "MIN_CALIBRATION_PAIRS",
     "CalibrateOptions",
     "GateLedger",
     "LabelError",
@@ -1422,6 +1475,7 @@ __all__ = [
     "analyse",
     "cohen_kappa",
     "consensus",
+    "decide",
     "gate_store_dir",
     "human_value",
     "item_bootstrap",
