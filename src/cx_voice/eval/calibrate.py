@@ -20,8 +20,10 @@ categories).
   outcome** (``PairResult.kind``: win 1, loss 0, judge_tie / disagree / identical 0.5, the exact
   gate rule) and the human consensus, threshold 0.61 (point estimate, inclusive).
 - **Pass** (:func:`decide`) iff kappa_w >= 0.61 **and** no pair misses a judge verdict **and**
-  at least ``MIN_CALIBRATION_PAIRS`` (100) judged non-repeat pairs **and** the run is complete;
-  the report lists ``pass_reasons`` and ``fail_reasons``.
+  at least ``MIN_CALIBRATION_PAIRS`` (100) judged non-repeat pairs **and** at least 2
+  annotators on every non-repeat pair with human alpha defined **and** every non-repeat pair
+  against a ``human:`` reference **and** the run is complete (no retryable failure, no untraced
+  call, no stop at the call ceiling); the report lists ``pass_reasons`` and ``fail_reasons``.
   Also: unweighted 3-class kappa, decisive-only 2-class kappa, raw agreement, 3x3 confusion, the
   judge as one more rater, the per-order kappa (one judge call in the slot order each annotator
   saw, vs that annotator), the win-rate bias (judge minus consensus) and detection accuracy.
@@ -90,6 +92,11 @@ FORMAT: Final = "cx-voice/calibrate/v1"
 KAPPA_MIN: Final = 0.61
 """Judge-human linear-weighted kappa needed to pass (spec 5, "iterate while < 0.61"); inclusive."""
 MIN_CALIBRATION_PAIRS: Final = 100
+MIN_LABELS_PER_PAIR: Final = 2
+"""Annotators needed on every non-repeat pair: one annotator has no human-human agreement."""
+HUMAN_REF_PREFIX: Final = "human:"
+"""Every non-repeat pair's ``reference_ref`` must name the gold human reply (the gate's
+comparison is candidate vs gold)."""
 """Judged non-repeat pairs needed to pass (design B.1 composition: 100 pairs). A module constant,
 not a thresholds key: it is part of what "a passing calibration" means."""
 ALPHA_CEILING: Final = 0.61
@@ -295,6 +302,19 @@ def load_labels(path: Path) -> Labels:
                 )
             seen_score[row.score_id] = n
             scores.append(row)
+    first_line: dict[tuple[int, str, str, str], int] = {}
+    for p in pairs:
+        if p.repeat_of is not None:
+            continue
+        key = (p.judge_prompt_version, p.item_id, p.candidate, p.reference)
+        ln = seen_pair[p.pair_id]
+        if key in first_line:
+            raise LabelError(
+                f"line {ln}: pair {p.pair_id!r} duplicates the pair on line {first_line[key]} "
+                "(same judge_prompt_version, item_id, candidate and reference); a pair shown "
+                "again must be a repeat_of row"
+            )
+        first_line[key] = ln
     by_id = {p.pair_id: p for p in pairs}
     for p in pairs:
         if p.repeat_of is None:
@@ -458,11 +478,21 @@ def passes(kappa: float | None, threshold: float = KAPPA_MIN) -> bool:
 
 
 def decide(
-    kappa: float | None, n_pairs: int, n_missing: int, *, min_pairs: int = MIN_CALIBRATION_PAIRS
+    kappa: float | None,
+    n_pairs: int,
+    n_missing: int,
+    *,
+    min_labels_seen: int = MIN_LABELS_PER_PAIR,
+    alpha: float | None = 1.0,
+    non_human_refs: int = 0,
+    min_pairs: int = MIN_CALIBRATION_PAIRS,
 ) -> tuple[bool, list[str], list[str]]:
     """The pass rule: kappa_w >= :data:`KAPPA_MIN` (inclusive) **and** no missing verdict **and**
-    at least ``min_pairs`` judged non-repeat pairs. Returns ``(pass, pass_reasons,
-    fail_reasons)``; ``pass`` is true iff ``fail_reasons`` is empty."""
+    at least ``min_pairs`` judged non-repeat pairs **and** every non-repeat pair labelled by at
+    least :data:`MIN_LABELS_PER_PAIR` annotators (``min_labels_seen``: the fewest on any pair)
+    with human alpha defined **and** every non-repeat pair against a ``human:`` reference.
+    Returns ``(pass, pass_reasons, fail_reasons)``; ``pass`` is true iff ``fail_reasons`` is
+    empty."""
     ok: list[str] = []
     bad: list[str] = []
     if kappa is None:
@@ -479,6 +509,21 @@ def decide(
         ok.append(f"{n_pairs} judged pairs >= {min_pairs}")
     else:
         bad.append(f"{n_pairs} judged pairs < {min_pairs}")
+    if min_labels_seen >= MIN_LABELS_PER_PAIR:
+        ok.append(f"every pair has >= {MIN_LABELS_PER_PAIR} annotators")
+    else:
+        bad.append(f"a pair has {min_labels_seen} annotator(s) < {MIN_LABELS_PER_PAIR} per pair")
+    if alpha is not None:
+        ok.append(f"human alpha defined ({alpha:.4f})")
+    else:
+        bad.append("human alpha undefined (no human-human agreement to compare with)")
+    if non_human_refs == 0:
+        ok.append(f"every reference_ref starts with {HUMAN_REF_PREFIX}")
+    else:
+        bad.append(
+            f"{non_human_refs} pairs have a reference_ref not starting with {HUMAN_REF_PREFIX} "
+            "(calibration is candidate vs gold)"
+        )
     return not bad, ok, bad
 
 
@@ -721,7 +766,7 @@ def analyse(
     boot = item_bootstrap(
         len(items), _resample_stats(items), seed=seed or "calibrate", resamples=resamples
     )
-    human_ref = [it for it in scored if (it.row.reference_ref or "").startswith("human:")]
+    human_ref = [it for it in scored if (it.row.reference_ref or "").startswith(HUMAN_REF_PREFIX)]
     j_rate, h_rate = _mean(js), _mean(hs)
     ceiling = alpha is not None and alpha < ALPHA_CEILING
     human = {
@@ -795,7 +840,16 @@ def analyse(
     }
     position = position_stats([it.result for it in items])
     position["human_flip_rate"] = human["flip"]["rate"]
-    passed, pass_reasons, fail_reasons = decide(kappa_w, len(scored), len(items) - len(scored))
+    passed, pass_reasons, fail_reasons = decide(
+        kappa_w,
+        len(scored),
+        len(items) - len(scored),
+        min_labels_seen=min((len(it.human) for it in items), default=0),
+        alpha=alpha,
+        non_human_refs=sum(
+            not (it.row.reference_ref or "").startswith(HUMAN_REF_PREFIX) for it in items
+        ),
+    )
     return {
         "pass": passed,
         "pass_reasons": pass_reasons,
@@ -1268,6 +1322,7 @@ def _run(
         "cxv.eval": "calibrate",
         "cxv.calibrate.scope": "pairwise",
         "cxv.calibrate.pass": "false",  # true only once a finished report passes
+        "cxv.calibrate.complete": "false",
         "cxv.labels_sha256": labels.sha256,
         "cxv.judge.model": spec.model,
         "cxv.judge.hl_system_sha256": hl_sha,
@@ -1285,7 +1340,14 @@ def _run(
         )  # fmt: skip
     except BaseException:
         with suppress(Exception):  # never mask the original error
-            tracker.set_tags(run_id, {"cxv.calibrate.pass": "false", "cxv.failure": "error"})
+            tracker.set_tags(
+                run_id,
+                {
+                    "cxv.calibrate.pass": "false",
+                    "cxv.calibrate.complete": "false",
+                    "cxv.failure": "error",
+                },
+            )
             tracker.finish_run(run_id, ok=False)
         raise
 
@@ -1349,14 +1411,20 @@ def _finish(
     seed = f"calibrate|{labels.sha256}"
     stats = analyse(labels, read.results, seed=seed, resamples=resamples)
     untraced = usage.verdicts_seen - usage.traced if usage else 0
-    complete = usage is None or (usage.retryable == 0 and untraced == 0)
+    complete = usage is None or (
+        usage.retryable == 0 and untraced == 0 and usage.stopped_at_ceiling == 0
+    )
     passed = bool(stats["pass"]) and complete
     pass_reasons = list(stats["pass_reasons"])
     fail_reasons = list(stats["fail_reasons"])
     if complete:
-        pass_reasons.append("run complete (no retryable failure, every call traced)")
+        pass_reasons.append(
+            "run complete (no retryable failure, every call traced, no ceiling stop)"
+        )
     else:
-        fail_reasons.append("run incomplete (retryable failure or untraced call)")
+        fail_reasons.append(
+            "run incomplete (retryable failure, untraced call or stopped at the call ceiling)"
+        )
     notes: list[str] = []
     backends = dict(sorted(read.backends.items()))
     if any(b != opts.judge_backend for b in backends):
@@ -1384,6 +1452,9 @@ def _finish(
             "kappa_w_min": KAPPA_MIN,
             "min_pairs": MIN_CALIBRATION_PAIRS,
             "n_missing_max": 0,
+            "min_labels_per_pair": MIN_LABELS_PER_PAIR,
+            "human_alpha_defined": True,
+            "reference_ref_prefix": HUMAN_REF_PREFIX,
             "complete": True,
         },
         "mlflow_run_id": run_id,
@@ -1463,6 +1534,7 @@ __all__ = [
     "FORMAT",
     "KAPPA_MIN",
     "MIN_CALIBRATION_PAIRS",
+    "MIN_LABELS_PER_PAIR",
     "CalibrateOptions",
     "GateLedger",
     "LabelError",

@@ -18,7 +18,7 @@ Recommended composition (design B.1):
   - Draw them from stored `vs human@gold-v1` select comparisons, so their verdicts are already in a judge store.
   - Stratify by source (proportional) and spread them across candidates.
 - **About 10 repeat pairs.** Each one shows a pair again in the swapped slot order. It sets `repeat_of` to the original `pair_id` and copies its item, context, replies and prompt version byte for byte.
-- **3 annotators per pair**, with ids `a1`, `a2`, `a3`. Never use names or emails; the schema accepts only `a<digits>`.
+- **3 annotators per pair** (at least 2 on every pair, or the run cannot pass), with ids `a1`, `a2`, `a3`. Never use names or emails; the schema accepts only `a<digits>`.
 - Randomise the slot order per annotator per pair (a seeded coin), and record it as `shown_a`.
 - Copy the texts **exactly as the judge saw them**: the gold after gold_norm, and the same `judge_prompt_version` as the source comparison (version 2 for comparisons started after task 4.3's escape fix).
   - Calibrate re-renders the prompt and matches the stored sha256.
@@ -38,11 +38,12 @@ One pairwise row (one line in the file):
 
 - `answer` is the slot the annotator picked as written by a real human agent: `A`, `B` or `TIE`.
 - `confidence` (1-3) is optional.
-- `reference_ref` starting with `human:` marks a gold reference. The report's detection accuracy uses only those rows.
+- `reference_ref` must start with `human:` on every non-repeat pair: calibration is candidate vs gold, like the gate. Any other reference fails the run.
+- Each distinct pair appears once as a non-repeat row. The same `(judge_prompt_version, item_id, candidate, reference)` under a second `pair_id` is refused (exit 3, naming both lines); show it again only as a `repeat_of` row.
 
 A bad file is refused (exit 3), and the error names the line. Refused cases:
 - an unknown field;
-- a duplicate `pair_id`, or an annotator twice on one pair;
+- a duplicate `pair_id`, a duplicate pair under a new `pair_id`, or an annotator twice on one pair;
 - an `answer` other than A/B/TIE, or a missing `shown_a`;
 - a non-pseudonymous annotator id;
 - a repeat that differs from its original;
@@ -64,7 +65,8 @@ uv run cxv eval calibrate --labels $CXV_RUNS_DIR/calibration/labels-v1.jsonl \
 - The store is opened **read-only**: nothing is written to it and no judge is called.
   - A verdict the store lacks is listed under `missing_by_reason` and lowers `n_pairs`.
   - Any missing verdict fails the run (`fail_reasons`); fill the gaps from the store or with an approved API run (section 3).
-- Exit codes: 0 when the report is written (pass or fail), 1 on an error or an incomplete run, 3 when refused.
+  - A stored `refused` verdict (the judge declined that prompt) is permanent: it is never re-judged, so it blocks passing until you remove that pair from the labels.
+- Exit codes: 0 when the report is written (pass or fail); 1 on an error or an incomplete run; 3 when refused, including MLflow unreachable or rejecting the login.
 - Output:
   - the MLflow run `calibrate-<labels sha8>` (top-level, tag `cxv.calibrate.pass`);
   - `report.json` and `summary.md` under `--out-dir`, by default `$CXV_RUNS_DIR/calibration/calibrate-<sha8>/`.
@@ -85,7 +87,7 @@ uv run cxv eval calibrate --labels $CXV_RUNS_DIR/calibration/labels-v1.jsonl \
 ```
 
 - `--allow-judge-calls N` caps the real calls **this run**.
-  - Orders beyond the cap stay missing; nothing is refused.
+  - Orders beyond the cap stay unjudged and the run is **incomplete** (exit 1, `cxv.calibrate.complete=false`, pass false), as in 4.2. Nothing is refused.
   - Re-running reuses every stored verdict and only calls for the rest.
 - Calls need `--judge-backend anthropic` and `ANTHROPIC_API_KEY` in the repo `.env`.
 - They write only to the gate store. Any other `--store` with calls is refused.
@@ -102,7 +104,9 @@ uv run cxv eval calibrate --labels $CXV_RUNS_DIR/calibration/labels-v1.jsonl \
   - `judge_vs_human.kappa_w` (linear-weighted, judge's both-orders outcome vs human majority-else-tie) is at least 0.61. This is a point estimate, and 0.61 itself passes. The CI is shown but does not gate; at n = 100 it spans about ±0.13.
   - `n_missing` is 0: every non-repeat pair has a judge outcome. A zero-cost run with gaps can still be read for the numbers, but it does not pass.
   - `n_pairs` (judged non-repeat pairs) is at least 100 (`MIN_CALIBRATION_PAIRS`). Repeat rows do not count, so label at least 100 distinct pairs plus the repeats.
-  - The run is complete: no retryable failure, every call traced.
+  - Every non-repeat pair has at least 2 annotators and human alpha is defined (`rule.min_labels_per_pair: 2`). One annotator gives no human-human agreement to judge the judge against.
+  - Every non-repeat pair's `reference_ref` starts with `human:`.
+  - The run is complete: no retryable failure, every call traced, no stop at the call ceiling.
 - **Below 0.61.** Iterate on the rubric (spec §5), then re-run. A rubric change changes the HL system sha256, which means new verdicts and new calls (owner approval).
 - **Win-rate bias** is judge minus human win rate. The gate consumes win rates, so a large bias matters even when kappa passes.
-- **Position bias** is reported, never failed: the both-orders rule is order-symmetric. Compare the judge's flip rate with the human flip rate from the repeats.
+- **Position bias** is reported, never failed: the both-orders rule is order-symmetric. Compare the judge's flip rate with the human flip rate from the repeats. The position stats cover the labelled pairs only, not the whole stored comparisons they were drawn from.

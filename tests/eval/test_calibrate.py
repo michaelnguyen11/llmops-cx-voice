@@ -19,7 +19,7 @@ from cx_voice.common.config import JudgeConfig
 from cx_voice.common.env import Settings
 from cx_voice.common.judge import JudgeError, JudgeItem, JudgeSpec, JudgeStore, Verdict
 from cx_voice.common.judge_trace import JudgeObserver
-from cx_voice.common.tracking import Tracker
+from cx_voice.common.tracking import Tracker, TrackingServerError
 from cx_voice.eval import calibrate as cal
 from cx_voice.eval import select_l2
 from cx_voice.eval.select_l2 import Answer, PairResult
@@ -586,8 +586,12 @@ def test_allowed_calls_are_capped_traced_and_ledgered(
     put(store, rows[0], "A", "B")  # 10 orders missing
     scorer, sink = ApiScorer(store), Sink()
     code, out = run(settings, tracker, labels, scorer=scorer, sink=sink, allow_judge_calls=4)
-    assert code == 0, out
+    assert code == 1 and out["status"] == "incomplete", out  # stopped at the ceiling
     rep = report_of(out)
+    assert rep["usage"]["stopped_at_ceiling"] == 6 and rep["pass"] is False
+    assert any("ceiling" in r for r in rep["fail_reasons"])
+    tags = tracker.get_run_tags(out["mlflow_run_id"])
+    assert tags["cxv.calibrate.complete"] == "false" and tags["cxv.calibrate.pass"] == "false"
     assert scorer.calls == 4 and sink.n == 4 and sink.runs == [out["mlflow_run_id"]]
     assert rep["usage"]["calls"] == 4 and rep["usage"]["traced"] == 4
     assert rep["n_pairs"] == 3 and rep["n_missing"] == 3
@@ -631,6 +635,7 @@ def test_judge_error_mid_run_fails_the_run_and_never_passes(
     runs = tracker.client.search_runs([tracker.experiment_id()])
     assert len(runs) == 1 and runs[0].info.status == "FAILED"
     assert runs[0].data.tags["cxv.calibrate.pass"] == "false"
+    assert runs[0].data.tags["cxv.calibrate.complete"] == "false"
 
 
 # --- 9. label schema -------------------------------------------------------------------------
@@ -731,23 +736,41 @@ def test_low_human_alpha_is_reported_as_ceiling_limited(tmp_path: Path) -> None:
 # --- pass rule: kappa, no missing, minimum pairs ---------------------------------------------
 
 
-def perfect(n: int, tmp_path: Path, store: JudgeStore, *, skip: int = 0) -> Path:
-    """``n`` pairs on which the judge and all three annotators agree (kappa_w = 1); the last
-    ``skip`` pairs have no stored verdict."""
-    rows = [pair(f"p{i}", three(["cand" if i % 2 else "ref"] * 3)) for i in range(n)]
+def perfect(
+    n: int,
+    tmp_path: Path,
+    store: JudgeStore,
+    *,
+    skip: int = 0,
+    annotators: int = 3,
+    reference_ref: str = "human:data/test.jsonl@gold-v1",
+) -> Path:
+    """``n`` pairs on which the judge and every annotator agree (kappa_w = 1); the last ``skip``
+    pairs have no stored verdict."""
+    rows = [
+        pair(
+            f"p{i}",
+            three(["cand" if i % 2 else "ref"] * annotators),
+            reference_ref=reference_ref,
+        )
+        for i in range(n)
+    ]
     for i, r in enumerate(rows[: n - skip]):
         put(store, r, *(("A", "B") if i % 2 else ("B", "A")))
-    return write(tmp_path / f"perfect-{n}-{skip}.jsonl", rows)
+    return write(tmp_path / f"perfect-{n}-{skip}-{annotators}.jsonl", rows)
 
 
 def test_decide_rule() -> None:
     ok, why, bad = cal.decide(0.61, 100, 0)
-    assert ok and not bad and len(why) == 3
+    assert ok and not bad and len(why) == 6
+    assert cal.decide(0.9, 100, 0, min_labels_seen=1)[0] is False
+    assert cal.decide(0.9, 100, 0, alpha=None)[0] is False
+    assert cal.decide(0.9, 100, 0, non_human_refs=1)[0] is False
     assert cal.decide(0.61, 99, 0)[0] is False
     assert cal.decide(0.95, 150, 1)[0] is False
     assert cal.decide(0.6099, 100, 0)[0] is False
-    ok, _, bad = cal.decide(None, 0, 3)
-    assert not ok and len(bad) == 3 and "kappa_w undefined" in bad
+    ok, _, bad = cal.decide(None, 0, 3, min_labels_seen=1, alpha=None, non_human_refs=2)
+    assert not ok and len(bad) == 6 and "kappa_w undefined" in bad
     assert cal.MIN_CALIBRATION_PAIRS == 100
 
 
@@ -784,6 +807,69 @@ def test_pass_boundary_on_pairs_and_missing(
     assert r.data.tags["cxv.calibrate.pass"] == str(passed).lower()
     assert r.data.metrics["calibrate.n_pairs"] == float(n - skip)
     assert r.data.metrics["calibrate.n_missing"] == float(skip)
+
+
+@pytest.mark.parametrize(
+    ("annotators", "passed", "reason"),
+    [(1, False, "1 annotator(s) < 2"), (2, True, None)],
+)
+def test_pass_needs_two_annotators_per_pair_and_alpha(
+    settings: Settings,
+    tracker: Tracker,
+    tmp_path: Path,
+    annotators: int,
+    passed: bool,
+    reason: str | None,
+) -> None:
+    labels = perfect(100, tmp_path, gate_store(settings), annotators=annotators)
+    code, out = run(settings, tracker, labels, resamples=50)
+    assert code == 0, out
+    rep = report_of(out)
+    assert rep["judge_vs_human"]["kappa_w"] == pytest.approx(1.0) and rep["n_pairs"] == 100
+    assert rep["pass"] is passed and rep["rule"]["min_labels_per_pair"] == 2
+    if reason is None:
+        assert rep["human"]["alpha"] == pytest.approx(1.0) and rep["fail_reasons"] == []
+    else:
+        assert rep["human"]["alpha"] is None
+        assert any(reason in r for r in rep["fail_reasons"])
+        assert any("alpha undefined" in r for r in rep["fail_reasons"])
+
+
+def test_pass_needs_human_references(settings: Settings, tracker: Tracker, tmp_path: Path) -> None:
+    labels = perfect(100, tmp_path, gate_store(settings), reference_ref="run:other@greedy")
+    code, out = run(settings, tracker, labels, resamples=50)
+    assert code == 0, out
+    rep = report_of(out)
+    assert rep["pass"] is False and rep["judge_vs_human"]["kappa_w"] == pytest.approx(1.0)
+    assert any("100 pairs have a reference_ref" in r for r in rep["fail_reasons"])
+
+
+def test_duplicate_primary_pairs_are_refused(
+    settings: Settings, tracker: Tracker, tmp_path: Path
+) -> None:
+    """The review probe: the same pair under a new pair_id would inflate n_pairs."""
+    a = pair("p0", three(["cand"] * 3), item="abcd:1#1", cand="CAND same")
+    b = pair("p1", three(["ref"] * 3), item="abcd:2#1")
+    dup = pair("p9", three(["cand"] * 3), item="abcd:1#1", cand="CAND same")
+    labels = write(tmp_path / "dup.jsonl", [a, b, dup])
+    with pytest.raises(cal.LabelError, match="line 3: pair 'p9' duplicates the pair on line 1"):
+        cal.load_labels(labels)
+    code, out = run(settings, tracker, labels)
+    assert code == 3 and "line 3" in out["error"] and "line 1" in out["error"]
+    other_version = pair("p9", three(["cand"] * 3), item="abcd:1#1", cand="CAND same", version=1)
+    assert len(cal.load_labels(write(tmp_path / "v.jsonl", [a, other_version])).primary) == 2
+
+
+def test_unreachable_mlflow_is_refused(
+    settings: Settings, tracker: Tracker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def down(timeout_s: int = 10) -> None:
+        raise TrackingServerError("tracking server not usable (ConnectionError)")
+
+    monkeypatch.setattr(tracker, "check_server", down)
+    labels, _ = agreeing(tmp_path, gate_store(settings))
+    code, out = run(settings, tracker, labels)
+    assert code == 3 and out["status"] == "refused"
 
 
 # --- CLI -------------------------------------------------------------------------------------
