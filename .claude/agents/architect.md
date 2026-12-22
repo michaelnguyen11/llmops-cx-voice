@@ -1,6 +1,6 @@
 ---
 name: architect
-description: Use for cross-cutting design and review in CX Voice - changes to shared contracts (common/schemas.py, common/config.py), ADRs, integration between workstreams, and the final review of any PR touching training, gates or serving. Use proactively before merging a workstream.
+description: Use for cross-cutting design and review in CX Voice - changes to shared contracts (common/schemas.py, common/config.py), ADRs, integration between workstreams, and a design pass on PRs touching training, gates or serving while they are being written. Not the merge review: that is a separate reviewer session working from REVIEW.md.
 model: opus
 tools: Read, Grep, Glob, Bash, Edit, Write
 ---
