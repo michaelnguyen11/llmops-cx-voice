@@ -22,7 +22,7 @@ from cx_voice.common.config import load_serve_config
 from cx_voice.common.env import Settings, SettingsError, load_settings
 from cx_voice.ops.jobtrack import nvidia_smi_gpu_mem_gb, nvidia_smi_util
 from cx_voice.ops.launcher import capture_job_vars
-from cx_voice.ops.queue import Job, JobQueue, WorkerBusy, WorkerDeps
+from cx_voice.ops.queue import Job, JobQueue, QueueLockTimeout, WorkerBusy, WorkerDeps
 from cx_voice.ops.serve import ComposeServe
 
 EXIT_OK, EXIT_ERROR, EXIT_GATE_FAILED, EXIT_REFUSED = 0, 1, 2, 3
@@ -690,9 +690,45 @@ def publish(
 def serve_set_stage(
     stage: Annotated[Stage, typer.Argument()],
     version: Annotated[str, typer.Argument(help="Model tag vK")],
+    ready_timeout: Annotated[
+        float, typer.Option(min=1, help="Seconds to wait for cx-voice-uat (first download)")
+    ] = 900.0,
+    session: Annotated[
+        str | None, typer.Option(help="Tag cxv.session (default: env CXV_SESSION)")
+    ] = None,
+    task: Annotated[
+        str | None, typer.Option(help="Tag cxv.task (default: env CXV_TASK, else 5.2)")
+    ] = None,
+    pr: Annotated[str | None, typer.Option(help="Tag cxv.pr (default: env CXV_PR)")] = None,
 ) -> None:
-    """Move an MLflow alias; for uat, restart cx-voice-serve on merged/ at vK."""
-    _todo("serve set-stage", "5.2")
+    """Move an MLflow alias; for uat, restart cx-voice-serve on merged/ at vK, smoke-test it and
+    only then move the alias. A failure restores the previous model (exit 1; 4 if that failed too).
+    Rollback is `set-stage uat <previous vK>`."""
+    from cx_voice.common.hub import HubClient
+    from cx_voice.common.prompts import student_system
+    from cx_voice.common.tracking import Tracker
+    from cx_voice.ops import serve_stage as ss
+
+    settings = _settings()
+    repo = Path(__file__).resolve().parents[2]
+    cfg = load_serve_config(repo / "configs" / "serve" / "serve.yaml")
+    deps = ss.StageDeps(
+        settings=settings,
+        hub=HubClient(settings.hf_token.get_secret_value()),
+        tracker=Tracker(settings),
+        queue=_queue(settings),
+        serve=ComposeServe(repo, dict(os.environ), cfg.port, cfg.host),
+        smoke=ss.load_smoke(repo / ss.SMOKE_PATH, student_system()),
+        base_name=os.environ.get("CXV_BASE_NAME", DEFAULT_BASE_NAME),
+        environ=os.environ,
+        host=cfg.host,
+        port=cfg.port,
+        ready_timeout_s=ready_timeout,
+    )
+    opts = ss.StageOptions(session, task, pr)
+    ss.install_term_handler()
+    code, payload = ss.run_set_stage(deps, stage.value, version, opts, _err)
+    _emit(payload, code)
 
 
 @feedback_app.command("export")
@@ -770,8 +806,8 @@ def queue_submit(
     settings = _settings()
     try:
         job = _queue(settings).submit(command, image, capture_job_vars(os.environ), max_seconds)
-    except ValueError as exc:
-        _emit({"status": "refused", "error": str(exc)}, 3)
+    except (ValueError, QueueLockTimeout) as exc:
+        _emit({"status": "refused", "error": str(exc)}, EXIT_REFUSED)
     out: dict[str, object] = {"job_id": job.job_id, "status": job.status, "image": job.image}
     if max_seconds is not None:
         out["max_seconds"] = max_seconds
@@ -801,6 +837,8 @@ def queue_cancel(job_id: str) -> None:
         job = _queue(_settings()).cancel(job_id)
     except KeyError as exc:
         _emit({"status": "error", "error": str(exc.args[0])}, EXIT_ERROR)
+    except (ValueError, QueueLockTimeout) as exc:
+        _emit({"status": "refused", "error": str(exc)}, EXIT_REFUSED)
     _emit(_job_json(job))
 
 

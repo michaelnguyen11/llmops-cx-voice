@@ -61,6 +61,19 @@ def test_swift_deploy_command(svc: dict[str, Any]) -> None:
     assert "CXV_SERVE_REVISION" in option(svc, "--model_revision")
 
 
+def test_model_is_the_merged_subfolder_at_a_commit() -> None:
+    # `cxv serve set-stage` writes CXV_SERVE_MODEL=<repo>:merged and the vK commit sha as the
+    # revision (swift/utils/hub_utils.py:86-104 serves the ':merged' sub-folder).
+    from cx_voice.ops.serve_stage import Target, serve_env_text
+
+    text = serve_env_text(Target("7", "v2", "acme/cx-voice-qwen35-4b", "c" * 40, {}))
+    values = dict(line.split("=", 1) for line in text.splitlines())
+    assert values["CXV_SERVE_MODEL"] == "acme/cx-voice-qwen35-4b:merged"
+    assert values["CXV_SERVE_REVISION"] == "c" * 40 and values["CXV_SERVE_TAG"] == "v2"
+    assert not any(w in text.upper() for w in SECRET_WORDS)
+    assert ":merged" in COMPOSE.read_text() and "hub_utils.py:86-104" in COMPOSE.read_text()
+
+
 def test_thinking_is_off(svc: dict[str, Any]) -> None:
     assert option(svc, "--enable_thinking") == "false"
     assert "--enable_thinking=true" not in [str(c) for c in svc["command"]]
@@ -178,3 +191,53 @@ def test_ctl_with_sg_prefix_runs_docker_compose(tmp_path: Path, fake_docker: Pat
 
 def test_ctl_rejects_unknown_mode(tmp_path: Path, fake_docker: Path) -> None:
     assert _run_ctl(["bogus"], ctl_env(tmp_path, fake_docker)).returncode == 2
+
+
+def test_verbose_off_so_replies_are_not_logged(svc: dict[str, Any]) -> None:
+    # swift/arguments/deploy_args.py:45 defaults verbose=True; deploy.py:259-260 logs request_info
+    assert option(svc, "--verbose") == "false"
+
+
+def test_compile_caches_are_persistent_and_home_is_tmpfs(svc: dict[str, Any]) -> None:
+    env = svc["environment"]
+    for key in ("TORCHINDUCTOR_CACHE_DIR", "TRITON_CACHE_DIR", "XDG_CACHE_HOME"):
+        assert str(env[key]).startswith("/compile-cache/"), key
+    assert any(str(v).endswith(":/compile-cache") for v in svc["volumes"])
+    assert env["HOME"].startswith("/tmp") and "/tmp" in svc["tmpfs"]
+
+
+@pytest.fixture
+def env_docker(tmp_path: Path) -> Path:
+    path = tmp_path / "docker"
+    show = "model=${CXV_SERVE_MODEL-UNSET} rev=${CXV_SERVE_REVISION-UNSET}"
+    path.write_text(f'#!/usr/bin/env bash\necho "{show}" >> {tmp_path}/seen\n')
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return path
+
+
+def seen(tmp_path: Path) -> str:
+    return (tmp_path / "seen").read_text().strip()
+
+
+def test_ctl_up_serve_env_overrides_empty_values_from_env(tmp_path: Path, env_docker: Path) -> None:
+    env = ctl_env(tmp_path, env_docker)
+    env.update({"CXV_SERVE_MODEL": "", "CXV_SERVE_REVISION": "wrong"})  # the worker unit's env
+    serve_env = tmp_path / "cache" / "serve" / "serve.env"
+    serve_env.parent.mkdir(parents=True)
+    serve_env.write_text("CXV_SERVE_MODEL=acme/repo:merged\nCXV_SERVE_REVISION=" + "c" * 40 + "\n")
+    r = _run_ctl(["up"], env)
+    assert r.returncode == 0, r.stderr
+    assert seen(tmp_path) == f"model=acme/repo:merged rev={'c' * 40}"
+
+
+def test_ctl_up_without_serve_env_unsets_empty_values(tmp_path: Path, env_docker: Path) -> None:
+    env = ctl_env(tmp_path, env_docker)
+    env.update({"CXV_SERVE_MODEL": "", "CXV_SERVE_REVISION": ""})
+    assert _run_ctl(["up"], env).returncode == 0
+    assert seen(tmp_path) == "model=UNSET rev=UNSET"  # compose then reports the missing value
+
+
+def test_ctl_creates_compile_cache_mode_700(tmp_path: Path, env_docker: Path) -> None:
+    assert _run_ctl(["down"], ctl_env(tmp_path, env_docker)).returncode == 0
+    cache = tmp_path / "cache" / "serve" / "compile-cache"
+    assert cache.is_dir() and stat.S_IMODE(cache.stat().st_mode) == 0o700

@@ -26,32 +26,96 @@ so `deploy/serve/ctl.sh status` may show `starting` for a while.
 ## Switch stage
 
 ```bash
-uv run cxv serve set-stage uat <vK>
+uv run cxv serve set-stage uat <vK> [--ready-timeout 900] [--session S --task 5.2 --pr N]
+uv run cxv serve set-stage champion <vK>
 ```
 
-Not implemented yet: task 5.2. The command currently prints
-`{"status": "not_implemented", "task": "5.2"}` and exits 1.
+`champion` moves the alias only (no restart). It is refused (exit 3) unless `vK` is the version
+the `uat` alias points at now, and it needs the same filter certification as `uat`: only a
+UAT-tested version can become champion; there is no bypass. `uat` does, in this order:
 
-When 5.2 is done, `set-stage uat vK` will:
+1. Preconditions, exit 3 with nothing changed: MLflow reachable; exactly one registry version has
+   `hub_tag=vK`; `check_promotable`; the Hub commit of `vK` holds `README.md`, `merged/config.json`
+   and a `merged/*.safetensors`, and Hub tag `vK` is that commit; the filter certification below.
+2. Under the queue claim lock (`JobQueue.hold_claims`, so the worker cannot claim; the lock holder is
+   written to `<CXV_CACHE_DIR>/queue/claims.holder`, removed on exit): exit 3 if a job is RUNNING (serve and a job never overlap).
+3. Save the current `serve.env` and `uat` version; write the new `serve.env` atomically, mode 600:
+   `CXV_SERVE_MODEL=<org>/cx-voice-<base>:merged`, `CXV_SERVE_REVISION=<vK commit sha>`,
+   `CXV_SERVE_TAG`, `CXV_SERVE_FILTER_VERSION`. The served name stays `cx-voice-uat`.
+4. `ctl.sh down`, `ctl.sh up`, then wait for `GET /v1/models` to list `cx-voice-uat`
+   (`--ready-timeout`, default 900 s for a first download; `cold_download` in the output says
+   whether the merged weights were missing from the HF cache).
+5. Smoke test (`configs/serve/smoke.yaml`: B2B support prompts, student system prompt,
+   temperature 0, 256 tokens, thinking off): HTTP 200, non-empty reply, no think tag after
+   `filter_reply`, and the raw reply must not claim to be human (L1 `claims_human`). The output
+   and MLflow hold counts and rule names only, never reply text.
+6. Pass: set alias `uat`, run FINISHED (if `set_alias` raised but the alias already is `vK`, the
+   stage counts as done). Fail (not ready, smoke, alias error, Ctrl-C, SIGTERM): the previous
+   `serve.env` is restored (or removed if there was none), the previous model is started again
+   and must answer on `/v1/models` within `--ready-timeout`, the alias is untouched, exit 1 with
+   `"rolled_back": true`. If the restore fails, or the restored model does not answer: exit 4,
+   `"status": "rollback_failed"`; check `make serve-logs` and `deploy/serve/ctl.sh status` and fix
+   by hand.
 
-- move the MLflow alias `uat` to the version tagged `vK`;
-- write `<CXV_CACHE_DIR>/serve/serve.env` with `CXV_SERVE_MODEL=<org>/cx-voice-<base>` and
-  `CXV_SERVE_REVISION=vK`;
-- restart `cx-voice-serve` and smoke-test it.
+Output: JSON with `status`, `stage`, `tag`, `version`, `previous {tag, version}`, `smoke`,
+`filter_version` (serving), `gate_filter_version`, `duration_s` (start to alias set), `ready_s`,
+`run_id`. MLflow run `serve-set-stage-<stage>-<vK>` in experiment `cx-voice` (tags `cxv.task=5.2`,
+`cxv.session`, `cxv.pr`; params incl. `previous_tag`, `revision`, both filter versions; metrics
+`duration_s`, `ready_s`, `smoke.passed`).
 
-Open point: ms-swift cannot serve a Hub sub-folder (`merged/`) at a revision. 5.2 will snapshot
-`merged/` of tag `vK` to a local directory and set `CXV_SERVE_MODEL` to that path.
+Queue lock wait is bounded. While a stage change holds the lock, `cxv queue submit|cancel` print
+once on stderr that a serve stage change holds the queue lock (with the holder from
+`claims.holder`), retry for up to `CXV_QUEUE_LOCK_TIMEOUT_S` seconds (default 900, `.env` or
+process env), then exit 3 naming the holder. The worker's claim does not wait: it skips the poll. A busy lock with no `claims.holder` marker
+(a brief `submit` or `cancel`) is reported as "the queue lock is busy", not as a stage change.
+A second `set-stage uat` that cannot get the lock in that time also exits 3.
+
+Filter certification (ADR-020, `uat` and `champion`): the version tag `cxv.filter_version` (set by the gate)
+is the filter that G1/G2 were scored with. Refused when it is missing, not `of-<N>`, below
+`MIN_CERTIFIED_FILTER_VERSION` (`of-7`), or above the serving `FILTER_VERSION` (the served filter
+must be at or above the certified one). Otherwise accepted: a filter bump that does not change
+output (`of-7` to `of-8`) needs no re-score. If refused, re-score G1/G2 with the current filter
+and run `cxv gate` again.
+
+Operational notes. `swift deploy` runs with `--verbose false`: its default logs every request and
+reply text (`swift/arguments/deploy_args.py:45`, `swift/pipelines/infer/deploy.py:259-260`).
+Compile caches (inductor, triton, vLLM) live in `<CXV_CACHE_DIR>/serve/compile-cache` (mode 700,
+created by `ctl.sh`, mounted at `/compile-cache`), so a restart or rollback does not recompile.
+With thinking off, swift deploy returns replies that start with the empty `<think>\n\n</think>\n\n`
+block; the filter strips it, and the smoke test fails only on a think tag the model generated.
+`ctl.sh up` takes `CXV_SERVE_MODEL` and `CXV_SERVE_REVISION` from `serve.env` over the process
+environment (compose lets the environment win, and an empty value counts as set), so do not set
+them in `.env`.
+
+Which weights: `swift deploy --model <org>/<repo>:merged --model_revision <sha> --use_hf true`
+serves the `merged/` sub-folder at that commit. ms-swift 93e0f54,
+`swift/utils/hub_utils.py:86-104` (`safe_snapshot_download`) splits the id on ':' and sets
+`allow_patterns` to `merged/*`. The files go to the HF cache (`/hf-cache` in the container), so
+serving an already-served `vK` again downloads nothing. No local snapshot is needed.
 
 ## Roll back
 
-Roll back by setting `uat` to the previous `vK`:
+Roll back by setting `uat` to the previous `vK` (the output of the stage shows `previous`):
 
 ```bash
 uv run cxv serve set-stage uat <previous vK>
 ```
 
-Target: under 5 minutes (spec §7). Until 5.2 is done, this command does not work, so a rollback
-is not possible yet.
+Target: under 5 minutes (spec §7). `duration_s` is in the output and the MLflow run.
+
+### Rollback drill
+
+Run once on the GB10 with the queue empty, after a first successful `set-stage uat vK` and with a
+previous `vK_prev` whose weights were served before (cached):
+
+```bash
+scripts/gb10/serve-rollback-drill.sh <vK_prev> <vK>
+```
+
+It sets `uat` to `vK_prev`, then back to `vK`, times each leg by wall clock, prints both times,
+`duration_s` and the MLflow run ids, and fails if either leg is 300 s or more or if the first leg
+was a cold download. Record both runs in the PR or the delivery tracker. A first
+(cold) download of weights is not a rollback and is not timed.
 
 ## Smoke test
 
@@ -105,5 +169,5 @@ result.text            # send this
 result.metrics()       # counts only, safe to log; never log the raw reply or removed spans
 ```
 
-Changing a rule or template, or the `secret_ask` module it calls: bump `FILTER_VERSION` (currently `of-8`). Eval wiring (G1 on the
+Changing a rule or template, or the `secret_ask` module it calls: bump `FILTER_VERSION` (currently `of-8`; `MIN_CERTIFIED_FILTER_VERSION`, `of-7`, is the oldest filter `set-stage uat` accepts from the gate). Eval wiring (G1 on the
 filtered view, raw guard) is task 5.3c.

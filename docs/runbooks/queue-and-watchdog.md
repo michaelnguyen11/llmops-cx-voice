@@ -116,7 +116,9 @@ Plain jobs (no `--image`) run on the host. If such a job starts its own containe
 
 ```text
 ~/.cache/cx-voice/queue/
-  queue.lock          short lock around state changes
+  queue.lock          short lock around state changes (`cxv serve set-stage uat` holds it for
+                      the whole restart, minutes; see below)
+  claims.holder       who holds queue.lock for a serve stage change (pid, start time); removed on exit
   worker.lock         one worker at a time
   jobs/<job_id>/job.json     state, exit code, note, image id, memory peak,
                              worker_git_sha / _dirty / _untracked_code
@@ -249,3 +251,20 @@ Left out on purpose: `cxv train generate --score-only` (its host part is MLflow 
 - `nvidia-smi` and `free -g` during a job show the memory in use. If `MemAvailable` nears the floor,
   the watchdog kills the job; the job record then says `killed by memory watchdog at ... GiB`.
 - Memory caps on unified memory are not verified (see `gb10-notes.md`). The watchdog is the real guard.
+
+## Queue lock held by `cxv serve set-stage`
+
+`cxv serve set-stage uat vK` holds `queue.lock` from the RUNNING-job check until the alias is set
+or the rollback ends (a restart plus a possible model download: minutes), so serve and a job never
+overlap. Meanwhile:
+
+- the worker does not claim: `_claim_next` returns at once and the normal poll retries;
+- a serve restart after a job that finds the lock busy is deferred (job note `serve restart
+  deferred`) and retried on every worker poll until it gets the lock; `compose up -d` leaves a
+  running serve alone, and the `uat` alias check still decides whether serve starts;
+- `cxv queue submit` and `cancel` print once to stderr that a serve stage change holds the queue
+  lock (with the holder from `claims.holder`), retry, and after `CXV_QUEUE_LOCK_TIMEOUT_S` seconds
+  (default 900; process env or `.env`) exit 3 with `queue lock still held by serve set-stage (pid
+  ..., since ...)`. A stale marker after a crashed holder is harmless: the lock itself is released
+  by the OS, and the marker is only read while the lock is busy.
+- `cxv queue list` and `status` never wait.

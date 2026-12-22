@@ -132,7 +132,7 @@ Owner decision (2026-12-08): remove everything from the previous setup and rebui
 | # | Task | Est. | Status |
 |---|---|---|---|
 | 5.1 | `cxv publish`: queued `swift export --merge_lora`, push `adapter/` + `merged/`, tag `vK`, model card | 1 | In review |
-| 5.2 | `cxv serve set-stage`: alias + restart `cx-voice-serve` at `vK` + smoke; rollback drill | 1 | Not started |
+| 5.2 | `cxv serve set-stage`: alias + restart `cx-voice-serve` at `vK` + smoke; rollback drill | 1 | In review |
 | 5.3 | Serving output filter (NFR-3, FR-P3): host-side `eval.output_filter.filter_reply` after `render_links`; removes contacts and URLs not in the grounding, replaces secret asks with a verification template; reuses the `secret_ask` and `brand_claims` detectors; G1 gates on the filtered brand-swap replies (upper 95% CI <= 2 pp) plus a raw guard vs the champion (<= 1 pp), thresholds in `thresholds.yaml` (#158), raw guard implemented in 2.6; L1 `secret_ask` stays raw; reports `l1.filtered.*`. Design: `docs/design/serving-output-filter.md`, ADR-020 | 2 | Design #157, library 5.3a/b #160, brand-swap wiring 5.3c (#161), `of-2` channel-move rewrite 5.3e (owner 2026-12-18; G2 is gated on the filtered serving replies (G2-filtered <= 2%) plus a raw guard vs the champion (upper 95% CI <= 1 pp), #163); 5.3c' `l1.filtered.*` and 5.3d not started |
 
 ### M6 UAT and feedback

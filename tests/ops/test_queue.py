@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import threading
 import time
 from collections.abc import Callable
@@ -446,3 +448,176 @@ def test_whole_and_fractional_limits_format_plainly() -> None:
     assert (
         job_params(Job(job_id="j", command=["true"], max_seconds=1.5))["queue.max_seconds"] == "1.5"
     )
+
+
+def test_list_works_inside_hold_claims(tmp_path: Path) -> None:
+    q = JobQueue(tmp_path)
+    q.submit(["echo"])
+    with q.hold_claims():
+        assert [j.status for j in q.list()] == ["queued"]
+
+
+# --- bounded queue lock (serve stage change holds it) ---
+
+
+class _FakeTime:
+    def __init__(self) -> None:
+        self.t = 0.0
+        self.sleeps = 0
+
+    def clock(self) -> float:
+        return self.t
+
+    def sleep(self, s: float) -> None:
+        self.t += s
+        self.sleeps += 1
+
+
+def _held_elsewhere(q: JobQueue) -> threading.Thread:
+    ready, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with q.hold_claims():
+            ready.set()
+            release.wait(10)
+
+    t = threading.Thread(target=hold)
+    t.release = release  # type: ignore[attr-defined]
+    t.start()
+    assert ready.wait(5)
+    return t
+
+
+def test_submit_times_out_and_names_the_holder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from cx_voice.ops.queue import QueueLockTimeout
+
+    q = JobQueue(tmp_path)
+    ft = _FakeTime()
+    q._clock, q._sleep = ft.clock, ft.sleep
+    monkeypatch.setenv("CXV_QUEUE_LOCK_TIMEOUT_S", "1")
+    holder = _held_elsewhere(q)
+    try:
+        with pytest.raises(QueueLockTimeout, match="serve set-stage"):
+            q.submit(["echo"])
+        with pytest.raises(QueueLockTimeout):
+            q.cancel("nope")
+    finally:
+        holder.release.set()  # type: ignore[attr-defined]
+        holder.join(5)
+    err = capsys.readouterr().err
+    assert err.count("serve stage change holds the queue lock") == 2  # once per call
+    assert "serve set-stage (pid" in err
+
+
+def test_lock_released_mid_wait_succeeds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    q = JobQueue(tmp_path)
+    monkeypatch.setenv("CXV_QUEUE_LOCK_TIMEOUT_S", "30")
+    holder = _held_elsewhere(q)
+    ft = _FakeTime()
+
+    def sleep(s: float) -> None:
+        ft.sleep(s)
+        if ft.sleeps == 2:
+            holder.release.set()  # type: ignore[attr-defined]
+            holder.join(5)
+
+    q._clock, q._sleep = ft.clock, sleep
+    job = q.submit(["echo"])
+    assert job.status == "queued" and ft.sleeps >= 2
+
+
+def test_worker_claim_returns_none_while_held(tmp_path: Path) -> None:
+    q = JobQueue(tmp_path)
+    q.submit(["echo"])
+    holder = _held_elsewhere(q)
+    try:
+        start = time.monotonic()
+        assert q._claim_next() is None
+        assert time.monotonic() - start < 2
+    finally:
+        holder.release.set()  # type: ignore[attr-defined]
+        holder.join(5)
+    claimed = q._claim_next()
+    assert claimed is not None and claimed.status == "running"
+
+
+def test_holder_marker_written_and_removed(tmp_path: Path) -> None:
+    q = JobQueue(tmp_path)
+    marker = q.root / "claims.holder"
+    with q.hold_claims():
+        info = json.loads(marker.read_text())
+        assert info["holder"] == "serve set-stage" and info["pid"] == os.getpid()
+        assert "started_at" in info
+    assert not marker.exists()
+    with pytest.raises(RuntimeError, match="boom"), q.hold_claims():
+        raise RuntimeError("boom")
+    assert not marker.exists()
+    q.submit(["echo"])  # the lock was released too
+
+
+def test_lock_timeout_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from cx_voice.ops.queue import lock_timeout_s
+
+    monkeypatch.delenv("CXV_QUEUE_LOCK_TIMEOUT_S", raising=False)
+    env_file = tmp_path / "e.env"
+    env_file.write_text("HF_TOKEN=x\n")
+    env_file.chmod(0o600)
+    monkeypatch.setenv("CXV_ENV_FILE", str(env_file))
+    assert lock_timeout_s() == 900.0
+    env_file.write_text("CXV_QUEUE_LOCK_TIMEOUT_S=7\n")
+    assert lock_timeout_s() == 7.0
+    monkeypatch.setenv("CXV_QUEUE_LOCK_TIMEOUT_S", "2.5")
+    assert lock_timeout_s() == 2.5
+    monkeypatch.setenv("CXV_QUEUE_LOCK_TIMEOUT_S", "abc")
+    with pytest.raises(ValueError, match="CXV_QUEUE_LOCK_TIMEOUT_S"):
+        lock_timeout_s()
+
+
+def test_restore_serve_skipped_while_a_stage_change_holds_the_lock(
+    queue: JobQueue, make_deps: MakeDeps, serve: FakeServe
+) -> None:
+    job = queue.submit(["true"])
+    holder = _held_elsewhere(queue)
+    try:
+        queue._restore_serve(queue.status(job.job_id), make_deps(uat=True))
+    finally:
+        holder.release.set()  # type: ignore[attr-defined]
+        holder.join(5)
+    assert serve.events == []  # set-stage owns serve while it holds the lock
+    assert "serve restart deferred" in queue.status(job.job_id).note
+    queue._retry_restore(make_deps(uat=True))  # the worker loop retries the deferred restore
+    assert serve.events  # lock free: the restore runs
+    n = len(serve.events)
+    queue._retry_restore(make_deps(uat=True))  # nothing pending any more
+    assert len(serve.events) == n
+
+
+def test_deferred_restore_is_retried_by_the_worker_loop(
+    queue: JobQueue, make_deps: MakeDeps, serve: FakeServe
+) -> None:
+    """A restore skipped on a briefly busy lock (submit, cancel) is not lost (architect, #179)."""
+    job = queue.submit(["true"])
+    with queue._try_locked() as got:  # plain contention: no stage-change marker
+        assert got
+        other = JobQueue(queue.root.parent)
+        other._restore_serve(other.status(job.job_id), make_deps(uat=True))
+    assert serve.events == [] and other._restore_pending is not None
+    other.worker(make_deps(uat=True), poll_s=0.01, once=True)
+    assert serve.events and other._restore_pending is None
+
+
+def test_busy_lock_without_marker_is_not_called_a_stage_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from cx_voice.ops.queue import QueueLockTimeout
+
+    monkeypatch.setenv("CXV_QUEUE_LOCK_TIMEOUT_S", "0.05")
+    q = JobQueue(tmp_path)
+    with q._try_locked() as got:
+        assert got
+        with pytest.raises(QueueLockTimeout):
+            JobQueue(tmp_path).submit(["true"])
+    err = capsys.readouterr().err
+    assert "the queue lock is busy" in err and "stage change" not in err
