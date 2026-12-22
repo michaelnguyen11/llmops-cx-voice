@@ -83,10 +83,11 @@ The outcomes:
 ### Store isolation (R-A4.6)
 
 - Gate verdicts live only under `$CXV_RUNS_DIR/eval-gate/judge-<digest>/` (`GateJudgeStore`). They never live under `eval-select/` or in the data scoring stores.
-- Every row records its backend. A `claude_cli` verdict, or a row with no recorded backend, is refused on read and on write.
+- **Only traced gate-backend verdicts are served** (positive read guard, orchestrator ruling 2026-12-22). `traced.json` in the store records `{custom_id: fingerprint of the stored row}`, written only after the trace sink accepted the export and merged under a file lock. A stored verdict is a hit only if it is recorded there with the same fingerprint and its backend is `anthropic` or `openai_compatible`. Everything else is a miss, judged again and counted against the ledger ceiling. That includes a `claude_cli` or backend-less row, a verdict whose trace export failed, a row rewritten after it was traced, and verdicts `cxv eval calibrate` writes into the gate store through a plain `JudgeStore`. Writing a `claude_cli` verdict is refused.
+- This replaces an earlier negative list (`untraced.json`), which could not cover writers that never record one. No real gate verdicts exist yet, so no migration is needed.
 - The judge settings are pinned per gate run.
 - Every call is an MLflow trace (sample 1.0).
-- A verdict stored without a trace (because a trace export failed) is listed in the store's `untraced.json`. It reads as a miss, so a later run judges and traces it again. Until then the result stays incomplete.
+- A verdict stored without a trace (a trace export failed, or the process was killed) is therefore a miss, so a later run judges and traces it again. Until then the result stays incomplete.
 
 ### Budget and call ledger (R-A4.5)
 
@@ -117,5 +118,6 @@ The report is the `cx-voice/gate-l2/v1` contract read by `cxv gate run` (task 4.
 - **The baseline is paid for once per eval file and judge.** Its replies and verdicts are reused by every later candidate on the same sample.
 - **A pass means "no demonstrated regression", not equality.** The power section of the report says how large a drop the sample can detect.
 - **Recovering a lost batch's traces costs real calls.** Past the side ceiling they need an explicit `--extra-calls` grant.
-- **A process killed between storing a verdict and exporting its trace** leaves a stored verdict that is neither traced nor listed as untraced (a known limit, in the runbook).
+- **A process killed between storing a verdict and recording its trace** leaves a verdict that is never reused but costs ledger calls to judge again (a known limit, in the runbook).
+- **Calibrate verdicts in the gate store are never reused by the gate.** Moving calibrate to its own store path is a follow-up.
 - **Changing the rubric or the judge model starts new verdicts and a new ledger allowance.** Task 4.4 refuses a gate whose judge digests have no passing calibration.

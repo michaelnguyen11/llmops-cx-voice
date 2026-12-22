@@ -36,13 +36,13 @@ Retryable failures (or a budget stop) make the result **incomplete** (exit 1). F
 is a gate fail with reason ``insufficient_pairs`` (exit 2).
 
 **Isolation**: verdicts live only under ``$CXV_RUNS_DIR/eval-gate/judge-<digest>/``
-(:class:`GateJudgeStore`), never ``eval-select/`` or the data scoring stores, and a verdict whose
-backend is ``claude_cli`` (or not recorded) is refused on read and on write. One call ledger with
-a hard ceiling per judged side and judge (``eval-gate/calls.json``, key
+(:class:`GateJudgeStore`), never ``eval-select/`` or the data scoring stores, and a verdict
+whose backend is ``claude_cli`` (or not recorded) is never served and refused on write. One call
+ledger with a hard ceiling per judged side and judge (``eval-gate/calls.json``, key
 :meth:`GateSide.ledger_key`) plus the ``--max-calls`` cap of the invocation; every call is an
-MLflow trace (sample 1.0). A verdict stored without a trace is listed in the store's
-``untraced.json``, reads as a miss and keeps the result incomplete until a later run judges and
-traces it again.
+MLflow trace (sample 1.0). The store serves only verdicts a gate run traced (``traced.json``,
+:class:`GateJudgeStore`); any other stored verdict is a miss and keeps the result incomplete
+until a later run judges and traces it again.
 
 Host code: no swift, vllm, trl or unsloth imports.
 """
@@ -134,7 +134,7 @@ STOCK_FOOL_WARN: Final = 0.15
 """Design C.3: the stock model should almost never pass for the human; a stock win rate vs gold
 above this is reported as a judge or rendering warning."""
 EXEMPLARS: Final = 10
-UNTRACED_FILE: Final = "untraced.json"
+TRACED_FILE: Final = "traced.json"
 UNTRACED_STOP: Final = "tracing_lost"
 """Reason of items left unjudged after a trace export failed (retryable: the result is
 incomplete; re-run once MLflow traces again)."""
@@ -265,45 +265,53 @@ def cp_custom_id(item_id: str, reply: str) -> str:
 
 
 class GateJudgeStore(JudgeStore):
-    """A :class:`JudgeStore` that only ever serves or keeps gate-eligible verdicts.
+    """A :class:`JudgeStore` that serves only **traced** gate-backend verdicts.
 
-    Every row records the backend that produced it (``JudgeStore.put``); a row without one
-    reads as ``unknown`` here (the base class would read it as ``anthropic``). :meth:`get` raises
-    :class:`GateStoreError` for a stored ``claude_cli`` or ``unknown`` verdict, :meth:`put`
-    refuses to write one (ADR-016, ``L2Thresholds``: gates never use the subscription judge).
+    Positive read guard (orchestrator ruling 2026-12-22): :meth:`get` returns a stored verdict
+    only when ``traced.json`` records it (its id with the fingerprint of the exact stored row,
+    :func:`verdict_fingerprint`) and its backend is in :data:`GATE_BACKENDS`. Anything else
+    (a verdict ``cxv eval calibrate`` or any plain :class:`JudgeStore` wrote into this
+    directory, one whose trace export failed, a ``claude_cli`` or backend-less row, a row
+    rewritten after it was traced) is a miss: judged again, traced, and counted against the
+    side's ledger ceiling like any other new call. :meth:`put` refuses a non-gate backend.
 
-    ``untraced.json`` lists verdicts that were stored but never reached an MLflow trace (a trace
-    export failed). They read as misses, so the next run judges them again (and traces them); a
-    new :meth:`put` for the id clears it. Gates sharing the store (a cached baseline) see the same
-    list."""
+    ``traced.json`` (``{custom_id: fingerprint}``) is written only after the trace sink
+    accepted the export (:class:`RecordingSink`), re-read and merged under an exclusive
+    (blocking, short) ``flock`` on ``traced.json.lock``, so gate runs sharing the store keep
+    each other's entries. ``confirmed`` holds the ids traced earlier in this process (the sink's
+    set), so a verdict judged and traced for one side is a hit for the other in the same run."""
 
     def __init__(self, root: Path, spec: JudgeSpec, *, read_only: bool = False) -> None:
         super().__init__(root, spec, read_only=read_only)
-        path = root / UNTRACED_FILE
-        self.untraced: set[str] = set(json.loads(path.read_text())) if path.is_file() else set()
-        self._cleared: set[str] = set()
+        self.traced: dict[str, str] = self._read_traced()
+        self.confirmed: set[str] = set()
 
-    def save_untraced(self, ids: Iterable[str]) -> None:
-        """Add ``ids`` and drop the ids this process stored a verdict for since the last save.
-        The file is re-read and merged under an exclusive (blocking, short) ``flock`` on
-        ``untraced.lock``, so two gate runs sharing the store never drop each other's ids. Not
-        the call ledger's flock: that one is non-blocking and held while a batch polls."""
-        new = set(ids)
-        if self.read_only:
-            self.untraced |= new
+    def _read_traced(self) -> dict[str, str]:
+        path = self.root / TRACED_FILE
+        return dict(json.loads(path.read_text())) if path.is_file() else {}
+
+    def _fingerprint(self, custom_id: str) -> str | None:
+        row = self._stored.get(custom_id)
+        return None if row is None else verdict_fingerprint(*row)
+
+    def save_traced(self, ids: Iterable[str]) -> None:
+        """Record ``ids`` (traces the sink accepted) with the fingerprint of their stored row;
+        an id with no stored row is skipped. Merged with the file under its lock."""
+        new = {cid: fp for cid in ids if (fp := self._fingerprint(cid)) is not None}
+        if self.read_only or not new:
+            self.traced |= new
             return
-        path = self.root / UNTRACED_FILE
-        with (self.root / (UNTRACED_FILE + ".lock")).open("a") as fh:
+        path = self.root / TRACED_FILE
+        with (self.root / (TRACED_FILE + ".lock")).open("a") as fh:
             fcntl.flock(fh, fcntl.LOCK_EX)
             try:
-                disk = set(json.loads(path.read_text())) if path.is_file() else set()
-                merged = (disk - self._cleared) | new
-                tmp = self.root / (UNTRACED_FILE + ".tmp")
-                tmp.write_text(json.dumps(sorted(merged)) + "\n")
+                merged = self._read_traced() | new
+                tmp = self.root / (TRACED_FILE + ".tmp")
+                tmp.write_text(json.dumps(merged, sort_keys=True) + "\n")
                 tmp.replace(path)
             finally:
                 fcntl.flock(fh, fcntl.LOCK_UN)
-        self.untraced, self._cleared = merged, set()
+        self.traced = merged
 
     @staticmethod
     def _parse_verdict(raw: bytes) -> tuple[str, tuple[str, Verdict]]:
@@ -313,15 +321,17 @@ class GateJudgeStore(JudgeStore):
         return cid, (sha, v)
 
     def get(self, item: JudgeItem) -> Verdict | None:
-        if item.custom_id in self.untraced:
-            return None  # stored but never traced: judged (and traced) again
         hit = super().get(item)
-        if hit is not None and hit.backend not in GATE_BACKENDS:
-            raise GateStoreError(
-                f"gate judge store {self.root} holds a {hit.backend!r} verdict for "
-                f"{item.custom_id}: gates use only {sorted(GATE_BACKENDS)} verdicts"
-            )
-        return hit
+        if hit is None or hit.backend not in GATE_BACKENDS:
+            return None
+        cid = item.custom_id
+        if cid in self.confirmed or self.traced.get(cid) == self._fingerprint(cid):
+            return hit
+        return None  # stored but not traced by a gate run: judged (and traced) again
+
+    def stored_untraced(self, item: JudgeItem) -> bool:
+        """A verdict is stored for this item but :meth:`get` would not serve it."""
+        return super().get(item) is not None and self.get(item) is None
 
     def put(self, item_sha: str, verdict: Verdict) -> None:
         if verdict.backend not in GATE_BACKENDS:
@@ -329,9 +339,12 @@ class GateJudgeStore(JudgeStore):
                 f"refusing to store a {verdict.backend!r} verdict in the gate judge store"
             )
         super().put(item_sha, verdict)
-        if not verdict.retryable:
-            self.untraced.discard(verdict.custom_id)
-            self._cleared.add(verdict.custom_id)
+
+
+def verdict_fingerprint(item_sha: str, v: Verdict) -> str:
+    """sha256 of a stored row's item sha, payload, reason and backend."""
+    doc = [item_sha, v.custom_id, v.payload, v.reason, v.backend]
+    return hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest()
 
 
 class RecordingSink:
@@ -1771,8 +1784,8 @@ def _run(
             )  # fmt: skip
     except select_l2.CapExceeded as exc:
         return _ledger_stop(tracker, eval_run, prior, state_path, exc)
-    outstanding = sum(it.custom_id in hl_store.untraced for it in hl_all) + sum(
-        it.custom_id in cp_store.untraced for it in cp_all
+    outstanding = sum(hl_store.stored_untraced(it) for it in hl_all) + sum(
+        cp_store.stored_untraced(it) for it in cp_all
     )
     report = build_report(
         sample=sample, cand=cand, base=base, scores=scores, l2cfg=l2cfg, rules=rules,
@@ -1914,8 +1927,9 @@ def _judge_sides(
     cp_todo: Sequence[JudgeItem],
 ) -> tuple[dict[str, SideScores], dict[str, Any], list[JudgeObserver], int]:
     """HL then CP for the candidate, then the baseline, each under the side's ledger key. On the
-    way out (also on an error) the verdicts stored this run without a trace are marked in their
-    store (:meth:`GateJudgeStore.save_untraced`) and the state is saved."""
+    way out (also on an error) the verdicts whose trace the sink accepted are recorded in their
+    store (:meth:`GateJudgeStore.save_traced`) and the state is saved."""
+    hl_store.confirmed = cp_store.confirmed = sink.ids
     usage: dict[str, Any] = {"per_side": {}}
     scores: dict[str, SideScores] = {}
     obs_hl = JudgeObserver(
@@ -1977,11 +1991,7 @@ def _judge_sides(
             usage["per_side"][name] = side_usage
     finally:
         for store, todo in ((hl_store, hl_todo), (cp_store, cp_todo)):
-            store.save_untraced(
-                it.custom_id
-                for it in todo
-                if it.custom_id not in sink.ids and store.get(it) is not None
-            )
+            store.save_traced(it.custom_id for it in todo if it.custom_id in sink.ids)
         untraced = sum(max(0, o.calls - o.traces) for o in observers)
         prior["untraced_calls"] = int(prior.get("untraced_calls", 0)) + untraced
         prior["judge"] = _pinned(meta)

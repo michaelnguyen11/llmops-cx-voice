@@ -57,7 +57,7 @@ instead of the Batch API (twice the price).
 | 0 | Gate passed, stock report finished, dry run, jobs submitted or replies ready |
 | 1 | Incomplete (retryable judge failures, a `--max-calls` stop, untraced verdicts), jobs failed, another judge run holds the ledger, or an error: re-run |
 | 2 | A gate check failed, including `insufficient_pairs` (fewer than `l2.min_pairs` paired prompts, or over 2% of the sample failed); also Typer usage errors |
-| 3 | Refused: no `--max-calls`, too few calls allowed, eval sha256 mismatch, a `claude_cli` verdict in the gate store, changed judge settings, bad options (`--extra-calls` above one side ceiling), or a side would pass its **ledger ceiling** (see below) |
+| 3 | Refused: no `--max-calls`, too few calls allowed, eval sha256 mismatch, changed judge settings, bad options (`--extra-calls` above one side ceiling), or a side would pass its **ledger ceiling** (see below) |
 
 Only a `--max-calls` stop is retryable by re-running with a larger `--max-calls`. The ledger
 ceiling is the per-side spend cap across runs and is **never raised automatically** (the owner
@@ -92,8 +92,15 @@ creating an MLflow run until `--extra-calls` covers the shortfall.
   `sample.json`, one directory per model identity, `l2-<cand>-vs-<base>.json` state and `.md`
   summary).
 - Verdicts: `$CXV_RUNS_DIR/eval-gate/judge-<digest>/` (one store for the pairwise judge, one for
-  the scores). Never copy verdicts from `eval-select/` or a data scoring store: the gate refuses
-  `claude_cli` verdicts and rows without a recorded backend.
+  the scores). The gate serves only verdicts **a gate run traced**: `judge-<digest>/traced.json`
+  records each one (id and a fingerprint of the stored row) after the trace sink accepted the
+  export, merged under `traced.json.lock`. Any other row is a miss and is judged again (counted
+  against the ledger ceiling): a `claude_cli` or backend-less row, a verdict whose trace export
+  failed, and **every verdict `cxv eval calibrate` writes into the gate store** (it stores
+  through a plain `JudgeStore` and records no trace there). Calibrate verdicts are therefore
+  never reused by the gate; giving calibrate its own store path is a follow-up (dedupe with
+  `calibrate.py`'s gate-store helpers). Never copy verdicts in from `eval-select/` or a data
+  scoring store.
 - Call ledger: `$CXV_RUNS_DIR/eval-gate/calls.json`, key
   `gate-l2 <identity> vs gold@sample-<sha12> judge-<hash12>` (`hash12` from both judge spec
   digests): `ceil(1.1 x 3 x N)` real calls per judged side and judge across runs. A rubric or
@@ -103,12 +110,11 @@ creating an MLflow run until `--extra-calls` covers the shortfall.
   call ledger" meanwhile. Wait and re-run. (`cxv eval select` uses its own `eval-select/`
   ledger and does not contend; `cxv eval calibrate` judging into the gate store uses this same
   `calls.json` and lock, so it does.)
-- Untraced verdicts: when a trace export fails, the verdicts already stored without a trace are
-  listed in `judge-<digest>/untraced.json` (re-read and merged under `untraced.json.lock`, so
-  runs sharing the store keep each other's ids); they read as misses, so the next run judges and
-  traces them again. Those calls count against the side's ledger ceiling like any other: if they
-  pass it, see "Recovery past the ledger ceiling". The result stays incomplete (exit 1,
-  `untraced_total` > 0) until then.
+- Untraced verdicts: when a trace export fails, the verdicts stored without a trace are not in
+  `traced.json`, so the next run judges and traces them again. Those calls count against the
+  side's ledger ceiling like any other: if they pass it, see "Recovery past the ledger ceiling".
+  The result stays incomplete (exit 1, `untraced_total` > 0: stored but not traced verdicts of
+  the gate's items) until then.
 - MLflow: eval run `l2-<cand>-vs-<base>` under the candidate's training run, or
   `baseline-stock-<model>-<eval sha8>` (top level, `cxv.kind=eval_baseline`); artifacts
   `gate-l2/report.json`, `gate-l2/summary.md`, `gate-l2/exemplars.json`; one trace per judge call.
@@ -116,11 +122,10 @@ creating an MLflow run until `--extra-calls` covers the shortfall.
 ## Known limits
 
 - **SIGKILL between store and trace.** A verdict is written to the store before its MLflow trace
-  is exported. A process killed in between (SIGKILL, OOM kill, power loss) leaves verdicts that
-  are stored but neither traced nor listed in `untraced.json`, so a later run reuses them as
-  traced. The ledger still counts the calls. If a gate run was killed mid-judging, compare the
-  run's trace count with `usage.totals.calls` before trusting the result, and on a mismatch
-  re-judge (owner decision: new judge store or `--extra-calls`).
+  is exported, and `traced.json` is written last. A process killed in between (SIGKILL, OOM
+  kill, power loss) leaves verdicts that are stored but not recorded as traced: they are never
+  reused, but judging them again costs ledger calls (possibly `--extra-calls`). The same holds
+  for verdicts whose trace was exported just before the kill (traced, but not recorded).
 
 ## Reading the result
 

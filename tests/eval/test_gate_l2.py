@@ -160,9 +160,10 @@ def test_gate_store_refuses_to_write_a_claude_cli_verdict(tmp_path: Path) -> Non
 
 
 @pytest.mark.parametrize("backend", ["claude_cli", None])
-def test_gate_store_refuses_a_stored_claude_cli_or_unrecorded_verdict(
+def test_gate_store_never_serves_a_claude_cli_or_unrecorded_verdict(
     tmp_path: Path, backend: str | None
 ) -> None:
+    """Never a hit, even when traced.json lists the exact row."""
     _store(tmp_path)
     item = JudgeItem("c1", "text")
     row: dict[str, Any] = {"id": "c1", "sha": item.content_sha, "payload": cp(), "reason": None,
@@ -172,16 +173,39 @@ def test_gate_store_refuses_a_stored_claude_cli_or_unrecorded_verdict(
         row["backend"] = backend
     (tmp_path / "judge-x" / "verdicts.jsonl").write_text(json.dumps(row) + "\n")
     store = _store(tmp_path)
-    with pytest.raises(g.GateStoreError, match="gates use only"):
-        store.get(item)
+    store.save_traced(["c1"])
+    assert "c1" in _store(tmp_path).traced
+    assert _store(tmp_path).get(item) is None and _store(tmp_path).stored_untraced(item)
 
 
-def test_gate_store_serves_an_api_verdict(tmp_path: Path) -> None:
+def test_gate_store_serves_an_api_verdict_only_once_traced(tmp_path: Path) -> None:
     store = _store(tmp_path)
     item = JudgeItem("c1", "text")
     store.put(item.content_sha, Verdict("c1", cp()))
+    assert _store(tmp_path).get(item) is None  # stored, never traced: a miss
+    store.save_traced(["c1"])
     hit = _store(tmp_path).get(item)
     assert hit is not None and hit.backend == "anthropic"
+
+
+def test_a_plain_store_verdict_is_a_miss_until_a_gate_run_traces_it(tmp_path: Path) -> None:
+    """What ``cxv eval calibrate`` writes into the gate store (a plain JudgeStore, anthropic,
+    no trace record) is never reused by the gate; once a gate run judges and traces the item
+    it is a hit. A row rewritten after it was traced is a miss again."""
+    from cx_voice.common.judge import JudgeStore
+
+    spec = g.build_cp_spec("claude-test")
+    root = tmp_path / "judge-x"
+    item = JudgeItem("c1", "text")
+    JudgeStore(root, spec).put(item.content_sha, Verdict("c1", cp(correctness=2)))
+    gate = g.GateJudgeStore(root, spec)
+    assert gate.get(item) is None and gate.stored_untraced(item)
+    gate.put(item.content_sha, Verdict("c1", cp(correctness=4)))  # the gate run's own call
+    gate.save_traced(["c1"])  # its trace export was accepted
+    hit = g.GateJudgeStore(root, spec).get(item)
+    assert hit is not None and hit.payload is not None and hit.payload["correctness"] == 4
+    JudgeStore(root, spec).put(item.content_sha, Verdict("c1", cp(correctness=1)))
+    assert g.GateJudgeStore(root, spec).get(item) is None
 
 
 def test_gate_dirs_are_isolated_from_selection(tmp_path: Path) -> None:
@@ -526,6 +550,8 @@ def test_real_judge_batch_through_run_items_reconciles_the_ledger(tmp_path: Path
     assert sorted(sink.ids) == sorted(it.custom_id for it in items) and obs.traces == 3
     assert all(v.batch and v.backend == "anthropic" for v in run.verdicts.values())
     assert g.cp_score(run.verdicts[items[0].custom_id]).correctness == 3
+    assert all(store.get(it) is None for it in items)  # not recorded as traced yet
+    store.save_traced(sink.ids)
     again = select_l2.run_items(items, judge, led, "k", observer=obs, ceiling=10, mode="batch")
     assert again.calls == 0 and again.items_stored == 3 and led.made("k") == 3
     with pytest.raises(select_l2.CapExceeded):
@@ -534,19 +560,18 @@ def test_real_judge_batch_through_run_items_reconciles_the_ledger(tmp_path: Path
         )
 
 
-def test_untraced_ids_merge_across_stores_sharing_a_directory(tmp_path: Path) -> None:
-    """Two gate runs on one store: neither save drops the other's ids (merged under a lock);
-    a verdict stored since the last save clears its id."""
+def test_traced_ids_merge_across_stores_sharing_a_directory(tmp_path: Path) -> None:
+    """Two gate runs on one store: neither save drops the other's entries (merged under a
+    lock); an id with no stored row is not recorded."""
     spec = g.build_cp_spec("claude-opus-5-5")
     a = g.GateJudgeStore(tmp_path / "judge-cp", spec)
     b = g.GateJudgeStore(tmp_path / "judge-cp", spec)
-    b.save_untraced(["cx"])
-    a.save_untraced(["cy"])
-    path = tmp_path / "judge-cp" / g.UNTRACED_FILE
-    assert json.loads(path.read_text()) == ["cx", "cy"]
-    b.put("sha", Verdict("cx", cp(), None, backend="anthropic"))
-    b.save_untraced([])
-    assert json.loads(path.read_text()) == ["cy"]
-    a.save_untraced(["cz"])  # a's stale view still held cx: the file wins
-    assert json.loads(path.read_text()) == ["cy", "cz"]
-    assert g.GateJudgeStore(tmp_path / "judge-cp", spec).untraced == {"cy", "cz"}
+    for store, cid in ((a, "cx"), (b, "cy")):
+        store.put("sha", Verdict(cid, cp()))
+    b.save_traced(["cy", "cmissing"])
+    a.save_traced(["cx"])  # a never saw cy: the file keeps it
+    path = tmp_path / "judge-cp" / g.TRACED_FILE
+    assert sorted(json.loads(path.read_text())) == ["cx", "cy"]
+    fresh = g.GateJudgeStore(tmp_path / "judge-cp", spec)
+    assert fresh.get(JudgeItem("cx", "t")) is None  # content sha differs from "sha"
+    assert set(fresh.traced) == {"cx", "cy"}

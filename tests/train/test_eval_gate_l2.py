@@ -384,9 +384,11 @@ def test_stock_report_then_gate_vs_base_reuses_the_stock_half(
     assert any("stock model" in w for w in report["warnings"])
 
 
-def test_claude_cli_verdict_in_the_gate_store_is_refused(
+def test_claude_cli_verdict_in_the_gate_store_is_never_a_hit(
     deps: RunDeps, runs: dict[str, str], eval_file: Path
 ) -> None:
+    """Traced but rewritten as claude_cli: every item is a miss, so re-judging all of them
+    would pass the ledger ceilings: refused before any call."""
     run(deps, opts(eval_file, wait=False, max_calls=200))
     finish(deps)
     assert run(deps, opts(eval_file, max_calls=200))[0] == 0
@@ -394,7 +396,8 @@ def test_claude_cli_verdict_in_the_gate_store_is_refused(
         store.write_text(store.read_text().replace('"anthropic"', '"claude_cli"'))
     factory = Factory()
     code, out = run(deps, opts(eval_file, max_calls=200, drop_rule_vs_stock=False), factory)
-    assert code == 3 and "gates use only" in out["error"] and factory.calls == []
+    assert code == 3 and factory.calls == [] and out["extra_calls_needed"] > 0, out
+    assert out["sides"]["candidate"]["new"] == 3 * N
 
 
 def test_max_calls_below_the_need_is_refused_before_any_call(
@@ -418,8 +421,9 @@ def test_untraced_calls_keep_the_gate_incomplete(
     tags = tracker.client.get_run(res["mlflow_run_id"]).data.tags
     assert tags["cxv.l2.complete"] == "false" and tags["cxv.l2.pass"] == "not_evaluated"
     assert "cxv.failure" not in tags  # "none" only on a complete run
-    stores = list((deps.settings.cxv_runs_dir / "eval-gate").glob("judge-*/untraced.json"))
-    assert stores and any(json.loads(f.read_text()) for f in stores)
+    root = deps.settings.cxv_runs_dir / "eval-gate"
+    # the trace export failed on the first call: nothing was recorded as traced
+    assert not any(json.loads(f.read_text()) for f in root.glob("judge-*/traced.json"))
     # the stored-but-untraced verdicts read as misses. Re-judging them would take the candidate
     # side past its ledger ceiling: refused before any call, with the exact count and the flag
     led = gate_l2.ledger(deps.settings.cxv_runs_dir)
@@ -446,7 +450,9 @@ def test_untraced_calls_keep_the_gate_incomplete(
     assert len(factory.calls) == 2 * 3 * N and sink.n == len(factory.calls)
     cand_key = next(k for k in json.loads(led.path.read_text()) if CAND in k)
     assert led.made(cand_key) == ceiling + need
-    assert all(json.loads(f.read_text()) == [] for f in stores)
+    for d in root.glob("judge-*"):  # every stored verdict is now recorded as traced
+        ids = {json.loads(line)["id"] for line in (d / "verdicts.jsonl").read_text().splitlines()}
+        assert ids == set(json.loads((d / "traced.json").read_text()))
     data = tracker.client.get_run(res["mlflow_run_id"]).data
     assert data.tags["cxv.failure"] == "none"
     assert data.tags["cxv.l2.extra_calls"] == str(need) and data.params["extra_calls"] == str(need)
@@ -612,3 +618,28 @@ def test_a_ledger_overrun_mid_run_fails_the_eval_run(
     assert len(tracker.client.search_runs([exp])) == before
     code, res = run(deps, opts(eval_file, max_calls=200, extra_calls=3 * N), factory)
     assert code == 0 and res["pass"] is True and len(factory.calls) == 2 * 3 * N, res
+
+
+def test_verdicts_without_a_gate_trace_are_rejudged_then_reused(
+    deps: RunDeps, runs: dict[str, str], eval_file: Path
+) -> None:
+    """Stored verdicts the gate never traced (as cxv eval calibrate leaves them) are misses:
+    re-judged and counted against the ledger ceiling; once traced they are hits."""
+    run(deps, opts(eval_file, wait=False, max_calls=200))
+    finish(deps)
+    assert run(deps, opts(eval_file, max_calls=200))[0] == 0
+    root = deps.settings.cxv_runs_dir / "eval-gate"
+    for f in root.glob("judge-*/traced.json"):
+        f.unlink()
+    code, out = run(deps, opts(eval_file, dry_run=True))
+    assert code == 0 and out["estimate"]["new_calls"] == 2 * 3 * N, out["estimate"]
+    for state in root.glob("sample-*/l2-*.json"):
+        state.unlink()  # a new gate run on the same stores
+    need = 3 * N + 3 * N - gate_l2.side_ceiling(N)
+    code, out = run(deps, opts(eval_file, max_calls=200))
+    assert code == 3 and out["extra_calls_needed"] == need, out
+    factory = Factory()
+    code, res = run(deps, opts(eval_file, max_calls=200, extra_calls=need), factory)
+    assert code == 0 and res["complete"] is True and len(factory.calls) == 2 * 3 * N, res
+    code, out = run(deps, opts(eval_file, dry_run=True))
+    assert out["estimate"]["new_calls"] == 0
