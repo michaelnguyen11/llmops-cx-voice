@@ -671,6 +671,65 @@ def test_dataset_config_hash_tag_and_variant_data_config(
     assert grounded["config_hash"] == expect
 
 
+def _manifest_hash(path: Path) -> str:
+    from cx_voice.data.format import data_config_hash
+
+    env = {"HF_ORG": "acme", "CXV_JUDGE_MODEL": "claude-test"}
+    return data_config_hash(load_data_config(path, env=env))
+
+
+def _expect_hash(resolved_path: str, data_config: Path) -> str:
+    env = {"HF_ORG": "acme", "CXV_JUDGE_MODEL": "claude-test"}
+    return run_config_hash(
+        yaml.safe_load(Path(resolved_path).read_text()),
+        load_data_config(data_config, env=env),
+        load_gates(REPO / "configs/gates/thresholds.yaml", env=env),
+    )
+
+
+def test_config_hash_covers_the_data_config_that_built_the_dataset(
+    deps: RunDeps, hub: FakeHub, tracker: Tracker
+) -> None:
+    # task 1.6 regression: a plain run on a dataset built by grounded-pilot-tw50.yaml (v3k)
+    # hashed phase-minus-1.yaml; it must hash the config whose data_config_hash is the manifest's
+    built_by = REPO / "configs/data/grounded-pilot-tw50.yaml"
+    hub.dataset_files["manifest.json"] = json.dumps({"config_hash": _manifest_hash(built_by)})
+    _, out = run(deps)
+    assert out["data_config"] == "configs/data/grounded-pilot-tw50.yaml"
+    assert out["data_config_matched"] is True
+    assert out["config_hash"] == _expect_hash(out["resolved"], built_by)
+    assert out["config_hash"] != _expect_hash(out["resolved"], DEFAULT_CONFIG)
+    tags = tags_of(tracker, out["parent_run_id"])
+    assert tags["cxv.data_config"] == "configs/data/grounded-pilot-tw50.yaml"
+    assert tags["cxv.data_config_matched"] == "true"
+    lineage = json.loads((Path(out["run_dir"]) / "lineage.json").read_text())
+    assert lineage["data_config"] == "configs/data/grounded-pilot-tw50.yaml"
+    assert lineage["config_hash"] == out["config_hash"]
+
+
+def test_config_hash_prefers_the_variant_default_when_it_built_the_dataset(
+    deps: RunDeps, hub: FakeHub
+) -> None:
+    hub.dataset_files["manifest.json"] = json.dumps({"config_hash": _manifest_hash(DEFAULT_CONFIG)})
+    _, out = run(deps, dry_run=True)
+    assert out["data_config"] == "configs/data/phase-minus-1.yaml"
+    assert out["data_config_matched"] is True
+    assert out["config_hash"] == _expect_hash(out["resolved"], DEFAULT_CONFIG)
+
+
+def test_config_hash_falls_back_to_the_variant_default_without_a_match(
+    deps: RunDeps, hub: FakeHub, tracker: Tracker
+) -> None:
+    hub.dataset_files["manifest.json"] = json.dumps({"config_hash": "000000000000"})
+    logs: list[str] = []
+    _, out = tr.run_train(deps, RunOptions(SFT, "v1", wait=False), logs.append)
+    assert out["data_config"] == "configs/data/phase-minus-1.yaml"
+    assert out["data_config_matched"] is False
+    assert out["config_hash"] == _expect_hash(out["resolved"], DEFAULT_CONFIG)
+    assert tags_of(tracker, out["parent_run_id"])["cxv.data_config_matched"] == "false"
+    assert any("000000000000" in m and "no data config" in m for m in logs)
+
+
 def test_finish_refuses_without_final_summary(deps: RunDeps, tracker: Tracker) -> None:
     _, sub = run(deps)
     run_dir = deps.settings.cxv_runs_dir / sub["run_id"]

@@ -42,7 +42,13 @@ from typing import Any, Literal, Protocol
 
 import yaml
 
-from cx_voice.common.config import load_data_config, load_gates, load_yaml, run_config_hash
+from cx_voice.common.config import (
+    DataConfig,
+    load_data_config,
+    load_gates,
+    load_yaml,
+    run_config_hash,
+)
 from cx_voice.common.env import CONTEXT_ENV, Settings, context_tags
 from cx_voice.common.hub import RepoType
 from cx_voice.common.lineage import LineageRecord
@@ -195,6 +201,52 @@ class RunDeps:
         return f"{self.settings.hf_org}/cx-voice-{self.base_name}"
 
 
+@dataclass(frozen=True)
+class DataConfigChoice:
+    """The data config whose hash goes into the run's ``config_hash`` (task 1.6)."""
+
+    path: Path
+    config: DataConfig
+    matched: bool
+    """``True``: its ``data_config_hash`` equals the dataset manifest's ``config_hash`` (the config
+    that built the dataset). ``False``: no repo config matched (or the manifest has no hash), so
+    the variant default was used, as before."""
+
+
+def choose_data_config(
+    deps: RunDeps, variant: str, dataset_hash: str | None, env: Mapping[str, str]
+) -> DataConfigChoice:
+    """The repo data config that built the dataset: the one whose ``data_config_hash`` (with
+    ``env``) is the manifest's ``config_hash``. The variant default is tried first, then
+    ``configs/data/*.yaml`` in name order; a config that does not load is skipped. Without a
+    match (or a hash) the variant default is used and ``matched`` is ``False``."""
+    from cx_voice.data.format import data_config_hash  # format imports cx_voice.train
+
+    default = deps.data_config_for(variant)
+    fallback = load_data_config(default, env=env)
+    if not dataset_hash:
+        return DataConfigChoice(default, fallback, False)
+    if data_config_hash(fallback) == dataset_hash:
+        return DataConfigChoice(default, fallback, True)
+    for path in sorted((deps.repo / "configs" / "data").glob("*.yaml")):
+        if path.resolve() == default.resolve():
+            continue
+        try:
+            cfg = load_data_config(path, env=env)
+        except Exception:  # an unrelated config that does not validate cannot have built it
+            continue
+        if data_config_hash(cfg) == dataset_hash:
+            return DataConfigChoice(path, cfg, True)
+    return DataConfigChoice(default, fallback, False)
+
+
+def _repo_rel(repo: Path, path: Path) -> str:
+    try:
+        return path.resolve().relative_to(repo.resolve()).as_posix()
+    except ValueError:
+        return str(path)
+
+
 def _image_id() -> str:
     """Image id of the swift image, ``unknown`` if docker cannot be asked."""
     try:
@@ -275,6 +327,10 @@ class Prepared:
     overrides: dict[str, Any] = field(default_factory=dict)  # --set, applied to resolved.yaml
     teacher_adapter: dict[str, Any] | None = None
     """Fixed-teacher OPSD (3.1): the frozen teacher's adapter, always the start adapter."""
+    data_config: str | None = None
+    """Repo-relative data config hashed into ``config_hash`` (task 1.6)."""
+    data_config_matched: bool | None = None
+    """Its hash equals the dataset manifest's ``config_hash`` (it built the dataset)."""
 
 
 # --- planning ---------------------------------------------------------------------------------
@@ -825,9 +881,9 @@ def _prepare_in(
     injected = [k for k in resolved if k not in cfg or resolved[k] != cfg[k]]
     (run_dir / "resolved.yaml").write_text(yaml.safe_dump(resolved, sort_keys=False))
     env = config_env(deps.settings, no_score=True)
-    data_cfg = load_data_config(deps.data_config_for(variant), env=env)
+    choice = choose_data_config(deps, variant, status.config_hash, env)
     gates = load_gates(deps.repo / "configs" / "gates" / "thresholds.yaml", env=env)
-    chash = run_config_hash(resolved, data_cfg, gates)
+    chash = run_config_hash(resolved, choice.config, gates)
     git_sha, dirty = deps.git(deps.repo)
     lineage = LineageRecord(
         dataset_repo=status.repo,
@@ -867,6 +923,8 @@ def _prepare_in(
         val_subset_doc=subset[1] if subset else None,
         overrides=dict(overrides or {}),
     )
+    prep.data_config = _repo_rel(deps.repo, choice.path)
+    prep.data_config_matched = choice.matched
     prep.tags = run_tags(opts, prep)
     if prep.val_subset_doc:
         (run_dir / "val_subset_ids.json").write_text(json.dumps(prep.val_subset_doc, indent=2))
@@ -888,6 +946,9 @@ def lineage_json(prep: Prepared) -> dict[str, Any]:
     if prep.teacher_adapter:
         out["teacher_adapter"] = prep.teacher_adapter
     out["val_file"] = prep.val_file
+    if prep.data_config is not None:
+        out["data_config"] = prep.data_config
+        out["data_config_matched"] = prep.data_config_matched
     out["val_legacy_split"] = prep.val_legacy
     out["train_files"] = prep.train_files
     if (base := opsd_base_state(prep.kind, prep.variant, prep.train_files)) is not None:
@@ -935,6 +996,9 @@ def run_tags(opts: RunOptions, prep: Prepared) -> dict[str, str]:
     if prov.partial is not None:
         tags["cxv.dataset_partial"] = "true" if prov.partial else "false"
     tags["cxv.train_files"] = ",".join(prep.train_files)
+    if prep.data_config is not None:  # task 1.6: which data config the config_hash covers
+        tags["cxv.data_config"] = prep.data_config
+        tags["cxv.data_config_matched"] = "true" if prep.data_config_matched else "false"
     if (base := opsd_base_state(prep.kind, prep.variant, prep.train_files)) is not None:
         tags["cxv.opsd_base"] = base
     if opts.sweep:
@@ -988,6 +1052,11 @@ def _run(deps: RunDeps, opts: RunOptions, log: Log) -> Result:
     if opts.push:
         check_model_repo(deps)
     prep = prepare(deps, opts, cfg, status)
+    if prep.status.config_hash and not prep.data_config_matched:
+        log(
+            f"warning: no data config in configs/data has the dataset's config_hash "
+            f"{prep.status.config_hash}; config_hash uses {prep.data_config}"
+        )
     if prep.prov.experiment_only:
         log(f"warning: experiment-only run ({','.join(prep.prov.reasons)}); never promotable")
     if opts.dry_run:
@@ -1014,6 +1083,8 @@ def _base_payload(prep: Prepared) -> dict[str, Any]:
         "run_dir": str(prep.run_dir),
         "resolved": str(prep.run_dir / "resolved.yaml"),
         "config_hash": prep.config_hash,
+        "data_config": prep.data_config,
+        "data_config_matched": prep.data_config_matched,
         "dataset_repo": prep.status.repo,
         "dataset_sha": prep.status.sha,
         "dataset_approved": prep.prov.dataset_approved,
