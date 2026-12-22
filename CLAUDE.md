@@ -31,7 +31,7 @@ Every change references a task ID (for example `1.3`) and the FR it serves.
 
 While working, run the tests for what you changed, once; run the full check once at the end (the suite is large, so re-running passing tests only costs time). End with what is still weak or what you could not check.
 
-Push your branch and merge your own PR once CI is green and an independent review (the `architect` subagent) approves; never push anything after the approval. Never run these yourself; the owner does, because they cannot be undone or reach other people: anything that writes to the HF Hub (`cxv publish`, a `cxv data build` without `--no-publish`, `hf upload`), `cxv data approve`, moving aliases (`cxv gate run`, `cxv serve set-stage`), and deleting data, outputs, checkpoints or the MLflow store. Most are also blocked by deny rules in `.claude/settings.json`.
+Push your branch and merge your own PR once CI is green and an independent review (the `architect` subagent) approves; never push anything after the approval. Never run these yourself; the owner does, because they cannot be undone: anything that writes to the HF Hub (`cxv publish`, a `cxv data build` without `--no-publish`, `hf upload`), `cxv data approve`, and deleting the MLflow store (Docker volumes). Most are also blocked by deny rules in `.claude/settings.json`. Moving aliases with `cxv gate run` / `cxv serve set-stage` is yours to do when a task calls for it; say so in your report, since `uat` is what testers see.
 
 ## Commands
 
