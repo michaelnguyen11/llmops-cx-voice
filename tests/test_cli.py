@@ -20,7 +20,6 @@ runner = CliRunner()
 SPEC_COMMANDS = [
     ["eval", "l1", "--candidate", "c"],
     ["eval", "l2", "--candidate", "c", "--baseline", "b"],
-    ["eval", "calibrate", "--labels", "l.jsonl"],
     ["gate", "run", "--candidate", "c"],
     ["feedback", "export", "--since", "2026-12-01"],
 ]

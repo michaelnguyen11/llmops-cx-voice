@@ -639,9 +639,46 @@ def eval_grounded(
 
 
 @eval_app.command("calibrate")
-def eval_calibrate(labels: Annotated[Path, typer.Option()]) -> None:
-    """Judge-human agreement and position bias."""
-    _todo("eval calibrate", "4.3")
+def eval_calibrate(
+    labels: Annotated[Path, typer.Option(help="Label JSONL (spec 5, Calibration and L3)")],
+    store: Annotated[
+        Path | None,
+        typer.Option(
+            help="Judge store to read, read-only (e.g. an eval-select judge store). Default: the "
+            "gate store $CXV_RUNS_DIR/eval-gate/judge-<digest>/ for anthropic, the eval-select "
+            "store for claude_cli"
+        ),
+    ] = None,
+    judge_backend: Annotated[
+        JudgeBackendChoice,
+        typer.Option(help="The judge backend being calibrated (selects the default store)"),
+    ] = JudgeBackendChoice.anthropic,
+    allow_judge_calls: Annotated[
+        int,
+        typer.Option(
+            min=0,
+            help="Real judge calls this run may make for missing verdicts (anthropic, gate store "
+            "only; owner approval). Default 0: zero-cost, missing verdicts are reported",
+        ),
+    ] = 0,
+    out_dir: Annotated[
+        Path | None,
+        typer.Option(help="Local report dir (default $CXV_RUNS_DIR/calibration/calibrate-<sha8>)"),
+    ] = None,
+) -> None:
+    """Judge-human agreement and position bias of the pairwise human-likeness judge (4.3).
+
+    Reads stored verdicts only, unless --allow-judge-calls is given. Writes a top-level MLflow
+    eval run calibrate-<labels sha8> (calibrate/report.json, calibrate/summary.md) and the same
+    files locally. Exit 0 report written (pass or not), 1 error or incomplete, 3 refused.
+    """
+    from cx_voice.eval import calibrate
+
+    opts = calibrate.CalibrateOptions(
+        labels, store, judge_backend.value, allow_judge_calls, out_dir
+    )
+    code, payload = calibrate.run_calibrate(_settings(), opts, _err)
+    _emit(payload, code)
 
 
 @gate_app.command("run")

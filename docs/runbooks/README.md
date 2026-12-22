@@ -18,3 +18,4 @@
 | [brand-swap-probe.md](brand-swap-probe.md) | Brand-swap and channel-move probe for the brand system prompts: prepare, plan, score, two gates (task 2.6) |
 | [data-build.md](data-build.md) | `cxv data build` and `cxv data approve`: stages, publishing, the eval-vE rule, unscored builds (task 1.7) |
 | [opsd-metrics-report.md](opsd-metrics-report.md) | Fill `reports/train/opsd-metrics.md` from an OPSD run: completion, probe KL, persona and drift (task 3.8) |
+| [judge-calibration.md](judge-calibration.md) | `cxv eval calibrate`: label file, zero-cost run on stored verdicts, API parity run (owner approval), reading kappa and position bias (task 4.3) |
