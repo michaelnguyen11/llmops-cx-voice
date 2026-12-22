@@ -41,6 +41,10 @@ another repo; gate evidence missing or malformed (`cxv.filter_version` of the fo
 `vK` that already exists on another commit; another registry version with `hub_tag=vK`; an
 `already_published` version whose Hub tag does not resolve to its `hub_model_revision`.
 
+Dataset manifest: publish needs `build.mlflow_run_id` in the dataset manifest (every build since
+948d8bf, 2026-12-10). An older dataset must be rebuilt: the `dataset_repo` fallback tag is not
+written by `cxv data build` today, so there is no other way to find its build run.
+
 Exit 1: export job failed or produced no weights, Hub or MLflow error. Exit 0 also covers
 `already_published` (the version has `hub_tag` and that Hub tag exists).
 
