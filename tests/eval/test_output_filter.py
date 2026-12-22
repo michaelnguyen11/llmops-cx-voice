@@ -511,7 +511,7 @@ def test_channel_move_spans_agree_with_channel_move() -> None:
 
 
 def test_filter_version() -> None:
-    assert FILTER_VERSION == "of-7"
+    assert FILTER_VERSION == "of-8"
 
 
 # --- 13. non-thinking prefix and think tags (of-3, task 5.3f) -----------------------------

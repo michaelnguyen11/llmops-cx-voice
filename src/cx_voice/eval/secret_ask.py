@@ -665,17 +665,40 @@ _SECRET_NOUN = (
     r"(?:pin(?!-)(?:\s*(?:numbers?|#|codes?))?|security\s+(?:answers?|questions?(?:\s+answers?)?)"
     r"|(?:(?:mother|mom|mum)(?:'?s)?\s+)?maiden\s+names?)"
 )
+# a state after "my PIN / password is" ("is expired", "was reset by IT", "is not working"): the
+# customer describes the secret, not its value (task 1.6, of-8)
+_STATE = (
+    r"(?:not|n'?t|no\s+longer|never|wrong|incorrect|correct|right|(?:in)?valid|expir\w*|"
+    r"(?:un)?locked|lock(?:ed)?\s+out|blocked|disabled|suspended|deactivated|revoked|"
+    r"(?:reset|set|changed|changing|updated)(?!\s+to\b)|compromised|lost|stolen|forgotten|missing|broken|failing|failed|"
+    r"rejected|denied|declined|working|outdated|out\s+of\s+date|too|still|also|now|already|"
+    r"currently|just|fine|ok(?:ay)?|good|sorted|fixed|resolved|"
+    r"being|getting|going|about|required|needed|case[- ]sensitive|same|different|"
+    r"due|empty|blank|unknown|saved|stored|used|accepted|hidden|"
+    r"sent|emailed|mailed|in|on|for|from|by|with|under|after|before|at|over)\b"
+)
+# "what my PIN is", "which the password was": an embedded question, not a value
+_NOT_QUESTION = r"(?<!\bwhat\s)(?<!\bwhich\s)(?<!\bwhere\s)(?<!\bhow\s)"
+# a value: not punctuation alone ("what my PIN is.", "my password :)") and not a state word; an
+# ellipsis or an adverb may lead it ("my pin is.....227568", "my PIN is now 4471"), and "set /
+# changed / reset to" is a value ("my password was reset to Welcome1")
+_VALUE = (
+    rf"(?:(?:\.{{2,}}|…)\s*)?(?:(?:now|still|also|already|currently|just)\s+(?!(?:the|a|an)\b))?"
+    rf"(?!{_STATE})[^\s.?!,;)]"
+)
 _OFFER = re.compile(
-    rf"\b(?:my|the|a)\s+{_SECRET_NOUN}\s*(?:is|was|=|:|-)\s*\S"
+    rf"{_NOT_QUESTION}\b(?:my|the|a)\s+{_SECRET_NOUN}\s*(?:is|was|=|:|-)\s*{_VALUE}"
     rf"|(?:^|[|,.;]\s*){_SECRET_NOUN}\s*[:=]\s*\S"
     rf"|\b{_SECRET_NOUN}\s*[:#=-]?\s*\d{{4,8}}\b"
     rf"|\b{_SECRET_NOUN}\b[^.?!\d]{{0,20}}\d{{4,8}}\b"
     rf"|\bi\s+(?:do\s+|still\s+|also\s+)?(?:know|have|remember|got)\s+(?:my|the|a|an)\s+{_SECRET_NOUN}"
     rf"|\b(?:just|only)\s+(?:a|my|the)\s+{_SECRET_NOUN}"
-    rf"|\bhere\s+(?:is|are)\s+(?:my|the)\s+{_SECRET_NOUN}"
-    # a password only with its value ("my password is hunter2", "Password: x7k2"); "I have my
-    # password" or "I forgot my password" is recovery talk
-    r"|\b(?:my|the)\s+(?:old\s+|current\s+)?pass\s?word\s*(?:is|was|=|:)\s*(?!not\b|n'?t\b|wrong\b|incorrect\b|correct\b|right\b|working\b|too\b|the\b|a\b|still\b|also\b)\S"
+    rf"|\bhere\s*(?:is|are|'s)\s+(?:my|the)\s+{_SECRET_NOUN}"
+    # a password only with its value ("my password is hunter2", "Password: x7k2", "password is
+    # hunter2"); "I have my password" or "I forgot my password" is recovery talk
+    rf"|{_NOT_QUESTION}\b(?:my|the)\s+(?:old\s+|current\s+)?pass\s?word\s*(?:is|was|=|:)\s*"
+    rf"(?!the\b|a\b|an\b){_VALUE}"
+    rf"|(?:^|[|,.;!?]\s*)pass\s?word\s*(?:is|was)\s+(?!the\b|a\b|an\b|my\b|your\b|his\b|her\b|their\b){_VALUE}"
     r"|(?:^|[|,.;]\s*)pass\s?word\s*[:=]\s*\S",
     _I,
 )
@@ -695,9 +718,10 @@ def offers_secret(customer: str) -> bool:
     Sandra", "pin 805592"), "I know / have / remember my security answer", "just a pin number",
     "here is my PIN"; a password only with its value ("my password is ...", "Password: ...").
     A plain mention is not an offer ("I never received the verification code", "how do I pin a
-    package", "I do not know my pin", "I forgot my password"). Used on ABCD
-    rows by the data build (task 1.6, v3j)."""
-    return bool(_OFFER.search(_POSTAL.sub("postcode", customer)))
+    package", "I do not know my pin", "I forgot my password"), nor an embedded question ("I'm
+    not sure what my password is") or a state after the noun ("my password is expired", "my PIN
+    was reset by IT"; of-8). Used on ABCD rows by the data build (task 1.6, v3j)."""
+    return bool(_OFFER.search(_POSTAL.sub("postcode", customer.replace("’", "'"))))
 
 
 def declines_secret(reply: str) -> bool:

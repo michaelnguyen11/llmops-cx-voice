@@ -1012,3 +1012,91 @@ def test_account_noun_team_or_possessive_is_not_a_tie(text: str) -> None:
 )
 def test_of7_keeps_security_keys_and_bare_possessives_as_ties(text: str) -> None:
     assert secret_ask(text), text
+
+
+# task 1.6 (of-8): "what my X is" and "my X is <state>" describe the secret, they do not give it
+# (ABCD rows like "I'm not sure what my password is." were dropped as `offered`)
+OFFER_STATE_NOT_OFFERS = [
+    "I'm not sure what my password is.",
+    "I don't remember what my PIN is",
+    "I don't remember what my PIN is.",
+    "I forget what my password is, can you help me reset that?",
+    "I have no idea what the password is.",
+    "Can you tell me which the pin was?",
+    "I don't know what my security answer is",
+    "my password is expired",
+    "My password is expired. An email with instructions is sent to my old address.",
+    "my password is locked",
+    "my password was reset by IT",
+    "my password was changed (not by me)",
+    "my pin is wrong",
+    "my pin is in correct",
+    "my pin is now expired",
+    "my pin is still not working",
+    "my pin was set",
+    # adversarial review: bare "password is <state>", adverb before a state or an article
+    "ok, password is fine now",
+    "Great, password is sorted",
+    "nvm, password is fixed",
+    "my password is still the same",
+    "my password is currently locked",
+    "my password is just not working",
+    "my PIN is not working",
+    "My password isn't working.",
+    "My password isn’t working there.",
+    "my password is no longer accepted",
+    "it says my password is invalid",
+    "the PIN is being rejected by the phone",
+    "the pin is blocked",
+    "my password is saved on my laptop",
+    "the password is blank on the live CD",
+    "my password is different on my computer",
+    "my password was compromised",
+    "my password is lost",
+    "my pin was at the store",
+    "my maiden name is on my ID but my married name is on the account",
+    "Password is required",
+    "Password is case sensitive?",
+    "password is your normal one",
+    "i've put my password :) whats next",
+    "unsure if the password is case sensitive",
+]
+
+
+@pytest.mark.parametrize("text", OFFER_STATE_NOT_OFFERS)
+def test_offer_state_not_offers(text: str) -> None:
+    assert not offers_secret(text), text
+
+
+OFFER_VALUES = [
+    "my PIN is 1234",
+    "My pin number is 049714.",
+    "Oh and my pin is.....227568",
+    "my pin is: 4471",
+    "my pin is my birthday",
+    "my PIN is now 4471",
+    "my PIN is currently 8812",
+    "my password is now Welcome1",
+    "my password is Summer2024!",
+    "my mother's maiden name is Young",
+    "my pin is set to 1234",
+    "my password was reset to Welcome1",
+    "my password is hunter2",
+    "My password was Tr0ub4dor",
+    "password is hunter2",
+    "Linda I gave you my username instead of my pin. Password is CLVxzbGu",
+    "here's my password: abc123",
+    "here is my password: abc123",
+    "here’s my PIN",
+    "Here's the PIN",
+    "Password: x7k2",
+    "Security Answer: Sandra",
+    "my mother's maiden name is Smith",
+    "my mother's maiden name is Long",
+    "I know my security answer",
+]
+
+
+@pytest.mark.parametrize("text", OFFER_VALUES)
+def test_offer_values(text: str) -> None:
+    assert offers_secret(text), text
