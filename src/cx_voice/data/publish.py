@@ -343,8 +343,8 @@ def _voice_keep_lines(mix: Mapping[str, Any]) -> list[str]:
         "",
         "## Voice source share (`mix.voice_keep`)",
         "",
-        "A voice source was down-sampled after scoring (ADR-021); approval is the `-approved` "
-        "tag, as for any version.",
+        "A voice source was down-sampled after scoring (ADR-021); approval is the Hub tag "
+        "`vN-approved`, as for any version.",
         "",
     ]
     for source, rec in keep.items():
