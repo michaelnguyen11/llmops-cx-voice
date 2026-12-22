@@ -1818,10 +1818,16 @@ def test_real_config_hashes_do_not_move() -> None:
     env = {"HF_ORG": "org", "CXV_JUDGE_MODEL": "m"}
     got = {
         name: fmt.data_config_hash(load_data_config(ROOT / "configs/data" / name, env=env))
-        for name in ("phase-minus-1.yaml", "grounded-pilot.yaml", "grounded-pilot-tw50.yaml")
+        for name in (
+            "phase-minus-1.yaml",
+            "grounded-pilot.yaml",
+            "grounded-pilot-tw50.yaml",
+            "voice-tw50.yaml",
+        )
     }
     assert got == {
         "phase-minus-1.yaml": "971e9bc17fa8",
         "grounded-pilot.yaml": "ee3827662253",
         "grounded-pilot-tw50.yaml": "9ec671d048dc",
+        "voice-tw50.yaml": "579091f09ad9",
     }
