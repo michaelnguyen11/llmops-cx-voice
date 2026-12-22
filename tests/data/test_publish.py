@@ -342,7 +342,7 @@ def test_card_contents(tracker: Tracker, built: BuildResult, unscored: BuildResu
         "CDLA-Sharing-1.0",
         "Presidio",
         "Ozzy",
-        "kept as `tool` messages",
+        "plus its `tool` result",
         "not loss targets",
         "claude-test",
         sha,

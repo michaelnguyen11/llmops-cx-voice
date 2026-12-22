@@ -226,6 +226,7 @@ def test_sft_skips_macro_empty_and_action_only_targets() -> None:
 def test_history_starts_with_customer_and_merges() -> None:
     turns = [
         Turn(role="agent", text="Hi!"),
+        Turn(role="tool", text="before any customer message"),
         Turn(role="customer", text="one"),
         Turn(role="customer", text="two"),
         Turn(role="tool", text="{}"),
@@ -235,8 +236,52 @@ def test_history_starts_with_customer_and_merges() -> None:
     assert [(m.role, m.content) for m in msgs] == [
         ("system", student_system()),
         ("user", "one\ntwo"),
+        ("tool_call", '{"arguments": {}, "name": "support-action"}'),
+        ("tool", "{}"),
         ("assistant", "reply"),
     ]
+
+
+def _action_turn(text: str, name: str, *values: str) -> Turn:
+    return Turn(role="tool", text=text, action={"name": name, "values": list(values)})
+
+
+def test_result_after_a_customer_message_reaches_the_model() -> None:
+    """abcd:1780#14: the reply states an outcome only the action shows."""
+    conv = Conversation(
+        conversation_id="abcd:cancel",
+        source="abcd",
+        license="MIT",
+        language="en",
+        turns=[
+            Turn(role="customer", text="Yes"),
+            _action_turn("Order has been updated.", "update-order", "cancel order", " "),
+            _action_turn("Sanchez pulled up.", "pull-up-Sanchez", "Daisy"),
+            Turn(role="agent", text="I was able to process the cancellation."),
+        ],
+    )
+    row = sft_rows(conv, FormatReport())[0]
+    assert [m.role for m in row.messages[1:]] == [
+        "user",
+        *("tool_call", "tool") * 2,
+        "assistant",
+    ]
+    calls = [json.loads(m.content) for m in row.messages if m.role == "tool_call"]
+    assert calls == [
+        {"name": "update-order", "arguments": {"values": ["cancel order"]}},
+        {"name": "support-action", "arguments": {"values": ["Daisy"]}},
+    ]
+    assert voice_eval_items(conv, FormatReport())[0].context == row.messages[:-1]
+
+
+def test_no_tool_result_is_lost() -> None:
+    for conv in load_convs():
+        first = next((i for i, t in enumerate(conv.turns) if t.role == "customer"), None)
+        if first is None:
+            continue
+        want = [t.text.strip() for t in conv.turns[first:] if t.role == "tool" and t.text.strip()]
+        got = [m.content for m in history_messages(conv.turns) if m.role == "tool"]
+        assert got == want, conv.conversation_id
 
 
 def test_sft_rows_carry_license_and_score() -> None:
@@ -321,7 +366,7 @@ def test_post_action_reply_is_a_target() -> None:
     rows = sft_rows(c, FormatReport())
     assert [r.id for r in rows] == ["abcd:p#1", "abcd:p#3"]
     roles = [m.role for m in rows[1].messages]
-    assert roles == ["system", "user", "assistant", "tool", "assistant"]
+    assert roles == ["system", "user", "assistant", "tool_call", "tool", "assistant"]
     assert rows[1].messages[-1].content == "it shipped today"
 
 

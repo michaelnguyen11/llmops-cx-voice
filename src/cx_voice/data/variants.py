@@ -1156,9 +1156,11 @@ def _abcd_candidates(
             continue
         if hold:
             holds.append((text, f"{conv.conversation_id}#{i}"))
-        if prompt is None or shown is None:
-            continue
         variant: Variant = "small_talk" if small else "not_covered"
+        if prompt is None or shown is None:
+            # mostly a reply to an action result, which is not a reply to a customer message
+            rep.drops[f"{variant}.abcd_prompt_not_on_customer"] += 1
+            continue
         if variant == "not_covered" and is_small_talk_customer(shown):
             continue  # a hold after "thanks" is not an answer to an uncovered question
         if variant == "not_covered" and not is_request(shown):

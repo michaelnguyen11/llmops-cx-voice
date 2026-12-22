@@ -850,6 +850,15 @@ def test_abcd_not_covered_needs_a_request() -> None:
     assert rep.drops["not_covered.abcd_not_a_request"] == 1
 
 
+def test_abcd_hold_after_an_action_result_is_counted_not_used() -> None:
+    rep = VariantReport()
+    conv = abcd_conv("t", "Can you check my order?", HOLDS[0])
+    conv.turns.insert(1, Turn(role="tool", text="Order found."))
+    cands, holds = vm._abcd_candidates(conv, make_cfg(), rep)
+    assert not cands and holds
+    assert rep.drops["not_covered.abcd_prompt_not_on_customer"] == 1
+
+
 def test_missing_supports_chunk_drops_the_grounded_row_and_bans_its_article() -> None:
     conv = md_conv("a", {"docS#1": "supports", "docS#2": "irrelevant", "docB#1": "irrelevant"})
     chunks = chunks_for([conv])
