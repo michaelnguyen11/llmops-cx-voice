@@ -359,6 +359,27 @@ task 1.6) runs last, on `sft/train` only. Check: every data file except `sft/tra
 rows counted in `skipped.contact_target` (each removed target has a `contact_spans` match), order kept.
 Expected on v3g: 17,316 → 17,286 (twitter −22, abcd −8).
 
+## Voice-only tw50 (`configs/data/voice-tw50.yaml`, task 1.6)
+
+The owner adopted the half-Twitter recipe (`mix.voice_keep: {twitter: 0.47}`, ADR-021) on 2026-12-22 and chose a voice-only dataset for promotion: no `grounded:` block, no multidoc2dial source, so approval does not wait for a final grounded eval. The config is `grounded-pilot-tw50.yaml` minus those two parts.
+
+Check (2026-12-22, main 335cb93): a local `--stored-only --no-publish --eval-version 3` build wrote the same six plain files as the published tw50 experiment (Hub tag v3k, d334a71f), byte for byte:
+
+| File | sha256 (first 16) |
+|---|---|
+| `sft/train.jsonl` | `e82eecccd2136321` |
+| `sft/test.jsonl` | `b3b43128e04c03ae` |
+| `sft/base.jsonl` | `4fbafb842d3e866a` |
+| `opsd/voice.jsonl` | `040ed26ffb273c46` |
+| `opsd/base.jsonl` | `118a683c0188fa54` |
+| `eval/eval-v3.jsonl` | `d5efb2f46e6d28be` |
+
+That build is still PARTIAL (63,874 of 74,995 turns scored), so it cannot be approved. The approvable version (v3l) waits for the owner's dataset review and the decision on scoring the remaining turns. Scoring them changes `sft/train` and `opsd/voice`, the files sized from them (`sft/base`, `opsd/base`), and `sft/test` where test turns are unscored (the voice eval rows take no score threshold), so v3l will not be byte-identical to v3k.
+
+```bash
+uv run cxv data build --config configs/data/voice-tw50.yaml --eval-version 3 --stored-only --no-publish --out-dir <dir>
+```
+
 ## Approve
 
 `cxv data approve vN` creates Hub tag `vN-approved` and sets MLflow tag `approved=true` on the

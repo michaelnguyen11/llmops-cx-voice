@@ -51,3 +51,7 @@ Halving Twitter shifts more than Twitter's share. In the tw50 preview (published
 | SFT rows | baseline | 5.8% fewer |
 
 ABCD carries the B2C identity-verification register, so a run on such a dataset watches `secret_ask_rate` and B2C signals as well as the gate it targets. A G2-raw change is attributed to the Twitter share only with these confounds stated.
+
+## Amendment 1 (2026-12-22): promotion as a voice-only dataset
+
+The owner adopted the recipe for promotion ("let promote") and chose a voice-only dataset (decision D2): `configs/data/voice-tw50.yaml` is `grounded-pilot-tw50.yaml` without the `grounded:` block and the multidoc2dial source. Its manifest has no `build.grounded`, so `grounded_publish.check_approvable` does not apply. A local stored-only build of it is byte-identical to v3k in all six plain files (`docs/runbooks/data-build.md`). It is still partial, so the approvable version (v3l; v4 stays reserved for the full build) waits for the owner's dataset review and the decision on scoring the remaining turns (D1). That scoring changes the plain files, so v3l is a new dataset and the model is retrained on it before any gate.
