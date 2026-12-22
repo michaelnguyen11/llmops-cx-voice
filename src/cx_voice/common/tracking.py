@@ -82,6 +82,20 @@ EXPERIMENT_BLOCKERS: Mapping[str, str] = {
 """Run tags that block promotion: an alias is never set on a version whose source run (or its
 parent) carries one of them, and needs ``cxv.dataset_approved=true`` on the register run."""
 _HUB_TAG = re.compile(r"^v\d+$")
+VERSION_TAG_KEYS = frozenset(
+    {
+        "cxv.train.run_id",
+        "cxv.adapter_path",
+        "cxv.filter_version",
+        "cxv.gate.run_id",
+        "hub_tag",
+        "hub_model_revision",
+    }
+)
+"""Version tags set after registration: by the gate (task 4.4: ``cxv.train.run_id``,
+``cxv.adapter_path``, ``cxv.filter_version``, ``cxv.gate.run_id``) and by ``cxv publish``
+(task 5.1: ``hub_tag`` = model-repo tag ``vK`` and ``hub_model_revision`` = the commit it names;
+``hub_revision`` stays the adapter commit)."""
 _MAX_PARAM = 5000
 _BATCH = 100
 _METRIC_BATCH = 1000  # MLflow log_batch limit per request
@@ -119,6 +133,16 @@ class PromptSync:
     version: int | None
     created: bool
     alias_moved: bool = False
+
+
+@dataclass(frozen=True)
+class VersionInfo:
+    """A registry version: its tags and the run that registered it."""
+
+    model_name: str
+    version: str
+    tags: dict[str, str]
+    run_id: str | None
 
 
 @dataclass(frozen=True)
@@ -771,6 +795,31 @@ class Tracker:
         self.finish_run(run_id)
         return str(mv.version)
 
+    def find_versions_by_tag(self, base: str, key: str, value: str) -> list[int]:
+        """Version numbers of ``cx-voice-<base>`` whose tag ``key`` equals ``value``."""
+        return self._versions_with_tag(model_name(base), key, value)
+
+    def get_version(self, base: str, version: str) -> VersionInfo:
+        """Tags and source run of one version (``TrackingError`` when it does not exist)."""
+        name = model_name(base)
+        with self._guard("get_model_version"):
+            mv = self.client.get_model_version(name, str(version))
+        return VersionInfo(name, str(mv.version), dict(mv.tags or {}), mv.run_id or None)
+
+    def set_version_tags(self, base: str, version: str, tags: Mapping[str, str]) -> None:
+        """Set allowlisted tags on a version (``VERSION_TAG_KEYS`` only; any
+        other key raises ``ValueError``). ``hub_tag`` must look like ``v3``."""
+        bad = sorted(set(tags) - VERSION_TAG_KEYS)
+        if bad:
+            raise ValueError(f"version tags may only set {sorted(VERSION_TAG_KEYS)}, got {bad}")
+        hub_tag = tags.get("hub_tag")
+        if hub_tag is not None and not _HUB_TAG.fullmatch(hub_tag):
+            raise ValueError(f"hub tag must look like 'v3', got '{hub_tag}'")
+        name = model_name(base)
+        with self._guard("set_version_tags"):
+            for key, value in tags.items():
+                self.client.set_model_version_tag(name, str(version), key, value)
+
     def _versions_with_tag(self, name: str, key: str, value: str) -> list[int]:
         safe = value.replace("'", "''")
         with self._guard(f"model version search ({key})"):
@@ -787,6 +836,11 @@ class Tracker:
         self._check_promotable(base, version, alias)
         with self._guard("set_alias"):
             self.client.set_registered_model_alias(model_name(base), alias, str(version))
+
+    def check_promotable(self, base: str, version: str, alias: str) -> None:
+        """Public form of the promotion check ``set_alias`` runs (``PromotionRefused`` when the
+        version must not get ``alias``; ``TrackingServerError`` when the server is unreachable)."""
+        self._check_promotable(base, version, alias)
 
     def _check_promotable(self, base: str, version: str, alias: str) -> None:
         """Fail closed. Approval (``cxv.dataset_approved=true``) must be on the version's own

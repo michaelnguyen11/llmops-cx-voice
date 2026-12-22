@@ -13,13 +13,12 @@ from cx_voice.cli import app
 runner = CliRunner()
 
 # Queue commands (tests/ops/test_cli_queue.py) and data build/approve (tests/data/test_publish.py)
-# are implemented; the rest are stubs.
+# and publish (tests/publish/) are implemented; the rest are stubs.
 SPEC_COMMANDS = [
     ["eval", "l1", "--candidate", "c"],
     ["eval", "l2", "--candidate", "c", "--baseline", "b"],
     ["eval", "calibrate", "--labels", "l.jsonl"],
     ["gate", "run", "--candidate", "c"],
-    ["publish"],
     ["serve", "set-stage", "uat", "v1"],
     ["feedback", "export", "--since", "2026-12-01"],
 ]
@@ -34,6 +33,12 @@ def test_version() -> None:
 def test_data_commands_exist() -> None:
     for name in ("build", "approve"):
         assert runner.invoke(app, ["data", name, "--help"]).exit_code == 0
+
+
+def test_publish_command_exists() -> None:
+    result = runner.invoke(app, ["publish", "--help"])
+    assert result.exit_code == 0
+    assert "--no-wait" in result.stdout and "--session" in result.stdout
 
 
 def test_train_commands_exist() -> None:

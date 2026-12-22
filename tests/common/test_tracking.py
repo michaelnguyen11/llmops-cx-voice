@@ -285,3 +285,78 @@ def test_promotion_check_reraises_server_errors(
     monkeypatch.setattr(tracker.client, "get_model_version", down)
     with pytest.raises(TrackingServerError):
         tracker.set_alias("se", "uat", v, caller="serve")
+
+
+def test_check_promotable_is_the_public_set_alias_check(
+    tracker: Tracker, lineage: LineageRecord
+) -> None:
+    from cx_voice.common.tracking import PromotionRefused
+
+    bad = tracker.register_version("pp", "o/r", "shaP1", lineage, "c")
+    with pytest.raises(PromotionRefused, match="dataset_approved=true"):
+        tracker.check_promotable("pp", bad, "candidate")
+    ok = tracker.register_version("pp", "o/r", "shaP2", lineage, "c", train_tags=APPROVED)
+    tracker.check_promotable("pp", ok, "candidate")
+    assert tracker.get_alias("pp", "candidate") is None  # a check never sets an alias
+
+
+def test_set_version_tags_allowlist_and_find_versions(
+    tracker: Tracker, lineage: LineageRecord
+) -> None:
+    v = tracker.register_version("vt", "o/r", "shaV1", lineage, "c", train_tags=APPROVED)
+    tracker.set_version_tags("vt", v, {"hub_tag": "v3", "hub_model_revision": "abc123"})
+    assert tracker.find_versions_by_tag("vt", "hub_tag", "v3") == [int(v)]
+    assert tracker.find_versions_by_tag("vt", "hub_tag", "v4") == []
+    info = tracker.get_version("vt", v)
+    assert info.tags["hub_model_revision"] == "abc123"
+    assert info.tags["hub_revision"] == "shaV1"  # the adapter commit is untouched
+    assert info.run_id
+
+
+@pytest.mark.parametrize(
+    "tags",
+    [
+        {"hub_repo": "evil/repo"},
+        {"hub_revision": "x"},
+        {"cxv.dataset_approved": "true"},
+        {"hub_tag": "v3", "approved": "true"},
+    ],
+)
+def test_set_version_tags_refuses_other_keys(
+    tracker: Tracker, lineage: LineageRecord, tags: dict[str, str]
+) -> None:
+    v = tracker.register_version("vt2", "o/r", "shaV2", lineage, "c")
+    with pytest.raises(ValueError, match="may only set"):
+        tracker.set_version_tags("vt2", v, tags)
+    assert tracker.get_version("vt2", v).tags.get("hub_tag") is None
+
+
+@pytest.mark.parametrize("bad", ["v3b", "3", "v3-approved", "eval-v1", ""])
+def test_set_version_tags_validates_hub_tag(
+    tracker: Tracker, lineage: LineageRecord, bad: str
+) -> None:
+    v = tracker.register_version("vt3", "o/r", "shaV3", lineage, "c")
+    with pytest.raises(ValueError):
+        tracker.set_version_tags("vt3", v, {"hub_tag": bad})
+
+
+def test_set_version_tags_accepts_the_gate_keys_and_overwrites(
+    tracker: Tracker, lineage: LineageRecord
+) -> None:
+    from cx_voice.common.tracking import VERSION_TAG_KEYS
+
+    assert {
+        "cxv.train.run_id", "cxv.adapter_path", "cxv.filter_version",
+        "cxv.gate.run_id", "hub_tag", "hub_model_revision",
+    } == VERSION_TAG_KEYS  # fmt: skip
+    v = tracker.register_version("vt4", "o/r", "shaV4", lineage, "c")
+    tags = {
+        "cxv.train.run_id": "sft-1",
+        "cxv.adapter_path": "runs/sft-1",
+        "cxv.filter_version": "of-7",
+        "cxv.gate.run_id": "g1",
+    }
+    tracker.set_version_tags("vt4", v, tags)
+    tracker.set_version_tags("vt4", v, {"cxv.filter_version": "of-8"})  # no unchanged-value check
+    got = tracker.get_version("vt4", v).tags
+    assert got["cxv.filter_version"] == "of-8" and got["cxv.adapter_path"] == "runs/sft-1"
