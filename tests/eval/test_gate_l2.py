@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -468,3 +469,66 @@ def test_l2_metrics_and_summary() -> None:
     assert m["l2.hl.cand.win_rate"] == 0.4 and m["l2.corr.cand.mean"] == 4.0
     assert m["l2.usage.calls"] == 3.0 and "l2.usage.usd" not in m
     assert m["l2.n_paired"] == 12.0 and m["l2.pass.corr"] == 1.0
+
+
+# --- the real Judge (batch) through run_items ---------------------------------------------------
+
+
+class _Batches:
+    def __init__(self) -> None:
+        self.requests: list[dict[str, Any]] = []
+
+    def create(self, requests: list[dict[str, Any]]) -> Any:
+        self.requests = list(requests)
+        return SimpleNamespace(id="batch-1")
+
+    def retrieve(self, batch_id: str) -> Any:
+        return SimpleNamespace(processing_status="ended")
+
+    def results(self, batch_id: str) -> list[Any]:
+        text = json.dumps(cp(correctness=3))
+        msg = SimpleNamespace(
+            stop_reason="end_turn",
+            content=[SimpleNamespace(type="text", text=text)],
+            usage=SimpleNamespace(input_tokens=100, output_tokens=20),
+        )
+        return [
+            SimpleNamespace(
+                custom_id=r["custom_id"], result=SimpleNamespace(type="succeeded", message=msg)
+            )
+            for r in self.requests
+        ]
+
+
+class _Sink:
+    def __init__(self) -> None:
+        self.ids: list[str] = []
+
+    def emit(self, name: str, **kw: Any) -> None:
+        self.ids.append(kw["inputs"]["custom_id"])
+
+
+def test_real_judge_batch_through_run_items_reconciles_the_ledger(tmp_path: Path) -> None:
+    from cx_voice.common.judge import Judge
+    from cx_voice.common.judge_trace import JudgeObserver
+
+    spec = g.build_cp_spec("claude-opus-5-5")
+    store = g.GateJudgeStore(tmp_path / "judge-cp", spec)
+    batches = _Batches()
+    client = SimpleNamespace(messages=SimpleNamespace(batches=batches))
+    judge = Judge(client, spec, store=store, sleep=lambda _s: None)  # type: ignore[arg-type]
+    items = [JudgeItem(g.cp_custom_id(f"x:{i}#1", f"r{i}"), f"text {i}") for i in range(3)]
+    led = g.ledger(tmp_path)
+    sink = _Sink()
+    obs = JudgeObserver(model="m", backend="anthropic", rubric_sha="s", sample=1.0, sink=sink)
+    run = select_l2.run_items(items, judge, led, "k", observer=obs, ceiling=10, mode="batch")
+    assert run.calls == 3 and run.items_judged == 3 and led.made("k") == 3
+    assert sorted(sink.ids) == sorted(it.custom_id for it in items) and obs.traces == 3
+    assert all(v.batch and v.backend == "anthropic" for v in run.verdicts.values())
+    assert g.cp_score(run.verdicts[items[0].custom_id]).correctness == 3
+    again = select_l2.run_items(items, judge, led, "k", observer=obs, ceiling=10, mode="batch")
+    assert again.calls == 0 and again.items_stored == 3 and led.made("k") == 3
+    with pytest.raises(select_l2.CapExceeded):
+        select_l2.run_items(
+            [JudgeItem("cnew", "t")], judge, led, "k", observer=obs, ceiling=3, mode="batch"
+        )

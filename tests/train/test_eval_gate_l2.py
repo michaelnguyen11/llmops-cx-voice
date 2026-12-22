@@ -417,6 +417,17 @@ def test_untraced_calls_keep_the_gate_incomplete(
     assert code == 1 and res["status"] == "incomplete" and res["pass"] is None, res
     tags = tracker.client.get_run(res["mlflow_run_id"]).data.tags
     assert tags["cxv.l2.complete"] == "false" and tags["cxv.l2.pass"] == "not_evaluated"
+    assert "cxv.failure" not in tags  # "none" only on a complete run
+    stores = list((deps.settings.cxv_runs_dir / "eval-gate").glob("judge-*/untraced.json"))
+    assert stores and any(json.loads(f.read_text()) for f in stores)
+    # the stored-but-untraced verdicts read as misses: the next run judges and traces them again
+    factory, sink = Factory(), Sink()
+    code, res = run(deps, opts(eval_file, max_calls=200), factory, sink)
+    assert code == 0 and res["complete"] is True and res["pass"] is True, res
+    assert len(factory.calls) == 2 * 3 * N and sink.n == len(factory.calls)
+    assert all(json.loads(f.read_text()) == [] for f in stores)
+    tags = tracker.client.get_run(res["mlflow_run_id"]).data.tags
+    assert tags["cxv.failure"] == "none"
 
 
 def test_retryable_failures_are_incomplete_and_resume(
@@ -490,3 +501,39 @@ def test_candidate_without_a_training_parent_is_refused(
     code, out = run(deps, opts(eval_file, wait=False, max_calls=200))
     assert code == 3 and "no parent_run_id" in out["error"]
     assert eval_runs(tracker) == [] and jobs(deps) == []
+
+
+def test_ledger_key_carries_the_judge_digest(
+    deps: RunDeps, runs: dict[str, str], eval_file: Path, tracker: Tracker
+) -> None:
+    """Same judge: the side's cap holds across runs (an exhausted key fails the eval run).
+    Another judge (model or rubric): a fresh allowance under its own key."""
+    run(deps, opts(eval_file, wait=False, max_calls=200))
+    finish(deps)
+    assert run(deps, opts(eval_file, max_calls=200))[0] == 0
+    led = gate_l2.ledger(deps.settings.cxv_runs_dir)
+    keys = json.loads(led.path.read_text())
+    assert len(keys) == 2 and all(" judge-" in k for k in keys)
+    cand_key = next(k for k in keys if CAND in k)
+    assert keys[cand_key]["calls"] == 3 * N
+    # same judge, verdicts gone, allowance used up: refused, the eval run ends FAILED
+    led.add(cand_key, gate_l2.side_ceiling(N))
+    root = deps.settings.cxv_runs_dir / "eval-gate"
+    for store in root.glob("judge-*/verdicts.jsonl"):
+        store.unlink()
+    factory = Factory()
+    code, out = run(deps, opts(eval_file, max_calls=200, drop_rule_vs_stock=False), factory)
+    assert code == 3 and "ledger ceiling" in out["error"] and factory.calls == [], out
+    r = tracker.client.get_run(out["mlflow_run_id"])
+    assert r.info.status == "FAILED" and r.data.tags["cxv.l2.status"] == "ledger_ceiling"
+    assert r.data.tags["cxv.l2.complete"] == "false"
+    # another judge model: its own key, a fresh allowance; the old key keeps its count
+    for state in root.glob("sample-*/l2-*.json"):
+        state.unlink()  # the judge settings are pinned per gate run
+    other = thresholds(judge={"backend": "anthropic", "model": "claude-other"})
+    factory = Factory()
+    code, res = run(deps, opts(eval_file, max_calls=200), factory, l2=other)
+    assert code == 0 and res["pass"] is True and len(factory.calls) == 2 * 3 * N, res
+    keys2 = json.loads(led.path.read_text())
+    assert len(keys2) == 4 and keys2[cand_key]["calls"] == 3 * N + gate_l2.side_ceiling(N)
+    assert res["mlflow_run_id"] != out["mlflow_run_id"]
