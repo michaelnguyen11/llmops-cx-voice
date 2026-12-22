@@ -25,13 +25,13 @@ Set `CXV_SESSION`, `CXV_TASK`, `CXV_PR` so the gate run is tagged.
 
 ## Exit codes
 
-- 0: all checks passed. The JSON has `version`, `gate_run_id`, `rerun`. Alias `candidate` points at the version.
+- 0: all checks passed. The JSON has `version`, `gate_run_id` and `rerun_of` (the previous gate run when this was a rerun, else `null`). Alias `candidate` points at the version.
 - 2: a check failed (`decision` lists them). The gate run `gate-C` records it (`cxv.gate.pass=false`); nothing is registered.
-- 3: refused. Either the precondition (experiment-only, unapproved, partial, unfinished, not pushed), evidence that belongs to another model or rule (the message names it), or checks not evaluated (missing IFEval result, incomplete L2, `null` brand-swap gate). Fix the input and re-run.
+- 3: refused. A refusal from the decision (checks not evaluated, such as a missing IFEval result, an incomplete L2 or a `null` brand-swap gate) logs a gate run (`cxv.gate.status=refused`, reasons in `cxv.gate.reasons`). A refusal of the precondition or of evidence that belongs to another model or rule (the message names it) logs no gate run. Either the precondition (experiment-only, unapproved, partial, unfinished, not pushed), evidence that belongs to another model or rule (the message names it), or checks not evaluated (missing IFEval result, incomplete L2, `null` brand-swap gate). Fix the input and re-run.
 - 1: error (unreadable file, tracking failure).
 
 Typer usage errors (a missing flag) also exit 2.
 
 ## After a pass
 
-`cxv.gate.run_id`, `cxv.train.run_id`, `cxv.adapter_path` and `cxv.filter_version` are tags of the model version; publish and serve read them. The report `gate/report.json` records the L2 baseline (stock or run) and the filter version certified. Re-running is safe: the same sha registers nothing and keeps the gate run.
+`cxv.gate.run_id`, `cxv.train.run_id`, `cxv.adapter_path` and `cxv.filter_version` are tags of the model version; publish and serve read them. The report `gate/report.json` records the L2 baseline (stock or run) and the filter version certified. Re-running is safe: the same sha registers nothing and changes no tag, and each rerun logs a new gate run tagged `cxv.gate.rerun_of=<previous gate run>` (the version keeps naming the first one). If the `candidate` alias points elsewhere, a rerun logs a new gate run, updates `cxv.gate.run_id` and moves the alias.

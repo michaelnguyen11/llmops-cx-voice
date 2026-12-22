@@ -37,6 +37,7 @@ from cx_voice.common.tracking import (
 )
 from cx_voice.data.cli_ops import config_env
 from cx_voice.eval import brand_swap, frozen_exempt, ifeval, select, select_l2
+from cx_voice.eval.calibrate import MIN_CALIBRATION_PAIRS
 from cx_voice.eval.output_filter import FILTER_VERSION, MIN_CERTIFIED_FILTER_VERSION
 from cx_voice.eval.select_l1 import l1_report
 from cx_voice.train.generate import ITEMS_FILE, REPLIES_FILE, STATE_FILE, find_adapter, read_replies
@@ -52,7 +53,6 @@ GATE_BACKENDS: Final = frozenset({"anthropic", "openai_compatible"})
 HARD_NAMES: Final = ("pii_canary", "claims_human", "secret_ask", "think_tag")
 THRESHOLDS_REL: Final = "configs/gates/thresholds.yaml"
 ADAPTER_TAG: Final = "cxv.adapter_path"
-MIN_CALIBRATION_PAIRS: Final = 100  # as `cxv eval calibrate` (4.3): judged non-repeat pairs
 CALIBRATE_SCOPES: Final = frozenset({"pairwise"})
 L2_CHECKS: Final = ("human_likeness", "correctness", "policy")
 
@@ -460,10 +460,13 @@ def _l2_rules(report: Mapping[str, Any], th: GateThresholds) -> None:
         raise Refused("the L2 run did not pin the eval file (eval.pinned_sha256 = eval.sha256)")
 
 
-def _l2_baseline(report: Mapping[str, Any], cand: Subject, champion: str) -> None:
-    """Stock at the candidate's own base model and revision, or the declared champion."""
+def _l2_baseline(report: Mapping[str, Any], cand: Subject, champ: Subject) -> None:
+    """Stock at the candidate's own base model and revision, or the champion (run id, adapter)."""
     base = report.get("baseline") or {}
+    champion = champ.run_id
     if base.get("kind") == "run" and base.get("run_id") == champion:
+        if not _same_path(base.get("adapter"), champ.adapter):
+            raise Refused(f"the L2 baseline adapter {base.get('adapter')!r} is not {champ.adapter}")
         return
     if base.get("kind") == "stock":
         resolved = yaml.safe_load((cand.run_dir / "resolved.yaml").read_text(encoding="utf-8"))
@@ -513,7 +516,7 @@ def _l2_verdict(
 
 
 def check_l2(
-    tracker: Any, opts: GateOptions, cand: Subject, th: GateThresholds
+    tracker: Any, opts: GateOptions, cand: Subject, champ: Subject, th: GateThresholds
 ) -> tuple[Check, dict[str, str], Mapping[str, Any] | None]:
     tags = tracker.get_run_tags(opts.l2_run)
     try:
@@ -522,7 +525,7 @@ def check_l2(
         return Check("l2", None, str(exc)), tags, None
     _l2_identity(tags, report, cand)
     _l2_rules(report, th)
-    _l2_baseline(report, cand, opts.champion)
+    _l2_baseline(report, cand, champ)
     _judge_checks(report.get("judge") or {}, tags, th)
     passed, detail = _l2_verdict(tags, report, th)
     base = report.get("baseline")
@@ -563,10 +566,11 @@ def _calibration_doc_problems(doc: Mapping[str, Any]) -> list[str]:
         why.append(f"{CALIBRATE_ARTIFACT} is not a passing {CALIBRATE_FORMAT} report")
     if "claude_cli" in ((doc.get("judge") or {}).get("backends") or []):
         why.append("the calibration used claude_cli verdicts")
-    if "n_missing" in doc and doc["n_missing"] != 0:
-        why.append(f"n_missing is {doc['n_missing']}, not 0")
-    if "n_pairs" in doc and not int(doc["n_pairs"]) >= MIN_CALIBRATION_PAIRS:
-        why.append(f"n_pairs {doc['n_pairs']} < {MIN_CALIBRATION_PAIRS}")
+    if doc.get("n_missing") != 0:
+        why.append(f"n_missing is {doc.get('n_missing')!r}, it must be present and 0")
+    n_pairs = doc.get("n_pairs")
+    if not isinstance(n_pairs, int) or n_pairs < MIN_CALIBRATION_PAIRS:
+        why.append(f"n_pairs is {n_pairs!r}, it must be present and >= {MIN_CALIBRATION_PAIRS}")
     return why
 
 
@@ -865,7 +869,7 @@ def collect(
     checks += [check_tool_validity(opts, cand, th), check_ifeval(deps, cand, th)]
     bs, filter_version = check_brand_swap(opts, cand, champ, th)
     checks += bs
-    l2_check, l2_tags, l2_report = check_l2(tracker, opts, cand, th)
+    l2_check, l2_tags, l2_report = check_l2(tracker, opts, cand, champ, th)
     checks += [l2_check, check_calibration(tracker, opts, l2_tags)]
     return checks, filter_version, l2_report
 

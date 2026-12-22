@@ -717,7 +717,12 @@ def test_l2_judge_model_differs_from_thresholds_refused(world: World) -> None:
 
 
 def test_l2_baseline_run_is_recorded(world: World) -> None:
-    base = {"identity": f"run:{CHAMP}", "kind": "run", "run_id": CHAMP}
+    base = {
+        "identity": f"run:{CHAMP}",
+        "kind": "run",
+        "run_id": CHAMP,
+        "adapter": str(world.adapters["champ"]),
+    }
     _l2(world, _l2_report(baseline=base))
     code, out = run(world)
     assert code == 0 and check(out, "l2")["evidence"]["baseline_kind"] == "run"
@@ -841,6 +846,8 @@ def _edit_l2(w: World, edit: Callable[[dict[str, Any]], None], **tags: str) -> N
         lambda d: d["eval"].update({"pinned_sha256": "0" * 64}),
         lambda d: d["baseline"]["base_model"].update({"model_revision": "other"}),
         lambda d: d["baseline"].update({"kind": "run", "run_id": "sft-20260101T000000Z-cccccc"}),
+        lambda d: d["baseline"].update({"kind": "run", "run_id": CHAMP, "adapter": "/elsewhere"}),
+        lambda d: d["baseline"].update({"kind": "run", "run_id": CHAMP, "adapter": None}),
         lambda d: d["judge"].update({"cp_system_sha256": "cp-other"}),
     ],
     ids=[
@@ -856,6 +863,8 @@ def _edit_l2(w: World, edit: Callable[[dict[str, Any]], None], **tags: str) -> N
         "pin-differs",
         "stock-revision",
         "baseline-other-run",
+        "baseline-run-adapter",
+        "baseline-run-no-adapter",
         "cp-sha",
     ],
 )
@@ -896,6 +905,15 @@ def test_calibration_counts_refused(world: World, over: dict[str, Any]) -> None:
     _cal(world, _cal_doc(**over))
     code, _ = run(world)
     assert code == 3
+
+
+@pytest.mark.parametrize("key", ["n_missing", "n_pairs"])
+def test_calibration_counts_are_required(world: World, key: str) -> None:
+    doc = _cal_doc()
+    del doc[key]
+    _cal(world, doc)
+    code, out = run(world)
+    assert code == 3 and key in out["error"]
 
 
 def test_calibration_evidence_and_summary(world: World) -> None:
