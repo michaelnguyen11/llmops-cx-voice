@@ -173,9 +173,11 @@ def test_gate_store_never_serves_a_claude_cli_or_unrecorded_verdict(
         row["backend"] = backend
     (tmp_path / "judge-x" / "verdicts.jsonl").write_text(json.dumps(row) + "\n")
     store = _store(tmp_path)
-    store.save_traced(["c1"])
-    assert "c1" in _store(tmp_path).traced
-    assert _store(tmp_path).get(item) is None and _store(tmp_path).stored_untraced(item)
+    fp = store._fingerprint("c1")
+    (tmp_path / "judge-x" / g.TRACED_FILE).write_text(json.dumps({"c1": fp}))
+    store = _store(tmp_path)
+    assert store.traced == {"c1": fp} and store.foreign_backend(item)
+    assert store.get(item) is None and store.stored_untraced(item)
 
 
 def test_gate_store_serves_an_api_verdict_only_once_traced(tmp_path: Path) -> None:
@@ -575,3 +577,22 @@ def test_traced_ids_merge_across_stores_sharing_a_directory(tmp_path: Path) -> N
     fresh = g.GateJudgeStore(tmp_path / "judge-cp", spec)
     assert fresh.get(JudgeItem("cx", "t")) is None  # content sha differs from "sha"
     assert set(fresh.traced) == {"cx", "cy"}
+
+
+def test_a_retryable_rejudge_never_vouches_for_a_stale_row(tmp_path: Path) -> None:
+    """A calibrate-style row R is re-judged, the call fails retryably (not stored) but its
+    failure is traced: R stays a miss in the same run and in the next one."""
+    from cx_voice.common.judge import JudgeStore
+
+    spec = g.build_cp_spec("claude-test")
+    root = tmp_path / "judge-x"
+    item = JudgeItem("c1", "text")
+    JudgeStore(root, spec).put(item.content_sha, Verdict("c1", cp(correctness=2)))
+    gate = g.GateJudgeStore(root, spec)
+    assert gate.get(item) is None and not gate.foreign_backend(item)
+    gate.put(item.content_sha, Verdict("c1", None, "rate_limited", retryable=True))
+    gate.confirmed = {"c1"}  # the sink accepted the trace of the failed call
+    assert gate.get(item) is None and gate.written == {}
+    gate.save_traced(["c1"])
+    assert not (root / g.TRACED_FILE).exists()
+    assert g.GateJudgeStore(root, spec).get(item) is None

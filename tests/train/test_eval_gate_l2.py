@@ -643,3 +643,30 @@ def test_verdicts_without_a_gate_trace_are_rejudged_then_reused(
     assert code == 0 and res["complete"] is True and len(factory.calls) == 2 * 3 * N, res
     code, out = run(deps, opts(eval_file, dry_run=True))
     assert out["estimate"]["new_calls"] == 0
+
+
+def test_a_retryable_rejudge_of_an_untraced_row_stays_a_miss(
+    deps: RunDeps, runs: dict[str, str], eval_file: Path
+) -> None:
+    """Rows the gate never traced (as calibrate leaves them) are re-judged; a re-judge that
+    fails retryably (its failure traced, nothing stored) never makes the old row a hit."""
+    run(deps, opts(eval_file, wait=False, max_calls=200))
+    finish(deps)
+    assert run(deps, opts(eval_file, max_calls=200))[0] == 0
+    root = deps.settings.cxv_runs_dir / "eval-gate"
+    for f in root.glob("judge-*/traced.json"):
+        f.unlink()
+    for state in root.glob("sample-*/l2-*.json"):
+        state.unlink()
+
+    def flaky(reply: str) -> Verdict | None:
+        return Verdict("x", None, "rate_limited", retryable=True) if "reply 3." in reply else None
+
+    extra = gate_l2.side_ceiling(N)
+    code, res = run(deps, opts(eval_file, max_calls=200, extra_calls=extra), Factory(cp=flaky))
+    assert code == 1 and res["status"] == "incomplete" and res["n_paired"] == N - 1, res
+    code, out = run(deps, opts(eval_file, dry_run=True))
+    assert out["estimate"]["new_calls"] == 2, out["estimate"]  # the two failed CP items
+    factory = Factory()
+    code, res = run(deps, opts(eval_file, max_calls=200, extra_calls=extra), factory)
+    assert code == 0 and res["complete"] is True and len(factory.calls) == 2, res

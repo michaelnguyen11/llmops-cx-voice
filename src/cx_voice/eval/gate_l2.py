@@ -278,13 +278,17 @@ class GateJudgeStore(JudgeStore):
     ``traced.json`` (``{custom_id: fingerprint}``) is written only after the trace sink
     accepted the export (:class:`RecordingSink`), re-read and merged under an exclusive
     (blocking, short) ``flock`` on ``traced.json.lock``, so gate runs sharing the store keep
-    each other's entries. ``confirmed`` holds the ids traced earlier in this process (the sink's
-    set), so a verdict judged and traced for one side is a hit for the other in the same run."""
+    each other's entries. Only verdicts **this instance wrote** can be recorded: :meth:`put`
+    keeps ``written`` (``{custom_id: fingerprint of the verdict written}``), and an id counts as
+    traced in this run (``confirmed``, the sink's set) or is saved to ``traced.json`` only with
+    that fingerprint. A trace of a retryable failure (never stored) therefore never vouches for
+    an older row with the same id."""
 
     def __init__(self, root: Path, spec: JudgeSpec, *, read_only: bool = False) -> None:
         super().__init__(root, spec, read_only=read_only)
         self.traced: dict[str, str] = self._read_traced()
         self.confirmed: set[str] = set()
+        self.written: dict[str, str] = {}
 
     def _read_traced(self) -> dict[str, str]:
         path = self.root / TRACED_FILE
@@ -295,9 +299,9 @@ class GateJudgeStore(JudgeStore):
         return None if row is None else verdict_fingerprint(*row)
 
     def save_traced(self, ids: Iterable[str]) -> None:
-        """Record ``ids`` (traces the sink accepted) with the fingerprint of their stored row;
-        an id with no stored row is skipped. Merged with the file under its lock."""
-        new = {cid: fp for cid in ids if (fp := self._fingerprint(cid)) is not None}
+        """Record ``ids`` (traces the sink accepted) with the fingerprint of the verdict this
+        instance wrote for each; any other id is skipped. Merged with the file under its lock."""
+        new = {cid: self.written[cid] for cid in ids if cid in self.written}
         if self.read_only or not new:
             self.traced |= new
             return
@@ -325,7 +329,10 @@ class GateJudgeStore(JudgeStore):
         if hit is None or hit.backend not in GATE_BACKENDS:
             return None
         cid = item.custom_id
-        if cid in self.confirmed or self.traced.get(cid) == self._fingerprint(cid):
+        fp = self._fingerprint(cid)
+        if cid in self.confirmed and self.written.get(cid) == fp:
+            return hit  # written and traced earlier in this run
+        if self.traced.get(cid) == fp:
             return hit
         return None  # stored but not traced by a gate run: judged (and traced) again
 
@@ -333,12 +340,19 @@ class GateJudgeStore(JudgeStore):
         """A verdict is stored for this item but :meth:`get` would not serve it."""
         return super().get(item) is not None and self.get(item) is None
 
+    def foreign_backend(self, item: JudgeItem) -> bool:
+        """A row is stored for this item from a non-gate backend (or with none recorded)."""
+        hit = super().get(item)
+        return hit is not None and hit.backend not in GATE_BACKENDS
+
     def put(self, item_sha: str, verdict: Verdict) -> None:
         if verdict.backend not in GATE_BACKENDS:
             raise GateStoreError(
                 f"refusing to store a {verdict.backend!r} verdict in the gate judge store"
             )
         super().put(item_sha, verdict)
+        if not verdict.retryable:
+            self.written[verdict.custom_id] = verdict_fingerprint(item_sha, verdict)
 
 
 def verdict_fingerprint(item_sha: str, v: Verdict) -> str:
@@ -1771,6 +1785,14 @@ def _run(
     remaining = opts.max_calls
     mode: Literal["sync", "batch"] = "batch" if opts.batch else "sync"
     hl_all, cp_all = _all_items(sample, sides)
+    foreign = sum(hl_store.foreign_backend(it) for it in hl_all) + sum(
+        cp_store.foreign_backend(it) for it in cp_all
+    )
+    if foreign:
+        log(
+            f"WARNING gate L2: {foreign} stored verdicts from a non-gate backend (or none "
+            "recorded) are skipped and judged again: the gate store is polluted"
+        )
     hl_todo = [it for it in hl_all if hl_store.get(it) is None]
     cp_todo = [it for it in cp_all if cp_store.get(it) is None]
     try:
@@ -1793,6 +1815,7 @@ def _run(
         untraced_total=outstanding, resamples=resamples,
     )  # fmt: skip
     report["usage"]["totals"]["untraced_calls_cumulative"] = int(prior.get("untraced_calls", 0))
+    report["usage"]["totals"]["skipped_foreign_backend"] = foreign
     report["mlflow_run_id"] = eval_run
     report["previous_eval_runs"] = list(prior.get("previous_eval_runs", []))
     texts = {

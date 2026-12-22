@@ -93,14 +93,16 @@ creating an MLflow run until `--extra-calls` covers the shortfall.
   summary).
 - Verdicts: `$CXV_RUNS_DIR/eval-gate/judge-<digest>/` (one store for the pairwise judge, one for
   the scores). The gate serves only verdicts **a gate run traced**: `judge-<digest>/traced.json`
-  records each one (id and a fingerprint of the stored row) after the trace sink accepted the
-  export, merged under `traced.json.lock`. Any other row is a miss and is judged again (counted
+  records each verdict the gate run itself wrote (id and the fingerprint of that verdict) once
+  the trace sink accepted its export, merged under `traced.json.lock`; a traced retryable
+  failure never vouches for an older row. Any other row is a miss and is judged again (counted
   against the ledger ceiling): a `claude_cli` or backend-less row, a verdict whose trace export
   failed, and **every verdict `cxv eval calibrate` writes into the gate store** (it stores
   through a plain `JudgeStore` and records no trace there). Calibrate verdicts are therefore
   never reused by the gate; giving calibrate its own store path is a follow-up (dedupe with
   `calibrate.py`'s gate-store helpers). Never copy verdicts in from `eval-select/` or a data
-  scoring store.
+  scoring store. A polluted store shows as a `WARNING` line and
+  `usage.totals.skipped_foreign_backend` > 0 in the report.
 - Call ledger: `$CXV_RUNS_DIR/eval-gate/calls.json`, key
   `gate-l2 <identity> vs gold@sample-<sha12> judge-<hash12>` (`hash12` from both judge spec
   digests): `ceil(1.1 x 3 x N)` real calls per judged side and judge across runs. A rubric or
