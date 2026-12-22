@@ -1,5 +1,6 @@
-# Experiment v3k-tw50 (task 1.6, G2-raw lever; orchestrator 2026-12-19): grounded-pilot.yaml with
-# the Twitter share of the voice training files halved (mix.voice_keep). Not for promotion.
+# tw50 (task 1.6, G2-raw lever; orchestrator 2026-12-19): grounded-pilot.yaml with the Twitter share
+# of the voice training files halved (mix.voice_keep). First built as experiment v3k; adopted, owner
+# 2026-12-22, pending approvable build (ADR-021).
 # Phase -1 grounded voice pilot (ADR-018, tasks G.1-G.7). Typed: DataConfig (spec 3.4).
 # A copy of phase-minus-1.yaml plus the multidoc2dial source and the `grounded:` block. The RAG
 # prompt layout is PROVISIONAL (cx_voice.common.rag_prompt, spec 2.7), not OSCAR's production one.
