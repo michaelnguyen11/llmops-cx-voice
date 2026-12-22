@@ -313,7 +313,6 @@ __all__ = [
     "CHANNEL_TEMPLATE",
     "FALLBACK_TEMPLATE",
     "FILTER_VERSION",
-    "MIN_CERTIFIED_FILTER_VERSION",
     "RULES",
     "VERIFY_TEMPLATE",
     "FilterResult",
