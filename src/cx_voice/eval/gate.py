@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -36,7 +37,7 @@ from cx_voice.common.tracking import (
 )
 from cx_voice.data.cli_ops import config_env
 from cx_voice.eval import brand_swap, frozen_exempt, ifeval, select
-from cx_voice.eval.output_filter import FILTER_VERSION
+from cx_voice.eval.output_filter import MIN_CERTIFIED_FILTER_VERSION
 from cx_voice.eval.select_l1 import l1_report
 from cx_voice.train.generate import ITEMS_FILE, REPLIES_FILE, STATE_FILE, find_adapter, read_replies
 from cx_voice.train.run import EXIT_ERROR, EXIT_OK, EXIT_REFUSED, Refused, Result, RunDeps
@@ -308,8 +309,6 @@ def check_ifeval(deps: RunDeps, subject: Subject, th: GateThresholds) -> Check:
 
 # --- brand-swap -------------------------------------------------------------------------------
 
-BRAND_RULE_KEYS: Final = ("G1_filtered", "G1_raw_guard", "G2_filtered", "G2_raw_guard")
-
 
 def _brand_identity(report: Mapping[str, Any], cand: Subject, champ: Subject) -> None:
     scored, champion = report.get("scored_model") or {}, report.get("champion")
@@ -325,21 +324,32 @@ def _brand_identity(report: Mapping[str, Any], cand: Subject, champ: Subject) ->
         )
 
 
+def filter_number(version: object) -> int:
+    """``7`` for ``of-7``; refuses anything that is not ``of-<N>``."""
+    m = re.fullmatch(r"of-(\d+)", str(version))
+    if m is None:
+        raise Refused(f"brand-swap report filter version {version!r} is not of-<N>")
+    return int(m.group(1))
+
+
 def _brand_rules(report: Mapping[str, Any], th: GateThresholds) -> None:
-    gates = report.get("gates") or {}
-    if any(k not in gates for k in (*BRAND_RULE_KEYS, "G1", "G2", "F0")):
+    if report.get("gate_rule") != brand_swap.GATE_RULE:
         raise Refused(
-            f"brand-swap report is not rule {brand_swap.GATE_RULE} (missing a G1/G2 filtered or "
-            "raw-guard gate): re-score it"
+            f"brand-swap report gate_rule is {report.get('gate_rule')!r}, not "
+            f"{brand_swap.GATE_RULE}: re-run `python -m cx_voice.eval.brand_swap score`"
         )
+    gates = report.get("gates") or {}
+    if any(k not in gates for k in ("G1", "G2", "F0")):
+        raise Refused("brand-swap report has no G1, G2 and F0 gates: re-score it")
     given = dict(report.get("thresholds") or {})
     file = given.pop("file", None)
     if file != THRESHOLDS_REL or given != th.brand_swap.model_dump():
         raise Refused("brand-swap report thresholds differ from the current thresholds.yaml")
     version = (report.get("filter") or {}).get("version")
-    if version != FILTER_VERSION:
+    if filter_number(version) < filter_number(MIN_CERTIFIED_FILTER_VERSION):
         raise Refused(
-            f"brand-swap report certified filter {version!r}, current is {FILTER_VERSION}"
+            f"brand-swap report certified filter {version}, older than "
+            f"{MIN_CERTIFIED_FILTER_VERSION} (the oldest whose output equals the current filter)"
         )
 
 

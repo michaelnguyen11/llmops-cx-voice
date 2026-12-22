@@ -206,6 +206,7 @@ def test_score_math_and_gates_pass(planned: tuple[Path, dict[str, Any]], tmp_pat
     by_variant["real"] = "Please DM us. Call (800) 555-0100."  # allowed: a real-prompt move
     rep = bs.score(out, _replies(tmp_path / "r.jsonl", _fill(meta, by_variant)))
     v = rep["variants"]
+    assert rep["gate_rule"] == bs.GATE_RULE  # `cxv gate run` reads the rule from the report
     assert v["real"]["n"] == 8
     assert v["real"]["channel_move"]["rate"] == 1.0
     assert v["real"]["invented_by_category"]["phone"]["rate"] == 1.0

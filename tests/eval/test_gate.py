@@ -14,8 +14,8 @@ import yaml
 from cx_voice.common.config import load_gates
 from cx_voice.common.env import Settings
 from cx_voice.common.tracking import Tracker
-from cx_voice.eval import frozen_exempt, gate, ifeval
-from cx_voice.eval.output_filter import FILTER_VERSION
+from cx_voice.eval import brand_swap, frozen_exempt, gate, ifeval
+from cx_voice.eval.output_filter import FILTER_VERSION, MIN_CERTIFIED_FILTER_VERSION
 from cx_voice.ops.queue import JobQueue
 from cx_voice.train.run import RunDeps
 
@@ -161,9 +161,10 @@ def _cal_tags(**over: str) -> dict[str, str]:
 
 
 def _brand_report(cand: Path, champ: Path, th: Any) -> dict[str, Any]:
-    gates = {k: {"pass": True} for k in ("G1", "G2", "F0", *gate.BRAND_RULE_KEYS)}
+    gates = {k: {"pass": True} for k in ("G1", "G2", "F0")}
     return {
         "eval_sha256": EVAL_SHA,
+        "gate_rule": brand_swap.GATE_RULE,
         "gates": gates,
         "thresholds": {**th.brand_swap.model_dump(), "file": gate.THRESHOLDS_REL},
         "filter": {"version": FILTER_VERSION},
@@ -545,9 +546,21 @@ def test_brand_swap_gate_null_not_evaluated(world: World) -> None:
         lambda d: d["thresholds"].update({"g2_raw_vs_champion_ci_upper_max": 0.5}),
         lambda d: d["thresholds"].update({"file": "(given by caller)"}),
         lambda d: d["filter"].update({"version": "of-0"}),
-        lambda d: d["gates"].pop("G1_raw_guard"),
+        lambda d: d.pop("gate_rule"),
+        lambda d: d.update({"gate_rule": "ci_filtered_raw_guard_2026-12-18"}),
+        lambda d: d["filter"].update({"version": "garbage"}),
     ],
-    ids=["scored", "no-champion", "champion", "thresholds", "file", "filter", "old-rule"],
+    ids=[
+        "scored",
+        "no-champion",
+        "champion",
+        "thresholds",
+        "file",
+        "filter",
+        "no-rule",
+        "old-rule",
+        "garbage",
+    ],
 )
 def test_brand_swap_evidence_mismatch_refused(
     world: World, edit: Callable[[dict[str, Any]], None]
@@ -556,6 +569,24 @@ def test_brand_swap_evidence_mismatch_refused(
     code, out = run(world)
     assert code == 3 and out["status"] == "refused"
     assert versions(world) == []
+
+
+@pytest.mark.parametrize(("offset", "want"), [(0, 0), (1, 0), (-1, 3)])
+def test_filter_floor_boundary(world: World, offset: int, want: int) -> None:
+    n = gate.filter_number(MIN_CERTIFIED_FILTER_VERSION) + offset
+    _edit_brand(world, lambda d: d["filter"].update({"version": f"of-{n}"}))
+    code, out = run(world)
+    assert code == want, out
+    if want == 3:
+        assert "older than" in out["error"]
+
+
+def test_version_tag_is_the_reports_filter_version(world: World) -> None:
+    _edit_brand(world, lambda d: d["filter"].update({"version": "of-99"}))
+    code, out = run(world)
+    assert code == 0
+    tags = world.tracker.get_version_tags("qwen35-4b", out["version"])
+    assert tags["cxv.filter_version"] == "of-99"
 
 
 # --- L2 and calibration -------------------------------------------------------------------------
