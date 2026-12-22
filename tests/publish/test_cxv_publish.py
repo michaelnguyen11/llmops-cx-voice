@@ -202,7 +202,8 @@ def test_card_content(deps: PublishDeps, hub: FakeHub) -> None:
     assert "Internal use only" in card and "twitter: unknown" in card
     assert (
         "Thinking is off" in card
-        and "gate certified with filter of-7; served behind output filter of-7 (>= certified)"
+        and f"gate certified with filter of-7; served behind output filter {FILTER_VERSION} "
+        "(>= certified)"
         in card
         and "gate-run" in card
     )
