@@ -609,4 +609,7 @@ def test_card_shows_the_voice_keep_mix() -> None:
     assert "keep 0.5 of train conversations (40 -> 20)" in text
     assert "`sft/train` rows 80 -> 40" in text
     assert "twitter 80.0% -> 66.7%" in text
-    assert "**Experiment dataset:**" in text
+    # adopted for promotion (owner 2026-12-22): no experiment marker, approval is the tag
+    assert "**Experiment dataset:**" not in text
+    assert "not for promotion" not in text
+    assert "ADR-021" in text
