@@ -57,10 +57,34 @@ instead of the Batch API (twice the price).
 | 0 | Gate passed, stock report finished, dry run, jobs submitted or replies ready |
 | 1 | Incomplete (retryable judge failures, a `--max-calls` stop, untraced verdicts), jobs failed, another judge run holds the ledger, or an error: re-run |
 | 2 | A gate check failed, including `insufficient_pairs` (fewer than `l2.min_pairs` paired prompts, or over 2% of the sample failed); also Typer usage errors |
-| 3 | Refused: no `--max-calls`, too few calls allowed, eval sha256 mismatch, a `claude_cli` verdict in the gate store, changed judge settings, bad options, or a side's **ledger ceiling** reached (the eval run ends FAILED, `cxv.l2.status=ledger_ceiling`; not retryable as is, ask the owner) |
+| 3 | Refused: no `--max-calls`, too few calls allowed, eval sha256 mismatch, a `claude_cli` verdict in the gate store, changed judge settings, bad options (`--extra-calls` above one side ceiling), or a side would pass its **ledger ceiling** (see below) |
 
-Only a `--max-calls` stop is retryable by re-running with a larger `--max-calls`. A ledger ceiling
-stop is the per-side spend cap across runs: re-running with the same judge hits it again.
+Only a `--max-calls` stop is retryable by re-running with a larger `--max-calls`. The ledger
+ceiling is the per-side spend cap across runs and is **never raised automatically** (the owner
+controls judge spend): re-running with the same judge hits it again.
+
+## Recovery past the ledger ceiling
+
+Before any call (and, when a side is already at its ceiling, before any MLflow run), the command
+counts each judged side's calls made plus its new calls (items with no stored verdict, untraced
+ones included). If that passes the side ceiling, it refuses with exit 3; the JSON gives
+`extra_calls_needed`, the per-side counts (`sides`) and the flag to pass (`flag`, for example
+`--extra-calls 20`). With the owner's OK for that spend, re-run with the flag:
+
+```bash
+uv run cxv eval l2 --candidate <run_id> --baseline base --eval "$EVAL" --eval-sha256 "$SHA" \
+    --max-calls 1056 --extra-calls 20
+```
+
+`--extra-calls N` raises each judged side's ledger ceiling by N for that invocation only. N is at
+most one side ceiling (`ceil(1.1 x 3 x N_prompts)`, else exit 3); a larger shortfall is an owner
+decision. It never raises `--max-calls`, which still caps the invocation. It is logged as the
+MLflow param `extra_calls` (`extra_calls.<k>` for the k-th grant on the same eval run), the tag
+`cxv.l2.extra_calls` and `usage.totals.extra_calls` in the report; all absent (or 0) when unused.
+
+A side that passes its ceiling mid-run anyway (judge retries the pre-count cannot see) ends the
+eval run FAILED (`cxv.l2.status=ledger_ceiling`, `cxv.failure`); the next run refuses before
+creating an MLflow run until `--extra-calls` covers the shortfall.
 
 ## Where things are
 
@@ -75,15 +99,27 @@ stop is the per-side spend cap across runs: re-running with the same judge hits 
   digests): `ceil(1.1 x 3 x N)` real calls per judged side and judge across runs. A rubric or
   judge model change starts a new key with a fresh allowance; the same judge keeps its count.
   The ledger flock is held for the whole judging of a side, **including while a batch is
-  polled** (minutes to hours): any other gate run (or `cxv eval select` L2 on the same ledger
-  directory) exits 1 with "another judge run holds the call ledger" meanwhile. Wait and re-run.
+  polled** (minutes to hours): any other gate run exits 1 with "another judge run holds the
+  call ledger" meanwhile. Wait and re-run. (`cxv eval select` uses its own `eval-select/`
+  ledger and does not contend.)
 - Untraced verdicts: when a trace export fails, the verdicts already stored without a trace are
-  listed in `judge-<digest>/untraced.json`; they read as misses, so the next run judges and traces
-  them again (allowed over the side's ceiling by that many calls, never above twice it). The
-  result stays incomplete (exit 1, `untraced_total` > 0) until then.
+  listed in `judge-<digest>/untraced.json` (re-read and merged under `untraced.json.lock`, so
+  runs sharing the store keep each other's ids); they read as misses, so the next run judges and
+  traces them again. Those calls count against the side's ledger ceiling like any other: if they
+  pass it, see "Recovery past the ledger ceiling". The result stays incomplete (exit 1,
+  `untraced_total` > 0) until then.
 - MLflow: eval run `l2-<cand>-vs-<base>` under the candidate's training run, or
   `baseline-stock-<model>-<eval sha8>` (top level, `cxv.kind=eval_baseline`); artifacts
   `gate-l2/report.json`, `gate-l2/summary.md`, `gate-l2/exemplars.json`; one trace per judge call.
+
+## Known limits
+
+- **SIGKILL between store and trace.** A verdict is written to the store before its MLflow trace
+  is exported. A process killed in between (SIGKILL, OOM kill, power loss) leaves verdicts that
+  are stored but neither traced nor listed in `untraced.json`, so a later run reuses them as
+  traced. The ledger still counts the calls. If a gate run was killed mid-judging, compare the
+  run's trace count with `usage.totals.calls` before trusting the result, and on a mismatch
+  re-judge (owner decision: new judge store or `--extra-calls`).
 
 ## Reading the result
 

@@ -94,8 +94,9 @@ The outcomes:
 - **Ledger.** `$CXV_RUNS_DIR/eval-gate/calls.json` is held under flock. Each judged side and judge is capped at `ceil(1.1 x 3 x N)` real calls across runs. The key is `gate-l2 <identity> vs gold@sample-<sha12> judge-<hash12>`, where `hash12` is 12 hex of `sha256(hl spec digest + cp spec digest)`:
   - a rubric or judge model change starts a fresh allowance;
   - the same judge keeps its count across runs.
-- **Re-judging untraced verdicts** raises a side's cap by that number of calls, but never above twice the ceiling.
-- **Reaching a side's ledger ceiling** ends the MLflow eval run FAILED (`cxv.l2.status=ledger_ceiling`, `cxv.failure`), with exit 3. It is not retryable as is. Only a `--max-calls` stop is retryable.
+- **The ceiling is never raised automatically** (orchestrator ruling 2026-12-22: the owner controls Claude spend). Before any call, each side's calls made plus its new calls (untraced verdicts included) are checked against its ceiling. A shortfall refuses with exit 3 and gives the exact `extra_calls_needed` and the flag (`--extra-calls K`). When a side is already at its ceiling, the check runs before any MLflow run is created.
+- **`--extra-calls N`** raises each judged side's ceiling by N for that invocation only. N is at most one side ceiling (else exit 3). It never raises `--max-calls`. It is recorded as MLflow param `extra_calls`, tag `cxv.l2.extra_calls` and `usage.totals.extra_calls`.
+- **A side passing its ceiling mid-run anyway** (judge retries the pre-count cannot see) ends the MLflow eval run FAILED (`cxv.l2.status=ledger_ceiling`, `cxv.failure`), with exit 3. Only a `--max-calls` stop is retryable as is.
 - **The flock is held while a batch is polled.** Another gate run exits 1 in the meantime.
 
 ### Report (R-A4.8)
@@ -115,5 +116,6 @@ The report is the `cx-voice/gate-l2/v1` contract read by `cxv gate run` (task 4.
 
 - **The baseline is paid for once per eval file and judge.** Its replies and verdicts are reused by every later candidate on the same sample.
 - **A pass means "no demonstrated regression", not equality.** The power section of the report says how large a drop the sample can detect.
-- **Recovering a lost batch's traces costs real calls.** These are bounded by twice the side ceiling.
+- **Recovering a lost batch's traces costs real calls.** Past the side ceiling they need an explicit `--extra-calls` grant.
+- **A process killed between storing a verdict and exporting its trace** leaves a stored verdict that is neither traced nor listed as untraced (a known limit, in the runbook).
 - **Changing the rubric or the judge model starts new verdicts and a new ledger allowance.** Task 4.4 refuses a gate whose judge digests have no passing calibration.
