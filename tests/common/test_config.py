@@ -15,6 +15,7 @@ from cx_voice.common.config import (
     DataConfig,
     GateThresholds,
     JudgeConfig,
+    MixConfig,
     ServeConfig,
     SourceConfig,
     config_hash,
@@ -675,3 +676,10 @@ def test_default_mix_sft_keeps_the_config_hash() -> None:
     assert "sft" not in plain.model_dump(mode="json")["mix"]
     assert config_hash(plain) == config_hash(zero) != config_hash(tenth)
     assert tenth.model_dump(mode="json")["mix"]["sft"] == {"base": 0.1}
+
+
+def test_profile_is_left_out_of_the_dump_when_unset() -> None:
+    assert "voice_profile" not in MixConfig().model_dump()
+    assert MixConfig(voice_profile="b2b_tech").model_dump()["voice_profile"] == "b2b_tech"
+    with pytest.raises(ValidationError):
+        MixConfig.model_validate({"voice_profile": "b2c"})

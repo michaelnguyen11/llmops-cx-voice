@@ -210,17 +210,22 @@ class MixConfig(ConfigModel):
     and ``opsd/voice.jsonl`` after scoring and every drop (task 1.6, G2-raw lever; spec 3.4):
     whole conversations, stratified by score bin, seeded by ``split.seed``. In ``(0, 1]``; a
     source not listed keeps everything. ``sft/test``, eval and ``sft/base`` are untouched."""
+    voice_profile: Literal["b2b_tech"] | None = None
+    """Row selection for the ``train`` voice rows (task 1.6, spec 3.4): ``b2b_tech`` keeps the rows
+    that fit B2B technical support (``cx_voice.data.b2b_mix``). ``None`` keeps every row."""
 
     @model_serializer(mode="wrap")
     def _omit_default_sft(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        """``sft`` at its default (``base: 0``) and an empty ``voice_keep`` are left out of the
-        dump, so every config written before them keeps its ``config_hash`` (plain ``v1``:
-        ``b1dd078fc9f2``)."""
+        """``sft`` (``base: 0``), ``voice_keep`` and ``voice_profile`` at their defaults are left
+        out of the dump, so every config written before them keeps its ``config_hash`` (plain
+        ``v1``: ``b1dd078fc9f2``)."""
         out: dict[str, Any] = handler(self)
         if self.sft.base == 0.0:
             out.pop("sft", None)
         if not self.voice_keep:
             out.pop("voice_keep", None)
+        if self.voice_profile is None:
+            out.pop("voice_profile", None)
         return out
 
     @field_validator("voice_keep")
