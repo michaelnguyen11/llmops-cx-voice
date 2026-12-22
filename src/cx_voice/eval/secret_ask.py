@@ -672,6 +672,7 @@ _STATE = (
     r"(?:un)?locked|lock(?:ed)?\s+out|blocked|disabled|suspended|deactivated|revoked|"
     r"(?:reset|set|changed|changing|updated)(?!\s+to\b)|compromised|lost|stolen|forgotten|missing|broken|failing|failed|"
     r"rejected|denied|declined|working|outdated|out\s+of\s+date|too|still|also|now|already|"
+    r"currently|just|fine|ok(?:ay)?|good|sorted|fixed|resolved|"
     r"being|getting|going|about|required|needed|case[- ]sensitive|same|different|"
     r"due|empty|blank|unknown|saved|stored|used|accepted|hidden|"
     r"sent|emailed|mailed|in|on|for|from|by|with|under|after|before|at|over)\b"
@@ -682,7 +683,7 @@ _NOT_QUESTION = r"(?<!\bwhat\s)(?<!\bwhich\s)(?<!\bwhere\s)(?<!\bhow\s)"
 # ellipsis or an adverb may lead it ("my pin is.....227568", "my PIN is now 4471"), and "set /
 # changed / reset to" is a value ("my password was reset to Welcome1")
 _VALUE = (
-    rf"(?:(?:\.{{2,}}|…)\s*)?(?:(?:now|still|also|already|currently|just)\s+)?"
+    rf"(?:(?:\.{{2,}}|…)\s*)?(?:(?:now|still|also|already|currently|just)\s+(?!(?:the|a|an)\b))?"
     rf"(?!{_STATE})[^\s.?!,;)]"
 )
 _OFFER = re.compile(
