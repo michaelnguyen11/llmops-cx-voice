@@ -1,0 +1,759 @@
+"""Judge calibration, pairwise human-likeness (task 4.3; design B.3 items 1-10)."""
+
+from __future__ import annotations
+
+import json
+import random
+import re
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+import pytest
+from typer.testing import CliRunner
+
+from cx_voice import cli
+from cx_voice.cli import app
+from cx_voice.common.config import JudgeConfig
+from cx_voice.common.env import Settings
+from cx_voice.common.judge import JudgeError, JudgeItem, JudgeSpec, JudgeStore, Verdict
+from cx_voice.common.judge_trace import JudgeObserver
+from cx_voice.common.tracking import Tracker
+from cx_voice.eval import calibrate as cal
+from cx_voice.eval import select_l2
+from cx_voice.eval.select_l2 import Answer, PairResult
+
+CTX = [{"role": "user", "content": "my scan <is> stuck & slow"}]
+MODEL = "claude-test"
+
+
+# --- fixtures and helpers -------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _isolate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MLFLOW_DISABLE_AGENT_HINT", "1")
+    for var in ("CXV_ENV_FILE", "CXV_PARENT_RUN_ID", "MLFLOW_RUN_ID"):
+        monkeypatch.delenv(var, raising=False)
+
+
+@pytest.fixture
+def settings(tmp_path: Path) -> Settings:
+    return Settings.model_validate(
+        {
+            "hf_token": "hf_secret_test",
+            "hf_org": "acme",
+            "mlflow_tracking_uri": f"sqlite:///{tmp_path}/mlflow.db",
+            "cxv_cache_dir": tmp_path / "cache",
+            "cxv_runs_dir": tmp_path / "runs",
+            "cxv_judge_model": MODEL,
+        }
+    )
+
+
+@pytest.fixture
+def tracker(settings: Settings, tmp_path: Path) -> Tracker:
+    return Tracker(settings, artifact_location=str(tmp_path / "artifacts"))
+
+
+def spec(backend: str = "anthropic") -> JudgeSpec:
+    return select_l2.build_spec(JudgeConfig.model_validate({"backend": backend, "model": MODEL}))
+
+
+def lab(annotator: str, shown_a: str, answer: str, **kw: Any) -> dict[str, Any]:
+    return {"annotator": annotator, "shown_a": shown_a, "answer": answer, **kw}
+
+
+def pair(
+    pair_id: str,
+    labels: Sequence[dict[str, Any]],
+    *,
+    item: str | None = None,
+    cand: str | None = None,
+    ref: str = "human gold &amp; reply",
+    version: int = 2,
+    repeat_of: str | None = None,
+    **kw: Any,
+) -> dict[str, Any]:
+    return {
+        "task": "pairwise",
+        "pair_id": pair_id,
+        "item_id": item or f"abcd:{pair_id}#1",
+        "set": "sel-test",
+        "context": CTX,
+        "candidate": cand or f"CAND reply for {pair_id}",
+        "reference": ref,
+        "candidate_ref": "run:x@greedy",
+        "reference_ref": "human:data/test.jsonl@gold-v1",
+        "judge_prompt_version": version,
+        "repeat_of": repeat_of,
+        "labels": list(labels),
+        **kw,
+    }
+
+
+def score_row(score_id: str = "s1") -> dict[str, Any]:
+    return {
+        "task": "score",
+        "score_id": score_id,
+        "item_id": "abcd:9#1",
+        "context": CTX,
+        "reference": "gold",
+        "reply": "reply",
+        "reply_ref": "base:Qwen/Qwen3.5-4B@851bf6e8",
+        "labels": [
+            {"annotator": "a1", "correctness": 4, "policy": 5, "violations": []},
+            {"annotator": "a2", "correctness": 3, "policy": 3, "violations": ["channel_move"]},
+        ],
+    }
+
+
+def write(path: Path, rows: Sequence[dict[str, Any]]) -> Path:
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    return path
+
+
+def three(answer_in_frame: Sequence[str]) -> list[dict[str, Any]]:
+    """Labels of a1..a3 given their frame answers (cand / ref / tie), alternating slot orders."""
+    out = []
+    for i, frame in enumerate(answer_in_frame):
+        shown = "candidate" if i % 2 == 0 else "reference"
+        if frame == "tie":
+            answer = "TIE"
+        else:
+            answer = "A" if (frame == "cand") == (shown == "candidate") else "B"
+        out.append(lab(f"a{i + 1}", shown, answer))
+    return out
+
+
+def put(
+    store: JudgeStore,
+    row: dict[str, Any],
+    ab: str | None,
+    ba: str | None,
+    backend: str = "anthropic",
+) -> None:
+    """Store the judge's slot answers for both orders (``None``: a stored refusal)."""
+    items = cal.judge_items(cal.PairRow.model_validate(row))
+    assert items is not None
+    for order, winner in (("ab", ab), ("ba", ba)):
+        it = items[order]  # type: ignore[index]
+        payload = {"winner": winner, "reason": "r"} if winner else None
+        store.put(
+            it.content_sha,
+            Verdict(it.custom_id, payload, None if winner else "refusal:x", backend=backend),
+        )
+
+
+class RaisingScorer:
+    """Any call is a failure of the zero-cost path."""
+
+    store = None
+    observer: JudgeObserver | None = None
+
+    def run(self, items: Sequence[JudgeItem], *, mode: str = "batch") -> dict[str, Verdict]:
+        raise AssertionError("the judge was called")
+
+
+class ApiScorer:
+    """API-like fake: persists to its store, records every call; picks the CAND reply."""
+
+    def __init__(self, store: JudgeStore) -> None:
+        self.store, self.calls = store, 0
+        self.observer: JudgeObserver | None = None
+        self.spec = spec()
+
+    def run(self, items: Sequence[JudgeItem], *, mode: str = "batch") -> dict[str, Verdict]:
+        out: dict[str, Verdict] = {}
+        for it in items:
+            if (hit := self.store.get(it)) is not None:
+                out[it.custom_id] = hit
+                continue
+            self.calls += 1
+            a = re.search(r"<a>\n(.*)\n</a>", it.user_text, re.S)
+            assert a
+            winner = "A" if "CAND" in a.group(1) else "B"
+            v = Verdict(it.custom_id, {"winner": winner, "reason": "r"})
+            self.store.put(it.content_sha, v)
+            if self.observer is not None:
+                self.observer.record(it, v, start_ns=0)
+            out[it.custom_id] = v
+        return out
+
+
+class Sink:
+    def __init__(self) -> None:
+        self.n = 0
+        self.runs: list[str] = []
+
+    def emit(self, name: str, **kw: object) -> None:
+        self.n += 1
+
+
+def backend_of(sink: Sink) -> Any:
+    @contextmanager
+    def backend(run_id: str) -> Iterator[Sink]:
+        sink.runs.append(run_id)
+        yield sink
+
+    return backend
+
+
+def run(
+    settings: Settings,
+    tracker: Tracker,
+    labels: Path,
+    *,
+    scorer: Any = None,
+    sink: Sink | None = None,
+    resamples: int = 200,
+    **kw: Any,
+) -> tuple[int, dict[str, Any]]:
+    opts = cal.CalibrateOptions(labels, **kw)
+    return cal.run_calibrate(
+        settings, opts, lambda _m: None, tracker=tracker, scorer=scorer or RaisingScorer(),
+        trace_backend=backend_of(sink or Sink()), resamples=resamples,
+    )  # fmt: skip
+
+
+def report_of(out: dict[str, Any]) -> dict[str, Any]:
+    data: dict[str, Any] = json.loads(Path(out["report"]).read_text())
+    return data
+
+
+# A small agreeing set: 6 pairs, 3 annotators, the judge agrees with the consensus on 5.
+FRAMES = [
+    (["cand", "cand", "ref"], ("A", "B")),  # consensus cand, judge win
+    (["ref", "ref", "ref"], ("B", "A")),  # ref, loss
+    (["ref", "ref", "tie"], ("B", "A")),  # ref, loss
+    (["tie", "cand", "ref"], ("A", "A")),  # tie (all differ), judge disagree -> tie
+    (["cand", "cand", "cand"], ("A", "B")),  # cand, win
+    (["ref", "cand", "ref"], ("TIE", "A")),  # ref, judge_tie -> tie (the one disagreement)
+]
+
+
+def agreeing(tmp_path: Path, store: JudgeStore | None = None) -> tuple[Path, list[dict[str, Any]]]:
+    rows = [pair(f"p{i}", three(h)) for i, (h, _) in enumerate(FRAMES)]
+    if store is not None:
+        for r, (_, (ab, ba)) in zip(rows, FRAMES, strict=True):
+            put(store, r, ab, ba)
+    return write(tmp_path / "labels.jsonl", rows), rows
+
+
+def gate_store(settings: Settings, backend: str = "anthropic") -> JudgeStore:
+    return JudgeStore(cal.gate_store_dir(settings.cxv_runs_dir, spec(backend)), spec(backend))
+
+
+# --- 1. kappa and alpha --------------------------------------------------------------------
+
+
+def test_kappa_hand_computed_and_degenerate() -> None:
+    x, y = [1.0, 0.0, 1.0, 0.0], [1.0, 0.0, 0.5, 0.0]
+    # marginals x: ref .5, cand .5; y: ref .5, tie .25, cand .25
+    assert cal.cohen_kappa(x, y, "linear") == pytest.approx((0.875 - 0.5) / 0.5)  # 0.75
+    assert cal.cohen_kappa(x, y, "none") == pytest.approx((0.75 - 0.375) / 0.625)  # 0.6
+    assert cal.cohen_kappa(x, y, "quadratic") == pytest.approx(6 / 7)
+    assert cal.cohen_kappa(x, x) == pytest.approx(1.0)
+    assert cal.cohen_kappa([1.0, 1.0, 1.0], [1.0, 1.0, 1.0]) is None  # one category
+    assert cal.cohen_kappa([], []) is None
+    assert cal.kappa_from_table([[0, 0], [0, 0]]) is None
+    rng = random.Random(7)
+    a = [rng.choice(cal.FRAME) for _ in range(4000)]
+    b = [rng.choice(cal.FRAME) for _ in range(4000)]
+    for w in ("none", "linear", "quadratic"):
+        k = cal.cohen_kappa(a, b, w)  # type: ignore[arg-type]
+        assert k is not None and abs(k) < 0.05
+
+
+def test_krippendorff_alpha_hand_computed_reference_and_degenerate() -> None:
+    # 8 pairable values; Do = 2/8, De = 24/56 -> alpha = 1 - 0.25 / (24/56) = 5/12
+    assert cal.krippendorff_alpha([[0, 0], [1, 1], [0, 1], [0.5, 0.5]]) == pytest.approx(5 / 12)
+    n = None  # Krippendorff (2011) reliability data, 4 coders, missing values: interval 0.849
+    a = [1, 2, 3, 3, 2, 1, 4, 1, 2, n, n, n]
+    b = [1, 2, 3, 3, 2, 2, 4, 1, 2, 5, n, 3]
+    c = [n, 3, 3, 3, 2, 3, 4, 2, 2, 5, 1, n]
+    d = [1, 2, 3, 3, 2, 4, 4, 1, 2, 5, 1, n]
+    alpha = cal.krippendorff_alpha(list(zip(a, b, c, d, strict=True)))
+    assert alpha == pytest.approx(0.849, abs=5e-4)
+    assert cal.krippendorff_alpha([[1, 1], [0, 0, 0], [0.5, 0.5]]) == pytest.approx(1.0)
+    assert cal.krippendorff_alpha([[1, 1], [1, 1]]) is None  # one value: no disagreement expected
+    assert cal.krippendorff_alpha([[1], [0, None]]) is None  # nothing pairable
+    assert cal.krippendorff_alpha([]) is None
+
+
+# --- 2. consensus ---------------------------------------------------------------------------
+
+
+def test_majority_else_tie() -> None:
+    assert cal.consensus([1.0, 1.0, 0.0]) == 1.0
+    assert cal.consensus([0.0, 0.5, 0.0]) == 0.0
+    assert cal.consensus([1.0, 0.5, 0.0]) == 0.5  # all three differ
+    assert cal.consensus([1.0, 1.0]) == 1.0
+    assert cal.consensus([1.0, 0.0]) == 0.5  # two that disagree
+    assert cal.consensus([0.0]) == 0.0
+    with pytest.raises(ValueError):
+        cal.consensus([])
+
+
+# --- 3. slot -> frame mapping ----------------------------------------------------------------
+
+
+def test_human_slot_to_frame() -> None:
+    v = cal.human_value
+    assert v(cal.PairLabel(**lab("a1", "candidate", "A"))) == cal.CAND
+    assert v(cal.PairLabel(**lab("a1", "reference", "B"))) == cal.CAND
+    assert v(cal.PairLabel(**lab("a1", "candidate", "B"))) == cal.REF
+    assert v(cal.PairLabel(**lab("a1", "reference", "A"))) == cal.REF
+    assert v(cal.PairLabel(**lab("a1", "reference", "TIE"))) == cal.TIE
+
+
+def test_judge_slot_to_frame() -> None:
+    r = PairResult("i", Answer("A"), Answer("A"))  # ab: cand in A picked; ba: ref in A picked
+    assert cal.judge_order_value(r, "ab") == cal.CAND
+    assert cal.judge_order_value(r, "ba") == cal.REF
+    assert cal.judge_order_value(PairResult("i", Answer(reason="x"), Answer("B")), "ab") is None
+
+
+def test_swapped_slot_orders_give_identical_frame_labels(
+    settings: Settings, tmp_path: Path
+) -> None:
+    """The same human judgements written in the other slot order give the same analysis."""
+    store = gate_store(settings)
+    rows = [pair(f"p{i}", three(h)) for i, (h, _) in enumerate(FRAMES)]
+    for r, (_, (ab, ba)) in zip(rows, FRAMES, strict=True):
+        put(store, r, ab, ba)
+    swapped = json.loads(json.dumps(rows))
+    for r in swapped:
+        for label in r["labels"]:
+            label["shown_a"] = "reference" if label["shown_a"] == "candidate" else "candidate"
+            label["answer"] = {"A": "B", "B": "A", "TIE": "TIE"}[label["answer"]]
+    a = cal.load_labels(write(tmp_path / "a.jsonl", rows))
+    b = cal.load_labels(write(tmp_path / "b.jsonl", swapped))
+    for la, lb in zip(a.primary, b.primary, strict=True):
+        assert [cal.human_value(x) for x in la.labels] == [cal.human_value(x) for x in lb.labels]
+    read = cal.read_verdicts(a.primary, store, gate=True)
+    ra = cal.analyse(a, read.results, seed="s", resamples=50)
+    rb = cal.analyse(b, read.results, seed="s", resamples=50)
+    assert ra["judge_vs_human"]["kappa_w"] == rb["judge_vs_human"]["kappa_w"]
+    assert ra["judge_vs_human"]["confusion"] == rb["judge_vs_human"]["confusion"]
+
+
+# --- 4. combined judge outcome = PairResult.kind -----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("ab", "ba", "identical", "kind", "value"),
+    [
+        ("A", "B", False, "win", 1.0),
+        ("B", "A", False, "loss", 0.0),
+        ("TIE", "B", False, "judge_tie", 0.5),
+        ("A", "A", False, "disagree", 0.5),
+        (None, None, True, "identical", 0.5),
+        ("A", None, False, "failed", None),
+    ],
+)
+def test_combined_outcome_is_pair_result_kind(
+    ab: str | None, ba: str | None, identical: bool, kind: str, value: float | None
+) -> None:
+    r = PairResult(
+        "i",
+        Answer(ab) if ab else Answer(reason="x"),
+        Answer(ba) if ba else Answer(reason="x"),
+        identical=identical,
+    )
+    assert r.kind == kind
+    assert cal.judge_outcome(r) == value
+    if value is not None:
+        assert cal.judge_outcome(r) == r.outcome()
+
+
+# --- 5. bootstrap ----------------------------------------------------------------------------
+
+
+def test_item_bootstrap_is_deterministic_and_resamples_items() -> None:
+    seen: list[Sequence[int]] = []
+
+    def stat(idx: Sequence[int]) -> dict[str, float | None]:
+        seen.append(idx)
+        mean = sum(idx) / len(idx)
+        return {"mean": mean, "odd": None if mean > 2.0 else mean}
+
+    a = cal.item_bootstrap(5, stat, seed="calibrate|abc", resamples=300)
+    assert all(len(i) == 5 and set(i) <= set(range(5)) for i in seen)  # items, not labels
+    assert a == cal.item_bootstrap(5, stat, seed="calibrate|abc", resamples=300)
+    assert a != cal.item_bootstrap(5, stat, seed="calibrate|xyz", resamples=300)
+    assert a["odd"]["undefined"] > 0 and a["mean"]["undefined"] == 0
+    assert cal.item_bootstrap(0, stat, seed="s") == {}
+
+
+def test_analysis_bootstrap_moves_all_labels_of_an_item_together(tmp_path: Path) -> None:
+    """Every annotator agrees on every item, so any item resample keeps alpha at 1: a
+    label-level resample would mix labels across items and break it."""
+    rows = [
+        pair(f"p{i}", three([f] * 3))
+        for i, f in enumerate(["cand", "ref", "tie", "ref", "cand", "ref"])
+    ]
+    labels = cal.load_labels(write(tmp_path / "l.jsonl", rows))
+    results = {r.pair_id: PairResult(r.item_id, Answer("A"), Answer("B")) for r in labels.primary}
+    out = cal.analyse(labels, results, seed="s", resamples=300)
+    lo, hi = out["human"]["alpha_ci95"]
+    assert lo == pytest.approx(1.0) and hi == pytest.approx(1.0)
+    assert out["human"]["alpha_undefined_resamples"] >= 0
+
+
+# --- 6. sign test ----------------------------------------------------------------------------
+
+
+def test_sign_test_values_from_the_calibration_report() -> None:
+    p1 = select_l2.sign_test_p(94, 24)
+    p2 = select_l2.sign_test_p(17, 1)
+    assert p1 is not None and 5e-11 < p1 < 7e-11
+    assert p2 == pytest.approx(1.45e-4, rel=0.01)
+
+
+def test_position_stats_on_labelled_pairs() -> None:
+    results = [
+        PairResult("1", Answer("A"), Answer("A")),  # both A: flip (cand vs ref), hard flip
+        PairResult("2", Answer("A"), Answer("A")),
+        PairResult("3", Answer("A"), Answer("B")),  # win
+        PairResult("4", Answer("B"), Answer("B")),  # both B
+        PairResult("5", Answer("TIE"), Answer("A")),  # soft flip
+        PairResult("6", Answer(reason="x"), Answer("A")),  # failed: excluded
+        PairResult("7", Answer(), Answer(), identical=True),  # excluded
+    ]
+    p = cal.position_stats(results)
+    assert p["n"] == 5 and p["flips"] == 4 and p["hard_flips"] == 3
+    assert (p["both_a"], p["both_b"]) == (2, 1)
+    assert p["sign_test_p"] == select_l2.sign_test_p(2, 1)
+    assert p["a_share"] == pytest.approx(6 / 9)
+    assert any("A-share" in w for w in p["warnings"]) and any("flip" in w for w in p["warnings"])
+
+
+# --- 7. zero cost ----------------------------------------------------------------------------
+
+
+def test_zero_cost_full_store_makes_no_call_and_writes_the_contract(
+    settings: Settings, tracker: Tracker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CXV_PARENT_RUN_ID", "should-not-nest")
+    store = gate_store(settings)
+    labels, _ = agreeing(tmp_path, store)
+    with labels.open("a") as fh:
+        fh.write(json.dumps(score_row()) + "\n")
+    code, out = run(settings, tracker, labels)
+    assert code == 0, out
+    rep = report_of(out)
+    assert rep["format"] == "cx-voice/calibrate/v1" and rep["status"] == "finished"
+    assert rep["n_pairs"] == 6 and rep["n_missing"] == 0 and rep["usage"] is None
+    assert rep["judge"]["backends"] == {"anthropic": 12} and rep["judge"]["backend"] == "anthropic"
+    assert rep["judge"]["hl_system_sha256"] == select_l2.system_sha256()
+    assert rep["judge"]["model"] == MODEL and rep["judge"]["prompt_version"] == "2"
+    assert rep["score"] == {"status": "deferred", "rows": 1, "reason": rep["score"]["reason"]}
+    jv = rep["judge_vs_human"]
+    assert jv["raw_agreement"] == pytest.approx(5 / 6)
+    assert jv["confusion"]["matrix"] == [[2, 0, 0], [1, 1, 0], [0, 0, 2]]
+    want = cal.cohen_kappa([1, 0, 0, 0.5, 1, 0.5], [1, 0, 0, 0.5, 1, 0])
+    assert jv["kappa_w"] == pytest.approx(want)
+    assert rep["pass"] is (jv["kappa_w"] >= 0.61)
+    for key in ("human", "judge_vs_human", "position"):
+        assert key in rep
+    json.dumps(rep, allow_nan=False)  # no NaN anywhere
+
+    run_ = tracker.client.get_run(out["mlflow_run_id"])
+    tags = run_.data.tags
+    assert tags["cxv.kind"] == "eval" and tags["cxv.eval"] == "calibrate"
+    assert tags["cxv.calibrate.pass"] == str(rep["pass"]).lower()
+    assert tags["cxv.calibrate.scope"] == "pairwise"
+    assert tags["cxv.judge.backend"] == "anthropic" and tags["cxv.judge.model"] == MODEL
+    assert tags["cxv.judge.hl_system_sha256"] == select_l2.system_sha256()
+    assert tags["cxv.judge.prompt_version"] == "2"
+    assert tags["cxv.labels_sha256"] == rep["labels"]["sha256"]
+    assert tags["mlflow.runName"] == f"calibrate-{rep['labels']['sha256'][:8]}"
+    assert "mlflow.parentRunId" not in tags  # top-level even with CXV_PARENT_RUN_ID set
+    assert run_.info.status == "FINISHED"
+    logged = tracker.load_json_artifact(out["mlflow_run_id"], "calibrate/report.json")
+    assert logged["pass"] == rep["pass"] and logged["format"] == cal.FORMAT
+    assert Path(out["summary"]).read_text().startswith("# Judge calibration")
+    assert run_.data.metrics["calibrate.n_pairs"] == 6.0
+
+
+def test_sha_mismatched_verdict_is_a_miss(settings: Settings, tmp_path: Path) -> None:
+    store = gate_store(settings)
+    row = pair("p0", three(["cand", "cand", "cand"]))
+    items = cal.judge_items(cal.PairRow.model_validate(row))
+    assert items is not None
+    for it in items.values():  # same custom_id, verdict given to other text
+        store.put("0" * 16, Verdict(it.custom_id, {"winner": "A", "reason": "r"}))
+    read = cal.read_verdicts([cal.PairRow.model_validate(row)], store, gate=True)
+    assert read.results["p0"].failed and read.missing == {"not_stored": 2}
+    assert not read.backends
+
+
+def test_missing_verdicts_are_reported_never_judged(
+    settings: Settings, tracker: Tracker, tmp_path: Path
+) -> None:
+    store = gate_store(settings)
+    labels, rows = agreeing(tmp_path)
+    put(store, rows[0], "A", "B")
+    put(store, rows[1], None, "A")  # a stored refusal: permanent, missing
+    code, out = run(settings, tracker, labels)  # RaisingScorer: any call fails the test
+    assert code == 0, out
+    rep = report_of(out)
+    assert rep["n_pairs"] == 1 and rep["n_missing"] == 5
+    assert rep["missing_by_reason"] == {"not_stored": 8, "refusal": 1}
+    assert rep["pass"] is False and rep["judge_vs_human"]["kappa_w"] is None  # one item: undefined
+    json.dumps(rep, allow_nan=False)
+
+
+def test_absent_default_store_reports_all_missing(
+    settings: Settings, tracker: Tracker, tmp_path: Path
+) -> None:
+    labels, _ = agreeing(tmp_path)
+    code, out = run(settings, tracker, labels)
+    assert code == 0, out
+    rep = report_of(out)
+    assert rep["n_pairs"] == 0 and rep["n_missing"] == 6 and rep["judge"]["backend"] == "none"
+    assert rep["pass"] is False and any("does not exist" in n for n in rep["notes"])
+    assert not (settings.cxv_runs_dir / "eval-gate").exists()  # read-only: nothing created
+
+
+def test_explicit_missing_store_or_other_spec_is_refused(
+    settings: Settings, tracker: Tracker, tmp_path: Path
+) -> None:
+    labels, _ = agreeing(tmp_path)
+    code, out = run(settings, tracker, labels, store=tmp_path / "nope")
+    assert code == 3 and "does not exist" in out["error"]
+    other = select_l2.build_spec(JudgeConfig(backend="anthropic", model="other-model"))
+    JudgeStore(tmp_path / "other", other)
+    code, out = run(settings, tracker, labels, store=tmp_path / "other")
+    assert code == 3 and "different model" in out["error"]
+
+
+# --- 8. backends -----------------------------------------------------------------------------
+
+
+def test_report_lists_backends_of_an_eval_select_store(
+    settings: Settings, tracker: Tracker, tmp_path: Path
+) -> None:
+    cli_spec = spec("claude_cli")
+    path = select_l2.store_dir(settings.cxv_runs_dir, cli_spec)
+    store = JudgeStore(path, cli_spec)
+    labels, rows = agreeing(tmp_path)
+    for i, (r, (_, (ab, ba))) in enumerate(zip(rows, FRAMES, strict=True)):
+        put(store, r, ab, ba, backend="claude_cli" if i else "anthropic")
+    code, out = run(settings, tracker, labels, judge_backend="claude_cli")
+    assert code == 0, out
+    rep = report_of(out)
+    assert rep["judge"]["backends"] == {"anthropic": 2, "claude_cli": 10}
+    assert rep["judge"]["backend"] == "mixed" and rep["judge"]["gate_store"] is False
+    assert tracker.get_run_tags(out["mlflow_run_id"])["cxv.judge.backend"] == "mixed"
+    assert any("R-A4.7" in n for n in rep["notes"])
+    code, out = run(settings, tracker, labels, store=path)  # explicit --store, same result
+    assert code == 0 and report_of(out)["judge"]["backend"] == "mixed"
+
+
+def test_gate_store_refuses_a_claude_cli_verdict(
+    settings: Settings, tracker: Tracker, tmp_path: Path
+) -> None:
+    store = gate_store(settings)
+    labels, rows = agreeing(tmp_path, store)
+    put(store, rows[3], "A", "A", backend="claude_cli")
+    code, out = run(settings, tracker, labels)
+    assert code == 3 and "claude_cli" in out["error"] and "ADR-016" in out["error"]
+
+
+def test_calls_need_anthropic_and_the_gate_store(
+    settings: Settings, tracker: Tracker, tmp_path: Path
+) -> None:
+    labels, _ = agreeing(tmp_path)
+    code, out = run(settings, tracker, labels, judge_backend="claude_cli", allow_judge_calls=5)
+    assert code == 3 and "anthropic" in out["error"]
+    other = tmp_path / "elsewhere"
+    JudgeStore(other, spec())
+    code, out = run(settings, tracker, labels, store=other, allow_judge_calls=5)
+    assert code == 3 and "gate store" in out["error"]
+
+
+def test_allowed_calls_are_capped_traced_and_ledgered(
+    settings: Settings, tracker: Tracker, tmp_path: Path
+) -> None:
+    store = gate_store(settings)
+    labels, rows = agreeing(tmp_path)
+    put(store, rows[0], "A", "B")  # 10 orders missing
+    scorer, sink = ApiScorer(store), Sink()
+    code, out = run(settings, tracker, labels, scorer=scorer, sink=sink, allow_judge_calls=4)
+    assert code == 0, out
+    rep = report_of(out)
+    assert scorer.calls == 4 and sink.n == 4 and sink.runs == [out["mlflow_run_id"]]
+    assert rep["usage"]["calls"] == 4 and rep["usage"]["traced"] == 4
+    assert rep["n_pairs"] == 3 and rep["n_missing"] == 3
+    ledger = json.loads((settings.cxv_runs_dir / "eval-gate" / "calls.json").read_text())
+    assert list(ledger.values())[0]["calls"] == 4
+    assert not (settings.cxv_runs_dir / "eval-select" / "calls.json").exists()
+    code, out = run(settings, tracker, labels, scorer=scorer, sink=sink, allow_judge_calls=100)
+    assert code == 0 and scorer.calls == 10  # stored verdicts are reused, only the rest is called
+    assert report_of(out)["n_missing"] == 0 and report_of(out)["judge"]["backend"] == "anthropic"
+
+
+def test_untraced_calls_make_the_run_incomplete(
+    settings: Settings, tracker: Tracker, tmp_path: Path
+) -> None:
+    class Lossy(Sink):
+        def emit(self, name: str, **kw: object) -> None:
+            raise RuntimeError("export failed")  # the observer disables tracing
+
+    store = gate_store(settings)
+    labels, _ = agreeing(tmp_path)
+    code, out = run(
+        settings, tracker, labels, scorer=ApiScorer(store), sink=Lossy(), allow_judge_calls=20
+    )
+    assert code == 1 and out["status"] == "incomplete" and out["pass"] is False
+    assert tracker.get_run_tags(out["mlflow_run_id"])["cxv.calibrate.pass"] == "false"
+    assert tracker.client.get_run(out["mlflow_run_id"]).info.status == "FAILED"
+
+
+def test_judge_error_mid_run_fails_the_run_and_never_passes(
+    settings: Settings, tracker: Tracker, tmp_path: Path
+) -> None:
+    class Broken(ApiScorer):
+        def run(self, items: Sequence[JudgeItem], *, mode: str = "batch") -> dict[str, Verdict]:
+            raise JudgeError("judge API rejected the request")
+
+    labels, _ = agreeing(tmp_path)
+    code, out = run(
+        settings, tracker, labels, scorer=Broken(gate_store(settings)), allow_judge_calls=5
+    )
+    assert code == 1 and out["status"] == "error" and "rejected" in out["error"]
+    runs = tracker.client.search_runs([tracker.experiment_id()])
+    assert len(runs) == 1 and runs[0].info.status == "FAILED"
+    assert runs[0].data.tags["cxv.calibrate.pass"] == "false"
+
+
+# --- 9. label schema -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        (lambda r: r.update(extra_field=1), "extra"),
+        (lambda r: r["labels"].append(lab("a1", "candidate", "B")), "annotator"),
+        (lambda r: r["labels"][0].update(answer="C"), "answer"),
+        (lambda r: r["labels"][0].pop("shown_a"), "shown_a"),
+        (lambda r: r["labels"][0].update(annotator="jane.doe@acme.com"), "annotator"),
+        (lambda r: r.update(judge_prompt_version=7), "judge_prompt_version"),
+        (lambda r: r.update(task="rank"), "task"),
+        (lambda r: r.update(labels=[]), "labels"),
+        (lambda r: r["labels"][0].update(confidence=9), "confidence"),
+        (lambda r: r.update(context=[{"role": "bot", "content": "x"}]), "role"),
+    ],
+)
+def test_bad_rows_are_rejected(tmp_path: Path, mutate: Any, message: str) -> None:
+    row = pair("p0", three(["cand", "ref", "tie"]))
+    mutate(row)
+    with pytest.raises(cal.LabelError, match="line 1") as exc:
+        cal.load_labels(write(tmp_path / "l.jsonl", [row]))
+    assert message in str(exc.value)
+
+
+def test_file_level_rules(tmp_path: Path) -> None:
+    ok = pair("p0", three(["cand", "ref", "tie"]))
+    with pytest.raises(cal.LabelError, match="pair_id 'p0' repeats line 1"):
+        cal.load_labels(write(tmp_path / "a.jsonl", [ok, ok]))
+    with pytest.raises(cal.LabelError, match="not a pair_id"):
+        orphan = pair("r", three(["cand"]), repeat_of="x")
+        cal.load_labels(write(tmp_path / "b.jsonl", [ok, orphan]))
+    bad_repeat = pair("r", three(["cand"]), repeat_of="p0", cand="other text")
+    with pytest.raises(cal.LabelError, match="same item"):
+        cal.load_labels(write(tmp_path / "c.jsonl", [ok, bad_repeat]))
+    with pytest.raises(cal.LabelError, match="no pairwise rows"):
+        cal.load_labels(write(tmp_path / "d.jsonl", [score_row()]))
+    with pytest.raises(cal.LabelError, match="score_id"):
+        cal.load_labels(write(tmp_path / "e.jsonl", [ok, score_row(), score_row()]))
+    bad_score = score_row()
+    bad_score["labels"][0]["violations"] = ["channel_move", "channel_move"]
+    with pytest.raises(cal.LabelError, match="unique"):
+        cal.load_labels(write(tmp_path / "f.jsonl", [ok, bad_score]))
+    with pytest.raises(cal.LabelError, match="not JSON"):
+        (tmp_path / "g.jsonl").write_text("{nope\n")
+        cal.load_labels(tmp_path / "g.jsonl")
+
+
+def test_human_flip_rate_on_swapped_repeats(tmp_path: Path) -> None:
+    orig = pair("p0", [lab("a1", "candidate", "A"), lab("a2", "candidate", "B")])
+    rep = pair(
+        "p0r",
+        [lab("a1", "reference", "B"), lab("a2", "reference", "B"), lab("a3", "reference", "A")],
+        item=orig["item_id"],
+        cand=orig["candidate"],
+        repeat_of="p0",
+    )  # a1 consistent (cand, cand); a2 flips (ref -> cand); a3 has no original
+    same = pair("p1", [lab("a1", "candidate", "A")])
+    same_rep = pair(
+        "p1r", [lab("a1", "candidate", "A")], item=same["item_id"], cand=same["candidate"],
+        repeat_of="p1",
+    )  # fmt: skip
+    labels = cal.load_labels(write(tmp_path / "l.jsonl", [orig, rep, same, same_rep]))
+    results = {r.pair_id: PairResult(r.item_id, Answer("A"), Answer("B")) for r in labels.primary}
+    flip = cal.analyse(labels, results, seed="s", resamples=20)["human"]["flip"]
+    assert flip == {"repeat_rows": 2, "n": 2, "flips": 1, "rate": 0.5, "same_order": 1}
+    assert len(labels.primary) == 2  # repeats are not calibration items
+
+
+# --- 10. the 0.61 boundary and the ceiling note ------------------------------------------------
+
+
+def test_pass_boundary_is_inclusive() -> None:
+    assert cal.passes(0.61) is True
+    assert cal.passes(0.61 - 1e-15) is True  # 0.61 up to float rounding
+    assert cal.passes(0.6099) is False
+    assert cal.passes(None) is False
+    assert cal.passes(0.95) is True
+
+
+def test_low_human_alpha_is_reported_as_ceiling_limited(tmp_path: Path) -> None:
+    rows = [
+        pair("p0", three(["cand", "ref", "tie"])),
+        pair("p1", three(["ref", "cand", "cand"])),
+        pair("p2", three(["tie", "ref", "cand"])),
+        pair("p3", three(["cand", "cand", "ref"])),
+    ]
+    labels = cal.load_labels(write(tmp_path / "l.jsonl", rows))
+    results = {r.pair_id: PairResult(r.item_id, Answer("A"), Answer("B")) for r in labels.primary}
+    h = cal.analyse(labels, results, seed="s", resamples=20)["human"]
+    assert h["alpha"] is not None and h["alpha"] < 0.61
+    assert h["ceiling_limited"] is True and "ceiling-limited" in h["note"]
+
+
+# --- CLI -------------------------------------------------------------------------------------
+
+
+runner = CliRunner()
+
+
+def test_cli_zero_cost_report_and_refusals(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "_settings", lambda: settings)
+    store = gate_store(settings)
+    labels, _ = agreeing(tmp_path, store)
+    out_dir = tmp_path / "out"
+    res = runner.invoke(
+        app, ["eval", "calibrate", "--labels", str(labels), "--out-dir", str(out_dir)]
+    )
+    assert res.exit_code == 0, res.output
+    payload = json.loads(res.stdout)
+    assert payload["status"] == "finished" and payload["n_pairs"] == 6
+    assert (out_dir / "report.json").is_file() and (out_dir / "summary.md").is_file()
+    assert "hf_secret_test" not in res.output
+
+    bad = write(tmp_path / "bad.jsonl", [{"task": "pairwise", "pair_id": "x"}])
+    res = runner.invoke(app, ["eval", "calibrate", "--labels", str(bad)])
+    assert res.exit_code == 3 and json.loads(res.stdout)["status"] == "refused"
+    res = runner.invoke(
+        app,
+        ["eval", "calibrate", "--labels", str(labels), "--judge-backend", "claude_cli",
+         "--allow-judge-calls", "3"],
+    )  # fmt: skip
+    assert res.exit_code == 3 and "anthropic" in json.loads(res.stdout)["error"]

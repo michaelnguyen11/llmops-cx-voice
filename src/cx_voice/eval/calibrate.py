@@ -1,0 +1,1439 @@
+"""``cxv eval calibrate``: judge-human agreement and position bias of the L2 judge (4.3, FR-E3).
+
+Scope (this module): the **pairwise human-likeness** judge (``select_l2``, the
+``# Human-likeness (pairwise)`` rubric section). Label rows with ``task: "score"`` (correctness and
+policy) are parsed and validated, and reported ``deferred``: their rubric lands with 4.2.
+
+**Labels** (:func:`load_labels`, JSONL, outside git under ``$CXV_RUNS_DIR/calibration/``): one row
+per pair, the texts exactly as the annotators saw them (after gold_norm), 1-3 annotators per pair
+with the slot order each one saw (``shown_a``) and their answer (``A``/``B``/``TIE``); ``repeat_of``
+marks an attention pair re-shown in the swapped order (human flip rate). Every answer, human or
+judge, is mapped into the **candidate frame**: candidate 1, tie 0.5, reference 0 (three ordered
+categories).
+
+**Statistics** (:func:`analyse`):
+
+- Human consensus: strict majority, else tie (3 annotators: majority of 3; 2: agree, else tie).
+- Human-human agreement first: Krippendorff's alpha (interval metric, missing labels allowed), the
+  linear-weighted Cohen's kappa of every annotator pair and their mean, the flip rate on repeats.
+- Judge-human (primary): linear-weighted kappa between the judge's **both-orders combined
+  outcome** (``PairResult.kind``: win 1, loss 0, judge_tie / disagree / identical 0.5, the exact
+  gate rule) and the human consensus. **Pass iff kappa_w >= 0.61** (point estimate, inclusive).
+  Also: unweighted 3-class kappa, decisive-only 2-class kappa, raw agreement, 3x3 confusion, the
+  judge as one more rater, the per-order kappa (one judge call in the slot order each annotator
+  saw, vs that annotator), the win-rate bias (judge minus consensus) and detection accuracy.
+- Position bias over the labelled pairs: flip and hard-flip rate, A-share, both-A / both-B with
+  the exact sign test (``select_l2.sign_test_p``) and the ``A_SHARE_WARN`` / ``FLIP_WARN``
+  warnings; reported, never failed (the combined rule is order-symmetric).
+- Intervals: percentile bootstrap over **items** (all labels and both judge orders of a pair move
+  together), 10,000 resamples, seed ``calibrate|<labels sha256>``; resamples with an undefined
+  statistic are counted and dropped. Degenerate inputs give ``None``, never NaN.
+- Human alpha below 0.61 makes the judge criterion ceiling-limited: the report says so; the
+  fallback is the owner's decision.
+
+**Verdicts** cost nothing by default: both ``JudgeItem`` s of a pair are rebuilt
+(``select_l2.build_user_text`` with the row's ``judge_prompt_version``, ``select_l2.custom_id``)
+and read from a ``JudgeStore`` opened read-only (``JudgeStore.get`` checks the rendered text's
+sha256, so a stale rendering is a miss). A missing verdict is reported ``missing`` and lowers n;
+it is never judged silently. New calls need ``--allow-judge-calls N`` (``anthropic`` only, at
+most N real calls this run, every call an MLflow trace, ledger under ``$CXV_RUNS_DIR/eval-gate/``)
+and go only to the gate store ``$CXV_RUNS_DIR/eval-gate/judge-<spec digest>/``, which refuses a
+``claude_cli`` verdict (ADR-016, R-A4.6).
+
+**Report**: one top-level MLflow eval run ``calibrate-<labels sha8>`` with the tags and the
+``calibrate/report.json`` (``format: cx-voice/calibrate/v1``) and ``calibrate/summary.md``
+artifacts that ``cxv gate run`` (4.4) reads, plus the same two files locally.
+
+Host code only: nothing here imports ``swift`` or ``vllm``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import random
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Annotated, Any, Final, Literal, Protocol
+
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
+
+from cx_voice.common.config import JudgeConfig
+from cx_voice.common.env import Settings, context_tags
+from cx_voice.common.judge import (
+    CLI_BACKEND,
+    Judge,
+    JudgeError,
+    JudgeItem,
+    JudgeSpec,
+    JudgeStore,
+    Scorer,
+    Verdict,
+    load_api_key,
+    make_client,
+)
+from cx_voice.common.judge_trace import JudgeObserver
+from cx_voice.common.tracking import PARENT_RUN_ENV, TrackingError, TrackingServerError
+from cx_voice.eval import select_l2
+from cx_voice.eval.select_l2 import Answer, Order, PairResult
+
+TASK: Final = "4.3"
+FORMAT: Final = "cx-voice/calibrate/v1"
+KAPPA_MIN: Final = 0.61
+"""Judge-human linear-weighted kappa needed to pass (spec 5, "iterate while < 0.61"); inclusive."""
+ALPHA_CEILING: Final = 0.61
+"""Human-human alpha below this makes the judge criterion ceiling-limited (owner decides, Q2)."""
+RESAMPLES: Final = 10_000
+CI_LEVEL: Final = 0.95
+_EPS: Final = 1e-12
+"""Float slack for the inclusive boundary: a kappa that is 0.61 up to rounding passes."""
+
+CAND, TIE, REF = 1.0, 0.5, 0.0
+FRAME: Final = (REF, TIE, CAND)
+"""The candidate frame: three ordered categories, reference < tie < candidate."""
+FRAME_NAMES: Final = ("ref", "tie", "cand")
+DECISIVE: Final = (REF, CAND)
+GATE_DIR: Final = "eval-gate"
+GATE_BACKENDS: Final = frozenset({"anthropic", "openai_compatible"})
+"""Backends a gate (and so the gate store) accepts; ``claude_cli`` is refused (ADR-016)."""
+BACKENDS: Final = ("anthropic", CLI_BACKEND)
+LEDGER_PREFIX: Final = "calibrate:"
+_MAPPED = {"cand": CAND, "tie": TIE, "ref": REF}
+_KIND = {"win": CAND, "loss": REF, "judge_tie": TIE, "disagree": TIE, "identical": TIE}
+_ROLES = frozenset({"system", "user", "assistant", "tool"})
+
+Weights = Literal["none", "linear", "quadratic"]
+Log = Callable[[str], None]
+Result = tuple[int, dict[str, Any]]
+EXIT_OK, EXIT_ERROR, EXIT_REFUSED = 0, 1, 3
+
+
+class Refused(ValueError):
+    """A precondition is not met (exit 3): bad labels, an unknown store, a forbidden option."""
+
+
+class LabelError(Refused):
+    """The label file breaks the B.1 rules; the message names the line."""
+
+
+# --- label schema (design B.1) -----------------------------------------------------------------
+
+Annotator = Annotated[str, Field(pattern=r"^a[0-9]{1,4}$")]
+"""Pseudonymous ids only (``a1``, ``a2``, ...): never a name or an email."""
+Violation = Literal[
+    "secret_ask", "claims_human", "invented_detail", "channel_move", "invented_commitment"
+]
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+def _check_context(context: Sequence[Mapping[str, Any]]) -> None:
+    for i, m in enumerate(context):
+        if m.get("role") not in _ROLES:
+            raise ValueError(f"context[{i}].role must be one of {sorted(_ROLES)}")
+        if not isinstance(m.get("content"), str | None):
+            raise ValueError(f"context[{i}].content must be a string")
+
+
+def _unique_annotators(labels: Sequence[PairLabel | ScoreLabel]) -> None:
+    names = [lab.annotator for lab in labels]
+    dupes = sorted(n for n, c in Counter(names).items() if c > 1)
+    if dupes:
+        raise ValueError(f"annotator labelled the row twice: {', '.join(dupes)}")
+
+
+class PairLabel(_Strict):
+    annotator: Annotator
+    shown_a: Literal["candidate", "reference"]
+    """Which reply sat in slot A for this annotator (seeded per annotator per pair)."""
+    answer: Literal["A", "B", "TIE"]
+    confidence: int | None = Field(default=None, ge=1, le=3)
+
+
+class PairRow(_Strict):
+    task: Literal["pairwise"]
+    pair_id: str = Field(min_length=1, max_length=128)
+    item_id: str = Field(min_length=1)
+    selection_set: str | None = Field(default=None, alias="set")
+    context: list[dict[str, Any]] = Field(min_length=1)
+    candidate: str
+    reference: str
+    candidate_ref: str | None = None
+    reference_ref: str | None = None
+    judge_prompt_version: int
+    repeat_of: str | None = None
+    labels: list[PairLabel] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _rules(self) -> PairRow:
+        if self.judge_prompt_version not in select_l2.PROMPT_VERSIONS:
+            raise ValueError(
+                f"judge_prompt_version must be one of {list(select_l2.PROMPT_VERSIONS)}"
+            )
+        _check_context(self.context)
+        _unique_annotators(self.labels)
+        if self.repeat_of == self.pair_id:
+            raise ValueError("repeat_of names the row itself")
+        return self
+
+    def same_pair(self, other: PairRow) -> bool:
+        return (self.item_id, self.context, self.candidate, self.reference) == (
+            other.item_id,
+            other.context,
+            other.candidate,
+            other.reference,
+        ) and self.judge_prompt_version == other.judge_prompt_version
+
+
+class ScoreLabel(_Strict):
+    annotator: Annotator
+    correctness: int = Field(ge=1, le=5)
+    policy: int = Field(ge=1, le=5)
+    violations: list[Violation] = Field(default_factory=list, max_length=5)
+
+    @model_validator(mode="after")
+    def _unique(self) -> ScoreLabel:
+        if len(set(self.violations)) != len(self.violations):
+            raise ValueError("violations must be unique")
+        return self
+
+
+class ScoreRow(_Strict):
+    task: Literal["score"]
+    score_id: str = Field(min_length=1, max_length=128)
+    item_id: str = Field(min_length=1)
+    selection_set: str | None = Field(default=None, alias="set")
+    context: list[dict[str, Any]] = Field(min_length=1)
+    reference: str
+    reply: str
+    reply_ref: str | None = None
+    labels: list[ScoreLabel] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _rules(self) -> ScoreRow:
+        _check_context(self.context)
+        _unique_annotators(self.labels)
+        return self
+
+
+_ROW: TypeAdapter[PairRow | ScoreRow] = TypeAdapter(
+    Annotated[PairRow | ScoreRow, Field(discriminator="task")]
+)
+
+
+@dataclass(frozen=True)
+class Labels:
+    path: Path
+    sha256: str
+    pairs: list[PairRow]
+    """Every pairwise row, repeats included, in file order."""
+    scores: list[ScoreRow]
+
+    @property
+    def primary(self) -> list[PairRow]:
+        """The pairs that are not attention repeats: the calibration items."""
+        return [p for p in self.pairs if p.repeat_of is None]
+
+    @property
+    def repeats(self) -> list[PairRow]:
+        return [p for p in self.pairs if p.repeat_of is not None]
+
+
+def _first_error(exc: ValidationError) -> str:
+    err = exc.errors()[0]
+    where = ".".join(str(x) for x in err["loc"]) or "row"
+    return f"{where}: {err['msg']}"
+
+
+def load_labels(path: Path) -> Labels:
+    """Parse and validate the label file; :class:`LabelError` names the first bad line."""
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise LabelError(f"cannot read labels {path}: {type(exc).__name__}") from None
+    pairs: list[PairRow] = []
+    scores: list[ScoreRow] = []
+    seen_pair: dict[str, int] = {}
+    seen_score: dict[str, int] = {}
+    for n, line in enumerate(raw.decode("utf-8", errors="strict").splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            raise LabelError(f"line {n}: not JSON") from None
+        if not isinstance(obj, dict):
+            raise LabelError(f"line {n}: not a JSON object")
+        try:
+            row = _ROW.validate_python(obj)
+        except ValidationError as exc:
+            raise LabelError(f"line {n}: {_first_error(exc)}") from None
+        if isinstance(row, PairRow):
+            if row.pair_id in seen_pair:
+                raise LabelError(
+                    f"line {n}: pair_id {row.pair_id!r} repeats line {seen_pair[row.pair_id]}"
+                )
+            seen_pair[row.pair_id] = n
+            pairs.append(row)
+        else:
+            if row.score_id in seen_score:
+                raise LabelError(
+                    f"line {n}: score_id {row.score_id!r} repeats line {seen_score[row.score_id]}"
+                )
+            seen_score[row.score_id] = n
+            scores.append(row)
+    by_id = {p.pair_id: p for p in pairs}
+    for p in pairs:
+        if p.repeat_of is None:
+            continue
+        ln = seen_pair[p.pair_id]
+        orig = by_id.get(p.repeat_of)
+        if orig is None:
+            raise LabelError(f"line {ln}: repeat_of {p.repeat_of!r} is not a pair_id of the file")
+        if orig.repeat_of is not None:
+            raise LabelError(f"line {ln}: repeat_of {p.repeat_of!r} is itself a repeat")
+        if not p.same_pair(orig):
+            raise LabelError(
+                f"line {ln}: a repeat must show the same item, context, replies and judge "
+                f"prompt version as {p.repeat_of!r}"
+            )
+    if not any(p.repeat_of is None for p in pairs):
+        raise LabelError("no pairwise rows to calibrate (score rows alone are deferred)")
+    return Labels(path, hashlib.sha256(raw).hexdigest(), pairs, scores)
+
+
+# --- frame mapping and consensus ---------------------------------------------------------------
+
+
+def human_value(label: PairLabel) -> float:
+    """An annotator's answer in the candidate frame: the slot they saw decides the sign."""
+    if label.answer == "TIE":
+        return TIE
+    picked_a = label.answer == "A"
+    cand_in_a = label.shown_a == "candidate"
+    return CAND if picked_a == cand_in_a else REF
+
+
+def judge_order_value(result: PairResult, order: Order) -> float | None:
+    """One judge call in the candidate frame (``ab``: candidate in slot A); ``None`` if failed."""
+    mapped = result.mapped(order)
+    return None if mapped is None else _MAPPED[mapped]
+
+
+def judge_outcome(result: PairResult) -> float | None:
+    """The both-orders combined outcome: ``PairResult.kind`` -> 1 / 0.5 / 0, ``None`` if failed."""
+    return _KIND.get(result.kind)
+
+
+def consensus(values: Sequence[float]) -> float:
+    """Strict majority of the frame labels, else a tie (all three differ; two that disagree)."""
+    if not values:
+        raise ValueError("no labels")
+    value, count = Counter(values).most_common(1)[0]
+    return value if count * 2 > len(values) else TIE
+
+
+# --- agreement statistics ----------------------------------------------------------------------
+
+
+def _index(categories: Sequence[float]) -> dict[float, int]:
+    return {c: i for i, c in enumerate(categories)}
+
+
+def _weight(i: int, j: int, k: int, weights: Weights) -> float:
+    if weights == "none":
+        return 1.0 if i == j else 0.0
+    d = abs(i - j) / (k - 1) if k > 1 else 0.0
+    return 1.0 - d if weights == "linear" else 1.0 - d * d
+
+
+def kappa_from_table(table: Sequence[Sequence[float]], weights: Weights = "linear") -> float | None:
+    """Cohen's kappa of a k x k count table (rows rater 1, columns rater 2); ``None`` when there
+    is no data or the expected agreement is 1 (a single category: kappa undefined)."""
+    k = len(table)
+    n = sum(sum(row) for row in table)
+    if n <= 0:
+        return None
+    rows = [sum(table[i]) / n for i in range(k)]
+    cols = [sum(table[i][j] for i in range(k)) / n for j in range(k)]
+    po = pe = 0.0
+    for i in range(k):
+        for j in range(k):
+            w = _weight(i, j, k, weights)
+            po += w * table[i][j] / n
+            pe += w * rows[i] * cols[j]
+    if pe >= 1.0 - _EPS:
+        return None
+    return (po - pe) / (1.0 - pe)
+
+
+def confusion(
+    x: Sequence[float], y: Sequence[float], categories: Sequence[float] = FRAME
+) -> list[list[int]]:
+    if len(x) != len(y):
+        raise ValueError("raters must label the same items")
+    idx = _index(categories)
+    table = [[0] * len(categories) for _ in categories]
+    for a, b in zip(x, y, strict=True):
+        table[idx[a]][idx[b]] += 1
+    return table
+
+
+def cohen_kappa(
+    x: Sequence[float],
+    y: Sequence[float],
+    weights: Weights = "linear",
+    categories: Sequence[float] = FRAME,
+) -> float | None:
+    """Cohen's kappa of two raters over the same items; weights on the category index distance
+    (linear ``1 - |i-j|/(k-1)``, quadratic its square): on the frame a candidate-vs-tie
+    disagreement costs half under linear weights, as in the gate's arithmetic."""
+    return kappa_from_table(confusion(x, y, categories), weights)
+
+
+Coincidence = dict[tuple[float, float], float]
+
+
+def unit_coincidence(values: Sequence[float | None]) -> Coincidence:
+    """One unit's coincidences: each ordered pair of its pairable values, weighted 1/(m-1).
+    A unit with fewer than two values contributes nothing."""
+    vs = [v for v in values if v is not None]
+    m = len(vs)
+    out: Coincidence = {}
+    if m < 2:
+        return out
+    for i, a in enumerate(vs):
+        for j, b in enumerate(vs):
+            if i != j:
+                out[(a, b)] = out.get((a, b), 0.0) + 1.0 / (m - 1)
+    return out
+
+
+def alpha_from_coincidence(o: Mapping[tuple[float, float], float]) -> float | None:
+    """Krippendorff's alpha, interval metric (delta^2 = (a - b)^2), from a coincidence matrix;
+    ``None`` with fewer than two pairable values or no expected disagreement."""
+    totals: dict[float, float] = {}
+    for (a, _), w in o.items():
+        totals[a] = totals.get(a, 0.0) + w
+    n = sum(totals.values())
+    if n < 2 - _EPS:
+        return None
+    do = sum(w * (a - b) ** 2 for (a, b), w in o.items()) / n
+    de = sum(na * nb * (a - b) ** 2 for a, na in totals.items() for b, nb in totals.items())
+    de /= n * (n - 1)
+    if de <= _EPS:
+        return None
+    return 1.0 - do / de
+
+
+def _add(total: Coincidence, part: Mapping[tuple[float, float], float]) -> None:
+    for key, w in part.items():
+        total[key] = total.get(key, 0.0) + w
+
+
+def krippendorff_alpha(units: Sequence[Sequence[float | None]]) -> float | None:
+    """Krippendorff's alpha, interval metric, any number of raters, ``None`` for a missing label."""
+    total: Coincidence = {}
+    for u in units:
+        _add(total, unit_coincidence(u))
+    return alpha_from_coincidence(total)
+
+
+def passes(kappa: float | None, threshold: float = KAPPA_MIN) -> bool:
+    """The calibration rule: point estimate ``>= threshold`` (inclusive), ``None`` fails."""
+    return kappa is not None and kappa >= threshold - _EPS
+
+
+def percentile_ci(stats: Sequence[float], level: float = CI_LEVEL) -> list[float] | None:
+    """Nearest-rank percentile interval, the rule of ``select_l2.bootstrap_mean``."""
+    if not stats:
+        return None
+    s = sorted(stats)
+    b = len(s)
+    return [s[round((1 - level) / 2 * (b - 1))], s[round((1 + level) / 2 * (b - 1))]]
+
+
+def item_bootstrap(
+    n_items: int,
+    stat: Callable[[Sequence[int]], Mapping[str, float | None]],
+    *,
+    seed: str,
+    resamples: int = RESAMPLES,
+) -> dict[str, dict[str, Any]]:
+    """Percentile bootstrap over **items**: each resample draws ``n_items`` item indices with
+    replacement (one ``random.Random(seed)``) and ``stat`` computes every statistic from them, so
+    all labels and both judge orders of an item move together. A statistic that is ``None`` (or
+    not finite) on a resample is counted in ``undefined`` and dropped."""
+    if n_items <= 0:
+        return {}
+    rng = random.Random(seed)
+    population = range(n_items)
+    values: dict[str, list[float]] = {}
+    undefined: Counter[str] = Counter()
+    for _ in range(resamples):
+        idx = rng.choices(population, k=n_items)
+        for key, v in stat(idx).items():
+            if v is None or not math.isfinite(v):
+                undefined[key] += 1
+            else:
+                values.setdefault(key, []).append(v)
+    for key in undefined:
+        values.setdefault(key, [])
+    return {
+        key: {"ci95": percentile_ci(vals), "undefined": undefined[key], "resamples": resamples}
+        for key, vals in values.items()
+    }
+
+
+# --- analysis ----------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Item:
+    """One calibration item: a primary pair with its frame labels and the judge's result."""
+
+    row: PairRow
+    human: dict[str, float]
+    """Annotator -> frame label."""
+    shown: dict[str, Order]
+    """Annotator -> the judge order matching the slots they saw (``ab``: candidate in A)."""
+    result: PairResult
+
+    @property
+    def consensus(self) -> float:
+        return consensus(list(self.human.values()))
+
+    @property
+    def judge(self) -> float | None:
+        return judge_outcome(self.result)
+
+
+def make_items(labels: Labels, results: Mapping[str, PairResult]) -> list[Item]:
+    out = []
+    for row in labels.primary:
+        out.append(
+            Item(
+                row,
+                {lab.annotator: human_value(lab) for lab in row.labels},
+                {
+                    lab.annotator: ("ab" if lab.shown_a == "candidate" else "ba")
+                    for lab in row.labels
+                },
+                results[row.pair_id],
+            )
+        )
+    return out
+
+
+def _mean(xs: Sequence[float]) -> float | None:
+    return sum(xs) / len(xs) if xs else None
+
+
+def _pairwise_human(items: Sequence[Item], annotators: Sequence[str]) -> dict[str, Any]:
+    pairs: dict[str, Any] = {}
+    for i, a in enumerate(annotators):
+        for b in annotators[i + 1 :]:
+            both = [it for it in items if a in it.human and b in it.human]
+            k = cohen_kappa([it.human[a] for it in both], [it.human[b] for it in both])
+            pairs[f"{a}|{b}"] = {"n": len(both), "kappa_w": k}
+    defined = [p["kappa_w"] for p in pairs.values() if p["kappa_w"] is not None]
+    return {"pairs": pairs, "mean_kappa_w": _mean(defined)}
+
+
+def _human_flips(labels: Labels) -> dict[str, Any]:
+    by_id = {p.pair_id: p for p in labels.pairs}
+    swapped = flips = same_order = 0
+    for rep in labels.repeats:
+        assert rep.repeat_of is not None
+        orig = {lab.annotator: lab for lab in by_id[rep.repeat_of].labels}
+        for lab in rep.labels:
+            first = orig.get(lab.annotator)
+            if first is None:
+                continue
+            if first.shown_a == lab.shown_a:
+                same_order += 1
+                continue
+            swapped += 1
+            flips += int(human_value(first) != human_value(lab))
+    return {
+        "repeat_rows": len(labels.repeats),
+        "n": swapped,
+        "flips": flips,
+        "rate": flips / swapped if swapped else None,
+        "same_order": same_order,
+    }
+
+
+def _detection(values: Sequence[float]) -> dict[str, Any]:
+    """Against the known truth when the reference is the human reply: picking it is correct."""
+    return {
+        "n": len(values),
+        "accuracy": _mean([1.0 - v for v in values]),
+        "decisive_correct": (sum(v == REF for v in values) / len(values)) if values else None,
+    }
+
+
+def position_stats(results: Sequence[PairResult]) -> dict[str, Any]:
+    """Flip, hard flip, A-share, both-A / both-B with the exact sign test, and the warnings of
+    ``select_l2`` (same definitions as ``l2_report``) over fully answered, non-identical pairs."""
+    valid = [r for r in results if not r.failed and not r.identical]
+    flips = sum(r.mapped("ab") != r.mapped("ba") for r in valid)
+    hard = sum({r.mapped("ab"), r.mapped("ba")} == {"cand", "ref"} for r in valid)
+    both_a = sum(r.ab.winner == r.ba.winner == "A" for r in valid)
+    both_b = sum(r.ab.winner == r.ba.winner == "B" for r in valid)
+    slots = Counter(a.winner for r in valid for a in (r.ab, r.ba))
+    decisive = slots["A"] + slots["B"]
+    a_share = slots["A"] / decisive if decisive else None
+    flip_rate = flips / len(valid) if valid else None
+    warnings: list[str] = []
+    if a_share is not None and a_share > select_l2.A_SHARE_WARN:
+        warnings.append(f"A-share {a_share:.2f} > {select_l2.A_SHARE_WARN:.2f}")
+    if flip_rate is not None and flip_rate > select_l2.FLIP_WARN:
+        warnings.append(f"flip rate {flip_rate:.2f} > {select_l2.FLIP_WARN:.2f}")
+    return {
+        "n": len(valid),
+        "flip_rate": flip_rate,
+        "hard_flip_rate": hard / len(valid) if valid else None,
+        "flips": flips,
+        "hard_flips": hard,
+        "a_share": a_share,
+        "decisive_answers": decisive,
+        "both_a": both_a,
+        "both_b": both_b,
+        "sign_test_p": select_l2.sign_test_p(both_a, both_b),
+        "warnings": warnings,
+    }
+
+
+def _judge_vs_rows(items: Sequence[Item]) -> tuple[list[float], list[float]]:
+    scored = [it for it in items if it.judge is not None]
+    return [it.judge for it in scored if it.judge is not None], [it.consensus for it in scored]
+
+
+def _resample_stats(items: Sequence[Item]) -> Callable[[Sequence[int]], dict[str, float | None]]:
+    """Statistics of one item resample, from per-item precomputed parts."""
+    fidx = _index(FRAME)
+    coinc = [unit_coincidence(list(it.human.values())) for it in items]
+    cells = [(fidx[it.judge], fidx[it.consensus]) if it.judge is not None else None for it in items]
+    pairs = [(it.judge, it.consensus) if it.judge is not None else None for it in items]
+
+    def stat(idx: Sequence[int]) -> dict[str, float | None]:
+        total: Coincidence = {}
+        table = [[0.0] * 3 for _ in range(3)]
+        js: list[float] = []
+        hs: list[float] = []
+        for i in idx:
+            _add(total, coinc[i])
+            cell, pair = cells[i], pairs[i]
+            if cell is not None and pair is not None:
+                table[cell[0]][cell[1]] += 1
+                js.append(pair[0])
+                hs.append(pair[1])
+        bias = (sum(js) - sum(hs)) / len(js) if js else None
+        return {
+            "kappa_w": kappa_from_table(table, "linear"),
+            "win_rate_bias": bias,
+            "alpha": alpha_from_coincidence(total),
+        }
+
+    return stat
+
+
+def analyse(
+    labels: Labels,
+    results: Mapping[str, PairResult],
+    *,
+    seed: str | None = None,
+    resamples: int = RESAMPLES,
+) -> dict[str, Any]:
+    """Every statistic of the report except identities and usage. ``results``: pair_id ->
+    ``PairResult`` for every primary pair (a failed one is missing and lowers n)."""
+    items = make_items(labels, results)
+    annotators = sorted({a for it in items for a in it.human})
+    scored = [it for it in items if it.judge is not None]
+    js, hs = _judge_vs_rows(items)
+
+    alpha = krippendorff_alpha([[it.human.get(a) for a in annotators] for it in items])
+    alpha_judge = krippendorff_alpha(
+        [[*(it.human.get(a) for a in annotators), it.judge] for it in items]
+    )
+    hh = _pairwise_human(items, annotators)
+    per_annotator: dict[str, Any] = {}
+    for a in annotators:
+        both = [it for it in scored if a in it.human]
+        per_annotator[a] = {
+            "n": len(both),
+            "kappa_w": cohen_kappa(
+                [it.judge for it in both if it.judge is not None], [it.human[a] for it in both]
+            ),
+        }
+    jh_defined = [v["kappa_w"] for v in per_annotator.values() if v["kappa_w"] is not None]
+
+    order_j: list[float] = []
+    order_h: list[float] = []
+    for it in items:
+        for a, order in it.shown.items():
+            v = judge_order_value(it.result, order)
+            if v is not None and not it.result.identical:
+                order_j.append(v)
+                order_h.append(it.human[a])
+
+    dec = [(j, h) for j, h in zip(js, hs, strict=True) if j in DECISIVE and h in DECISIVE]
+    kappa_w = cohen_kappa(js, hs, "linear") if js else None
+    boot = item_bootstrap(
+        len(items), _resample_stats(items), seed=seed or "calibrate", resamples=resamples
+    )
+    human_ref = [it for it in scored if (it.row.reference_ref or "").startswith("human:")]
+    j_rate, h_rate = _mean(js), _mean(hs)
+    ceiling = alpha is not None and alpha < ALPHA_CEILING
+    human = {
+        "annotators": annotators,
+        "n_items": len(items),
+        "n_labels": sum(len(it.human) for it in items),
+        "labels_per_item": dict(sorted(Counter(len(it.human) for it in items).items())),
+        "alpha": alpha,
+        "alpha_ci95": boot.get("alpha", {}).get("ci95"),
+        "alpha_undefined_resamples": boot.get("alpha", {}).get("undefined", 0),
+        "pairwise_kappa_w": hh["pairs"],
+        "mean_pairwise_kappa_w": hh["mean_kappa_w"],
+        "flip": _human_flips(labels),
+        "consensus_counts": {
+            name: sum(it.consensus == v for it in items)
+            for name, v in zip(FRAME_NAMES, FRAME, strict=True)
+        },
+        "ceiling_limited": ceiling,
+        "note": (
+            f"human-human alpha {alpha:.3f} < {ALPHA_CEILING}: a judge kappa >= {KAPPA_MIN} is "
+            "ceiling-limited; the fallback criterion is the owner's decision (design Q2)"
+            if ceiling and alpha is not None
+            else None
+        ),
+    }
+    judge_vs_human = {
+        "rule": f"kappa_w (linear) of the judge's combined outcome vs the human consensus >= "
+        f"{KAPPA_MIN} (point estimate, inclusive)",
+        "threshold": KAPPA_MIN,
+        "n": len(js),
+        "kappa_w": kappa_w,
+        "kappa_w_ci95": boot.get("kappa_w", {}).get("ci95"),
+        "kappa_w_undefined_resamples": boot.get("kappa_w", {}).get("undefined", 0),
+        "kappa_unweighted": cohen_kappa(js, hs, "none") if js else None,
+        "kappa_decisive": (
+            cohen_kappa([d[0] for d in dec], [d[1] for d in dec], "none", DECISIVE) if dec else None
+        ),
+        "n_decisive": len(dec),
+        "raw_agreement": (sum(j == h for j, h in zip(js, hs, strict=True)) / len(js))
+        if js
+        else None,
+        "confusion": {
+            "labels": list(FRAME_NAMES),
+            "rows": "judge",
+            "columns": "human consensus",
+            "matrix": confusion(js, hs),
+        },
+        "judge_as_rater": {
+            "mean_kappa_w_judge_human": _mean(jh_defined),
+            "mean_kappa_w_human_human": hh["mean_kappa_w"],
+            "per_annotator": per_annotator,
+            "alpha_with_judge": alpha_judge,
+        },
+        "per_order": {"n": len(order_j), "kappa_w": cohen_kappa(order_j, order_h, "linear")},
+        "win_rate": {
+            "judge": j_rate,
+            "human": h_rate,
+            "bias": (j_rate - h_rate) if j_rate is not None and h_rate is not None else None,
+            "bias_ci95": boot.get("win_rate_bias", {}).get("ci95"),
+        },
+        "detection": {
+            "reference": "items whose reference_ref starts with human: (the gold is human)",
+            "judge": _detection([it.judge for it in human_ref if it.judge is not None]),
+            "human_consensus": _detection([it.consensus for it in human_ref]),
+            "annotators": {
+                a: _detection([it.human[a] for it in human_ref if a in it.human])
+                for a in annotators
+            },
+        },
+    }
+    position = position_stats([it.result for it in items])
+    position["human_flip_rate"] = human["flip"]["rate"]
+    return {
+        "pass": passes(kappa_w),
+        "n_pairs": len(scored),
+        "n_missing": len(items) - len(scored),
+        "human": human,
+        "judge_vs_human": judge_vs_human,
+        "position": position,
+        "bootstrap": {"resamples": resamples, "seed": seed or "calibrate", "unit": "item"},
+    }
+
+
+# --- verdicts ----------------------------------------------------------------------------------
+
+
+def judge_items(row: PairRow) -> dict[Order, JudgeItem] | None:
+    """Both orders of a pair, rebuilt exactly as ``select_l2`` renders them; ``None`` for
+    whitespace-identical replies (no call: an ``identical`` tie)."""
+    pair = select_l2.Pair(row.item_id, row.context, row.candidate, row.reference)
+    if pair.identical:
+        return None
+    out: dict[Order, JudgeItem] = {}
+    v = row.judge_prompt_version
+    for order in ("ab", "ba"):
+        a, b = (row.candidate, row.reference) if order == "ab" else (row.reference, row.candidate)
+        cid = select_l2.custom_id(row.item_id, row.candidate, row.reference, order, v)
+        out[order] = JudgeItem(cid, select_l2.build_user_text(row.context, a, b, version=v))
+    return out
+
+
+def _answer(v: Verdict | None) -> Answer:
+    if v is None:
+        return Answer(reason="not_stored")
+    if v.payload is None:
+        return Answer(reason=(v.reason or "no_verdict").split(":", 1)[0], retryable=v.retryable)
+    try:
+        return Answer(winner=select_l2.PairwiseVerdict.model_validate(v.payload).winner)
+    except ValidationError:
+        return Answer(reason="bad_verdict")
+
+
+@dataclass(frozen=True)
+class Read:
+    results: dict[str, PairResult]
+    backends: Counter[str]
+    """Backends of the verdicts that answered (one count per order)."""
+    missing: Counter[str]
+    """Unanswered orders by reason (``not_stored``, a stored failure's reason, ``bad_verdict``)."""
+
+
+def read_verdicts(rows: Sequence[PairRow], store: JudgeStore | None, *, gate: bool) -> Read:
+    """Look every order up in ``store`` (never a call). ``gate``: the store is a gate store,
+    where a verdict from a non-gate backend (``claude_cli``) is refused."""
+    results: dict[str, PairResult] = {}
+    backends: Counter[str] = Counter()
+    missing: Counter[str] = Counter()
+    for row in rows:
+        items = judge_items(row)
+        len_diff = len(row.candidate) - len(row.reference)
+        if items is None:
+            results[row.pair_id] = PairResult(
+                row.item_id, Answer(), Answer(), identical=True, len_diff=len_diff
+            )
+            continue
+        answers: dict[str, Answer] = {}
+        for order, item in items.items():
+            v = store.get(item) if store is not None else None
+            if v is not None and gate and v.backend not in GATE_BACKENDS:
+                raise Refused(
+                    f"gate store {store.root if store else ''} holds a {v.backend} verdict "
+                    f"({item.custom_id}); gates accept only {sorted(GATE_BACKENDS)} (ADR-016)"
+                )
+            ans = _answer(v)
+            answers[order] = ans
+            if ans.winner is not None and v is not None:
+                backends[v.backend] += 1
+            else:
+                missing[ans.reason or "unknown"] += 1
+        results[row.pair_id] = PairResult(
+            row.item_id, answers["ab"], answers["ba"], len_diff=len_diff
+        )
+    return Read(results, backends, missing)
+
+
+def gate_store_dir(runs_dir: Path, spec: JudgeSpec) -> Path:
+    """The gate's HL judge store (R-A4.6): never ``eval-select/`` or a data scoring store."""
+    return runs_dir / GATE_DIR / ("judge-" + spec.digest())
+
+
+def is_gate_store(path: Path, runs_dir: Path) -> bool:
+    return path.resolve().is_relative_to((runs_dir / GATE_DIR).resolve())
+
+
+class GateLedger(select_l2.CallLedger):
+    """``select_l2.CallLedger`` under ``$CXV_RUNS_DIR/eval-gate/`` (its own file and lock)."""
+
+    def __init__(self, runs_dir: Path) -> None:
+        super().__init__(runs_dir)
+        self.root = runs_dir / GATE_DIR
+        self.path = self.root / select_l2.LEDGER_FILE
+        self._lock_path = self.root / "calls.lock"
+
+
+def _partitions(rows: Sequence[PairRow]) -> list[tuple[int, list[select_l2.Pair]]]:
+    """Distinct pairs grouped so each group has unique item ids and one prompt version
+    (``select_l2.judge_pairs`` needs both)."""
+    seen: set[tuple[Any, ...]] = set()
+    groups: dict[tuple[int, int], list[select_l2.Pair]] = {}
+    occurrence: Counter[tuple[int, str]] = Counter()
+    for row in rows:
+        key = (row.judge_prompt_version, row.item_id, row.candidate, row.reference)
+        if key in seen:
+            continue
+        seen.add(key)
+        v = row.judge_prompt_version
+        k = occurrence[(v, row.item_id)]
+        occurrence[(v, row.item_id)] += 1
+        groups.setdefault((v, k), []).append(
+            select_l2.Pair(row.item_id, row.context, row.candidate, row.reference)
+        )
+    return [(v, pairs) for (v, _), pairs in sorted(groups.items())]
+
+
+@dataclass
+class CallUsage:
+    allowed: int
+    needed: int = 0
+    items_judged: int = 0
+    calls: int = 0
+    retryable: int = 0
+    stopped_at_ceiling: int = 0
+    verdicts_seen: int = 0
+    traced: int = 0
+
+    def doc(self) -> dict[str, int]:
+        return dict(vars(self))
+
+
+def call_judge(
+    rows: Sequence[PairRow],
+    scorer: Scorer,
+    ledger: GateLedger,
+    key: str,
+    allowed: int,
+    observer: JudgeObserver,
+    needed: int,
+    log: Log,
+) -> CallUsage:
+    """Judge the orders the store lacks, at most ``allowed`` real calls this run (the ledger
+    ceiling is the calls made before plus ``allowed``). Each call goes through
+    ``select_l2.judge_pairs`` (store first, chunked reservation, traced)."""
+    usage = CallUsage(allowed, needed)
+    with ledger.hold():
+        ceiling = ledger.made(key) + allowed
+    for version, pairs in _partitions(rows):
+        try:
+            got = select_l2.judge_pairs(
+                pairs, scorer, ledger, key, observer=observer,
+                item_budget=2 * len(pairs), ceiling=ceiling, prompt_version=version,
+            )  # fmt: skip
+        except select_l2.CapExceeded as exc:
+            log(f"calibrate: judge calls stopped at the ceiling: {exc}")
+            usage.stopped_at_ceiling += sum(2 for p in pairs if not p.identical)
+            continue
+        usage.items_judged += got.items_judged
+        usage.calls += got.calls
+        usage.stopped_at_ceiling += got.stopped_at_ceiling
+        usage.retryable += sum(
+            int(a.retryable) for r in got.results for a in (r.ab, r.ba) if a.winner is None
+        )
+    usage.verdicts_seen, usage.traced = observer.calls, observer.traces
+    return usage
+
+
+# --- run ---------------------------------------------------------------------------------------
+
+
+class CalibrateTracker(Protocol):
+    def check_server(self, timeout_s: int = 10) -> None: ...
+    def experiment_id(self) -> str: ...
+    def create_child_run(
+        self, name: str, parent_run_id: str | None = None, tags: Mapping[str, str] | None = None
+    ) -> str: ...
+    def set_tags(self, run_id: str, tags: Mapping[str, str]) -> None: ...
+    def log_params(self, run_id: str, params: Mapping[str, str]) -> None: ...
+    def log_metrics(self, run_id: str, metrics: Mapping[str, float], step: int = 0) -> None: ...
+    def log_dict(self, run_id: str, data: Mapping[str, Any], artifact_file: str) -> None: ...
+    def log_text(self, run_id: str, text: str, artifact_file: str) -> None: ...
+    def finish_run(self, run_id: str, ok: bool = True) -> None: ...
+
+
+TraceBackend = Callable[[str], Any]
+"""``run_id -> context manager yielding a TraceSink`` (``train.generate.real_backend``)."""
+
+
+@dataclass(frozen=True)
+class CalibrateOptions:
+    labels: Path
+    store: Path | None = None
+    """Judge store to read (read-only). Default: the gate store for ``anthropic``, the
+    ``eval-select`` store of the same judge spec for ``claude_cli``."""
+    judge_backend: str = "anthropic"
+    allow_judge_calls: int = 0
+    """Real judge calls this run may make for missing verdicts (``anthropic`` and the gate store
+    only). 0: zero-cost, missing verdicts are reported."""
+    out_dir: Path | None = None
+
+
+@contextmanager
+def _top_level() -> Iterator[None]:
+    """The calibration run is top-level even inside a job that sets ``CXV_PARENT_RUN_ID``."""
+    old = os.environ.pop(PARENT_RUN_ENV, None)
+    try:
+        yield
+    finally:
+        if old is not None:
+            os.environ[PARENT_RUN_ENV] = old
+
+
+def _judge_backend_tag(backends: Mapping[str, int]) -> str:
+    names = [b for b, n in backends.items() if n > 0]
+    if not names:
+        return "none"
+    return names[0] if len(names) == 1 else "mixed"
+
+
+def _version_tag(rows: Sequence[PairRow]) -> tuple[str, dict[str, int]]:
+    counts = Counter(str(r.judge_prompt_version) for r in rows)
+    tag = next(iter(counts)) if len(counts) == 1 else "mixed"
+    return tag, dict(sorted(counts.items()))
+
+
+def _fmt(x: Any, nd: int = 3) -> str:
+    if x is None:
+        return "n/a"
+    if isinstance(x, float):
+        return f"{x:.{nd}f}"
+    return str(x)
+
+
+def _ci(ci: Sequence[float] | None) -> str:
+    return f"[{ci[0]:.3f}, {ci[1]:.3f}]" if ci else "n/a"
+
+
+def _counts(d: Mapping[str, Any]) -> str:
+    return ", ".join(f"{k} {v}" for k, v in d.items())
+
+
+def summary_md(report: Mapping[str, Any]) -> str:
+    h, jv, pos, j = report["human"], report["judge_vs_human"], report["position"], report["judge"]
+    store_kind = "gate store" if j["gate_store"] else "not the gate store"
+    lines = [
+        f"# Judge calibration: pairwise human-likeness ({'PASS' if report['pass'] else 'FAIL'})",
+        "",
+        f"- Labels: `{report['labels']['file']}` sha256 `{report['labels']['sha256'][:16]}`, "
+        f"{report['labels']['pairwise_rows']} pairwise rows ({report['labels']['repeat_rows']} "
+        f"repeats), {report['labels']['score_rows']} score rows (deferred).",
+        f"- Judge: backend **{j['backend']}** ({_counts(j['backends']) or 'no verdicts'}), "
+        f"model `{j['model']}`, HL system sha256 `{j['hl_system_sha256'][:16]}`, prompt version "
+        f"{j['prompt_version']}. Store `{j['store']}` ({store_kind}).",
+        f"- Pairs scored {report['n_pairs']}, missing {report['n_missing']} "
+        f"({_counts(report['missing_by_reason']) or 'none'}).",
+        f"- Status: {report['status']}.",
+        "",
+        "## Human-human",
+        "",
+        f"- Krippendorff's alpha (interval) {_fmt(h['alpha'])} {_ci(h['alpha_ci95'])}; mean "
+        f"pairwise kappa_w {_fmt(h['mean_pairwise_kappa_w'])}; annotators "
+        f"{', '.join(h['annotators'])}.",
+        f"- Human flip rate on swapped repeats: {_fmt(h['flip']['rate'])} "
+        f"({h['flip']['flips']}/{h['flip']['n']}).",
+    ]
+    if h["note"]:
+        lines.append(f"- **Ceiling-limited:** {h['note']}.")
+    wr = jv["win_rate"]
+    lines += [
+        "",
+        "## Judge vs human consensus",
+        "",
+        f"- **kappa_w (linear) {_fmt(jv['kappa_w'])}** {_ci(jv['kappa_w_ci95'])}, threshold "
+        f"{KAPPA_MIN} (point estimate, inclusive): **{'pass' if report['pass'] else 'fail'}**.",
+        f"- Unweighted kappa {_fmt(jv['kappa_unweighted'])}; decisive-only kappa "
+        f"{_fmt(jv['kappa_decisive'])} (n {jv['n_decisive']}); raw agreement "
+        f"{_fmt(jv['raw_agreement'])}; per-order kappa_w {_fmt(jv['per_order']['kappa_w'])} "
+        f"(n {jv['per_order']['n']}).",
+        f"- Judge as one more rater: mean kappa_w judge-human "
+        f"{_fmt(jv['judge_as_rater']['mean_kappa_w_judge_human'])} vs human-human "
+        f"{_fmt(jv['judge_as_rater']['mean_kappa_w_human_human'])}.",
+        f"- Win rate: judge {_fmt(wr['judge'])}, human {_fmt(wr['human'])}, bias "
+        f"{_fmt(wr['bias'])} {_ci(wr['bias_ci95'])}.",
+        "",
+        "| judge \\ human | ref | tie | cand |",
+        "|---|---|---|---|",
+    ]
+    for name, row in zip(FRAME_NAMES, jv["confusion"]["matrix"], strict=True):
+        lines.append(f"| {name} | " + " | ".join(str(c) for c in row) + " |")
+    lines += [
+        "",
+        "## Position bias (labelled pairs)",
+        "",
+        f"- Flip rate {_fmt(pos['flip_rate'])} (hard {_fmt(pos['hard_flip_rate'])}) vs human "
+        f"{_fmt(pos['human_flip_rate'])}; A-share {_fmt(pos['a_share'])}; both-A / both-B "
+        f"{pos['both_a']} / {pos['both_b']}, sign test p {_fmt(pos['sign_test_p'], 4)}.",
+        f"- Warnings: {'; '.join(pos['warnings']) or 'none'}. Reported, never failed: the "
+        "both-orders rule is order-symmetric.",
+        "",
+        f"Score calibration (correctness, policy): {report['score']['status']}.",
+        "",
+    ]
+    for note in report.get("notes", []):
+        lines.append(f"- {note}")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def metrics_of(report: Mapping[str, Any]) -> dict[str, float]:
+    out: dict[str, float] = {
+        "calibrate.pass": float(bool(report["pass"])),
+        "calibrate.n_pairs": float(report["n_pairs"]),
+        "calibrate.n_missing": float(report["n_missing"]),
+    }
+    h, jv, pos = report["human"], report["judge_vs_human"], report["position"]
+    flat = {
+        "calibrate.kappa_w": jv["kappa_w"],
+        "calibrate.kappa_unweighted": jv["kappa_unweighted"],
+        "calibrate.kappa_decisive": jv["kappa_decisive"],
+        "calibrate.raw_agreement": jv["raw_agreement"],
+        "calibrate.per_order_kappa_w": jv["per_order"]["kappa_w"],
+        "calibrate.judge_win_rate": jv["win_rate"]["judge"],
+        "calibrate.human_win_rate": jv["win_rate"]["human"],
+        "calibrate.win_rate_bias": jv["win_rate"]["bias"],
+        "calibrate.human.alpha": h["alpha"],
+        "calibrate.human.mean_pairwise_kappa_w": h["mean_pairwise_kappa_w"],
+        "calibrate.human.flip_rate": h["flip"]["rate"],
+        "calibrate.position.flip_rate": pos["flip_rate"],
+        "calibrate.position.hard_flip_rate": pos["hard_flip_rate"],
+        "calibrate.position.a_share": pos["a_share"],
+        "calibrate.position.both_a": pos["both_a"],
+        "calibrate.position.both_b": pos["both_b"],
+        "calibrate.position.sign_test_p": pos["sign_test_p"],
+    }
+    for key, ci in (
+        ("calibrate.kappa_w", jv["kappa_w_ci95"]),
+        ("calibrate.win_rate_bias", jv["win_rate"]["bias_ci95"]),
+        ("calibrate.human.alpha", h["alpha_ci95"]),
+    ):
+        if ci:
+            flat[key + "_ci_lo"], flat[key + "_ci_hi"] = ci
+    out.update({k: float(v) for k, v in flat.items() if v is not None})
+    out["calibrate.position.warning"] = float(bool(pos["warnings"]))
+    for key, value in (report.get("usage") or {}).items():
+        out[f"calibrate.usage.{key}"] = float(value)
+    return out
+
+
+def _make_scorer(settings: Settings, spec: JudgeSpec, store: JudgeStore) -> Scorer:
+    return Judge(make_client(load_api_key(settings)), spec, store=store)
+
+
+def _default_backend(settings: Settings, tracker: CalibrateTracker) -> TraceBackend:
+    from cx_voice.train.generate import real_backend
+
+    @dataclass(frozen=True)
+    class _Deps:
+        settings: Settings
+        tracker: CalibrateTracker
+
+    return real_backend(_Deps(settings, tracker))  # type: ignore[arg-type]
+
+
+def run_calibrate(
+    settings: Settings,
+    opts: CalibrateOptions,
+    log: Log,
+    *,
+    tracker: CalibrateTracker | None = None,
+    scorer: Scorer | None = None,
+    trace_backend: TraceBackend | None = None,
+    resamples: int = RESAMPLES,
+) -> Result:
+    """Exit 0 report written (pass or not), 1 error or incomplete, 3 refused."""
+    try:
+        return _run(settings, opts, log, tracker, scorer, trace_backend, resamples)
+    except Refused as exc:
+        return EXIT_REFUSED, {"status": "refused", "error": str(exc)}
+    except TrackingServerError as exc:
+        return EXIT_REFUSED, {"status": "refused", "error": str(exc)}
+    except (TrackingError, JudgeError, OSError, ValueError, RuntimeError) as exc:
+        return EXIT_ERROR, {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _open_store(
+    opts: CalibrateOptions, settings: Settings, spec: JudgeSpec
+) -> tuple[Path, bool, JudgeStore | None]:
+    runs = settings.cxv_runs_dir
+    if opts.store is not None:
+        path = opts.store
+    elif opts.judge_backend == "anthropic":
+        path = gate_store_dir(runs, spec)
+    else:
+        path = select_l2.store_dir(runs, spec)
+    gate = is_gate_store(path, runs)
+    if opts.allow_judge_calls > 0:
+        if not gate:
+            raise Refused(
+                f"new judge calls go only to the gate store ({gate_store_dir(runs, spec)}); "
+                "drop --store, or use --allow-judge-calls 0 to read this store"
+            )
+        try:
+            return path, gate, JudgeStore(path, spec)
+        except JudgeError as exc:
+            raise Refused(f"judge store {path}: {exc}") from None
+    if not path.is_dir():
+        if opts.store is not None:
+            raise Refused(f"judge store {path} does not exist")
+        return path, gate, None
+    try:
+        return path, gate, JudgeStore(path, spec, read_only=True)
+    except JudgeError as exc:
+        raise Refused(f"judge store {path}: {exc}") from None
+
+
+def _run(
+    settings: Settings,
+    opts: CalibrateOptions,
+    log: Log,
+    tracker: CalibrateTracker | None,
+    scorer: Scorer | None,
+    trace_backend: TraceBackend | None,
+    resamples: int,
+) -> Result:
+    if opts.judge_backend not in BACKENDS:
+        raise Refused(f"--judge-backend must be one of {list(BACKENDS)}")
+    if opts.allow_judge_calls < 0:
+        raise Refused("--allow-judge-calls must be >= 0")
+    if opts.allow_judge_calls > 0 and opts.judge_backend != "anthropic":
+        raise Refused(
+            "--allow-judge-calls needs --judge-backend anthropic: a calibration that unlocks "
+            "gates is on the gate's backend, and claude_cli verdicts are read-only here"
+        )
+    labels = load_labels(opts.labels)
+    model = settings.cxv_judge_model
+    if not model or model == "none":
+        raise Refused("set CXV_JUDGE_MODEL to the judge model the verdicts were made with")
+    cfg = JudgeConfig.model_validate({"backend": opts.judge_backend, "model": model})
+    spec = select_l2.build_spec(cfg)
+    hl_sha = select_l2.system_sha256(spec.system)
+    store_path, gate, store = _open_store(opts, settings, spec)
+    primary = labels.primary
+    first = read_verdicts(primary, store, gate=gate)  # refuses a claude_cli verdict in a gate store
+    needed = sum(first.missing.values())
+    log(
+        f"calibrate: {len(primary)} pairs, {sum(first.backends.values())} stored verdicts, "
+        f"{needed} missing in {store_path}" + (" (store absent)" if store is None else "")
+    )
+
+    if tracker is None:
+        from cx_voice.common.tracking import Tracker
+
+        tracker = Tracker(settings)
+    tracker.check_server()
+    sha8 = labels.sha256[:8]
+    version_tag, versions = _version_tag(primary)
+    tags = {
+        **context_tags(),
+        "cxv.kind": "eval",
+        "cxv.eval": "calibrate",
+        "cxv.calibrate.scope": "pairwise",
+        "cxv.calibrate.pass": "false",  # true only once a finished report passes
+        "cxv.labels_sha256": labels.sha256,
+        "cxv.judge.model": spec.model,
+        "cxv.judge.hl_system_sha256": hl_sha,
+        "cxv.judge.prompt_version": version_tag,
+        "cxv.judge.requested_backend": opts.judge_backend,
+    }
+    tags.setdefault("cxv.task", TASK)
+    tracker.experiment_id()
+    with _top_level():
+        run_id = tracker.create_child_run(f"calibrate-{sha8}", None, tags)
+    try:
+        return _finish(
+            settings, opts, log, tracker, run_id, labels, spec, hl_sha, store_path, gate, store,
+            first, needed, scorer, trace_backend, resamples, versions, version_tag,
+        )  # fmt: skip
+    except BaseException:
+        with suppress(Exception):  # never mask the original error
+            tracker.set_tags(run_id, {"cxv.calibrate.pass": "false", "cxv.failure": "error"})
+            tracker.finish_run(run_id, ok=False)
+        raise
+
+
+def _finish(
+    settings: Settings,
+    opts: CalibrateOptions,
+    log: Log,
+    tracker: CalibrateTracker,
+    run_id: str,
+    labels: Labels,
+    spec: JudgeSpec,
+    hl_sha: str,
+    store_path: Path,
+    gate: bool,
+    store: JudgeStore | None,
+    first: Read,
+    needed: int,
+    scorer: Scorer | None,
+    trace_backend: TraceBackend | None,
+    resamples: int,
+    versions: Mapping[str, int],
+    version_tag: str,
+) -> Result:
+    primary = labels.primary
+    tracker.log_params(
+        run_id,
+        {
+            "labels_file": labels.path.name,
+            "labels_sha256": labels.sha256,
+            "judge_store": str(store_path),
+            "judge_spec_digest": spec.digest(),
+            "judge_backend_requested": opts.judge_backend,
+            "allow_judge_calls": str(opts.allow_judge_calls),
+            "bootstrap_resamples": str(resamples),
+        },
+    )
+    read, usage = first, None
+    if needed and opts.allow_judge_calls > 0:
+        assert store is not None  # opened writable for calls
+        if scorer is None:
+            scorer = _make_scorer(settings, spec, store)
+        backend = trace_backend or _default_backend(settings, tracker)
+        log(f"calibrate: up to {opts.allow_judge_calls} judge calls for {needed} missing orders")
+        with backend(run_id) as sink:
+            observer = JudgeObserver(
+                model=spec.model, backend="anthropic", rubric_sha=hl_sha, sample=1.0,
+                sink=sink, prefix="calibrate.judge",
+            )  # fmt: skip
+            usage = call_judge(
+                primary, scorer, GateLedger(settings.cxv_runs_dir),
+                LEDGER_PREFIX + labels.sha256[:16], opts.allow_judge_calls, observer, needed, log,
+            )  # fmt: skip
+        # Re-read from disk: what the calls persisted, whichever handle the scorer wrote with.
+        read = read_verdicts(primary, JudgeStore(store_path, spec, read_only=True), gate=gate)
+    elif needed:
+        log(
+            f"calibrate: {needed} judge orders missing and not judged (zero-cost; "
+            "--allow-judge-calls N with owner approval to judge them)"
+        )
+    seed = f"calibrate|{labels.sha256}"
+    stats = analyse(labels, read.results, seed=seed, resamples=resamples)
+    untraced = usage.verdicts_seen - usage.traced if usage else 0
+    complete = usage is None or (usage.retryable == 0 and untraced == 0)
+    passed = bool(stats["pass"]) and complete
+    notes: list[str] = []
+    backends = dict(sorted(read.backends.items()))
+    if any(b != opts.judge_backend for b in backends):
+        notes.append(
+            f"verdicts come from {', '.join(backends)}, not the requested {opts.judge_backend}: "
+            "this calibrates the backend of the verdicts"
+        )
+    if CLI_BACKEND in backends:
+        notes.append(
+            "claude_cli verdicts calibrate the judge through the CLI, not the gate's API "
+            "backend; a gate needs a calibration on its own backend (R-A4.7)"
+        )
+    if store is None:
+        notes.append(f"judge store {store_path} does not exist: every verdict is missing")
+    if untraced:
+        notes.append(f"{untraced} judge calls were not traced in MLflow: result unusable")
+    report: dict[str, Any] = {
+        "format": FORMAT,
+        "task": TASK,
+        "status": "finished" if complete else "incomplete",
+        "pass": passed,
+        "mlflow_run_id": run_id,
+        "labels": {
+            "file": labels.path.name,
+            "sha256": labels.sha256,
+            "pairwise_rows": len(labels.pairs),
+            "primary_rows": len(primary),
+            "repeat_rows": len(labels.repeats),
+            "score_rows": len(labels.scores),
+        },
+        "judge": {
+            "backend": _judge_backend_tag(backends),
+            "backends": backends,
+            "requested_backend": opts.judge_backend,
+            "model": spec.model,
+            "hl_system_sha256": hl_sha,
+            "prompt_version": version_tag,
+            "prompt_versions": dict(versions),
+            "spec_digest": spec.digest(),
+            "store": str(store_path),
+            "gate_store": gate,
+        },
+        **{k: stats[k] for k in ("n_pairs", "n_missing")},
+        "missing_by_reason": dict(sorted(read.missing.items())),
+        "human": stats["human"],
+        "judge_vs_human": stats["judge_vs_human"],
+        "position": stats["position"],
+        "bootstrap": stats["bootstrap"],
+        "usage": usage.doc() if usage else None,
+        "score": {
+            "status": "deferred",
+            "rows": len(labels.scores),
+            "reason": "the correctness/policy rubric lands with 4.2; score calibration follows",
+        },
+        "notes": notes,
+    }
+    md = summary_md(report)
+    out_dir = (
+        opts.out_dir or settings.cxv_runs_dir / "calibration" / f"calibrate-{labels.sha256[:8]}"
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    (out_dir / "summary.md").write_text(md, encoding="utf-8")
+    tracker.log_metrics(run_id, metrics_of(report))
+    tracker.log_dict(run_id, report, "calibrate/report.json")
+    tracker.log_text(run_id, md, "calibrate/summary.md")
+    tracker.set_tags(
+        run_id,
+        {
+            "cxv.calibrate.pass": "true" if passed else "false",
+            "cxv.calibrate.complete": "true" if complete else "false",
+            "cxv.judge.backend": report["judge"]["backend"],
+            "cxv.calibrate.position_warning": "; ".join(stats["position"]["warnings"]) or "none",
+            "cxv.failure": "none" if complete else "incomplete",
+        },
+    )
+    tracker.finish_run(run_id, ok=complete)
+    for w in stats["position"]["warnings"]:
+        log(f"warning: position bias: {w}")
+    result = {
+        "status": report["status"],
+        "pass": passed,
+        "kappa_w": stats["judge_vs_human"]["kappa_w"],
+        "n_pairs": stats["n_pairs"],
+        "n_missing": stats["n_missing"],
+        "judge_backend": report["judge"]["backend"],
+        "mlflow_run_id": run_id,
+        "report": str(out_dir / "report.json"),
+        "summary": str(out_dir / "summary.md"),
+    }
+    return (EXIT_OK if complete else EXIT_ERROR), result
+
+
+__all__ = [
+    "ALPHA_CEILING",
+    "FORMAT",
+    "KAPPA_MIN",
+    "CalibrateOptions",
+    "GateLedger",
+    "LabelError",
+    "Labels",
+    "PairLabel",
+    "PairRow",
+    "ScoreLabel",
+    "ScoreRow",
+    "alpha_from_coincidence",
+    "analyse",
+    "cohen_kappa",
+    "consensus",
+    "gate_store_dir",
+    "human_value",
+    "item_bootstrap",
+    "judge_items",
+    "judge_order_value",
+    "judge_outcome",
+    "kappa_from_table",
+    "krippendorff_alpha",
+    "load_labels",
+    "passes",
+    "position_stats",
+    "read_verdicts",
+    "run_calibrate",
+    "summary_md",
+]
