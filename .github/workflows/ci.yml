@@ -5,13 +5,13 @@ on:
   pull_request:
 
 jobs:
+  # Branch protection requires this job by name: keep the name "lint-test".
   lint-test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - run: uv sync --extra dev
-      - run: uv run ruff check src tests
-      - run: uv run ruff format --check src tests
-      - run: uv run mypy src
-      - run: uv run pytest -m "not gpu and not smoke"
+      # The same check as local sessions and the Stop hook, so the two cannot drift apart.
+      - run: bash scripts/check.sh
+        env:
+          CXV_CHECK_WORKERS: auto
