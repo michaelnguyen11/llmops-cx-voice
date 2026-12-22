@@ -123,7 +123,7 @@ Owner decision (2026-12-08): remove everything from the previous setup and rebui
 | 4.1 | L1 checks; replies via queued `swift infer`; IFEval via `swift eval`. Sweep selection set (`cx_voice.eval.select_set`, owner-delegated sweep) | 2.5 | In progress |
 | 4.2 | L2 pairwise judge (Claude), both orders, traces, bootstrap intervals. Sweep selection L2 (`select_l2`, `cxv eval select`) | 2.5 | In progress |
 | 4.3 | Calibration: ~100 labelled pairs, kappa, position bias. `cxv eval calibrate` (`cx_voice.eval.calibrate`, runbook `judge-calibration.md`) | 1.5 | In progress: pairwise done; score calibration follows 4.2 |
-| 4.4 | `cxv gate run`; stock Qwen3.5-4B baseline report | 1.5 | Not started |
+| 4.4 | `cxv gate run`; stock Qwen3.5-4B baseline report | 1.5 | In progress: `eval/gate.py` collects evidence, decides, registers and sets `candidate` (needs the 4.2 L2 and 4.3 calibration runs to pass); the stock baseline L2 report is the 4.2 run's `baseline` identity |
 
 > Task 4.4 note: `cxv gate run` must refuse a candidate whose training run (or its parent) has `cxv.experiment_only=true`, `cxv.dataset_approved=false` or `cxv.dataset_partial=true` (tags from `cxv train run --allow-unapproved-dataset`). `Tracker.set_alias` already refuses these for all aliases; its test pins the rule until the gate lands.
 

@@ -51,3 +51,9 @@ Rules that follow:
 - Contract: `common/config.py` types only our configs (data, gates, serve); the golden `config_hash` test covers the inputs above.
 - ms-swift is pinned to a main commit until a release contains Qwen4. Bumps need the GB10 spike checks (`scripts/gb10/install-ms-swift.sh`).
 - `swift deploy` keeps the model in GPU memory. The queue must stop it before every training job, and the watchdog floor still applies.
+
+## Amendment (task 4.4, 2026-12-22): gate run
+
+- **Explicit evidence flags.** `cxv gate run` takes `--candidate`, `--champion`, `--brand-swap-report`, `--drift-report`, `--frozen-gen-dir`, `--champion-frozen-gen-dir`, `--l2-run` and `--calibration-run`, not the original `--candidate <ref>` alone. The gate collects evidence that queued jobs and judge runs already produced; it never runs a GPU job or a judge call (one GPU, one job: ADR-011). Each piece is verified to belong to the candidate before it counts.
+- **Exit codes.** Exit 2 means an evaluated check failed. Exit 3 means a precondition was refused, or evidence is missing, not evaluated or belongs to another model or rule. A Typer usage error (a missing flag) also exits 2; read the JSON on stdout to tell them apart.
+- **Champion and L2 baseline.** If the registry has a `champion` alias, `--champion` must be that version's training run. With no alias (today), `--champion` is a declared comparison and the report, summary and gate-run tag `cxv.gate.champion_source` say `declared`. The L2 baseline must be the stock base model at the candidate's own model and revision, or the `--champion` run; anything else is refused.

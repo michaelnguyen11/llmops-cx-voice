@@ -717,6 +717,7 @@ def score(
             **_gates(summary, verdicts, gates, champ_unseen, champ_serving),
             "F0": _filter_invariant(f0),
         },
+        "gate_rule": GATE_RULE,
         "thresholds": {
             **gates.model_dump(),
             "file": "configs/gates/thresholds.yaml" if thresholds is None else "(given by caller)",

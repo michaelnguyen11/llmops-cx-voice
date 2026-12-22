@@ -20,7 +20,6 @@ runner = CliRunner()
 SPEC_COMMANDS = [
     ["eval", "l1", "--candidate", "c"],
     ["eval", "l2", "--candidate", "c", "--baseline", "b"],
-    ["gate", "run", "--candidate", "c"],
     ["feedback", "export", "--since", "2026-12-01"],
 ]
 
@@ -79,3 +78,20 @@ def test_submit_rejects_unknown_image() -> None:
 
 def test_set_stage_rejects_unknown_stage() -> None:
     assert runner.invoke(app, ["serve", "set-stage", "prod", "v1"]).exit_code == 2
+
+
+def test_gate_run_options_are_explicit_evidence_pointers() -> None:
+    assert runner.invoke(app, ["gate", "run", "--help"]).exit_code == 0
+    opts = _option_names("gate", "run")
+    assert {
+        "--candidate",
+        "--champion",
+        "--brand-swap-report",
+        "--drift-report",
+        "--frozen-gen-dir",
+        "--champion-frozen-gen-dir",
+        "--l2-run",
+        "--calibration-run",
+    } <= opts
+    assert not any("threshold" in o for o in opts)  # thresholds come only from thresholds.yaml
+    assert runner.invoke(app, ["gate", "run", "--candidate", "c"]).exit_code == 2  # usage error
