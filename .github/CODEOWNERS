@@ -1,0 +1,29 @@
+# Files that decide what passes, and paths where a mistake is costly.
+# One maintainer today; branch protection does not require code-owner review yet.
+
+# What decides "done"
+/scripts/check.sh                 @michaelnguyen11
+/tests/acceptance/                @michaelnguyen11
+/tests/fixtures/env.fake          @michaelnguyen11
+/.github/                         @michaelnguyen11
+/.claude/settings.json            @michaelnguyen11
+/.claude/hooks/                   @michaelnguyen11
+/.claude/skills/                  @michaelnguyen11
+/REVIEW.md                        @michaelnguyen11
+/CLAUDE.md                        @michaelnguyen11
+/configs/gates/thresholds.yaml    @michaelnguyen11
+
+# Shared contracts (change only in a contract: PR with the spec)
+/src/cx_voice/common/schemas.py   @michaelnguyen11
+/src/cx_voice/common/config.py    @michaelnguyen11
+
+# Training and serving
+/configs/swift/                   @michaelnguyen11
+/configs/serve/                   @michaelnguyen11
+/docker/swift.Dockerfile          @michaelnguyen11
+
+# GB10 safety: queue and memory watchdog (an out-of-memory hangs the machine)
+/src/cx_voice/ops/                @michaelnguyen11
+
+# Infra: MLflow, serving, systemd units
+/deploy/                          @michaelnguyen11
