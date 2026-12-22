@@ -15,11 +15,11 @@ from cx_voice.cli import app
 runner = CliRunner()
 
 # Queue commands (tests/ops/test_cli_queue.py) and data build/approve (tests/data/test_publish.py)
-# publish (tests/publish/) and serve set-stage (tests/ops/test_serve_stage.py) are implemented;
+# publish (tests/publish/), serve set-stage (tests/ops/test_serve_stage.py), eval l2
+# (tests/train/test_cli_eval_l2.py) and eval calibrate are implemented;
 # the rest are stubs.
 SPEC_COMMANDS = [
     ["eval", "l1", "--candidate", "c"],
-    ["eval", "l2", "--candidate", "c", "--baseline", "b"],
     ["feedback", "export", "--since", "2026-12-01"],
 ]
 

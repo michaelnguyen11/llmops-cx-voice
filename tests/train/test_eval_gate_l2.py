@@ -1,0 +1,460 @@
+"""``cxv eval l2`` (task 4.2) end to end with fakes: queue on disk, sqlite MLflow, a fake judge.
+
+No network: the default (Anthropic) scorer factory is never reached in these tests, and
+``make_client`` is patched to fail if it were. Lives next to the train tests for their fixtures.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import re
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from train_fakes import SECRET, complete_job
+
+from cx_voice.common.config import L2Thresholds
+from cx_voice.common.judge import JudgeItem, JudgeSpec, JudgeStore, Verdict
+from cx_voice.common.judge_trace import JudgeObserver
+from cx_voice.common.tracking import Tracker
+from cx_voice.eval import gate_l2
+from cx_voice.eval.select_l2 import PairwiseVerdict
+from cx_voice.ops.queue import JobQueue
+from cx_voice.train.run import RunDeps
+
+CAND = "sft-20261214T084545Z-00000b"
+REF = "sft-20261211T104452Z-00000a"
+N = 12
+REPORT_KEYS = {
+    "format", "candidate", "baseline", "eval", "judge", "n_paired", "complete", "checks",
+    "pass", "usage",
+}  # fmt: skip
+
+
+@pytest.fixture(autouse=True)
+def _no_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*a: object, **k: object) -> None:
+        raise AssertionError("a test reached the real judge client")
+
+    monkeypatch.setattr(gate_l2, "make_client", boom)
+
+
+def voice(source: str, conv: int) -> dict[str, Any]:
+    return {
+        "id": f"{source}:{conv}#2",
+        "source": source,
+        "license": "x",
+        "kind": "voice",
+        "context": [
+            {"role": "system", "content": "You are Ozzy."},
+            {"role": "user", "content": f"where is order {conv}"},
+        ],
+        "reference": f"Let me check order {conv} for you.",
+    }
+
+
+@pytest.fixture
+def eval_file(tmp_path: Path) -> Path:
+    rows = [voice("abcd", i) for i in range(10)] + [voice("twitter", i) for i in range(6)]
+    path = tmp_path / "eval" / "eval-v3.jsonl"
+    path.parent.mkdir()
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return path
+
+
+def make_run(deps: RunDeps, tracker: Tracker, run_id: str) -> str:
+    run_dir = deps.settings.cxv_runs_dir / run_id
+    (run_dir / "output" / "checkpoint-20").mkdir(parents=True)
+    (run_dir / "resolved.yaml").write_text(
+        yaml.safe_dump({"model": "Qwen/Qwen3.5-4B", "model_revision": "abc", "lora_rank": 64})
+    )
+    parent = tracker.create_child_run(f"train-{run_id}", tags={"cxv.kind": "train"})
+    state = {
+        "run_id": run_id,
+        "parent_run_id": parent,
+        "job_id": "train-job",
+        "finished": True,
+        "model_repo": "acme/cx-voice-qwen35-4b",
+        "adapter_ref": f"runs/{run_id}@{'f' * 40}",
+    }
+    (run_dir / "train_run.json").write_text(json.dumps(state))
+    return parent
+
+
+@pytest.fixture
+def runs(deps: RunDeps, tracker: Tracker) -> dict[str, str]:
+    return {CAND: make_run(deps, tracker, CAND), REF: make_run(deps, tracker, REF)}
+
+
+def finish(deps: RunDeps, status: str = "done") -> None:
+    """Complete every queued job; done ones get replies: the candidate's read as human."""
+    for job in deps.queue.list():
+        if job.status != "queued":
+            continue
+        complete_job(deps, Path("/nonexistent"), job.job_id, status, write_output=False)
+        if status != "done":
+            continue
+        result = Path(job.command[job.command.index("--result_path") + 1])
+        items = json.loads((result.parent / "items.json").read_text())["items"]
+        who = "CAND" if CAND in str(result) else ("ref" if REF in str(result) else "stock")
+        rows = [
+            {
+                "response": f"<think>\n\n</think>\n\n{who} reply {i}.",
+                "messages": [*it["context"], {"role": "assistant", "content": "x"}],
+            }
+            for i, it in enumerate(items)
+        ]
+        result.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+class FakeApi:
+    """Anthropic-like judge: one observer record per real call, verdicts kept in the store.
+
+    Pairwise: a reply with ``CAND`` reads as human, every other model reply loses to the gold.
+    Scores: correctness 4, policy 5 (``cp`` overrides)."""
+
+    def __init__(
+        self,
+        spec: JudgeSpec,
+        store: JudgeStore,
+        log: list[str],
+        cp: Callable[[str], Verdict | None] | None = None,
+    ) -> None:
+        self.spec, self.store, self.log, self.cp = spec, store, log, cp
+        self.observer: JudgeObserver | None = None
+
+    def run(self, items: Sequence[JudgeItem], *, mode: str = "batch") -> dict[str, Verdict]:
+        out: dict[str, Verdict] = {}
+        for it in items:
+            if (hit := self.store.get(it)) is not None:
+                out[it.custom_id] = hit
+                continue
+            self.log.append(mode)
+            if self.spec.output_model is PairwiseVerdict:
+                a = re.search(r"<a>\n(.*)\n</a>", it.user_text, re.S)
+                assert a
+                model_slot, gold_slot = ("B", "A") if "Let me check" in a.group(1) else ("A", "B")
+                winner = model_slot if "CAND reply" in it.user_text else gold_slot
+                v = Verdict(it.custom_id, {"winner": winner, "reason": "r"})
+            else:
+                reply = it.user_text.rsplit("<reply>\n", 1)[1]
+                got = self.cp(reply) if self.cp else None
+                v = got or Verdict(
+                    it.custom_id, {"correctness": 4, "policy": 5, "violations": [], "reason": "r"}
+                )
+                v = dataclasses.replace(v, custom_id=it.custom_id)
+            if not v.retryable:
+                self.store.put(it.content_sha, v)
+            if self.observer is not None:
+                self.observer.record(it, v, start_ns=0)
+            out[it.custom_id] = v
+        return out
+
+
+class Factory:
+    def __init__(self, cp: Callable[[str], Verdict | None] | None = None) -> None:
+        self.calls: list[str] = []
+        self.made = 0
+        self.cp = cp
+
+    def __call__(self, spec: JudgeSpec, store: JudgeStore, batch: bool) -> FakeApi:
+        self.made += 1
+        assert isinstance(store, gate_l2.GateJudgeStore)
+        assert store.root.parent.name == "eval-gate"
+        return FakeApi(spec, store, self.calls, self.cp)
+
+
+class Sink:
+    def __init__(self, fail: bool = False) -> None:
+        self.n, self.fail = 0, fail
+
+    def emit(self, name: str, **kw: object) -> None:
+        if self.fail:
+            raise RuntimeError("trace export failed")
+        self.n += 1
+
+
+def backend_of(sink: Sink) -> Any:
+    @contextmanager
+    def backend(run_id: str) -> Iterator[Sink]:
+        yield sink
+
+    return backend
+
+
+def thresholds(**kw: Any) -> L2Thresholds:
+    base = {
+        "judge": {"backend": "anthropic", "model": "claude-opus-5-5"},
+        "human_likeness_ci": 0.95,
+        "correctness_drop_max": 0.0,
+        "policy_drop_max": 0.0,
+        "min_pairs": 10,
+    }
+    return L2Thresholds.model_validate({**base, **kw})
+
+
+def opts(eval_file: Path, **kw: Any) -> gate_l2.GateL2Options:
+    kw.setdefault("candidate", CAND)
+    kw.setdefault("baseline", REF)
+    kw.setdefault("n", N)
+    return gate_l2.GateL2Options(eval_file=eval_file, **kw)
+
+
+def run(
+    deps: RunDeps,
+    o: gate_l2.GateL2Options,
+    factory: Any = None,
+    sink: Sink | None = None,
+    l2: L2Thresholds | None = None,
+) -> tuple[int, dict[str, Any]]:
+    return gate_l2.run_gate_l2(
+        deps,
+        o,
+        lambda _m: None,
+        scorer_factory=factory if factory is not None else Factory(),
+        backend=backend_of(sink or Sink()),
+        thresholds=l2 or thresholds(),
+        resamples=300,
+    )
+
+
+def jobs(deps: RunDeps) -> list[Any]:
+    return list(deps.queue.list())
+
+
+def eval_runs(tracker: Tracker) -> list[Any]:
+    exp = tracker.experiment_id()
+    return [r for r in tracker.client.search_runs([exp]) if r.data.tags.get("cxv.eval") == "l2"]
+
+
+# --- refusals and the spend guard ---------------------------------------------------------------
+
+
+def test_judge_without_max_calls_is_refused_before_any_job_or_call(
+    deps: RunDeps, runs: dict[str, str], eval_file: Path, tracker: Tracker
+) -> None:
+    messages: list[str] = []
+    code, out = gate_l2.run_gate_l2(
+        deps, opts(eval_file), messages.append, thresholds=thresholds()
+    )  # default scorer factory: it must not be reached
+    assert code == 3 and "--max-calls" in out["error"]
+    assert out["estimate"]["new_calls"] == 3 * N * 2 and not out["estimate"]["known"]
+    assert any("estimate" in m for m in messages)  # printed before the refusal
+    assert jobs(deps) == [] and eval_runs(tracker) == []
+    assert not (deps.settings.cxv_runs_dir / "eval-gate").exists()
+
+
+def test_dry_run_samples_and_estimates_only(
+    deps: RunDeps, runs: dict[str, str], eval_file: Path, tracker: Tracker
+) -> None:
+    factory = Factory()
+    code, out = run(deps, opts(eval_file, dry_run=True), factory)
+    assert code == 0 and out["status"] == "dry_run"
+    assert out["sample"]["n_sampled"] == N and out["sample"]["strata"] == {"abcd": 8, "twitter": 4}
+    assert out["estimate"]["usd"] is not None and out["estimate"]["ceiling_per_side"] == 40
+    assert factory.made == 0 and jobs(deps) == [] and eval_runs(tracker) == []
+
+
+def test_refusals(deps: RunDeps, runs: dict[str, str], eval_file: Path) -> None:
+    for o, msg in (
+        (opts(eval_file, baseline=None, max_calls=9), "needs --baseline"),
+        (opts(eval_file, baseline=CAND, max_calls=9), "same run"),
+        (opts(eval_file, candidate="base", baseline=None, max_calls=9), "--base-of"),
+        (opts(eval_file, candidate="base", base_of=CAND, max_calls=9), "no --baseline"),
+        (opts(eval_file, base_of=CAND, max_calls=9), "only for --candidate base"),
+        (opts(eval_file, eval_sha256="0" * 64, max_calls=9), "pinned"),
+        (opts(eval_file, n=40, max_calls=9), "only 16 conversations"),
+        (opts(eval_file, baseline="nope", max_calls=9), "not a train run id"),
+    ):
+        code, out = run(deps, o)
+        assert code == 3 and msg in out["error"], (msg, out)
+    assert jobs(deps) == []
+
+
+# --- the gate ---------------------------------------------------------------------------------
+
+
+def test_gate_end_to_end_contract(
+    deps: RunDeps, runs: dict[str, str], eval_file: Path, tracker: Tracker
+) -> None:
+    code, out = run(deps, opts(eval_file, wait=False, max_calls=200))
+    assert code == 0 and out["status"] == "submitted", out
+    queued = jobs(deps)
+    assert len(queued) == 2 and all(j.command[:2] == ["swift", "infer"] for j in queued)
+    assert all(j.env["CXV_PARENT_RUN_ID"] == out["mlflow_run_id"] for j in queued)
+    assert all(j.env.get("CXV_TASK", "4.2") == "4.2" for j in queued)
+    assert all("--temperature" in j.command for j in queued)
+    finish(deps)
+    factory, sink = Factory(), Sink()
+    code, res = run(deps, opts(eval_file, max_calls=200), factory, sink)
+    assert code == 0 and res["status"] == "passed" and res["pass"] is True, res
+    assert len(factory.calls) == 2 * (2 * N + N) and set(factory.calls) == {"batch"}
+    assert sink.n == len(factory.calls)  # every call traced
+    rid = res["mlflow_run_id"]
+    r = tracker.client.get_run(rid)
+    tags = r.data.tags
+    assert tags["cxv.kind"] == "eval" and tags["cxv.eval"] == "l2"
+    assert tags["cxv.train.run_id"] == CAND and tags["mlflow.parentRunId"] == runs[CAND]
+    assert tags["cxv.l2.complete"] == "true" and tags["cxv.l2.pass"] == "true"
+    assert tags["cxv.judge.backend"] == "anthropic" and tags["cxv.judge.model"] == "claude-opus-5-5"
+    assert len(tags["cxv.judge.hl_system_sha256"]) == 64
+    assert tags["cxv.judge.cp_system_sha256"] == gate_l2.cp_system_sha256()
+    assert tags["cxv.eval_sha256"] == gate_l2.load_eval(eval_file)[1]
+    assert tags["cxv.decoding"] == "greedy" and tags["cxv.l2.reply_view"] == "raw"
+    assert r.info.status == "FINISHED" and r.info.run_name == f"l2-{CAND}-vs-{REF}"
+    report = tracker.load_json_artifact(rid, "gate-l2/report.json")
+    assert set(report) >= REPORT_KEYS
+    assert report["format"] == "cx-voice/gate-l2/v1" and report["complete"] is True
+    assert report["candidate"]["run_id"] == CAND and report["candidate"]["replies_sha256"]
+    assert report["baseline"]["kind"] == "run" and report["baseline"]["replies_sha256"]
+    assert set(report["eval"]) >= {"file", "sha256", "sample_seed", "sample_sha256", "n_sampled",
+                                   "exclusions"}  # fmt: skip
+    assert set(report["judge"]) >= {"backend", "model", "effort", "hl_system_sha256",
+                                    "cp_system_sha256", "prompt_version"}  # fmt: skip
+    assert report["n_paired"] == N
+    for name in ("human_likeness", "correctness", "policy"):
+        c = report["checks"][name]
+        assert {"pass", "rule", "point", "ci95"} <= set(c) and c["pass"] is True
+    assert report["checks"]["human_likeness"]["ci95"] == [-1.0, -1.0]  # cand always wins
+    assert report["human_likeness"]["cand"]["win_rate"] == 1.0
+    m = r.data.metrics
+    assert m["l2.hl.drop"] == -1.0 and m["l2.pass.overall"] == 1.0 and m["l2.n_paired"] == N
+    summary = Path(res["summary"]).read_text()
+    assert "Decision: **PASS**" in summary and SECRET not in summary
+    assert tracker.load_json_artifact(rid, "gate-l2/exemplars.json")["human_likeness"] == []
+    # a finished gate is a no-op; replies and verdicts are never redone
+    factory2 = Factory()
+    code, again = run(deps, opts(eval_file, max_calls=200), factory2)
+    assert code == 0 and again["already_finished"] and factory2.calls == []
+
+
+def test_replies_are_never_regenerated_and_verdicts_are_reused(
+    deps: RunDeps, runs: dict[str, str], eval_file: Path, tracker: Tracker, tmp_path: Path
+) -> None:
+    run(deps, opts(eval_file, wait=False, max_calls=200))
+    finish(deps)
+    assert run(deps, opts(eval_file, max_calls=200))[0] == 0
+    # the queue forgets every job (another cache dir): present replies are still used as they are
+    fresh = dataclasses.replace(deps, queue=JobQueue(tmp_path / "other-cache"))
+    factory = Factory()
+    code, out = run(fresh, opts(eval_file, max_calls=200, drop_rule_vs_stock=False), factory)
+    assert code == 0 and jobs(fresh) == [] and factory.calls == [], out
+    assert len(eval_runs(tracker)) == 2  # other rules: a new eval run
+
+
+def test_stock_report_then_gate_vs_base_reuses_the_stock_half(
+    deps: RunDeps, runs: dict[str, str], eval_file: Path, tracker: Tracker
+) -> None:
+    stock = opts(eval_file, candidate="base", baseline=None, base_of=CAND, max_calls=100)
+    code, out = run(deps, dataclasses.replace(stock, wait=False))
+    assert code == 0 and out["status"] == "submitted" and len(jobs(deps)) == 1
+    finish(deps)
+    factory = Factory()
+    code, res = run(deps, stock, factory)
+    assert code == 0 and res["status"] == "finished" and res["pass"] is None, res
+    assert len(factory.calls) == 3 * N
+    r = tracker.client.get_run(res["mlflow_run_id"])
+    sha8 = gate_l2.load_eval(eval_file)[1][:8]
+    assert r.info.run_name == f"baseline-stock-qwen35-4b-{sha8}"
+    assert (
+        r.data.tags["cxv.kind"] == "eval_baseline" and r.data.tags["cxv.l2.pass"] == "not_evaluated"
+    )
+    assert "mlflow.parentRunId" not in r.data.tags and "cxv.train.run_id" not in r.data.tags
+    report = tracker.load_json_artifact(res["mlflow_run_id"], "gate-l2/report.json")
+    assert report["baseline"] is None and report["candidate"]["kind"] == "stock"
+    assert report["candidate"]["identity"] == "base:Qwen/Qwen3.5-4B@abc"
+    assert report["checks"]["human_likeness"]["point"] == 0.0  # stock never passes for human
+    # the gate vs base: one new job (the candidate), the stock verdicts are reused
+    gate = opts(eval_file, baseline="base", wait=False, max_calls=100)
+    code, out = run(deps, gate)
+    assert out["status"] == "submitted" and len(jobs(deps)) == 2
+    finish(deps)
+    factory = Factory()
+    code, res = run(deps, dataclasses.replace(gate, wait=True), factory)
+    assert code == 0 and res["pass"] is True, res
+    assert len(factory.calls) == 3 * N  # the candidate half only
+    report = tracker.load_json_artifact(res["mlflow_run_id"], "gate-l2/report.json")
+    assert report["baseline"]["kind"] == "stock" and report["rules"]["baseline_is_stock"]
+    assert report["checks"]["human_likeness"]["superiority_required"] is True
+    assert any("stock model" in w for w in report["warnings"])
+
+
+def test_claude_cli_verdict_in_the_gate_store_is_refused(
+    deps: RunDeps, runs: dict[str, str], eval_file: Path
+) -> None:
+    run(deps, opts(eval_file, wait=False, max_calls=200))
+    finish(deps)
+    assert run(deps, opts(eval_file, max_calls=200))[0] == 0
+    for store in (deps.settings.cxv_runs_dir / "eval-gate").glob("judge-*/verdicts.jsonl"):
+        store.write_text(store.read_text().replace('"anthropic"', '"claude_cli"'))
+    factory = Factory()
+    code, out = run(deps, opts(eval_file, max_calls=200, drop_rule_vs_stock=False), factory)
+    assert code == 3 and "gates use only" in out["error"] and factory.calls == []
+
+
+def test_max_calls_below_the_need_is_refused_before_any_call(
+    deps: RunDeps, runs: dict[str, str], eval_file: Path
+) -> None:
+    run(deps, opts(eval_file, wait=False, max_calls=5))
+    finish(deps)
+    factory = Factory()
+    code, out = run(deps, opts(eval_file, max_calls=5), factory)
+    assert code == 3 and "72 new judge calls needed > --max-calls 5" in out["error"]
+    assert factory.calls == [] and out["estimate"]["known"] is True
+
+
+def test_untraced_calls_keep_the_gate_incomplete(
+    deps: RunDeps, runs: dict[str, str], eval_file: Path, tracker: Tracker
+) -> None:
+    run(deps, opts(eval_file, wait=False, max_calls=200))
+    finish(deps)
+    code, res = run(deps, opts(eval_file, max_calls=200), sink=Sink(fail=True))
+    assert code == 1 and res["status"] == "incomplete" and res["pass"] is None, res
+    tags = tracker.client.get_run(res["mlflow_run_id"]).data.tags
+    assert tags["cxv.l2.complete"] == "false" and tags["cxv.l2.pass"] == "not_evaluated"
+
+
+def test_retryable_failures_are_incomplete_and_resume(
+    deps: RunDeps, runs: dict[str, str], eval_file: Path
+) -> None:
+    run(deps, opts(eval_file, wait=False, max_calls=200))
+    finish(deps)
+
+    def flaky(reply: str) -> Verdict | None:
+        return Verdict("x", None, "rate_limited", retryable=True) if "reply 3." in reply else None
+
+    code, res = run(deps, opts(eval_file, max_calls=200), Factory(cp=flaky))
+    assert code == 1 and res["status"] == "incomplete" and res["n_paired"] == N - 1
+    factory = Factory()
+    code, res = run(deps, opts(eval_file, max_calls=200), factory)
+    assert code == 0 and res["pass"] is True and len(factory.calls) == 2  # the two retried items
+
+
+def test_judge_failures_below_min_pairs_fail_the_gate(
+    deps: RunDeps, runs: dict[str, str], eval_file: Path
+) -> None:
+    run(deps, opts(eval_file, wait=False, max_calls=200))
+    finish(deps)
+
+    def refuse(reply: str) -> Verdict | None:
+        bad = any(f"reply {i}." in reply for i in (1, 2, 3))
+        return Verdict("x", None, "refusal:none") if bad else None
+
+    code, res = run(deps, opts(eval_file, max_calls=200), Factory(cp=refuse))
+    assert code == 2 and res["pass"] is False and res["reasons"] == ["insufficient_pairs"]
+
+
+def test_no_judge_generates_replies_only_without_max_calls(
+    deps: RunDeps, runs: dict[str, str], eval_file: Path
+) -> None:
+    code, out = run(deps, opts(eval_file, judge=False, wait=False))
+    assert code == 0 and out["status"] == "submitted"
+    finish(deps)
+    factory = Factory()
+    code, out = run(deps, opts(eval_file, judge=False), factory)
+    assert code == 0 and out["status"] == "replies_ready" and factory.made == 0

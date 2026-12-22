@@ -12,6 +12,7 @@
 | [data-redaction.md](data-redaction.md) | Presidio redaction with Faker surrogates: setup, entities, known misses (task 1.3) |
 | [data-loaders.md](data-loaders.md) | Source loaders (ABCD, Twitter, Ubuntu, xLAM, Bitext): usage, fetch layer, network tests |
 | [grounded-retrieve.md](grounded-retrieve.md) | Retrieve stage of the grounded build: MultiDoc2Dial loader, BM25 and `oscar_rag` retrievers, caching, recall@k (task G.2) |
+| [gate-l2.md](gate-l2.md) | `cxv eval l2`: gate L2 judge and the stock baseline report, spend guard, exit codes (task 4.2) |
 | [eval-grounded.md](eval-grounded.md) | `cxv eval grounded`: plain vs grounded comparison report, hard limits, exit codes (task G.7) |
 | [grounded-training.md](grounded-training.md) | Grounded SFT and OPSD configs: how to run, token lengths, memory, time estimates, train/serve gap (task G.6) |
 | [drift-check.md](drift-check.md) | Tool and policy drift check: L1 tool-call validity on SFT vs every OPSD checkpoint (task 3.7) |
