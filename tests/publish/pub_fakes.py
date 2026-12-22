@@ -26,6 +26,7 @@ RUN = "sft-20261201-aaaaaa"
 LINEAGE = {
     "dataset_repo": DATA_REPO,
     "dataset_revision": DATA_SHA,
+    "dataset_approved": True,
     "base_model": "Qwen/Qwen3.5-4B",
     "base_revision": "b" * 40,
 }
@@ -55,7 +56,7 @@ class FakeTracker:
         }
         self.run_tags: dict[str, dict[str, str]] = {
             "reg-run": {"cxv.train.run_id": RUN, "cxv.dataset_approved": "true"},
-            "build-run": {"approved": "true"},
+            "build-run": {"approved": "true", "dataset_version": "v1"},
         }
         self.build_runs: dict[str, str] = {"v1": "build-run"}
         self.runs: dict[str, dict[str, Any]] = {}
@@ -154,7 +155,14 @@ class FakeHub:
         }
         self.model_tags: dict[str, str] = {}
         self.dataset_tags: dict[str, str] = {"v1": DATA_SHA, "v1-approved": DATA_SHA}
-        self.manifest = {"licenses": {"twitter": ["unknown"], "abcd": ["MIT"]}}
+        self.manifest: dict[str, Any] = {
+            "licenses": {"twitter": ["unknown"], "abcd": ["MIT"]},
+            "build": {"mlflow_run_id": "build-run"},
+        }
+        self.manifest_error: Exception | None = None
+        self.private = True
+        self.titles: dict[str, str] = {}
+        self.fail_after_commit: Exception | None = None
         self.commits: list[dict[str, Any]] = []
         self.created_tags: list[tuple[str, str | None]] = []
         self.downloads: list[tuple[str, list[str] | None]] = []
@@ -163,6 +171,12 @@ class FakeHub:
 
     def repo_exists(self, repo_id: str, repo_type: str) -> bool:
         return self.model_exists if repo_type == "model" else True
+
+    def is_private(self, repo_id: str, repo_type: str) -> bool:
+        return self.private
+
+    def commit_title(self, repo_id: str, repo_type: str, revision: str) -> str:
+        return self.titles.get(revision, "")
 
     def list_tags(self, repo_id: str, repo_type: str) -> list[str]:
         return list(self.model_tags if repo_type == "model" else self.dataset_tags)
@@ -179,6 +193,8 @@ class FakeHub:
     def read_file(self, repo_id: str, repo_type: str, path: str, revision: str) -> bytes:
         if repo_type == "dataset":
             if path == "manifest.json":
+                if self.manifest_error:
+                    raise self.manifest_error
                 return json.dumps(self.manifest).encode()
             raise FileNotFoundError(path)
         return self.model_files[path].encode()
@@ -225,6 +241,9 @@ class FakeHub:
         for n in add:
             self.model_files[n] = (folder / n).read_text()
         self.main = NEW_SHA
+        self.titles[NEW_SHA] = message
+        if self.fail_after_commit:  # the commit landed but the response was lost
+            raise self.fail_after_commit
         return NEW_SHA
 
     def create_tag(

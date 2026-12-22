@@ -12,8 +12,10 @@ existing ``output_dir`` raises ``FileExistsError`` :120-121, so a stale merged d
 before a new export). ``--push_to_hub`` is never used: it uploads one directory to the repo root
 without a tag and ``--hub_private_repo`` defaults to false (``export_args.py:80,83``; spec §1).
 ``--safe_serialization`` (default True) and ``--max_shard_size`` come from
-``swift/arguments/merge_args.py:22-23``. With ``--adapters`` the merge copies the files of the
-adapter directory next to the weights (``swift/pipelines/export/merge_lora.py:28-80``).
+``swift/arguments/merge_args.py:22-23``. The merge (``swift/pipelines/export/merge_lora.py:28-80``)
+saves the weights and, through ``save_checkpoint`` (``swift/model/utils.py:297-336``), copies only
+``args.json``, ``preprocessor_config.json`` and the ``additional_saved_files`` from the adapter
+directory: ``lineage.json`` and ``resolved.yaml`` stay in ``adapter/`` and are not in ``merged/``.
 
 Resume: a small ``state.json`` next to the work directory records the chosen tag, the export job,
 the Hub commit and what is done, so a rerun continues where the last one stopped. The work
@@ -33,7 +35,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Any, Final, Literal, Protocol
 
 import yaml
 
@@ -44,7 +46,9 @@ from cx_voice.common.tracking import (
     TrackingServerError,
     VersionInfo,
 )
-from cx_voice.eval.output_filter import FILTER_VERSION
+from cx_voice.data.grounded_publish import check_approvable
+from cx_voice.data.publish_errors import PublishRefused
+from cx_voice.eval.output_filter import FILTER_VERSION, MIN_CERTIFIED_FILTER_VERSION
 from cx_voice.ops.launcher import (
     CONTAINER_CACHE,
     HOST_CONTAINER_CACHE_SUBDIR,
@@ -62,8 +66,9 @@ DEFAULT_TASK = "5.1"
 CANDIDATE = "candidate"
 STATE_FILE = "state.json"
 VERSION_TAG = re.compile(r"^v(\d+)$")  # model-repo version tags; v3b-like and *-approved ignored
-PROVISIONAL_TAG = "cxv.eval_provisional"  # build-run tag of a dataset with a provisional eval
 BUILD_VERSION_TAG = "dataset_version"  # build-run tag `cxv data build` sets (publish.py)
+PROVISIONAL_TAG = "cxv.eval_provisional"  # build-run tag of a provisional grounded eval
+DATASET_REPO_TAG = "dataset_repo"  # optional build-run tag naming the dataset repo
 TRAIN_RUN_TAG = "cxv.train.run_id"  # version tag (gate) and register-run tag (register_version)
 ADAPTER_PATH_TAG = "cxv.adapter_path"  # version tag set by the gate: runs/<train_run_id>
 FILTER_VERSION_TAG = "cxv.filter_version"  # version tag set by the gate: certified filter version
@@ -71,6 +76,8 @@ GATE_RUN_TAG = "cxv.gate.run_id"  # version tag set by the gate; report at gate/
 REPLACED_TOP_LEVEL = ("adapter/", "merged/", "README.md")  # a new vK replaces these, keeps runs/
 SKIP_ADAPTER_FILES = frozenset({"README.md"})  # the train README is replaced by the model card
 POLL_S = 5.0
+FILTER_RE: Final = re.compile(r"of-(\d+)")
+GATE_RUN_RE: Final = re.compile(r"[0-9A-Za-z][0-9A-Za-z_.-]*")
 
 
 class Refused(Exception):
@@ -104,6 +111,8 @@ class TrackerLike(Protocol):
 
 class HubLike(Protocol):
     def repo_exists(self, repo_id: str, repo_type: RepoType) -> bool: ...
+    def is_private(self, repo_id: str, repo_type: RepoType) -> bool: ...
+    def commit_title(self, repo_id: str, repo_type: RepoType, revision: str) -> str: ...
     def list_tags(self, repo_id: str, repo_type: RepoType) -> list[str]: ...
     def list_files(self, repo_id: str, repo_type: RepoType, revision: str) -> list[str]: ...
     def resolve_revision(self, repo_id: str, repo_type: RepoType, revision: str) -> str: ...
@@ -205,8 +214,10 @@ class DatasetInfo:
     repo: str
     revision: str
     tag: str | None
-    approved: bool
+    approved: bool  # vN-approved exists AND resolves to ``revision``
     licenses: Mapping[str, Sequence[str]]
+    manifest: Mapping[str, Any]
+    lineage_clean: bool  # lineage.json: approved, not experiment-only, not partial
 
 
 # --- entry point ------------------------------------------------------------------------------
@@ -238,6 +249,10 @@ def _publish(deps: PublishDeps, opts: PublishOptions, log: Callable[[str], None]
     tracker.check_promotable(base, version, CANDIDATE)
     if not deps.hub.repo_exists(deps.model_repo, "model"):
         raise Refused(f"model repo {deps.model_repo} does not exist and cxv never creates it")
+    if not deps.hub.is_private(deps.model_repo, "model"):
+        raise Refused(
+            f"model repo {deps.model_repo} is not private: cxv publishes only to a private repo"
+        )
     hub_tags = deps.hub.list_tags(deps.model_repo, "model")
     info = tracker.get_version(base, version)
     done = already_published(deps, info, hub_tags)
@@ -249,20 +264,31 @@ def _publish(deps: PublishDeps, opts: PublishOptions, log: Callable[[str], None]
     cand = resolve_candidate(deps, info)
     dataset = dataset_info(deps, cand)
     check_not_provisional(deps, dataset)
+    check_dataset_approved(dataset)
     work = deps.work_dir(version)
     work.mkdir(parents=True, exist_ok=True)
     state = load_state(work)
     state["version"] = version
     choose_tag(deps, state, hub_tags)
+    _check_tag_free(deps, version, str(state["tag"]))  # before any Hub write
     return _steps(deps, opts, log, cand, dataset, work, state)
 
 
 def already_published(deps: PublishDeps, info: VersionInfo, hub_tags: Sequence[str]) -> Any:
-    """``{"status": "already_published", ...}`` when the version has ``hub_tag`` and that tag
-    exists in the model repo; else ``None``."""
+    """``{"status": "already_published", ...}`` when the version has ``hub_tag``, that tag exists
+    in the model repo and names ``hub_model_revision`` (refused when it names another commit);
+    else ``None``."""
     tag = info.tags.get("hub_tag")
     if not tag or tag not in hub_tags:
         return None
+    have = deps.hub.resolve_revision(deps.model_repo, "model", tag)
+    recorded = info.tags.get("hub_model_revision")
+    if have != recorded:
+        raise Refused(
+            f"Hub tag {tag} is on {have[:12]} but version {info.version} records "
+            f"hub_model_revision={(recorded or 'none')[:12]}: not touching it "
+            "(docs/runbooks/publish.md)"
+        )
     return {
         "status": "already_published",
         "version": info.version,
@@ -291,6 +317,7 @@ def resolve_candidate(deps: PublishDeps, info: VersionInfo) -> Candidate:
     adapter_path = info.tags.get(ADAPTER_PATH_TAG)
     if not adapter_path:
         raise Refused(f"version {info.version} has no {ADAPTER_PATH_TAG} tag (set by the gate)")
+    gate_filter, gate_run = _gate_evidence(info)
     return Candidate(
         info.version,
         repo,
@@ -298,19 +325,59 @@ def resolve_candidate(deps: PublishDeps, info: VersionInfo) -> Candidate:
         train_run,
         info.run_id,
         adapter_path,
-        info.tags.get(FILTER_VERSION_TAG),
-        info.tags.get(GATE_RUN_TAG),
+        gate_filter,
+        gate_run,
         dict(info.tags),
     )
 
 
+def filter_number(version: str) -> int | None:
+    """``of-7`` -> 7; ``None`` when not of that form."""
+    m = FILTER_RE.fullmatch(version)
+    return int(m[1]) if m else None
+
+
+def _gate_evidence(info: VersionInfo) -> tuple[str, str]:
+    """The gate's filter version and run id; refuses when one is missing or malformed, below the
+    certified floor, or above the filter this code serves behind."""
+    gate_filter = info.tags.get(FILTER_VERSION_TAG)
+    gate_run = info.tags.get(GATE_RUN_TAG)
+    if not gate_filter or filter_number(gate_filter) is None:
+        raise Refused(
+            f"version {info.version} has no valid {FILTER_VERSION_TAG} tag "
+            f"(got {gate_filter!r}; expected of-<N>): it has no gate evidence"
+        )
+    if not gate_run or not GATE_RUN_RE.fullmatch(gate_run):
+        raise Refused(f"version {info.version} has no valid {GATE_RUN_TAG} tag (got {gate_run!r})")
+    certified, floor, current = (
+        filter_number(gate_filter),
+        filter_number(MIN_CERTIFIED_FILTER_VERSION),
+        filter_number(FILTER_VERSION),
+    )
+    assert certified is not None and floor is not None and current is not None
+    if certified < floor:
+        raise Refused(
+            f"gate certified with filter {gate_filter}, below the minimum "
+            f"{MIN_CERTIFIED_FILTER_VERSION}: rerun `cxv gate run`"
+        )
+    if current < certified:
+        raise Refused(
+            f"gate certified with filter {gate_filter} but this code serves behind "
+            f"{FILTER_VERSION} (older than certified)"
+        )
+    return gate_filter, gate_run
+
+
 def dataset_info(deps: PublishDeps, cand: Candidate) -> DatasetInfo:
     """Dataset of the candidate from the adapter's ``lineage.json``: its ``vN`` tag, whether
-    ``vN-approved`` is on the same commit, and the licences of the dataset manifest."""
+    ``vN-approved`` names the same commit, the lineage approval flags and the dataset manifest
+    (refused when unreadable: provisional status and licences come from it)."""
     raw = deps.hub.read_file(
         cand.hub_repo, "model", f"{cand.adapter_path}/lineage.json", cand.hub_revision
     )
     lineage = json.loads(raw)
+    if not isinstance(lineage, dict):
+        raise Refused(f"{cand.adapter_path}/lineage.json is not a JSON object")
     repo, revision = str(lineage["dataset_repo"]), str(lineage["dataset_revision"])
     tags = deps.hub.list_tags(repo, "dataset")
     same = [
@@ -319,37 +386,99 @@ def dataset_info(deps: PublishDeps, cand: Candidate) -> DatasetInfo:
         if VERSION_TAG.fullmatch(t) and deps.hub.resolve_revision(repo, "dataset", t) == revision
     ]
     tag = max(same, key=lambda t: int(t[1:])) if same else None
-    approved = bool(tag) and f"{tag}-approved" in tags
-    licenses: Mapping[str, Sequence[str]] = {}
+    approved = (
+        tag is not None
+        and f"{tag}-approved" in tags
+        and deps.hub.resolve_revision(repo, "dataset", f"{tag}-approved") == revision
+    )
     try:
         manifest = json.loads(deps.hub.read_file(repo, "dataset", "manifest.json", revision))
-        licenses = manifest.get("licenses", {}) if isinstance(manifest, dict) else {}
-    except Exception:  # the card then says the licences are not recorded
-        licenses = {}
-    return DatasetInfo(repo, revision, tag, approved, licenses)
+    except Exception as exc:
+        raise Refused(
+            f"cannot read manifest.json of {repo}@{revision[:12]}: provisional status unknown "
+            f"({type(exc).__name__})"
+        ) from None
+    if not isinstance(manifest, dict):
+        raise Refused(f"manifest.json of {repo}@{revision[:12]} is not a JSON object")
+    licenses = manifest.get("licenses", {})
+    return DatasetInfo(
+        repo,
+        revision,
+        tag,
+        approved,
+        licenses if isinstance(licenses, dict) else {},
+        manifest,
+        lineage_clean(lineage),
+    )
+
+
+def lineage_clean(lineage: Mapping[str, Any]) -> bool:
+    """Same rule as ``cx_voice.train.run._adapter_lineage_clean`` (not imported: it takes the
+    training deps): approved data, not experiment-only, not partial."""
+    return (
+        lineage.get("dataset_approved") is True
+        and lineage.get("experiment_only") is not True
+        and lineage.get("dataset_partial") is not True
+    )
+
+
+def check_dataset_approved(dataset: DatasetInfo) -> None:
+    """Refuse an adapter whose lineage is not clean or whose dataset commit has no ``vN-approved``
+    tag on that very commit (an approval of another commit does not count)."""
+    if not dataset.lineage_clean:
+        raise Refused(
+            "the adapter's lineage.json is not clean (needs dataset_approved true, and neither "
+            "experiment_only nor dataset_partial)"
+        )
+    if not dataset.approved:
+        raise Refused(
+            f"dataset {dataset.repo}@{dataset.revision[:12]} is not approved: "
+            f"{dataset.tag}-approved must exist and name that commit"
+        )
 
 
 def check_not_provisional(deps: PublishDeps, dataset: DatasetInfo) -> None:
-    """Refuse a candidate whose dataset build run says its grounded eval is provisional
-    (spec §2.4 Grounded eval freeze: build-run tag ``cxv.eval_provisional=true``).
-
-    TODO(4.4, gate): the gate may record its own provisional signal on the candidate version or
-    its gate run; until that exists this is the only signal in the lineage. Fail closed: a dataset
-    whose tag or build run cannot be found is refused, since it cannot be shown to be final.
+    """Refuse a candidate whose dataset has no final grounded eval (spec §2.4 Grounded eval
+    freeze): ``check_approvable`` on the Hub manifest and the tags of the build run, with no
+    override. The build run is the one the manifest names (``build.mlflow_run_id``); without it,
+    the newest run tagged with the dataset version must carry ``dataset_repo`` equal to the
+    dataset's repo. Fail closed on any lookup that fails or does not match.
     """
     if dataset.tag is None:
         raise Refused(
             f"cannot tell whether the grounded eval is provisional: dataset commit "
             f"{dataset.revision[:12]} of {dataset.repo} has no vN tag"
         )
-    run_id = deps.tracker.find_run_by_tag(BUILD_VERSION_TAG, dataset.tag)
+    run_id, run_tags = _build_run(deps, dataset, dataset.tag)
+    if run_tags.get(PROVISIONAL_TAG) == "true":  # also for a manifest without build.grounded
+        raise Refused(f"build run {run_id} has {PROVISIONAL_TAG}=true: a provisional eval")
+    try:
+        check_approvable(dataset.manifest, run_tags)
+    except PublishRefused as exc:
+        raise Refused(f"build run {run_id} of dataset {dataset.tag}: {exc}") from None
+
+
+def _build_run(deps: PublishDeps, dataset: DatasetInfo, tag: str) -> tuple[str, dict[str, str]]:
+    build = dataset.manifest.get("build")
+    named = build.get("mlflow_run_id") if isinstance(build, dict) else None
+    if isinstance(named, str) and named:
+        tags = deps.tracker.get_run_tags(named)
+        if tags.get(BUILD_VERSION_TAG) != tag:
+            raise Refused(
+                f"build run {named} named by the manifest is not tagged {BUILD_VERSION_TAG}={tag}"
+            )
+        return named, tags
+    run_id = deps.tracker.find_run_by_tag(BUILD_VERSION_TAG, tag)
     if run_id is None:
-        raise Refused(f"no MLflow build run tagged {BUILD_VERSION_TAG}={dataset.tag}")
-    if deps.tracker.get_run_tags(run_id).get(PROVISIONAL_TAG) == "true":
+        raise Refused(f"no MLflow build run tagged {BUILD_VERSION_TAG}={tag}")
+    tags = deps.tracker.get_run_tags(run_id)
+    if tags.get(DATASET_REPO_TAG) != dataset.repo:
         raise Refused(
-            f"dataset {dataset.tag} has a provisional grounded eval ({PROVISIONAL_TAG}=true): "
-            "a provisional eval cannot back a published model"
+            f"build run {run_id} ({BUILD_VERSION_TAG}={tag}) is not shown to belong to "
+            f"{dataset.repo}: the manifest names no build run and the run has no matching "
+            f"{DATASET_REPO_TAG} tag"
         )
+    return run_id, tags
 
 
 # --- state -------------------------------------------------------------------------------------
@@ -383,8 +512,22 @@ def choose_tag(deps: PublishDeps, state: dict[str, Any], hub_tags: Sequence[str]
     if tag and (state.get("commit") or tag not in hub_tags):
         return
     state["tag"] = next_tag(hub_tags)
+    if state.get("run_id"):  # the run of the old tag ends FAILED, not RUNNING forever
+        _note_failure(
+            deps, str(state["run_id"]), f"tag {tag} is taken: publishing as {state['tag']}"
+        )
     state.pop("run_id", None)
     save_state(deps.work_dir(str(state["version"])), state)
+
+
+def _check_tag_free(deps: PublishDeps, version: str, tag: str) -> None:
+    """Refuse before any Hub write when another registry version already carries ``hub_tag=tag``."""
+    others = deps.tracker.find_versions_by_tag(deps.base_name, "hub_tag", tag)
+    if any(str(v) != version for v in others):
+        raise Refused(
+            f"another registry version already carries hub_tag={tag} (docs/runbooks/publish.md, "
+            "Tag taken by another version)"
+        )
 
 
 # --- steps -------------------------------------------------------------------------------------
@@ -539,8 +682,19 @@ def export_argv(adapter: str, model: str, revision: str, merged: str) -> list[st
 
 
 def merged_ok(merged: Path) -> bool:
-    """A complete merge: ``config.json`` and at least one ``*.safetensors`` file."""
-    return (merged / "config.json").is_file() and any(merged.glob("*.safetensors"))
+    """A complete merge: ``config.json`` and at least one ``*.safetensors`` file; with a
+    ``model.safetensors.index.json``, every shard its ``weight_map`` names."""
+    if not (merged / "config.json").is_file() or not any(merged.glob("*.safetensors")):
+        return False
+    index = merged / "model.safetensors.index.json"
+    if not index.is_file():
+        return True
+    try:
+        weight_map = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
+        shards = {str(v) for v in weight_map.values()}
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        return False
+    return bool(shards) and all((merged / n).is_file() for n in shards)
 
 
 def _ensure_export(
@@ -671,7 +825,28 @@ def _card_info(
         gate_filter_version=cand.filter_version,
         gate_run_id=cand.gate_run_id,
         export_job_id=state.get("export_job_id"),
-        published_at=deps.now().isoformat(timespec="seconds"),
+        published_at=str(state["published_at"]),
+    )
+
+
+def _commit_message(cand: Candidate, state: Mapping[str, Any]) -> str:
+    return f"{state['tag']}: cx-voice version {cand.version} ({cand.train_run_id}) [cxv publish]"
+
+
+def _adopt_head(
+    deps: PublishDeps, head: str, message: str, cand: Candidate, state: Mapping[str, Any]
+) -> bool:
+    """True when ``main``'s head is this publish's own commit whose response was lost: its title
+    is our deterministic message, or its README.md names this tag and the MLflow version."""
+    if deps.hub.commit_title(deps.model_repo, "model", head) == message:
+        return True
+    try:
+        readme = deps.hub.read_file(deps.model_repo, "model", "README.md", head).decode()
+    except Exception:
+        return False
+    return (
+        f"| Model repo / tag | `{deps.model_repo}` / `{state['tag']}` |" in readme
+        and f"| MLflow version | `{cand.version}` |" in readme
     )
 
 
@@ -685,24 +860,29 @@ def _commit(
 ) -> None:
     """One Hub commit: add the staged tree, delete the previous top-level ``adapter/``,
     ``merged/`` and ``README.md`` files that are not overwritten; keep ``runs/``. The parent is
-    the current ``main`` so a moved ``main`` fails the commit."""
+    the current ``main`` so a moved ``main`` fails the commit. ``published_at`` is stored once so
+    the card is the same on a retry; if ``main`` already holds this publish's commit (the response
+    was lost), that sha is adopted and no second commit is made."""
+    if "published_at" not in state:
+        state["published_at"] = deps.now().isoformat(timespec="seconds")
+        save_state(work, state)
     info = _card_info(deps, cand, dataset, state)
     card = render_card(info)
     add = stage_tree(work / "adapter", work / "merged", card, work / "stage")
     (work / "README.md").write_text(card, encoding="utf-8")
     parent = deps.hub.resolve_revision(deps.model_repo, "model", "main")
-    old = deps.hub.list_files(deps.model_repo, "model", parent)
-    delete = sorted(f for f in old if f.startswith(REPLACED_TOP_LEVEL) and f not in add)
-    log(f"committing {len(add)} files ({len(delete)} deleted) to {deps.model_repo}")
-    state["commit"] = deps.hub.commit_files(
-        deps.model_repo,
-        "model",
-        work / "stage",
-        add,
-        delete,
-        f"{state['tag']}: cx-voice version {cand.version} ({cand.train_run_id}) [cxv publish]",
-        parent_commit=parent,
-    )
+    message = _commit_message(cand, state)
+    delete: list[str] = []
+    if _adopt_head(deps, parent, message, cand, state):
+        log(f"adopting {parent[:12]}: main already holds this publish's commit")
+        state["commit"] = parent
+    else:
+        old = deps.hub.list_files(deps.model_repo, "model", parent)
+        delete = sorted(f for f in old if f.startswith(REPLACED_TOP_LEVEL) and f not in add)
+        log(f"committing {len(add)} files ({len(delete)} deleted) to {deps.model_repo}")
+        state["commit"] = deps.hub.commit_files(
+            deps.model_repo, "model", work / "stage", add, delete, message, parent_commit=parent
+        )
     manifest = {
         "version": cand.version,
         "tag": state["tag"],

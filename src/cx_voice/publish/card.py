@@ -77,8 +77,8 @@ def render_card(info: CardInfo) -> str:
         f"| Dataset | {_dataset_line(info)} |",
         f"| Config hash | `{info.config_hash or 'n/a'}` |",
         f"| Candidate register run | `{info.candidate_register_run or 'n/a'}` |",
-        f"| Output filter | `{info.filter_version}` (gate certified "
-        f"`{info.gate_filter_version or 'n/a'}`) |",
+        f"| Output filter | gate certified with filter {info.gate_filter_version or 'n/a'}; "
+        f"served behind output filter {info.filter_version} (>= certified) |",
         f"| Gate run | `{info.gate_run_id or 'n/a'}` (report: artifact `gate/report.json`) |",
         f"| Export job | `{info.export_job_id or 'n/a'}` |",
         f"| Published | {info.published_at or 'n/a'} |",

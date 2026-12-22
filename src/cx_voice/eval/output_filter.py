@@ -52,6 +52,8 @@ FILTER_VERSION: Final = "of-8"  # of-8 (task 1.6): offers_secret precision (data
 # of-5 (task 1.6 follow-up): modal paste/post asks, list turns
 # of-4 (task 1.6, v3j): the widened secret_ask detector
 """Bump on any rule or template change; recorded on every run and trace."""
+MIN_CERTIFIED_FILTER_VERSION: Final = "of-7"
+"""Oldest filter a gate certification may name; publish and serve refuse below it (ADR-020)."""
 FilterRule = Literal["secret_ask", "channel_move", "url", "phone", "email", "fallback", "think_tag"]
 RULES: Final[tuple[FilterRule, ...]] = (
     "secret_ask",

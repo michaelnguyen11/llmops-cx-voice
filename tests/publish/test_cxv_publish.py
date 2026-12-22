@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -17,7 +18,7 @@ from pub_fakes import (
 )
 
 from cx_voice.eval.output_filter import FILTER_VERSION
-from cx_voice.ops.queue import DONE, FAILED, Job
+from cx_voice.ops.queue import DONE, FAILED
 from cx_voice.publish import model as pub
 from cx_voice.publish.model import PublishDeps, PublishOptions
 
@@ -90,7 +91,7 @@ def test_refuses_bad_candidate_tags(
     assert code == 3
 
 
-@pytest.mark.parametrize("key", ["cxv.adapter_path"])
+@pytest.mark.parametrize("key", ["cxv.adapter_path", "cxv.filter_version", "cxv.gate.run_id"])
 def test_refuses_without_gate_tags(deps: PublishDeps, tracker: FakeTracker, key: str) -> None:
     del tracker.versions["7"].tags[key]
     code, out = run(deps)
@@ -199,7 +200,12 @@ def test_card_content(deps: PublishDeps, hub: FakeHub) -> None:
     assert FILTER_VERSION in card and "ADR-020" in card
     assert "never claims to be human" in card
     assert "Internal use only" in card and "twitter: unknown" in card
-    assert "Thinking is off" in card and "gate certified `of-7`" in card and "gate-run" in card
+    assert (
+        "Thinking is off" in card
+        and "gate certified with filter of-7; served behind output filter of-7 (>= certified)"
+        in card
+        and "gate-run" in card
+    )
     assert "tag `v1`, approved" in card and RUN in card and "cfg123" in card
     assert SECRET not in card and "hf_" not in card
 
@@ -382,12 +388,182 @@ def test_stage_tree_skips_adapter_readme_and_hidden(tmp_path: Path) -> None:
     assert (tmp_path / "stage" / "README.md").read_text() == "card"
 
 
-def test_job_type_is_unused_import_guard() -> None:
-    assert Job  # keeps the import used for type documentation
-
-
 def test_refuses_without_train_run_anywhere(deps: PublishDeps, tracker: FakeTracker) -> None:
     del tracker.versions["7"].tags["cxv.train.run_id"]
     del tracker.run_tags["reg-run"]["cxv.train.run_id"]
     code, out = run(deps)
     assert code == 3 and "cxv.train.run_id" in str(out["error"])
+
+
+# --- review fixes (idempotent commit, lineage approval, gate evidence, private repo) ------------
+
+
+def _set_tag(tracker: FakeTracker, key: str, value: str) -> None:
+    tracker.versions["7"].tags[key] = value
+
+
+def test_lost_commit_response_does_not_commit_twice(
+    deps: PublishDeps, hub: FakeHub, tracker: FakeTracker, queue: FakeQueue
+) -> None:
+    hub.fail_after_commit = TimeoutError("response lost")
+    code, _ = run(deps)
+    assert code == 1 and len(hub.commits) == 1
+    hub.fail_after_commit = None
+    deps.now = lambda: datetime(2027, 1, 1, tzinfo=UTC)  # a later clock must not change the card
+    code, out = run(deps)
+    assert code == 0 and out["status"] == "published", out
+    assert len(hub.commits) == 1 and out["commit"] == NEW_SHA
+    assert hub.created_tags == [("v1", NEW_SHA)] and len(queue.submitted) == 1
+    assert tracker.versions["7"].tags["hub_model_revision"] == NEW_SHA
+    assert "2026-12-22" in hub.commits[0]["contents"]["README.md"]
+
+
+def test_adopts_head_whose_readme_names_this_tag_and_version(
+    deps: PublishDeps, hub: FakeHub
+) -> None:
+    hub.fail_after_commit = TimeoutError("lost")
+    run(deps)
+    hub.fail_after_commit = None
+    hub.titles.clear()  # no title match: the README decides
+    code, _ = run(deps)
+    assert code == 0 and len(hub.commits) == 1
+
+
+def test_does_not_adopt_an_unrelated_head(deps: PublishDeps, hub: FakeHub) -> None:
+    hub.titles[MAIN_SHA] = "someone else's commit"
+    assert run(deps)[0] == 0 and len(hub.commits) == 1
+
+
+@pytest.mark.parametrize(
+    "flag,value",
+    [("dataset_approved", False), ("experiment_only", True), ("dataset_partial", True)],
+)
+def test_refuses_unclean_lineage(deps: PublishDeps, hub: FakeHub, flag: str, value: bool) -> None:
+    path = f"runs/{RUN}/lineage.json"
+    hub.model_files[path] = json.dumps({**json.loads(hub.model_files[path]), flag: value})
+    code, out = run(deps)
+    assert code == 3 and "lineage" in str(out["error"]) and hub.commits == []
+
+
+def test_refuses_unapproved_dataset_tag(deps: PublishDeps, hub: FakeHub) -> None:
+    del hub.dataset_tags["v1-approved"]
+    code, out = run(deps)
+    assert code == 3 and "not approved" in str(out["error"])
+
+
+def test_refuses_approved_tag_on_another_commit(deps: PublishDeps, hub: FakeHub) -> None:
+    hub.dataset_tags["v1-approved"] = "e" * 40
+    code, out = run(deps)
+    assert code == 3 and "not approved" in str(out["error"])
+
+
+@pytest.mark.parametrize(
+    "key,value,expect",
+    [
+        ("cxv.filter_version", "v7", "cxv.filter_version"),
+        ("cxv.filter_version", "of-6", "below the minimum"),
+        ("cxv.filter_version", "of-99", "older than certified"),
+        ("cxv.gate.run_id", "bad id", "cxv.gate.run_id"),
+    ],
+)
+def test_refuses_bad_gate_evidence(
+    deps: PublishDeps, tracker: FakeTracker, key: str, value: str, expect: str
+) -> None:
+    _set_tag(tracker, key, value)
+    code, out = run(deps)
+    assert code == 3 and expect in str(out["error"])
+
+
+def test_refuses_grounded_manifest_without_final_eval(deps: PublishDeps, hub: FakeHub) -> None:
+    hub.manifest["build"]["grounded"] = {"variants": {}}
+    code, out = run(deps)
+    assert code == 3 and "grounded" in str(out["error"])
+
+
+def test_refuses_unreadable_manifest(deps: PublishDeps, hub: FakeHub) -> None:
+    hub.manifest_error = FileNotFoundError("manifest.json")
+    code, out = run(deps)
+    assert code == 3 and "manifest.json" in str(out["error"])
+
+
+def test_refuses_build_run_of_another_dataset_version(
+    deps: PublishDeps, tracker: FakeTracker
+) -> None:
+    tracker.run_tags["build-run"]["dataset_version"] = "v9"
+    code, out = run(deps)
+    assert code == 3 and "build run" in str(out["error"])
+
+
+def test_without_manifest_run_id_the_found_run_must_match_the_repo(
+    deps: PublishDeps, hub: FakeHub, tracker: FakeTracker
+) -> None:
+    del hub.manifest["build"]["mlflow_run_id"]
+    code, out = run(deps)
+    assert code == 3 and "not shown to belong" in str(out["error"])
+    tracker.run_tags["build-run"]["dataset_repo"] = "acme/cx-voice-data"
+    assert run(deps)[0] == 0
+
+
+def test_refuses_tag_held_by_another_version_before_any_hub_write(
+    deps: PublishDeps, tracker: FakeTracker, hub: FakeHub, queue: FakeQueue
+) -> None:
+    from cx_voice.common.tracking import VersionInfo
+
+    tracker.versions["6"] = VersionInfo("m", "6", {"hub_tag": "v1"}, None)
+    code, out = run(deps)
+    assert code == 3 and "hub_tag=v1" in str(out["error"])
+    assert hub.commits == [] and queue.submitted == [] and tracker.runs == {}
+
+
+def test_tag_switch_ends_the_old_run_failed(
+    deps: PublishDeps, tracker: FakeTracker, hub: FakeHub
+) -> None:
+    hub.fail_commit = RuntimeError("down")
+    assert run(deps)[0] == 1
+    hub.fail_commit = None
+    # a live run of the old tag, then someone takes v1 on the Hub before our commit
+    work = deps.work_dir("7")
+    state = json.loads((work / "state.json").read_text())
+    old_id = tracker.create_child_run("publish-v1")
+    state["run_id"] = old_id
+    (work / "state.json").write_text(json.dumps(state))
+    hub.model_tags["v1"] = "o" * 40
+    code, out = run(deps)
+    assert code == 0 and out["tag"] == "v2"
+    old = tracker.runs[old_id]
+    assert old["status"] == "FAILED" and "v2" in old["tags"]["cxv.failure"]
+
+
+def test_already_published_refuses_when_tag_moved(deps: PublishDeps, hub: FakeHub) -> None:
+    assert run(deps)[0] == 0
+    hub.model_tags["v1"] = "o" * 40
+    code, out = run(deps)
+    assert code == 3 and "hub_model_revision" in str(out["error"])
+
+
+def test_refuses_public_model_repo(deps: PublishDeps, hub: FakeHub) -> None:
+    hub.private = False
+    code, out = run(deps)
+    assert code == 3 and "not private" in str(out["error"]) and hub.commits == []
+
+
+def test_merged_ok_requires_every_indexed_shard(tmp_path: Path) -> None:
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "model-00001-of-00002.safetensors").write_text("a")
+    assert pub.merged_ok(tmp_path)  # no index: one shard is enough
+    index = tmp_path / "model.safetensors.index.json"
+    index.write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "a": "model-00001-of-00002.safetensors",
+                    "b": "model-00002-of-00002.safetensors",
+                }
+            }
+        )
+    )
+    assert not pub.merged_ok(tmp_path)
+    (tmp_path / "model-00002-of-00002.safetensors").write_text("b")
+    assert pub.merged_ok(tmp_path)
+    index.write_text("not json")
+    assert not pub.merged_ok(tmp_path)
