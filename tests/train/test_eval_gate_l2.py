@@ -458,3 +458,35 @@ def test_no_judge_generates_replies_only_without_max_calls(
     factory = Factory()
     code, out = run(deps, opts(eval_file, judge=False), factory)
     assert code == 0 and out["status"] == "replies_ready" and factory.made == 0
+
+
+def test_eval_runs_ignore_the_env_parent(
+    deps: RunDeps,
+    runs: dict[str, str],
+    eval_file: Path,
+    tracker: Tracker,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The stock report is top level and a gate's run is a child of the candidate's own training
+    parent (train_run.json), whatever $CXV_PARENT_RUN_ID holds (here: the baseline's parent)."""
+    monkeypatch.setenv("CXV_PARENT_RUN_ID", runs[REF])
+    stock = opts(eval_file, candidate="base", baseline=None, base_of=CAND, max_calls=100)
+    code, out = run(deps, dataclasses.replace(stock, wait=False))
+    assert code == 0, out
+    assert "mlflow.parentRunId" not in tracker.client.get_run(out["mlflow_run_id"]).data.tags
+    code, out = run(deps, opts(eval_file, wait=False, max_calls=200))
+    assert code == 0, out
+    tags = tracker.client.get_run(out["mlflow_run_id"]).data.tags
+    assert tags["mlflow.parentRunId"] == runs[CAND] != runs[REF]
+
+
+def test_candidate_without_a_training_parent_is_refused(
+    deps: RunDeps, runs: dict[str, str], eval_file: Path, tracker: Tracker
+) -> None:
+    path = deps.settings.cxv_runs_dir / CAND / "train_run.json"
+    state = json.loads(path.read_text())
+    del state["parent_run_id"]
+    path.write_text(json.dumps(state))
+    code, out = run(deps, opts(eval_file, wait=False, max_calls=200))
+    assert code == 3 and "no parent_run_id" in out["error"]
+    assert eval_runs(tracker) == [] and jobs(deps) == []

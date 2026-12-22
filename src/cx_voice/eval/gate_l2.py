@@ -1116,7 +1116,12 @@ class GateTracker(Protocol):
     def check_server(self, timeout_s: int = 10) -> None: ...
     def experiment_id(self) -> str: ...
     def create_child_run(
-        self, name: str, parent_run_id: str | None = None, tags: Mapping[str, str] | None = None
+        self,
+        name: str,
+        parent_run_id: str | None = None,
+        tags: Mapping[str, str] | None = None,
+        *,
+        inherit_env: bool = True,
     ) -> str: ...
     def set_tags(self, run_id: str, tags: Mapping[str, str]) -> None: ...
     def log_params(self, run_id: str, params: Mapping[str, str]) -> None: ...
@@ -1905,13 +1910,18 @@ def _create_eval_run(
         short = str(cand.side.resolved["model"]).rsplit("/", 1)[-1].lower().replace(".", "")
         name = f"baseline-stock-{short}-{sample.eval_sha256[:8]}"
         tags["cxv.base_of.run_id"] = str(opts.base_of)
-        run = tracker.create_child_run(name, None, tags)
+        # top level even when $CXV_PARENT_RUN_ID is set (a stock model has no training run)
+        run = tracker.create_child_run(name, None, tags, inherit_env=False)
     else:
         assert cand_train is not None
         tags["cxv.train.run_id"] = cand_train.run_id
         tags["cxv.baseline"] = base.identity[:250]
+        # the candidate's own training parent (train_run.json), never $CXV_PARENT_RUN_ID
+        parent = str(cand_train.state.get("parent_run_id") or "")
+        if not parent:
+            raise Refused(f"{cand_train.run_id}: train_run.json records no parent_run_id")
         run = tracker.create_child_run(
-            f"l2-{cand.label}-vs-{base.label}", str(cand_train.state["parent_run_id"]), tags
+            f"l2-{cand.label}-vs-{base.label}", parent, tags, inherit_env=False
         )
     tracker.log_params(
         run,

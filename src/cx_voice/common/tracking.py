@@ -349,10 +349,19 @@ class Tracker:
         return None if self._experiment_id is None else _not_default(self._experiment_id)
 
     def create_child_run(
-        self, name: str, parent_run_id: str | None = None, tags: Mapping[str, str] | None = None
+        self,
+        name: str,
+        parent_run_id: str | None = None,
+        tags: Mapping[str, str] | None = None,
+        *,
+        inherit_env: bool = True,
     ) -> str:
-        """Create a run, child of ``parent_run_id`` or ``$CXV_PARENT_RUN_ID`` if set."""
-        parent = parent_run_id or os.environ.get(PARENT_RUN_ENV) or None
+        """Create a run, child of ``parent_run_id`` or ``$CXV_PARENT_RUN_ID`` if set.
+
+        ``inherit_env=False`` ignores ``$CXV_PARENT_RUN_ID``: with no ``parent_run_id`` the run is
+        top level whatever the environment holds (the stock baseline report, task 4.2)."""
+        env_parent = os.environ.get(PARENT_RUN_ENV) if inherit_env else None
+        parent = parent_run_id or env_parent or None
         tags = {**(tags or {}), RUN_NAME_TAG: name}
         with self._guard("create_run"):
             if parent:
