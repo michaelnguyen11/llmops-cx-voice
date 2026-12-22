@@ -1,19 +1,30 @@
-# User-level unit (systemctl --user). Template: deploy/systemd/install.sh fills in @REPO@.
-# Runs the one-GPU queue worker (ADR-011). The worker filters the environment before it starts a
-# job, so loading the whole .env here does not leak server-side secrets into jobs.
+# User-level unit (systemctl --user). Template: deploy/systemd/install.sh fills in @CHECKOUT@
+# (the stable worker checkout, never a session worktree) and @ENV_FILE@ (the repo-root .env).
+# Runs the one-GPU queue worker and its memory watchdog (ADR-011). The worker mounts @CHECKOUT@
+# as /workspace for container jobs, so jobs run the checkout's code (job.json worker_git_sha).
+# Settings and secrets come only from @ENV_FILE@, which cxv reads itself through CXV_ENV_FILE.
+# No EnvironmentFile=: it would turn empty .env keys (CXV_BASE_NAME=, CXV_SERVE_MODEL=) into
+# set-but-empty variables, which beat the code defaults and compose's --env-file, so serve
+# would never be restored after a job. The job launcher runs plain `docker` (the user manager
+# has the docker group); deploy/serve/ctl.sh still honours CXV_DOCKER_CMD from the .env.
 [Unit]
-Description=CX Voice one-GPU job queue worker
+Description=CX Voice one-GPU job queue worker (with memory watchdog)
 After=network-online.target
+# A bad .env makes the worker exit at once: stop after 5 starts in 5 minutes, not loop forever.
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
-EnvironmentFile=@REPO@/.env
-WorkingDirectory=@REPO@
-ExecStart=@REPO@/.venv/bin/cxv queue worker
-# mixed: SIGTERM the worker only (it stops the running job gracefully and restores serve),
-# then SIGKILL the whole cgroup on timeout, so job process groups never outlive the service.
+Environment=CXV_ENV_FILE=@ENV_FILE@
+WorkingDirectory=@CHECKOUT@
+ExecStart=@CHECKOUT@/.venv/bin/cxv queue worker
+# mixed: SIGTERM the worker only; it stops the running job (10 s grace), docker-kills the job's
+# containers (up to 2 x 30 s), records the job and closes its MLflow runs (bounded, ~60 s each).
+# 180 s covers that path; on timeout SIGKILL hits the rest of the cgroup (the docker client, not
+# the container, which is dockerd's child; the next worker start reconciles it).
 KillMode=mixed
-TimeoutStopSec=60
+TimeoutStopSec=180
 Restart=on-failure
 # Exit 3 means another worker holds the lock: do not restart-loop on it.
 RestartPreventExitStatus=3
