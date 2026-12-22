@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 import pytest
+import typer
 from typer.testing import CliRunner
 
 from cx_voice import __version__
@@ -35,10 +37,17 @@ def test_data_commands_exist() -> None:
         assert runner.invoke(app, ["data", name, "--help"]).exit_code == 0
 
 
+def _option_names(*path: str) -> set[str]:
+    """Option flags of a command, read from click (help text is ANSI-styled on CI)."""
+    cmd: Any = typer.main.get_command(app)  # typer vendors click: no isinstance on click types
+    for name in path:
+        cmd = cmd.commands[name]
+    return {opt for param in cmd.params for opt in (*param.opts, *param.secondary_opts)}
+
+
 def test_publish_command_exists() -> None:
-    result = runner.invoke(app, ["publish", "--help"])
-    assert result.exit_code == 0
-    assert "--no-wait" in result.stdout and "--session" in result.stdout
+    assert runner.invoke(app, ["publish", "--help"]).exit_code == 0
+    assert {"--no-wait", "--session"} <= _option_names("publish")
 
 
 def test_train_commands_exist() -> None:
