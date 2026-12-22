@@ -333,6 +333,18 @@ class GroundedCard:
     eval: gp.GroundedEval | None
 
 
+def _b2b_mix_lines(mix: Mapping[str, Any]) -> list[str]:
+    """Card lines for ``mix.voice_profile: b2b_tech`` (spec 3.4): selected rows per source."""
+    sft = (mix.get("b2b_mix") or {}).get("sft")
+    if not sft:
+        return []
+    rows = [
+        f"- {src}: {sft['after'].get(src, 0)} of {n} train rows"
+        for src, n in sorted(sft["before"].items())
+    ]
+    return ["", "## B2B technical-support selection (`mix.voice_profile`)", "", *rows]
+
+
 def _voice_keep_lines(mix: Mapping[str, Any]) -> list[str]:
     """Card lines for ``mix.voice_keep`` (spec 3.4): the keep share and the training mix before
     and after, per source. Empty when the build kept every voice conversation."""
@@ -422,6 +434,7 @@ def render_card(
         f"- `student_system_sha256`: `{m['student_system_sha256']}`",
         *_persona_lines(m.get("persona")),
         *_mlflow_lines(m.get("build", {})),
+        *_b2b_mix_lines(m.get("mix", {})),
         *_voice_keep_lines(m.get("mix", {})),
         "",
         "## Sources and licences",

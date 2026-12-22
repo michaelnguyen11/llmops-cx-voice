@@ -131,7 +131,7 @@ from cx_voice.common.schemas import (
     Turn,
     jsonl_dict,
 )
-from cx_voice.data import b2b_style
+from cx_voice.data import b2b_mix, b2b_style
 from cx_voice.data.clean import MIN_AGENT_WORDS, is_short_target, word_count
 from cx_voice.data.splits import Split as Split  # re-exported: importers keep using format
 from cx_voice.data.splits import split_key as split_key
@@ -1062,7 +1062,12 @@ def format_dataset(
             ds.eval_items += slop_eval_items(conv, rep)
         else:
             rep.excluded[f"negative_{split}"] += 1
+    b2b_record = None
+    if cfg.mix.voice_profile == "b2b_tech":  # before the mixes, so their shares hold after it
+        voice_prompts, b2b_record = _apply_b2b_mix(ds, cfg, ordered, voice_prompts, rep)
     _apply_mix(ds, cfg, voice_prompts, base_prompts, strict=strict_mix)
+    if b2b_record is not None:  # _apply_mix starts ds.mix afresh
+        ds.mix["b2b_mix"] = b2b_record
     if sft_share > 0:
         _apply_sft_mix(ds, cfg, tool_rows, eval_queries, strict=strict_mix)
     _clean_secret_asks(ds, rep)
@@ -1425,6 +1430,41 @@ def _apply_b2b_style(ds: FormattedDataset, rep: FormatReport) -> None:
     ds.mix["b2b_style_dropped"] = {
         "sft": dict(sorted(dropped.items())),
         "opsd": dict(sorted(opsd_dropped.items())),
+    }
+
+
+def _apply_b2b_mix(
+    ds: FormattedDataset,
+    cfg: DataConfig,
+    convs: Sequence[Conversation],
+    voice_prompts: list[OPSDRow],
+    rep: FormatReport,
+) -> tuple[list[OPSDRow], dict[str, Any]]:
+    """``mix.voice_profile: b2b_tech`` (:mod:`~cx_voice.data.b2b_mix`): select ``ds.sft_train`` and
+    return the in-domain OPSD voice prompts, and the rows before and after (``ds.mix["b2b_mix"]``).
+    Drops count ``skipped[<reason>.<source or kind>]``."""
+    inside = {
+        c.conversation_id: b2b_mix.in_domain(c.source, c.meta)
+        for c in convs
+        if ds.roles[c.source] == "voice"
+    }
+    before = Counter(r.source for r in ds.sft_train)
+    fit: list[SFTRow] = []
+    for row in ds.sft_train:
+        ok = inside[_conversation_of(row.id)]
+        reason = b2b_mix.drop_reason(row) if ok else "b2b_domain"
+        if reason is None:
+            fit.append(row)
+        else:
+            rep.skipped[f"{reason}.{row.source}"] += 1
+    ds.sft_train, capped = b2b_mix.cap_rows(fit, cfg.split.seed)
+    rep.skipped.update(capped)
+    prompts = [p for p in voice_prompts if inside[_conversation_of(p.id)]]
+    for p in voice_prompts:
+        rep.skipped[f"b2b_domain_opsd.{p.source}"] += not inside[_conversation_of(p.id)]
+    return prompts, {
+        "sft": {"before": dict(before), "after": dict(Counter(r.source for r in ds.sft_train))},
+        "opsd": {"before": len(voice_prompts), "after": len(prompts)},
     }
 
 

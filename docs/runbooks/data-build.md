@@ -359,6 +359,19 @@ task 1.6) runs last, on `sft/train` only. Check: every data file except `sft/tra
 rows counted in `skipped.contact_target` (each removed target has a `contact_spans` match), order kept.
 Expected on v3g: 17,316 → 17,286 (twitter −22, abcd −8).
 
+## B2B technical-support mix (`configs/data/voice-b2b.yaml`, task 1.6)
+
+`mix.voice_profile: b2b_tech` keeps the `train` voice rows that fit B2B technical support (spec 3.4,
+`cx_voice.data.b2b_mix`): on the stored v1 scores about 3,600 rows (abcd about 2,500, ubuntu 1,100,
+the rest twitter) where tw50 has 27,855. The manifest's `mix.b2b_mix` has the exact counts. ABCD
+rows keep their "online clothing retailer" system prompt (`source_context.yaml`). Same score
+store as tw50, so `--stored-only` makes no judge call. Eval still holds the full source mix: read
+the B2B slice (`cx_voice.data.b2b_slice`) next to the overall numbers.
+
+```bash
+uv run cxv data build --config configs/data/voice-b2b.yaml --eval-version <new E> --stored-only --no-publish --out-dir <dir>
+```
+
 ## Voice-only tw50 (`configs/data/voice-tw50.yaml`, task 1.6)
 
 The owner adopted the half-Twitter recipe (`mix.voice_keep: {twitter: 0.47}`, ADR-021) on 2026-12-22 and chose a voice-only dataset for promotion: no `grounded:` block, no multidoc2dial source, so approval does not wait for a final grounded eval. The config is `grounded-pilot-tw50.yaml` minus those two parts.
