@@ -31,7 +31,7 @@ Every change references a task ID (for example `1.3`) and the FR it serves.
 
 While working, run the tests for what you changed, once; run the full check once at the end (the suite is large, so re-running passing tests only costs time). End with what is still weak or what you could not check.
 
-Push your branch and merge your own PR once CI is green and an independent review (the `architect` subagent) approves; never push anything after the approval. Say in your report when you published to the Hub, approved a dataset or moved an alias, since those change what others see.
+Every PR gets an independent review in a separate reviewer session (a new Claude Code session started for that PR, working from `REVIEW.md`), not the Claude PR review on GitHub. The author fixes what the reviewer finds and the reviewer re-checks; once CI is green and the reviewer session approves the current head, the author merges. Never push anything after the approval. Say in your report when you published to the Hub, approved a dataset or moved an alias, since those change what others see.
 
 ## Commands
 
