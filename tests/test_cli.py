@@ -81,9 +81,9 @@ def test_set_stage_rejects_unknown_stage() -> None:
 
 
 def test_gate_run_options_are_explicit_evidence_pointers() -> None:
-    result = runner.invoke(app, ["gate", "run", "--help"])
-    assert result.exit_code == 0
-    for opt in (
+    assert runner.invoke(app, ["gate", "run", "--help"]).exit_code == 0
+    opts = _option_names("gate", "run")
+    assert {
         "--candidate",
         "--champion",
         "--brand-swap-report",
@@ -92,7 +92,6 @@ def test_gate_run_options_are_explicit_evidence_pointers() -> None:
         "--champion-frozen-gen-dir",
         "--l2-run",
         "--calibration-run",
-    ):
-        assert opt in result.output
-    assert "threshold" not in result.output.lower().replace("thresholds.yaml", "")
+    } <= opts
+    assert not any("threshold" in o for o in opts)  # thresholds come only from thresholds.yaml
     assert runner.invoke(app, ["gate", "run", "--candidate", "c"]).exit_code == 2  # usage error
