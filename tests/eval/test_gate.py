@@ -73,11 +73,15 @@ def _write(path: Path, doc: Any) -> None:
 def _generation(
     gen: Path, run_id: str, adapter: Path, sha: str, replies: dict[str, str] | None = None
 ) -> None:
+    ids = [EXEMPT_ID, "abcd:1#1", "abcd:2#2"]
+    if sha == frozen_exempt.FROZEN_V3H_TEST_SHA256:  # the frozen file in full: 1134 items
+        ids += sorted(frozen_exempt.load()[1].keys() - set(ids))
+        ids += [f"abcd:fill{k}#1" for k in range(frozen_exempt.FROZEN_V3H_TEST_ITEMS - len(ids))]
     items = [
         {"id": i, "reference": "ref", "context": [{"role": "user", "content": f"q {i}"}]}
-        for i in (EXEMPT_ID, "abcd:1#1", "abcd:2#2")
+        for i in ids
     ]
-    _write(gen / "items.json", {"eval_sha256": sha, "n": 3, "items": items})
+    _write(gen / "items.json", {"eval_sha256": sha, "n": len(items), "items": items})
     rows = [
         {
             "messages": [*it["context"], {"role": "assistant", "content": "x"}],
@@ -112,13 +116,33 @@ def _train_run(runs: Path, run_id: str, parent: str, **over: Any) -> Path:
     return adapter.resolve()
 
 
-def _l2_report(**over: Any) -> dict[str, Any]:
+_CAND_ADAPTER: list[Path] = []
+
+
+def _l2_report(adapter: Path | None = None, **over: Any) -> dict[str, Any]:
     check = {"pass": True, "rule": "r", "point": 0.0, "ci95": [-0.1, 0.1]}
     return {
         "format": gate.L2_FORMAT,
-        "candidate": {"identity": "i", "run_id": CAND},
-        "baseline": {"identity": "base:Qwen/Qwen3.5-4B@851bf6e8", "kind": "stock"},
-        "eval": {"file": "eval-v3.jsonl", "sha256": EVAL_SHA},
+        "candidate": {"identity": "i", "run_id": CAND, "adapter": str(adapter or _CAND_ADAPTER[0])},
+        "baseline": {
+            "identity": "base:Qwen/Qwen3.5-4B@851bf6e8aabb",
+            "kind": "stock",
+            "run_id": None,
+            "base_model": {"model": "Qwen/Qwen3.5-4B", "model_revision": "851bf6e8aabb"},
+        },
+        "eval": {"file": "eval-v3.jsonl", "sha256": EVAL_SHA, "pinned_sha256": EVAL_SHA},
+        "decoding_tag": "greedy",
+        "reply_view": "raw",
+        "rules": {
+            "stock_superiority": True,
+            "drop_rule_vs_stock": True,
+            "thresholds": {
+                "human_likeness_ci": 0.95,
+                "correctness_drop_max": 0.0,
+                "policy_drop_max": 0.0,
+                "min_pairs": 300,
+            },
+        },
         "judge": {
             "backend": "anthropic",
             "model": "claude-test",
@@ -143,6 +167,7 @@ def _l2_tags(**over: str) -> dict[str, str]:
         "cxv.judge.backend": "anthropic",
         "cxv.judge.model": "claude-test",
         "cxv.judge.hl_system_sha256": "hl1",
+        "cxv.judge.cp_system_sha256": "cp1",
         **over,
     }
 
@@ -153,9 +178,23 @@ def _cal_tags(**over: str) -> dict[str, str]:
         "cxv.eval": "calibrate",
         "cxv.calibrate.pass": "true",
         "cxv.calibrate.scope": "pairwise",
+        "cxv.calibrate.complete": "true",
+        "cxv.judge.prompt_version": "2",
         "cxv.judge.backend": "anthropic",
         "cxv.judge.model": "claude-test",
         "cxv.judge.hl_system_sha256": "hl1",
+        **over,
+    }
+
+
+def _cal_doc(**over: Any) -> dict[str, Any]:
+    return {
+        "format": gate.CALIBRATE_FORMAT,
+        "pass": True,
+        "judge": {"backends": ["anthropic"]},
+        "n_pairs": 100,
+        "n_missing": 0,
+        "human": {"alpha": 0.7, "ceiling_limited": False},
         **over,
     }
 
@@ -190,6 +229,8 @@ def _ifeval(runs: Path, name: str, score: float, adapter: Path | None) -> None:
     out = ifeval.ifeval_dir(runs, name) / f"{ifeval.REVISION[:12]}-t{ifeval.MAX_TOKENS}"
     doc = {
         "adapter": str(adapter) if adapter else None,
+        "status": "finished",
+        "n": 541,
         "scores": {ifeval.GATE_METRIC: score},
         "mlflow_run_id": f"mlf-{name}",
     }
@@ -230,6 +271,7 @@ def world(tmp_path: Path) -> World:
     parent = tracker.start_cycle("train-parent")
     tracker.set_tags(parent, {"cxv.dataset_approved": "true", "cxv.experiment_only": "false"})
     cand = _train_run(runs, CAND, parent)
+    _CAND_ADAPTER[:] = [cand]
     champ = _train_run(runs, CHAMP, parent, experiment_only=True)
     th = load_gates(REPO / gate.THRESHOLDS_REL, env={"CXV_JUDGE_MODEL": "claude-test"})
     _generation(runs / CAND / "generate", CAND, cand, EVAL_SHA)
@@ -247,7 +289,7 @@ def world(tmp_path: Path) -> World:
     l2 = tracker.create_child_run("l2", tags=_l2_tags())
     tracker.log_dict(l2, _l2_report(), gate.L2_ARTIFACT)
     cal = tracker.create_child_run("cal", tags=_cal_tags())
-    cal_doc = {"format": gate.CALIBRATE_FORMAT, "pass": True, "judge": {"backends": ["anthropic"]}}
+    cal_doc = _cal_doc()
     tracker.log_dict(cal, cal_doc, gate.CALIBRATE_ARTIFACT)
     prefix = f"{SHA}:runs/{CAND}"
     hub.files[f"{prefix}/lineage.json"] = json.dumps(LINEAGE)
@@ -305,13 +347,27 @@ def test_pass_registers_and_sets_candidate(world: World) -> None:
     assert "stock" in summary and "l1.hard_limits" in summary
 
 
-def test_rerun_is_idempotent(world: World) -> None:
+def test_rerun_registers_nothing_and_is_logged(world: World) -> None:
     _, first = run(world)
     code, second = run(world)
-    assert code == 0 and second["rerun"] is True
-    assert second["version"] == first["version"]
-    assert second["gate_run_id"] == first["gate_run_id"]
-    assert len(versions(world)) == 1 and len(gate_runs(world)) == 1
+    assert code == 0 and second["rerun_of"] == first["gate_run_id"]
+    assert second["version"] == first["version"] and len(versions(world)) == 1
+    assert second["gate_run_id"] != first["gate_run_id"] and len(gate_runs(world)) == 2
+    tags = world.tracker.get_run_tags(second["gate_run_id"])
+    assert tags["cxv.gate.rerun_of"] == first["gate_run_id"]
+    # the version still names the first gate run
+    version_tags = world.tracker.get_version_tags("qwen35-4b", first["version"])
+    assert version_tags["cxv.gate.run_id"] == first["gate_run_id"]
+
+
+def test_alias_elsewhere_logs_a_new_gate_run_then_moves_alias(world: World) -> None:
+    _, first = run(world)
+    world.tracker.client.delete_registered_model_alias("cx-voice-qwen35-4b", "candidate")
+    code, second = run(world)
+    assert code == 0 and second["rerun_of"] is None
+    assert world.tracker.get_alias("qwen35-4b", "candidate") == first["version"]
+    tags = world.tracker.get_version_tags("qwen35-4b", first["version"])
+    assert tags["cxv.gate.run_id"] == second["gate_run_id"] != first["gate_run_id"]
 
 
 def test_rerun_with_changed_version_tags_refused(world: World) -> None:
@@ -470,7 +526,7 @@ def test_slop_champion_zero_needs_candidate_zero(world: World) -> None:
 def test_slop_different_eval_sha_refused(world: World) -> None:
     _generation(world.opts.champion_frozen_gen_dir, CHAMP, world.adapters["champ"], EVAL_SHA)
     code, out = run(world)
-    assert code == 3 and "eval sha256 differs" in out["error"]
+    assert code == 3 and "in full" in out["error"]  # the frozen file is the only slop eval
 
 
 # --- tool-call validity and IFEval ------------------------------------------------------------
@@ -571,22 +627,36 @@ def test_brand_swap_evidence_mismatch_refused(
     assert versions(world) == []
 
 
-@pytest.mark.parametrize(("offset", "want"), [(0, 0), (1, 0), (-1, 3)])
-def test_filter_floor_boundary(world: World, offset: int, want: int) -> None:
-    n = gate.filter_number(MIN_CERTIFIED_FILTER_VERSION) + offset
-    _edit_brand(world, lambda d: d["filter"].update({"version": f"of-{n}"}))
+@pytest.mark.parametrize(
+    ("where", "want"),
+    [("floor", 0), ("current", 0), ("below_floor", 3), ("above_current", 3), ("garbage", 3)],
+)
+def test_filter_floor_boundary(world: World, where: str, want: int) -> None:
+    floor = gate.filter_number(MIN_CERTIFIED_FILTER_VERSION)
+    current = gate.filter_number(FILTER_VERSION)
+    version = {
+        "floor": f"of-{floor}",
+        "current": f"of-{current}",
+        "below_floor": f"of-{floor - 1}",
+        "above_current": f"of-{current + 1}",
+        "garbage": "garbage",
+    }[where]
+    _edit_brand(world, lambda d: d["filter"].update({"version": version}))
     code, out = run(world)
     assert code == want, out
-    if want == 3:
+    if where == "below_floor":
         assert "older than" in out["error"]
+    if where == "above_current":
+        assert "newer than" in out["error"]
 
 
 def test_version_tag_is_the_reports_filter_version(world: World) -> None:
-    _edit_brand(world, lambda d: d["filter"].update({"version": "of-99"}))
+    floor = MIN_CERTIFIED_FILTER_VERSION
+    _edit_brand(world, lambda d: d["filter"].update({"version": floor}))
     code, out = run(world)
     assert code == 0
     tags = world.tracker.get_version_tags("qwen35-4b", out["version"])
-    assert tags["cxv.filter_version"] == "of-99"
+    assert tags["cxv.filter_version"] == floor
 
 
 # --- L2 and calibration -------------------------------------------------------------------------
@@ -599,7 +669,8 @@ def _l2(w: World, report: dict[str, Any] | None = None, **tags: str) -> None:
 
 
 def test_l2_failed_check_fails(world: World) -> None:
-    bad = _l2_report(checks={"policy": {"pass": False}}, **{"pass": False})
+    checks = {k: {"pass": k != "policy"} for k in gate.L2_CHECKS}
+    bad = _l2_report(checks=checks, **{"pass": False})
     _l2(world, bad, **{"cxv.l2.pass": "false"})
     code, out = run(world)
     assert code == 2 and "policy" in check(out, "l2")["detail"]
@@ -646,7 +717,7 @@ def test_l2_judge_model_differs_from_thresholds_refused(world: World) -> None:
 
 
 def test_l2_baseline_run_is_recorded(world: World) -> None:
-    base = {"identity": f"run:{CHAMP}", "kind": "run"}
+    base = {"identity": f"run:{CHAMP}", "kind": "run", "run_id": CHAMP}
     _l2(world, _l2_report(baseline=base))
     code, out = run(world)
     assert code == 0 and check(out, "l2")["evidence"]["baseline_kind"] == "run"
@@ -656,8 +727,7 @@ def test_l2_baseline_run_is_recorded(world: World) -> None:
 
 def _cal(w: World, doc: dict[str, Any] | None = None, **tags: str) -> None:
     run_id = w.tracker.create_child_run("cal2", tags=_cal_tags(**tags))
-    default = {"format": gate.CALIBRATE_FORMAT, "pass": True, "judge": {"backends": ["anthropic"]}}
-    w.tracker.log_dict(run_id, doc or default, gate.CALIBRATE_ARTIFACT)
+    w.tracker.log_dict(run_id, doc or _cal_doc(), gate.CALIBRATE_ARTIFACT)
     w.opts = replace(w.opts, calibration_run=run_id)
 
 
@@ -697,9 +767,216 @@ def test_calibration_artifact_missing_not_evaluated(world: World) -> None:
 # --- decision ---------------------------------------------------------------------------------
 
 
+def test_decide_refuses_non_boolean_values() -> None:
+    ok = gate.Check("a", True, "")
+    for odd in ("true", 1, {"pass": True}):
+        code, why = gate.decide([ok, gate.Check("odd", odd, "")])  # type: ignore[arg-type]
+        assert code == 3 and "odd" in why
+
+
 def test_decide_orders_refused_before_failed() -> None:
     ok, bad, none = gate.Check("a", True, ""), gate.Check("b", False, ""), gate.Check("c", None, "")
     assert gate.decide([ok])[0] == 0
     assert gate.decide([ok, bad])[0] == 2
     assert gate.decide([ok, bad, none])[0] == 3
     assert "c" in gate.decide([none])[1]
+
+
+# --- review round: comparison model, L2 rules, calibration, frozen evidence ----------------------
+
+
+def _alias_champion(w: World, run_id: str) -> None:
+    """A registry champion version whose training run is ``run_id``."""
+    t = w.tracker
+    lineage = gate.LineageRecord(
+        **{k: LINEAGE[k] for k in gate.LineageRecord.model_fields if k in LINEAGE}
+    )
+    v = t.register_version("qwen35-4b", "acme/r", "f" * 40, lineage, "c")
+    t.set_version_tags("qwen35-4b", v, {"cxv.train.run_id": run_id})
+    t.client.set_registered_model_alias("cx-voice-qwen35-4b", "champion", v)
+
+
+def test_champion_declared_without_alias(world: World) -> None:
+    code, out = run(world)
+    assert code == 0
+    report = world.tracker.load_json_artifact(out["gate_run_id"], "gate/report.json")
+    assert report["champion"]["source"] == "declared"
+    assert world.tracker.get_run_tags(out["gate_run_id"])["cxv.gate.champion_source"] == "declared"
+    assert "declared" in gate.render_summary(report)
+
+
+def test_champion_alias_must_match(world: World) -> None:
+    _alias_champion(world, "sft-20260101T000000Z-cccccc")
+    code, out = run(world)
+    assert code == 3 and "registry champion" in out["error"]
+    assert gate_runs(world) == []
+
+
+def test_champion_alias_match_is_recorded(world: World) -> None:
+    _alias_champion(world, CHAMP)
+    code, out = run(world)
+    assert code == 0
+    tags = world.tracker.get_run_tags(out["gate_run_id"])
+    assert tags["cxv.gate.champion_source"] == "alias"
+
+
+def _edit_l2(w: World, edit: Callable[[dict[str, Any]], None], **tags: str) -> None:
+    doc = _l2_report()
+    edit(doc)
+    _l2(w, doc, **tags)
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda d: d["rules"]["thresholds"].update({"min_pairs": 10}),
+        lambda d: d["rules"]["thresholds"].pop("policy_drop_max"),
+        lambda d: d["rules"].update({"stock_superiority": False}),
+        lambda d: d["rules"].update({"drop_rule_vs_stock": False}),
+        lambda d: d.update({"decoding_tag": "t0.7-p0.9-s42"}),
+        lambda d: d.update({"reply_view": "filtered"}),
+        lambda d: d["candidate"].update({"adapter": "/elsewhere"}),
+        lambda d: d["checks"].pop("policy"),
+        lambda d: d["eval"].update({"pinned_sha256": None}),
+        lambda d: d["eval"].update({"pinned_sha256": "0" * 64}),
+        lambda d: d["baseline"]["base_model"].update({"model_revision": "other"}),
+        lambda d: d["baseline"].update({"kind": "run", "run_id": "sft-20260101T000000Z-cccccc"}),
+        lambda d: d["judge"].update({"cp_system_sha256": "cp-other"}),
+    ],
+    ids=[
+        "thresholds",
+        "thresholds-key",
+        "superiority",
+        "drop-rule",
+        "decoding",
+        "view",
+        "adapter",
+        "check-missing",
+        "unpinned",
+        "pin-differs",
+        "stock-revision",
+        "baseline-other-run",
+        "cp-sha",
+    ],
+)
+def test_l2_rule_and_identity_mismatch_refused(
+    world: World, edit: Callable[[dict[str, Any]], None]
+) -> None:
+    _edit_l2(world, edit)
+    code, out = run(world)
+    assert code == 3 and out["status"] == "refused", out
+    assert versions(world) == []
+
+
+@pytest.mark.parametrize(
+    "tags",
+    [
+        {"cxv.calibrate.complete": "false"},
+        {"cxv.calibrate.scope": "grounded"},
+        {"cxv.judge.prompt_version": "1"},
+    ],
+)
+def test_calibration_tags_refused(world: World, tags: dict[str, str]) -> None:
+    _cal(world, **tags)
+    code, out = run(world)
+    assert code == 3 and "calibration" in out["error"]
+
+
+def test_calibration_complete_tag_absent_refused(world: World) -> None:
+    run_id = world.tracker.create_child_run("cal3", tags=_cal_tags())
+    world.tracker.set_tags(run_id, {"cxv.calibrate.complete": ""})
+    world.tracker.log_dict(run_id, _cal_doc(), gate.CALIBRATE_ARTIFACT)
+    world.opts = replace(world.opts, calibration_run=run_id)
+    code, out = run(world)
+    assert code == 3 and "complete" in out["error"]
+
+
+@pytest.mark.parametrize("over", [{"n_missing": 1}, {"n_pairs": 99}])
+def test_calibration_counts_refused(world: World, over: dict[str, Any]) -> None:
+    _cal(world, _cal_doc(**over))
+    code, _ = run(world)
+    assert code == 3
+
+
+def test_calibration_evidence_and_summary(world: World) -> None:
+    _cal(world, _cal_doc(human={"alpha": 0.55, "ceiling_limited": True}))
+    code, out = run(world)
+    assert code == 0
+    ev = check(out, "calibration")["evidence"]
+    assert ev["cp_calibrated"] is False
+    assert ev["human_alpha"] == 0.55 and ev["human_ceiling_limited"] is True
+    report = world.tracker.load_json_artifact(out["gate_run_id"], "gate/report.json")
+    summary = gate.render_summary(report)
+    assert "cp_calibrated=False" in summary and "0.55" in summary
+
+
+def test_frozen_evidence_must_be_the_whole_file(world: World) -> None:
+    frozen, sha = world.opts.frozen_gen_dir, frozen_exempt.FROZEN_V3H_TEST_SHA256
+    items = json.loads((frozen / "items.json").read_text())
+    short = {**items, "items": items["items"][:-1]}
+    _write(frozen / "items.json", short)
+    code, out = run(world)
+    assert code == 3 and "in full" in out["error"]
+    # an excluded id missing (same count)
+    swapped = [dict(i) for i in items["items"]]
+    swapped[0]["id"] = "abcd:other#1"
+    _write(frozen / "items.json", {**items, "items": swapped})
+    code, out = run(world)
+    assert code == 3 and "excluded ids missing" in out["error"]
+    assert items["eval_sha256"] == sha
+
+
+def test_generation_state_and_items_must_name_the_same_eval(world: World) -> None:
+    state_path = world.run_dir / "generate" / "state.json"
+    state = json.loads(state_path.read_text())
+    _write(state_path, {**state, "eval_sha256": "f" * 64})
+    code, out = run(world)
+    assert code == 3 and "different eval" in out["error"]
+
+
+def test_precondition_missing_parent_refused(world: World) -> None:
+    _set_state(world, parent_run_id=None)
+    code, out = run(world)
+    assert code == 3 and "parent_run_id" in out["error"]
+
+
+def test_ifeval_unfinished_or_different_n(world: World) -> None:
+    _ifeval(world.runs, CAND, 0.70, world.adapters["cand"])
+    path = next((world.runs / "eval-ifeval" / CAND).rglob("result.json"))
+    doc = json.loads(path.read_text())
+    _write(path, {**doc, "status": "running"})
+    code, out = run(world)
+    assert code == 3 and check(out, "l1.ifeval")["pass"] is None
+    _write(path, {**doc, "n": 100})
+    code, out = run(world)
+    assert code == 3 and "n differs" in out["error"]
+
+
+def test_tool_validity_records_n_tool(world: World) -> None:
+    _, out = run(world)
+    assert check(out, "l1.tool_call_validity")["evidence"]["n_tool"] == 100
+
+
+def test_refused_decision_is_logged_with_reasons(world: World) -> None:
+    for p in (world.runs / "eval-ifeval" / CAND).rglob("result.json"):
+        p.unlink()
+    code, out = run(world)
+    assert code == 3
+    (gate_run,) = gate_runs(world)
+    assert gate_run.data.tags["cxv.gate.status"] == "refused"
+    assert "l1.ifeval" in gate_run.data.tags["cxv.gate.reasons"]
+    assert gate_run.data.tags["cxv.gate.pass"] == "false"
+    assert out["gate_run_id"] == gate_run.info.run_id
+
+
+def test_gate_run_is_failed_when_logging_breaks(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(*_a: Any, **_k: Any) -> None:
+        raise RuntimeError("log failed")
+
+    monkeypatch.setattr(world.tracker, "log_dict", boom)
+    with pytest.raises(RuntimeError):
+        run(world)
+    (gate_run,) = gate_runs(world)
+    assert gate_run.info.status == "FAILED"

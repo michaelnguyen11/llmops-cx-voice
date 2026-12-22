@@ -5,11 +5,12 @@ The gate collects evidence and decides; it runs no GPU job and no judge call. Pr
 ## Inputs (candidate C, champion K: train run ids, both finished)
 
 1. `cxv train finish C` (pushes the adapter; the gate refuses an unpushed run, `--allow-unapproved-dataset` runs, and partial data).
-2. `cxv train generate C` for the final adapter (`$CXV_RUNS_DIR/C/generate/`), and the same on the frozen v3h test file for C and K (`--frozen-gen-dir`, `--champion-frozen-gen-dir`).
-3. `drift.py plan --base` / `score` (baseline `base`); the report names C's adapter.
-4. `eval ifeval --run C` and `eval ifeval --run C --base`.
-5. `brand_swap score ... --champion-*` with K's replies (`--brand-swap-report`).
-6. `cxv eval l2` for C (`--l2-run`) and a passing `cxv eval calibrate` of the same judge (`--calibration-run`).
+2. `cxv train generate C` for the final adapter (`$CXV_RUNS_DIR/C/generate/`).
+3. The frozen v3h dirs for C and K (`--frozen-gen-dir`, `--champion-frozen-gen-dir`). `cxv train generate` cannot make them: it generates on the run's own eval file and has no option to name another. Today they are made by hand, as the R7 and tw50 runs did: run the queued `swift infer` on the frozen v3h test file (sha256 `2acbb674...`, 1134 items) with the run's final adapter, and write `items.json`, `replies.jsonl` and `state.json` (`run_id`, `adapter`, `finished`, `eval_sha256`) in the layout of a generate dir. The gate refuses a dir that is not the whole file or not that run's final adapter. Follow-up: an `--eval-file` option for `cxv train generate` (task 2.2) so the dirs are produced by the command.
+4. `drift.py plan --base` / `score` (baseline `base`); the report names C's adapter.
+5. `eval ifeval --run C` and `eval ifeval --run C --base`.
+6. `brand_swap score ... --champion-*` with K's replies (`--brand-swap-report`).
+7. `cxv eval l2` for C (`--l2-run`; greedy, raw replies, pinned eval file, baseline the stock base model or K) and a complete, passing `cxv eval calibrate` of the same judge and prompt version (`--calibration-run`). The calibration covers the pairwise human-likeness judge only; the correctness and policy rubric is not calibrated yet.
 
 ## Run
 

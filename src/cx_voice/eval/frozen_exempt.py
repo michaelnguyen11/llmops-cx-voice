@@ -47,6 +47,9 @@ from cx_voice.data.format import secret_drop_reason
 RULE_VERSION: Final = "frozen-secret-exempt-1"
 EXEMPT_REASONS: Final = frozenset({"target", "history", "abcd_mention"})
 FROZEN_V3H_TEST_SHA256: Final = "2acbb67467ca6f0bacbfc4b9c0a93c262a68b7d5bdb7e9d9c7caf19536c9ab38"
+FROZEN_V3H_TEST_ITEMS: Final = 1134
+"""Rows of the frozen v3h test file (``wc -l`` of the file with that sha256; the header of the
+exclusion list says ``44/1134``)."""
 EXEMPT_PATH: Final = (
     Path(__file__).resolve().parents[3] / "resources/eval_holdout/v3h-test-secret-exempt.ids"
 )
