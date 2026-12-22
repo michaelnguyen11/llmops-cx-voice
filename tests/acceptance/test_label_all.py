@@ -6,7 +6,8 @@ the MLflow run of that build is checked too (reads ``MLFLOW_TRACKING_URI`` and i
 from the environment).
 
 Done means (owner, 2026-12-22):
-1. every eligible train turn was sent, and each one is labelled or counted under a failure reason;
+1. every eligible turn (train, and the test / eval turns the config resplits from it) was
+   sent, and each one is labelled or counted under a failure reason;
 2. failures stay at or under ``MAX_FAILURE_SHARE`` (the 300-turn pilot had 0);
 3. ``build.grounded.label`` is in the manifest, and the MLflow run carries the ``label.*``
    metrics and the ``cxv.session`` / ``cxv.task`` / ``cxv.pr`` tags;
@@ -27,6 +28,7 @@ import pytest
 MAX_FAILURE_SHARE = 0.01
 REPORT = Path(__file__).resolve().parents[2] / "reports" / "data" / "grounded-label-full.md"
 RUN_CONTEXT_TAGS = ("cxv.session", "cxv.task", "cxv.pr")
+LABEL_SPLITS = ["train", "test", "eval"]
 
 BUILD_DIR = os.environ.get("CXV_ACCEPT_BUILD_DIR")
 pytestmark = pytest.mark.skipif(
@@ -55,21 +57,24 @@ def label(manifest: dict[str, Any]) -> dict[str, Any]:
 
 def test_full_run_not_a_pilot(label: dict[str, Any]) -> None:
     assert label["label_limit"] is None, "a --label-limit pilot, not the --label-all run"
-    assert label["label_splits"] == ["train"]
+    # grounded-pilot.yaml resplits train into test / eval, so the build labels all three.
+    assert label["label_splits"] == LABEL_SPLITS
     assert label["cache_only"] is False, "a --label-cache-only rebuild, not a labelling run"
 
 
 def test_every_eligible_turn_accounted_for(label: dict[str, Any]) -> None:
     assert label["pool"] > 0
-    assert label["sent"] == label["pool"], "some eligible train turns were never sent"
+    assert label["sent"] == label["pool"], "some eligible turns were never sent"
     failed = sum(label["failures"].values())
     assert label["labelled"] + failed == label["sent"], "turns lost without a failure reason"
-    train = label["by_split"]["train"]
-    assert (train["pool"], train["sent"], train["labelled"]) == (
-        label["pool"],
-        label["sent"],
-        label["labelled"],
-    )
+    by_split = label["by_split"]
+    for split in LABEL_SPLITS:
+        s = by_split[split]
+        assert s["pool"] > 0, f"no eligible {split} turns"
+        assert s["sent"] == s["pool"], f"some eligible {split} turns were never sent"
+        assert s["labelled"] <= s["sent"]
+    for key in ("pool", "sent", "labelled"):
+        assert sum(by_split[s][key] for s in LABEL_SPLITS) == label[key], f"{key} split sums"
 
 
 def test_failures_under_threshold(label: dict[str, Any]) -> None:
