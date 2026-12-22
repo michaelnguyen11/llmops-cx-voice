@@ -651,9 +651,39 @@ def gate_run(candidate: Annotated[str, typer.Option()]) -> None:
 
 
 @app.command("publish")
-def publish() -> None:
-    """Merge with `swift export`, push adapter/ and merged/ to the Hub at tag vK."""
-    _todo("publish", "5.1")
+def publish(
+    wait: Annotated[
+        bool, typer.Option("--wait/--no-wait", help="Wait for the queued swift export")
+    ] = True,
+    session: Annotated[
+        str | None, typer.Option(help="Tag cxv.session (default: env CXV_SESSION)")
+    ] = None,
+    task: Annotated[
+        str | None, typer.Option(help="Tag cxv.task (default: env CXV_TASK, else 5.1)")
+    ] = None,
+    pr: Annotated[str | None, typer.Option(help="Tag cxv.pr (default: env CXV_PR)")] = None,
+) -> None:
+    """Merge the `candidate` with `swift export` (queued), push adapter/, merged/ and the model
+    card to the model repo as tag vK, set the MLflow version tags hub_tag and hub_model_revision.
+
+    A queue worker must be running. Rerun to resume; `--no-wait` returns the export job id.
+    """
+    from cx_voice.common.hub import HubClient
+    from cx_voice.common.tracking import Tracker
+    from cx_voice.publish import model as pub
+
+    settings = _settings()
+    deps = pub.PublishDeps(
+        settings=settings,
+        hub=HubClient(settings.hf_token.get_secret_value()),
+        tracker=Tracker(settings),
+        queue=_queue(settings),
+        repo=Path(__file__).resolve().parents[2],
+        base_name=os.environ.get("CXV_BASE_NAME", DEFAULT_BASE_NAME),
+        environ=os.environ,
+    )
+    code, payload = pub.run_publish(deps, pub.PublishOptions(wait, session, task, pr), _err)
+    _emit(payload, code)
 
 
 @serve_app.command("set-stage")

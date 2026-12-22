@@ -131,3 +131,16 @@ def test_list_files_pins_the_revision() -> None:
     api.list_repo_files.return_value = ["a", "sft/b"]
     assert HubClient("tok", api).list_files("a/b", "dataset", "abc") == ["a", "sft/b"]
     assert api.list_repo_files.call_args.kwargs["revision"] == "abc"
+
+
+def test_is_private_and_commit_title() -> None:
+    api = MagicMock()
+    api.repo_info.return_value = SimpleNamespace(private=True)
+    api.list_repo_commits.return_value = [SimpleNamespace(title="v1: msg")]
+    hub = HubClient("tok", api)
+    assert hub.is_private("acme/x", "model") is True
+    api.repo_info.return_value = SimpleNamespace(private=False)
+    assert hub.is_private("acme/x", "model") is False
+    assert hub.commit_title("acme/x", "model", "main") == "v1: msg"
+    api.list_repo_commits.return_value = []
+    assert hub.commit_title("acme/x", "model", "main") == ""

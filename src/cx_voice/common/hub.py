@@ -98,6 +98,14 @@ class HubClient:
     def repo_exists(self, repo_id: str, repo_type: RepoType) -> bool:
         return bool(self.api.repo_exists(repo_id, repo_type=repo_type))
 
+    def is_private(self, repo_id: str, repo_type: RepoType) -> bool:
+        return bool(self.api.repo_info(repo_id, repo_type=repo_type).private)
+
+    def commit_title(self, repo_id: str, repo_type: RepoType, revision: str) -> str:
+        """Title (first message line) of the commit at ``revision``; ``""`` if it has none."""
+        commits = self.api.list_repo_commits(repo_id, repo_type=repo_type, revision=revision)
+        return str(commits[0].title) if commits else ""
+
     def list_tags(self, repo_id: str, repo_type: RepoType) -> list[str]:
         """Names of all tags of the repo."""
         refs = self.api.list_repo_refs(repo_id, repo_type=repo_type)

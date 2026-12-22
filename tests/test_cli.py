@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 import pytest
+import typer
 from typer.testing import CliRunner
 
 from cx_voice import __version__
@@ -13,13 +15,12 @@ from cx_voice.cli import app
 runner = CliRunner()
 
 # Queue commands (tests/ops/test_cli_queue.py) and data build/approve (tests/data/test_publish.py)
-# are implemented; the rest are stubs.
+# and publish (tests/publish/) are implemented; the rest are stubs.
 SPEC_COMMANDS = [
     ["eval", "l1", "--candidate", "c"],
     ["eval", "l2", "--candidate", "c", "--baseline", "b"],
     ["eval", "calibrate", "--labels", "l.jsonl"],
     ["gate", "run", "--candidate", "c"],
-    ["publish"],
     ["serve", "set-stage", "uat", "v1"],
     ["feedback", "export", "--since", "2026-12-01"],
 ]
@@ -34,6 +35,19 @@ def test_version() -> None:
 def test_data_commands_exist() -> None:
     for name in ("build", "approve"):
         assert runner.invoke(app, ["data", name, "--help"]).exit_code == 0
+
+
+def _option_names(*path: str) -> set[str]:
+    """Option flags of a command, read from click (help text is ANSI-styled on CI)."""
+    cmd: Any = typer.main.get_command(app)  # typer vendors click: no isinstance on click types
+    for name in path:
+        cmd = cmd.commands[name]
+    return {opt for param in cmd.params for opt in (*param.opts, *param.secondary_opts)}
+
+
+def test_publish_command_exists() -> None:
+    assert runner.invoke(app, ["publish", "--help"]).exit_code == 0
+    assert {"--no-wait", "--session"} <= _option_names("publish")
 
 
 def test_train_commands_exist() -> None:
