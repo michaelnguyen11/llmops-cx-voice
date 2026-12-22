@@ -101,7 +101,8 @@ creating an MLflow run until `--extra-calls` covers the shortfall.
   The ledger flock is held for the whole judging of a side, **including while a batch is
   polled** (minutes to hours): any other gate run exits 1 with "another judge run holds the
   call ledger" meanwhile. Wait and re-run. (`cxv eval select` uses its own `eval-select/`
-  ledger and does not contend.)
+  ledger and does not contend; `cxv eval calibrate` judging into the gate store uses this same
+  `calls.json` and lock, so it does.)
 - Untraced verdicts: when a trace export fails, the verdicts already stored without a trace are
   listed in `judge-<digest>/untraced.json` (re-read and merged under `untraced.json.lock`, so
   runs sharing the store keep each other's ids); they read as misses, so the next run judges and
