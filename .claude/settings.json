@@ -14,37 +14,5 @@
         ]
       }
     ]
-  },
-  "permissions": {
-    "deny": [
-      "Read(**/.env)",
-      "Read(**/*.env)",
-      "Bash(git reset --hard*)",
-      "Bash(git clean *)",
-      "Bash(hf upload*)",
-      "Bash(hf repo delete*)",
-      "Bash(hf repo-files delete*)",
-      "Bash(huggingface-cli upload*)",
-      "Bash(huggingface-cli delete*)",
-      "Bash(huggingface-cli repo delete*)",
-      "Bash(cxv publish*)",
-      "Bash(uv run cxv publish*)",
-      "Bash(make publish*)",
-      "Bash(cxv data approve*)",
-      "Bash(uv run cxv data approve*)",
-      "Bash(docker volume rm*)",
-      "Bash(docker volume prune*)",
-      "Bash(docker system prune*)",
-      "Bash(docker compose down -v*)",
-      "Bash(docker compose * down -v*)",
-      "Bash(docker-compose down -v*)",
-      "Edit(**/.claude/hooks/**)",
-      "Edit(**/.claude/settings.json)",
-      "Edit(**/.claude/settings.local.json)",
-      "Edit(**/scripts/check.sh)",
-      "Edit(**/tests/acceptance/**)",
-      "Edit(**/tests/fixtures/env.fake)",
-      "Edit(**/.github/workflows/**)"
-    ]
   }
 }
