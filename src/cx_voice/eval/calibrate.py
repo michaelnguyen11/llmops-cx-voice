@@ -118,7 +118,7 @@ BACKENDS: Final = ("anthropic", CLI_BACKEND)
 LEDGER_PREFIX: Final = "calibrate:"
 _MAPPED = {"cand": CAND, "tie": TIE, "ref": REF}
 _KIND = {"win": CAND, "loss": REF, "judge_tie": TIE, "disagree": TIE, "identical": TIE}
-_ROLES = frozenset({"system", "user", "assistant", "tool"})
+_ROLES = frozenset({"system", "user", "assistant", "tool", "tool_call"})
 
 Weights = Literal["none", "linear", "quadratic"]
 Log = Callable[[str], None]

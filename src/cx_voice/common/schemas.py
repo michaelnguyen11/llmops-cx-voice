@@ -20,6 +20,7 @@ import json
 import re
 from collections.abc import Sequence
 from datetime import date, datetime
+from itertools import groupby
 from typing import Annotated, Any, Literal
 
 from pydantic import (
@@ -387,11 +388,38 @@ class Message(RowModel):
     content: str
 
 
+def _check_history_calls(messages: list[Message], *, what: str) -> None:
+    """Every ``tool_call`` of a voice history is ``{"name", "arguments"}`` JSON, comes after a
+    ``user`` message, and is answered: a run of calls is followed by as many ``tool`` messages.
+    So a call is always context, never a target. (A bare ``tool`` message, as in datasets up to
+    v3k, stays valid: the schema cannot see a result the formatter left out.)"""
+    for i, m in enumerate(messages):
+        if m.role != "tool_call":
+            continue
+        try:
+            call = json.loads(m.content)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{what}: tool_call at {i} is not JSON: {exc.msg}") from None
+        if not isinstance(call, dict) or set(call) != {"name", "arguments"}:
+            raise ValueError(f"{what}: tool_call at {i} must be {{'name', 'arguments'}}")
+        if not isinstance(call["name"], str) or not call["name"]:
+            raise ValueError(f"{what}: tool_call at {i} needs a non-empty string name")
+        if not isinstance(call["arguments"], dict):
+            raise ValueError(f"{what}: tool_call at {i} arguments must be an object")
+        if not any(x.role == "user" for x in messages[:i]):
+            raise ValueError(f"{what}: tool_call at {i} must come after a user message")
+    runs = [(role, len(list(group))) for role, group in groupby(m.role for m in messages)]
+    for (role, n), (after, answers) in zip(runs, [*runs[1:], ("end", 0)], strict=True):
+        if role == "tool_call" and (after != "tool" or answers != n):
+            got = answers if after == "tool" else 0
+            raise ValueError(f"{what}: {n} tool_call message(s) not answered: {got} 'tool' after")
+
+
 def _check_messages(messages: list[Message], *, last: MessageRole, what: str) -> None:
-    """Shared shape rules: system only first, at least one user turn, given last role, and no
-    ``tool_call`` message (SFT tool rows only, checked by :func:`_check_tool_call_row`)."""
-    if any(m.role == "tool_call" for m in messages):
-        raise ValueError(f"{what}: 'tool_call' messages are for SFT tool rows only")
+    """Shared shape rules: system only first, at least one user turn, given last role, and every
+    ``tool_call`` of the history answered by a ``tool`` message (:func:`_check_history_calls`).
+    A ``tool_call`` target is for SFT tool rows only (:func:`_check_tool_call_row`)."""
+    _check_history_calls(messages, what=what)
     for i, m in enumerate(messages):
         if m.role == "system" and i != 0:
             raise ValueError(f"{what}: a system message may only be the first message")
@@ -924,8 +952,7 @@ class EvalItem(LineageRow):
             _check_distractors(self.rag_context, self.retrieval, what="eval item")
         if self.context[-1].role == "assistant":
             raise ValueError("eval context must end before the agent turn (not with 'assistant')")
-        if any(m.role == "tool_call" for m in self.context):
-            raise ValueError("eval context: 'tool_call' messages are for SFT tool rows only")
+        _check_history_calls(self.context, what="eval context")
         if not self.id.startswith(f"{self.source}:"):
             raise ValueError(f"eval id must start with '{self.source}:', got '{self.id}'")
         is_tool = self.kind == "tool"

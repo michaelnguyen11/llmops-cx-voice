@@ -169,19 +169,61 @@ def test_sft_tool_row_rejects(patch: dict[str, Any]) -> None:
         SFTRow.model_validate(_tool_row(**patch))
 
 
-def test_tool_call_role_only_in_sft_tool_rows() -> None:
-    with pytest.raises(ValidationError, match="SFT tool rows only"):
-        SFTRow.model_validate(_sft(messages=[USER, _call(order_id="A1"), AGENT]))
-    with pytest.raises(ValidationError, match="SFT tool rows only"):
-        OPSDRow.model_validate(_opsd(messages=[SYS, _call(order_id="A1"), USER]))
-    item = {
-        **LINEAGE,
-        "context": [USER, _call(order_id="A1"), USER],
-        "reference": "ok",
-        "kind": "voice",
-    }
-    with pytest.raises(ValidationError, match="SFT tool rows only"):
-        EvalItem.model_validate(item)
+RESULT = {"role": "tool", "content": "Order found."}
+
+
+def _voice_shapes(history: list[dict[str, Any]]) -> None:
+    """Validate ``history`` as the history of every voice row type."""
+    SFTRow.model_validate(_sft(messages=[*history, AGENT]))
+    OPSDRow.model_validate(_opsd(messages=[*history, USER]))
+    EvalItem.model_validate({**LINEAGE, "context": history, "reference": "ok", "kind": "voice"})
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        [_call(order_id="A1"), RESULT],
+        [_call(order_id="A1"), RESULT, _call(), RESULT],
+        [_call(order_id="A1"), _call(), RESULT, RESULT],
+        [AGENT, _call(order_id="A1"), RESULT],
+        [AGENT, RESULT],  # a bare result after an agent turn (datasets up to v3k)
+    ],
+)
+def test_answered_tool_calls_are_allowed_in_voice_histories(tail: list[dict[str, Any]]) -> None:
+    _voice_shapes([SYS, USER, *tail])
+
+
+@pytest.mark.parametrize(
+    ("history", "match"),
+    [
+        ([USER, _call(order_id="A1"), USER], "not answered"),
+        ([USER, _call(order_id="A1")], "not answered"),
+        ([USER, _call(), _call(), RESULT], "not answered"),
+        ([USER, _call(), RESULT, RESULT], "not answered"),
+        ([SYS, _call(order_id="A1"), RESULT, USER], "after a user message"),
+        ([USER, {"role": "tool_call", "content": "lookup"}, RESULT], "not JSON"),
+        ([USER, {"role": "tool_call", "content": '{"name": "x"}'}, RESULT], "must be"),
+        ([USER, {"role": "tool_call", "content": '{"name": "", "arguments": {}}'}, RESULT], "name"),
+        (
+            [USER, {"role": "tool_call", "content": '{"name": "x", "arguments": []}'}, RESULT],
+            "arguments",
+        ),
+    ],
+)
+def test_malformed_history_tool_calls_are_rejected(
+    history: list[dict[str, Any]], match: str
+) -> None:
+    with pytest.raises(ValidationError, match=match):
+        SFTRow.model_validate(_sft(messages=[*history, AGENT]))
+    with pytest.raises(ValidationError, match=match):
+        OPSDRow.model_validate(_opsd(messages=[*history, USER]))
+    with pytest.raises(ValidationError, match=match):
+        EvalItem.model_validate({**LINEAGE, "context": history, "reference": "ok", "kind": "voice"})
+
+
+def test_a_tool_call_is_never_a_voice_target() -> None:
+    with pytest.raises(ValidationError):
+        SFTRow.model_validate(_sft(messages=[USER, _call(order_id="A1")]))
 
 
 # --- OPSD -----------------------------------------------------------------------------------
