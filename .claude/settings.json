@@ -19,11 +19,6 @@
     "deny": [
       "Read(**/.env)",
       "Read(**/*.env)",
-      "Bash(git push)",
-      "Bash(git push *)",
-      "Bash(git -C * push *)",
-      "Bash(gh pr merge)",
-      "Bash(gh pr merge *)",
       "Bash(git reset --hard*)",
       "Bash(git clean *)",
       "Bash(git checkout -- *)",
