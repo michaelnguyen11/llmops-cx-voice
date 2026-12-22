@@ -92,13 +92,13 @@ FORMAT: Final = "cx-voice/calibrate/v1"
 KAPPA_MIN: Final = 0.61
 """Judge-human linear-weighted kappa needed to pass (spec 5, "iterate while < 0.61"); inclusive."""
 MIN_CALIBRATION_PAIRS: Final = 100
+"""Judged non-repeat pairs needed to pass (design B.1 composition: 100 pairs). A module constant,
+not a thresholds key: it is part of what "a passing calibration" means."""
 MIN_LABELS_PER_PAIR: Final = 2
 """Annotators needed on every non-repeat pair: one annotator has no human-human agreement."""
 HUMAN_REF_PREFIX: Final = "human:"
 """Every non-repeat pair's ``reference_ref`` must name the gold human reply (the gate's
 comparison is candidate vs gold)."""
-"""Judged non-repeat pairs needed to pass (design B.1 composition: 100 pairs). A module constant,
-not a thresholds key: it is part of what "a passing calibration" means."""
 ALPHA_CEILING: Final = 0.61
 """Human-human alpha below this makes the judge criterion ceiling-limited (owner decides, Q2)."""
 RESAMPLES: Final = 10_000
