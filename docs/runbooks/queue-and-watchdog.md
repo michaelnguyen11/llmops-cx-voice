@@ -259,6 +259,9 @@ or the rollback ends (a restart plus a possible model download: minutes), so ser
 overlap. Meanwhile:
 
 - the worker does not claim: `_claim_next` returns at once and the normal poll retries;
+- a serve restart after a job that finds the lock busy is deferred (job note `serve restart
+  deferred`) and retried on every worker poll until it gets the lock; `compose up -d` leaves a
+  running serve alone, and the `uat` alias check still decides whether serve starts;
 - `cxv queue submit` and `cancel` print once to stderr that a serve stage change holds the queue
   lock (with the holder from `claims.holder`), retry, and after `CXV_QUEUE_LOCK_TIMEOUT_S` seconds
   (default 900; process env or `.env`) exit 3 with `queue lock still held by serve set-stage (pid

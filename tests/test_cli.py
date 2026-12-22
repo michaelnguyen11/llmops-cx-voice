@@ -51,9 +51,8 @@ def test_publish_command_exists() -> None:
 
 
 def test_serve_set_stage_command_exists() -> None:
-    result = runner.invoke(app, ["serve", "set-stage", "--help"])
-    assert result.exit_code == 0
-    assert "--ready-timeout" in result.stdout and "--pr" in result.stdout
+    assert runner.invoke(app, ["serve", "set-stage", "--help"]).exit_code == 0
+    assert {"--ready-timeout", "--pr"} <= _option_names("serve", "set-stage")
 
 
 def test_train_commands_exist() -> None:

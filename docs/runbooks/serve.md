@@ -66,10 +66,11 @@ Output: JSON with `status`, `stage`, `tag`, `version`, `previous {tag, version}`
 Queue lock wait is bounded. While a stage change holds the lock, `cxv queue submit|cancel` print
 once on stderr that a serve stage change holds the queue lock (with the holder from
 `claims.holder`), retry for up to `CXV_QUEUE_LOCK_TIMEOUT_S` seconds (default 900, `.env` or
-process env), then exit 3 naming the holder. The worker's claim does not wait: it skips the poll.
+process env), then exit 3 naming the holder. The worker's claim does not wait: it skips the poll. A busy lock with no `claims.holder` marker
+(a brief `submit` or `cancel`) is reported as "the queue lock is busy", not as a stage change.
 A second `set-stage uat` that cannot get the lock in that time also exits 3.
 
-Filter certification (ADR-020, `uat` only): the version tag `cxv.filter_version` (set by the gate)
+Filter certification (ADR-020, `uat` and `champion`): the version tag `cxv.filter_version` (set by the gate)
 is the filter that G1/G2 were scored with. Refused when it is missing, not `of-<N>`, below
 `MIN_CERTIFIED_FILTER_VERSION` (`of-7`), or above the serving `FILTER_VERSION` (the served filter
 must be at or above the certified one). Otherwise accepted: a filter bump that does not change

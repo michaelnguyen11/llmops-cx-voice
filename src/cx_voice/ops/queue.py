@@ -288,6 +288,7 @@ class JobQueue:
         self.jobs_dir = self.root / "jobs"
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self._shutdown = threading.Event()
+        self._restore_pending: Job | None = None  # a serve restore skipped on a busy lock
         self._term_sent = False  # we SIGTERMed the job for cancel or shutdown
         self._timed_out = False  # we SIGTERMed the job because it reached max_seconds
         self.unreadable: builtins.list[str] = []
@@ -338,10 +339,11 @@ class JobQueue:
     def _acquire(self, fh: IO[str], timeout_s: float) -> None:
         if self._flock_nb(fh):
             return
-        sys.stderr.write(
-            f"queue lock is held by {self.holder_text()}: a serve stage change holds the queue "
-            f"lock; waiting up to {timeout_s:g} s\n"
-        )
+        if self._holder_path().exists():
+            why = f"a serve stage change holds the queue lock ({self.holder_text()})"
+        else:
+            why = "the queue lock is busy"
+        sys.stderr.write(f"{why}; waiting up to {timeout_s:g} s\n")
         deadline = self._clock() + timeout_s
         while True:
             self._sleep(LOCK_POLL_S)
@@ -729,9 +731,17 @@ class JobQueue:
             return  # worker is stopping: do not start a model on the way out
         with self._try_locked() as got:
             if not got:
-                self._add_note(job, "serve restart skipped: a serve stage change holds the lock")
+                self._restore_pending = job
+                self._add_note(job, "serve restart deferred: the queue lock is busy; retried")
                 return
+            self._restore_pending = None
             self._restart_serve(job, deps)
+
+    def _retry_restore(self, deps: WorkerDeps) -> None:
+        """Worker loop: retry a deferred serve restore until it gets the lock. Safe to repeat:
+        ``compose up -d`` leaves a running serve alone and the ``uat`` check still decides."""
+        if self._restore_pending is not None:
+            self._restore_serve(self._restore_pending, deps)
 
     def _restart_serve(self, job: Job, deps: WorkerDeps) -> None:
         try:
@@ -904,6 +914,7 @@ class JobQueue:
                 self.reconcile(deps)  # a failed close in it starts the retry window
                 while not self._shutdown.is_set():
                     self._close_finished(deps)
+                    self._retry_restore(deps)
                     job = self.run_next(deps)
                     if job is None:
                         if once:

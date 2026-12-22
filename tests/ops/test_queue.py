@@ -586,6 +586,38 @@ def test_restore_serve_skipped_while_a_stage_change_holds_the_lock(
         holder.release.set()  # type: ignore[attr-defined]
         holder.join(5)
     assert serve.events == []  # set-stage owns serve while it holds the lock
-    assert "serve stage change holds the lock" in queue.status(job.job_id).note
-    queue._restore_serve(queue.status(job.job_id), make_deps(uat=True))
+    assert "serve restart deferred" in queue.status(job.job_id).note
+    queue._retry_restore(make_deps(uat=True))  # the worker loop retries the deferred restore
     assert serve.events  # lock free: the restore runs
+    n = len(serve.events)
+    queue._retry_restore(make_deps(uat=True))  # nothing pending any more
+    assert len(serve.events) == n
+
+
+def test_deferred_restore_is_retried_by_the_worker_loop(
+    queue: JobQueue, make_deps: MakeDeps, serve: FakeServe
+) -> None:
+    """A restore skipped on a briefly busy lock (submit, cancel) is not lost (architect, #179)."""
+    job = queue.submit(["true"])
+    with queue._try_locked() as got:  # plain contention: no stage-change marker
+        assert got
+        other = JobQueue(queue.root.parent)
+        other._restore_serve(other.status(job.job_id), make_deps(uat=True))
+    assert serve.events == [] and other._restore_pending is not None
+    other.worker(make_deps(uat=True), poll_s=0.01, once=True)
+    assert serve.events and other._restore_pending is None
+
+
+def test_busy_lock_without_marker_is_not_called_a_stage_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from cx_voice.ops.queue import QueueLockTimeout
+
+    monkeypatch.setenv("CXV_QUEUE_LOCK_TIMEOUT_S", "0.05")
+    q = JobQueue(tmp_path)
+    with q._try_locked() as got:
+        assert got
+        with pytest.raises(QueueLockTimeout):
+            JobQueue(tmp_path).submit(["true"])
+    err = capsys.readouterr().err
+    assert "the queue lock is busy" in err and "stage change" not in err
