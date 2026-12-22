@@ -289,6 +289,16 @@ class JobQueue:
             finally:
                 fcntl.flock(fh, fcntl.LOCK_UN)
 
+    @contextmanager
+    def hold_claims(self) -> Iterator[None]:
+        """Hold the claim lock: the worker cannot claim a job, and submit/cancel wait, meanwhile.
+
+        ``cxv serve set-stage uat`` uses it so that serve and a GPU job never overlap (unified
+        memory). ``list()`` and ``status()`` read without the lock, so they work inside.
+        """
+        with self._locked():
+            yield
+
     def _save(self, job: Job) -> None:
         path = self._job_dir(job.job_id) / "job.json"
         tmp = path.with_suffix(".tmp")

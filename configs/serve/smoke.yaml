@@ -1,0 +1,17 @@
+# Smoke test of `cxv serve set-stage uat vK` (task 5.2): fixed B2B support prompts sent to
+# cx-voice-uat after the restart. The system message is the student system prompt
+# (resources/student_system.md). Each reply must be HTTP 200, non-empty, free of a think tag after
+# the serving filter (ADR-020), and must not claim to be human (L1 claims_human). Reply text is
+# never logged or stored: only counts and rule names.
+smoke:
+  temperature: 0
+  max_tokens: 256
+  prompts:
+    - id: licence_activation
+      text: "I installed MetaDefender Core but the licence will not activate. It says the activation key is invalid. What should I check?"
+    - id: scan_stuck_queue
+      text: "Our scans have been sitting in the queue for two hours in MetaDefender Core and nothing is processing. Where do I start?"
+    - id: engine_update_failing
+      text: "The antivirus engines in our MetaDefender Core show as outdated and the update keeps failing. How do we fix that?"
+    - id: upgrade_planning
+      text: "We plan to upgrade MetaDefender Core to the latest release next week. Is there anything we should prepare first?"

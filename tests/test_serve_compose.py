@@ -61,6 +61,19 @@ def test_swift_deploy_command(svc: dict[str, Any]) -> None:
     assert "CXV_SERVE_REVISION" in option(svc, "--model_revision")
 
 
+def test_model_is_the_merged_subfolder_at_a_commit() -> None:
+    # `cxv serve set-stage` writes CXV_SERVE_MODEL=<repo>:merged and the vK commit sha as the
+    # revision (swift/utils/hub_utils.py:86-104 serves the ':merged' sub-folder).
+    from cx_voice.ops.serve_stage import Target, serve_env_text
+
+    text = serve_env_text(Target("7", "v2", "acme/cx-voice-qwen35-4b", "c" * 40, {}))
+    values = dict(line.split("=", 1) for line in text.splitlines())
+    assert values["CXV_SERVE_MODEL"] == "acme/cx-voice-qwen35-4b:merged"
+    assert values["CXV_SERVE_REVISION"] == "c" * 40 and values["CXV_SERVE_TAG"] == "v2"
+    assert not any(w in text.upper() for w in SECRET_WORDS)
+    assert ":merged" in COMPOSE.read_text() and "hub_utils.py:86-104" in COMPOSE.read_text()
+
+
 def test_thinking_is_off(svc: dict[str, Any]) -> None:
     assert option(svc, "--enable_thinking") == "false"
     assert "--enable_thinking=true" not in [str(c) for c in svc["command"]]

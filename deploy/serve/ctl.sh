@@ -59,7 +59,8 @@ compose() {
 }
 
 CACHE_DIR="$(env_value CXV_CACHE_DIR)"; CACHE_DIR="${CACHE_DIR:-$HOME/.cache/cx-voice}"
-# Written by `cxv serve set-stage`: CXV_SERVE_MODEL=<org>/cx-voice-<base>, CXV_SERVE_REVISION=vK
+# Written by `cxv serve set-stage`: CXV_SERVE_MODEL=<org>/cx-voice-<base>:merged,
+# CXV_SERVE_REVISION=<vK commit sha>, CXV_SERVE_TAG, CXV_SERVE_FILTER_VERSION
 SERVE_ENV="${CXV_SERVE_ENV_FILE:-$CACHE_DIR/serve/serve.env}"
 
 export CXV_UID CXV_GID

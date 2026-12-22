@@ -446,3 +446,17 @@ def test_whole_and_fractional_limits_format_plainly() -> None:
     assert (
         job_params(Job(job_id="j", command=["true"], max_seconds=1.5))["queue.max_seconds"] == "1.5"
     )
+
+
+def test_hold_claims_blocks_claim_and_lists_inside(tmp_path: Path) -> None:
+    q = JobQueue(tmp_path)
+    q.submit(["echo"])
+    with q.hold_claims():
+        assert [j.status for j in q.list()] == ["queued"]
+        claimed: list[object] = []
+        t = threading.Thread(target=lambda: claimed.append(q._claim_next()))
+        t.start()
+        t.join(0.3)
+        assert t.is_alive() and not claimed
+    t.join(5)
+    assert claimed and claimed[0] is not None
