@@ -491,6 +491,14 @@ def eval_l2(
             "(refused, exit 3, without it; the cost estimate is printed first)",
         ),
     ] = None,
+    extra_calls: Annotated[
+        int,
+        typer.Option(
+            min=0,
+            help="Owner-approved judge calls over each judged side's ledger ceiling, this run "
+            "only (at most one side ceiling, else exit 3); --max-calls still caps the run",
+        ),
+    ] = 0,
     dry_run: Annotated[
         bool, typer.Option("--dry-run", help="Sample and cost estimate only: no jobs, no calls")
     ] = False,
@@ -549,6 +557,7 @@ def eval_l2(
         eval_file=eval_file,
         judge=judge,
         max_calls=max_calls,
+        extra_calls=extra_calls,
         dry_run=dry_run,
         batch=batch,
         wait=wait,

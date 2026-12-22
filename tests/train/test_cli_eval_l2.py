@@ -81,6 +81,14 @@ def test_refusals_and_bad_flags(eval_file: Path) -> None:
     bad = runner.invoke(app, ["eval", "l2", "--candidate", CAND, "--baseline", "base",
                               "--eval", str(eval_file), "--max-calls", "0"])  # fmt: skip
     assert bad.exit_code == 2  # a usage error (typer), never a judge call
+    code, out = invoke(
+        "--candidate", CAND, "--baseline", "base", "--eval", str(eval_file), "--max-calls", "5",
+        "--n", "6", "--extra-calls", "100",
+    )  # fmt: skip
+    assert code == 3 and "--extra-calls 100" in out["error"]  # above one side ceiling (20)
+    neg = runner.invoke(app, ["eval", "l2", "--candidate", CAND, "--baseline", "base",
+                              "--eval", str(eval_file), "--extra-calls", "-1"])  # fmt: skip
+    assert neg.exit_code == 2
     view = runner.invoke(app, ["eval", "l2", "--candidate", CAND, "--baseline", "base",
                                "--eval", str(eval_file), "--reply-view", "served"])  # fmt: skip
     assert view.exit_code == 2

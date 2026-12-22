@@ -420,14 +420,36 @@ def test_untraced_calls_keep_the_gate_incomplete(
     assert "cxv.failure" not in tags  # "none" only on a complete run
     stores = list((deps.settings.cxv_runs_dir / "eval-gate").glob("judge-*/untraced.json"))
     assert stores and any(json.loads(f.read_text()) for f in stores)
-    # the stored-but-untraced verdicts read as misses: the next run judges and traces them again
+    # the stored-but-untraced verdicts read as misses. Re-judging them would take the candidate
+    # side past its ledger ceiling: refused before any call, with the exact count and the flag
+    led = gate_l2.ledger(deps.settings.cxv_runs_dir)
+    ceiling = gate_l2.side_ceiling(N)
+    made = max(e["calls"] for e in json.loads(led.path.read_text()).values())
+    need = made + 3 * N - ceiling  # every candidate item again (its batch was never traced)
+    assert 0 < need <= ceiling
+    factory = Factory()
+    code, out = run(deps, opts(eval_file, max_calls=200), factory)
+    assert code == 3 and out["extra_calls_needed"] == need and factory.calls == [], out
+    assert out["flag"] == f"--extra-calls {need}" and f"--extra-calls {need}" in out["error"]
+    assert out["sides"]["candidate"]["new"] == 3 * N
+    code, out = run(deps, opts(eval_file, max_calls=200, extra_calls=need - 1), factory)
+    assert code == 3 and out["extra_calls_needed"] == need and factory.calls == [], out
+    tags = tracker.client.get_run(res["mlflow_run_id"]).data
+    assert "cxv.l2.extra_calls" not in tags.tags and "extra_calls" not in tags.params
+    # --extra-calls never bypasses --max-calls, which still caps the invocation
+    code, out = run(deps, opts(eval_file, max_calls=need, extra_calls=need), factory)
+    assert code == 3 and "--max-calls" in out["error"] and factory.calls == [], out
+    # --extra-calls N (owner-approved) lets exactly N calls over the ceiling through
     factory, sink = Factory(), Sink()
-    code, res = run(deps, opts(eval_file, max_calls=200), factory, sink)
+    code, res = run(deps, opts(eval_file, max_calls=200, extra_calls=need), factory, sink)
     assert code == 0 and res["complete"] is True and res["pass"] is True, res
     assert len(factory.calls) == 2 * 3 * N and sink.n == len(factory.calls)
+    cand_key = next(k for k in json.loads(led.path.read_text()) if CAND in k)
+    assert led.made(cand_key) == ceiling + need
     assert all(json.loads(f.read_text()) == [] for f in stores)
-    tags = tracker.client.get_run(res["mlflow_run_id"]).data.tags
-    assert tags["cxv.failure"] == "none"
+    data = tracker.client.get_run(res["mlflow_run_id"]).data
+    assert data.tags["cxv.failure"] == "none"
+    assert data.tags["cxv.l2.extra_calls"] == str(need) and data.params["extra_calls"] == str(need)
 
 
 def test_retryable_failures_are_incomplete_and_resume(
@@ -516,17 +538,19 @@ def test_ledger_key_carries_the_judge_digest(
     assert len(keys) == 2 and all(" judge-" in k for k in keys)
     cand_key = next(k for k in keys if CAND in k)
     assert keys[cand_key]["calls"] == 3 * N
-    # same judge, verdicts gone, allowance used up: refused, the eval run ends FAILED
-    led.add(cand_key, gate_l2.side_ceiling(N))
+    # same judge, verdicts gone, allowance used up: refused before any call, no automatic raise
+    ceiling = gate_l2.side_ceiling(N)
+    led.add(cand_key, ceiling)
     root = deps.settings.cxv_runs_dir / "eval-gate"
     for store in root.glob("judge-*/verdicts.jsonl"):
         store.unlink()
     factory = Factory()
     code, out = run(deps, opts(eval_file, max_calls=200, drop_rule_vs_stock=False), factory)
-    assert code == 3 and "ledger ceiling" in out["error"] and factory.calls == [], out
-    r = tracker.client.get_run(out["mlflow_run_id"])
-    assert r.info.status == "FAILED" and r.data.tags["cxv.l2.status"] == "ledger_ceiling"
-    assert r.data.tags["cxv.l2.complete"] == "false"
+    need = 3 * N + ceiling + 3 * N - ceiling  # made (3N + ceiling) + new (3N) - ceiling
+    assert code == 3 and out["extra_calls_needed"] == need and factory.calls == [], out
+    assert need > ceiling and "owner decision" in out["error"]
+    # checked before a new MLflow run (the changed rules start one): only the side at its ceiling
+    assert out["mlflow_run_id"] is None and list(out["sides"]) == ["candidate"], out
     # another judge model: its own key, a fresh allowance; the old key keeps its count
     for state in root.glob("sample-*/l2-*.json"):
         state.unlink()  # the judge settings are pinned per gate run
@@ -536,4 +560,55 @@ def test_ledger_key_carries_the_judge_digest(
     assert code == 0 and res["pass"] is True and len(factory.calls) == 2 * 3 * N, res
     keys2 = json.loads(led.path.read_text())
     assert len(keys2) == 4 and keys2[cand_key]["calls"] == 3 * N + gate_l2.side_ceiling(N)
-    assert res["mlflow_run_id"] != out["mlflow_run_id"]
+    assert res["mlflow_run_id"]
+
+
+def test_extra_calls_above_one_side_ceiling_is_refused(
+    deps: RunDeps, runs: dict[str, str], eval_file: Path
+) -> None:
+    ceiling = gate_l2.side_ceiling(N)
+    code, out = run(deps, opts(eval_file, max_calls=200, extra_calls=ceiling + 1))
+    assert code == 3 and f"--extra-calls {ceiling + 1}" in out["error"], out
+    assert run(deps, opts(eval_file, dry_run=True, extra_calls=ceiling))[0] == 0
+
+
+def test_a_ledger_overrun_mid_run_fails_the_eval_run(
+    deps: RunDeps,
+    runs: dict[str, str],
+    eval_file: Path,
+    tracker: Tracker,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Calls over the ceiling the pre-check did not foresee (judge retries): the eval run ends
+    FAILED with the reason, exit 3, and the next run starts a new eval run."""
+    run(deps, opts(eval_file, wait=False, max_calls=200))
+    finish(deps)
+    led = gate_l2.ledger(deps.settings.cxv_runs_dir)
+    monkeypatch.setattr(gate_l2, "_ledger_overrun", lambda *a, **k: {})
+    real = gate_l2.GateSide.ledger_key
+
+    def key(self: gate_l2.GateSide, sample: gate_l2.Sample, judge: str) -> str:
+        k = real(self, sample, judge)
+        if led.made(k) == 0:
+            led.add(k, gate_l2.side_ceiling(N))  # used up between the pre-check and the calls
+        return k
+
+    monkeypatch.setattr(gate_l2.GateSide, "ledger_key", key)
+    factory = Factory()
+    code, out = run(deps, opts(eval_file, max_calls=200), factory)
+    assert code == 3 and "ledger ceiling" in out["error"] and factory.calls == [], out
+    r = tracker.client.get_run(out["mlflow_run_id"])
+    assert r.info.status == "FAILED" and r.data.tags["cxv.l2.status"] == "ledger_ceiling"
+    assert (
+        r.data.tags["cxv.l2.complete"] == "false" and "ledger ceiling" in r.data.tags["cxv.failure"]
+    )
+    # a re-run with the side still at its ceiling is refused before any MLflow run
+    monkeypatch.undo()
+    exp = tracker.experiment_id()
+    before = len(tracker.client.search_runs([exp]))
+    code, again = run(deps, opts(eval_file, max_calls=200), factory)
+    assert code == 3 and again["mlflow_run_id"] is None and factory.calls == [], again
+    assert again["extra_calls_needed"] == 3 * N and again["flag"] == f"--extra-calls {3 * N}"
+    assert len(tracker.client.search_runs([exp])) == before
+    code, res = run(deps, opts(eval_file, max_calls=200, extra_calls=3 * N), factory)
+    assert code == 0 and res["pass"] is True and len(factory.calls) == 2 * 3 * N, res

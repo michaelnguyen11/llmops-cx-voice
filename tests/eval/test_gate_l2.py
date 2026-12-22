@@ -532,3 +532,21 @@ def test_real_judge_batch_through_run_items_reconciles_the_ledger(tmp_path: Path
         select_l2.run_items(
             [JudgeItem("cnew", "t")], judge, led, "k", observer=obs, ceiling=3, mode="batch"
         )
+
+
+def test_untraced_ids_merge_across_stores_sharing_a_directory(tmp_path: Path) -> None:
+    """Two gate runs on one store: neither save drops the other's ids (merged under a lock);
+    a verdict stored since the last save clears its id."""
+    spec = g.build_cp_spec("claude-opus-5-5")
+    a = g.GateJudgeStore(tmp_path / "judge-cp", spec)
+    b = g.GateJudgeStore(tmp_path / "judge-cp", spec)
+    b.save_untraced(["cx"])
+    a.save_untraced(["cy"])
+    path = tmp_path / "judge-cp" / g.UNTRACED_FILE
+    assert json.loads(path.read_text()) == ["cx", "cy"]
+    b.put("sha", Verdict("cx", cp(), None, backend="anthropic"))
+    b.save_untraced([])
+    assert json.loads(path.read_text()) == ["cy"]
+    a.save_untraced(["cz"])  # a's stale view still held cx: the file wins
+    assert json.loads(path.read_text()) == ["cy", "cz"]
+    assert g.GateJudgeStore(tmp_path / "judge-cp", spec).untraced == {"cy", "cz"}

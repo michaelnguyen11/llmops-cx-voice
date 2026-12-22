@@ -50,6 +50,7 @@ Host code: no swift, vllm, trl or unsloth imports.
 from __future__ import annotations
 
 import dataclasses
+import fcntl
 import hashlib
 import json
 import math
@@ -280,13 +281,29 @@ class GateJudgeStore(JudgeStore):
         super().__init__(root, spec, read_only=read_only)
         path = root / UNTRACED_FILE
         self.untraced: set[str] = set(json.loads(path.read_text())) if path.is_file() else set()
+        self._cleared: set[str] = set()
 
     def save_untraced(self, ids: Iterable[str]) -> None:
-        self.untraced |= set(ids)
-        if not self.read_only:
-            tmp = self.root / (UNTRACED_FILE + ".tmp")
-            tmp.write_text(json.dumps(sorted(self.untraced)) + "\n")
-            tmp.replace(self.root / UNTRACED_FILE)
+        """Add ``ids`` and drop the ids this process stored a verdict for since the last save.
+        The file is re-read and merged under an exclusive (blocking, short) ``flock`` on
+        ``untraced.lock``, so two gate runs sharing the store never drop each other's ids. Not
+        the call ledger's flock: that one is non-blocking and held while a batch polls."""
+        new = set(ids)
+        if self.read_only:
+            self.untraced |= new
+            return
+        path = self.root / UNTRACED_FILE
+        with (self.root / (UNTRACED_FILE + ".lock")).open("a") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            try:
+                disk = set(json.loads(path.read_text())) if path.is_file() else set()
+                merged = (disk - self._cleared) | new
+                tmp = self.root / (UNTRACED_FILE + ".tmp")
+                tmp.write_text(json.dumps(sorted(merged)) + "\n")
+                tmp.replace(path)
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+        self.untraced, self._cleared = merged, set()
 
     @staticmethod
     def _parse_verdict(raw: bytes) -> tuple[str, tuple[str, Verdict]]:
@@ -314,6 +331,7 @@ class GateJudgeStore(JudgeStore):
         super().put(item_sha, verdict)
         if not verdict.retryable:
             self.untraced.discard(verdict.custom_id)
+            self._cleared.add(verdict.custom_id)
 
 
 class RecordingSink:
@@ -1190,6 +1208,9 @@ class GateL2Options:
     judge: bool = True
     max_calls: int | None = None
     """Hard cap on real judge calls of this invocation; required for any judge call."""
+    extra_calls: int = 0
+    """Owner-approved calls over each judged side's ledger ceiling, for this invocation only
+    (at most one side ceiling); never raises ``max_calls``."""
     dry_run: bool = False
     batch: bool = True
     wait: bool = True
@@ -1551,6 +1572,11 @@ def _run(
 ) -> Result:
     if opts.max_calls is not None and opts.max_calls < 1:
         raise Refused("--max-calls must be >= 1")
+    if not 0 <= opts.extra_calls <= side_ceiling(opts.n):
+        raise Refused(
+            f"--extra-calls {opts.extra_calls}: must be between 0 and the side ledger ceiling "
+            f"{side_ceiling(opts.n)} (ceil(1.1 x 3 x {opts.n}))"
+        )
     if opts.reply_view not in ("raw", "filtered"):
         raise Refused(f"--reply-view {opts.reply_view!r}: use raw or filtered")
     if not opts.eval_file.is_file():
@@ -1643,6 +1669,17 @@ def _run(
             **({"judge": prior["judge"]} if prior.get("judge") else {}),
         }
     eval_run = prior.get("mlflow_run_id")
+    if not eval_run and opts.judge and have_model:
+        # a side already at its ledger ceiling (say after a ledger stop): refuse before any
+        # MLflow run, so re-runs leave no empty FAILED runs behind
+        hl_spec, cp_spec, hl_ro, cp_ro = _stores(runs_dir, model, read_only=True)
+        over = _ledger_overrun(
+            sample, sides, ledger(runs_dir), judge_tag(hl_spec, cp_spec), hl_ro, cp_ro,
+            at_ceiling_only=True,
+        )  # fmt: skip
+        refused = _overrun_refusal(over, opts.extra_calls, side_ceiling(sample.n))
+        if refused is not None:
+            return EXIT_REFUSED, {**refused, "mlflow_run_id": None, **plan}
     if not eval_run:
         eval_run = _create_eval_run(tracker, opts, sample, cand, base, cand_train, model)
         prior = {**prior, "mlflow_run_id": eval_run, "request": request}
@@ -1701,11 +1738,23 @@ def _run(
             **plan,
             "estimate": est,
         }
+    led = ledger(runs_dir)
+    ceiling = side_ceiling(sample.n)
+    over = _ledger_overrun(sample, sides, led, judge_tag(hl_spec, cp_spec), hl_store, cp_store)
+    refused = _overrun_refusal(over, opts.extra_calls, ceiling)
+    if refused is not None:
+        return EXIT_REFUSED, {**refused, "mlflow_run_id": eval_run, **plan, "estimate": est}
+    if opts.extra_calls:
+        prior["extra_calls"] = [*prior.get("extra_calls", []), opts.extra_calls]
+        _save(state_path, prior)
+        k = len(prior["extra_calls"])
+        tracker.log_params(
+            eval_run, {"extra_calls" if k == 1 else f"extra_calls.{k}": str(opts.extra_calls)}
+        )
+        tracker.set_tags(eval_run, {"cxv.l2.extra_calls": str(opts.extra_calls)})
     factory = scorer_factory or default_scorer(deps)
     hl_scorer = factory(hl_spec, hl_store, opts.batch)
     cp_scorer = factory(cp_spec, cp_store, opts.batch)
-    led = ledger(runs_dir)
-    ceiling = side_ceiling(sample.n)
     remaining = opts.max_calls
     mode: Literal["sync", "batch"] = "batch" if opts.batch else "sync"
     hl_all, cp_all = _all_items(sample, sides)
@@ -1715,7 +1764,8 @@ def _run(
         with (backend or real_backend(deps))(eval_run) as raw_sink:
             sink = RecordingSink(raw_sink)
             scores, usage, observers, remaining = _judge_sides(
-                sample, cand, base, hl_scorer, cp_scorer, hl_spec, cp_spec, led, ceiling,
+                sample, cand, base, hl_scorer, cp_scorer, hl_spec, cp_spec, led,
+                ceiling + opts.extra_calls,
                 remaining, mode, model, meta, sink, prior, state_path, hl_store, cp_store,
                 hl_todo, cp_todo,
             )  # fmt: skip
@@ -1766,6 +1816,81 @@ def _run(
     return int(result["exit_code"]), result
 
 
+def _ledger_overrun(
+    sample: Sample,
+    sides: Sequence[GateSide],
+    led: select_l2.CallLedger,
+    judge: str,
+    hl: JudgeStore | None,
+    cp: JudgeStore | None,
+    *,
+    at_ceiling_only: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Per judged side: calls made under its ledger key, new calls this run (items with no
+    stored verdict, untraced ones included; an item another side judges first is not counted
+    twice) and the calls over the side ceiling (``extra_calls_needed``). A side whose replies
+    do not exist yet counts every item (worst case, ``exact`` false). ``at_ceiling_only``: only
+    the sides whose ledger key is already at the ceiling (the check before an MLflow run).
+    Read only."""
+    ceiling = side_ceiling(sample.n)
+    seen: set[str] = set()
+    out: dict[str, dict[str, Any]] = {}
+    for gs in sides:
+        key = gs.ledger_key(sample, judge)
+        made = led.made(key)
+        if at_ceiling_only and made < ceiling:
+            continue
+        if not gs.present:
+            new = 3 * sample.n
+            out[gs.side.role] = {
+                "ledger_key": key, "made": made, "new": new, "exact": False,
+                "ceiling": ceiling, "extra_calls_needed": max(0, made + new - ceiling),
+            }  # fmt: skip
+            continue
+        hl_items = [
+            it for _, _, it in select_l2._items(hl_pairs(sample, gs), select_l2.PROMPT_VERSION)
+        ]
+        new = 0
+        for store, items in ((hl, hl_items), (cp, [it for _, it in cp_items(sample, gs)])):
+            for it in items:
+                if it.custom_id not in seen:
+                    seen.add(it.custom_id)
+                    new += store is None or store.get(it) is None
+        out[gs.side.role] = {
+            "ledger_key": key,
+            "made": made,
+            "new": new,
+            "exact": True,
+            "ceiling": ceiling,
+            "extra_calls_needed": max(0, made + new - ceiling),
+        }
+    return out
+
+
+def _overrun_refusal(
+    over: Mapping[str, Mapping[str, Any]], extra_calls: int, ceiling: int
+) -> dict[str, Any] | None:
+    """The refusal when a side needs more calls over its ledger ceiling than ``--extra-calls``
+    grants (never raised automatically: the owner controls judge spend), else ``None``."""
+    need = max((int(o["extra_calls_needed"]) for o in over.values()), default=0)
+    if need <= extra_calls:
+        return None
+    exact = all(o.get("exact", True) for o in over.values())
+    if need <= ceiling:
+        fix = f"pass --extra-calls {need} (owner-approved spend)"
+    else:
+        fix = f"more than --extra-calls allows ({ceiling}): an owner decision"
+    return {
+        "status": "refused",
+        "error": f"{need} judge calls over the side ledger ceiling {ceiling} are needed"
+        f"{'' if exact else ' (worst case: replies not generated yet)'} "
+        f"(--extra-calls {extra_calls}); {fix}",
+        "extra_calls_needed": need,
+        "flag": f"--extra-calls {need}",
+        "sides": dict(over),
+    }
+
+
 def _judge_sides(
     sample: Sample,
     cand: GateSide,
@@ -1802,20 +1927,13 @@ def _judge_sides(
         sample=1.0, sink=sink, prefix="l2.cp",
     )  # fmt: skip
     observers = [obs_hl, obs_cp]
-    hl_lost, cp_lost = set(hl_store.untraced), set(cp_store.untraced)
     try:
         for name, gs in (("cand", cand), ("base", base)):
             if gs is None:
                 continue
             key = gs.ledger_key(sample, judge_tag(hl_spec, cp_spec))
-            # verdicts stored but never traced are judged again: up to that many calls over the
-            # side's ceiling, never more than twice it (a trace export that keeps failing stops)
-            relost = sum(
-                it.custom_id in hl_lost
-                for _, _, it in select_l2._items(hl_pairs(sample, gs), select_l2.PROMPT_VERSION)
-            ) + sum(it.custom_id in cp_lost for _, it in cp_items(sample, gs))
-            cap = min(ceiling + relost, 2 * ceiling)
-            side_usage: dict[str, Any] = {"ledger_key": key, "ceiling": cap, "rejudged": relost}
+            cap = ceiling  # the side ceiling plus --extra-calls (never raised automatically)
+            side_usage: dict[str, Any] = {"ledger_key": key, "ceiling": cap}
             # a trace export that failed turns tracing off (judge_trace): judge nothing more,
             # the rest stays unrun (retryable) and the result incomplete. So does a used-up
             # --max-calls budget (retries can spend it), which never reaches the ledger check:
@@ -1972,6 +2090,8 @@ def build_report(
         "max_calls": opts.max_calls,
         "budget_left": remaining,
         "ceiling_per_side": side_ceiling(sample.n),
+        "extra_calls": opts.extra_calls,
+        "ceiling_per_side_this_run": side_ceiling(sample.n) + opts.extra_calls,
         "input_tokens": tok.input_tokens,
         "output_tokens": tok.output_tokens,
         "usd": cost_usd(tok, str(meta["model"]), batch=opts.batch),
