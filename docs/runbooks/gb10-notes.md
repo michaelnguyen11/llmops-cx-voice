@@ -141,7 +141,7 @@ Setup on this box (no sudo, nothing in /etc):
 | Unit (rendered) | `~/.config/systemd/user/cxv-queue.service` (template `deploy/systemd/cxv-queue.service`), enabled under `default.target` |
 | Code the worker runs | `~/Desktop/workspace/llmops-cx-voice-worker`: a detached git worktree of this repo, own `.venv` (`uv sync --extra dev --extra data`, same packages as the earlier hand-run worker). Container jobs mount it as `/workspace` |
 | Config and secrets | the repo-root `.env` only (`~/Desktop/workspace/llmops-cx-voice/.env`, mode 600), read by cxv through `CXV_ENV_FILE=` (`CXV_MEM_FLOOR_GB=18` etc.). No `EnvironmentFile=`: it would turn the empty keys `CXV_BASE_NAME=`, `CXV_SERVE_MODEL=`, `CXV_SERVE_REVISION=` into set-but-empty variables, which beat the code default and compose's `--env-file`, so serve would never be restored after a job |
-| Docker | plain `docker`: the user manager has the docker group (checked). `CXV_DOCKER_CMD="sg docker -c"` in the `.env` is for shells that lack the group; the unit does not read it |
+| Docker | plain `docker`: the user manager has the docker group (checked). `CXV_DOCKER_CMD="sg docker -c"` in the `.env` is for shells that lack the group; the job launcher ignores it here, while `deploy/serve/ctl.sh` (called by the worker) still reads it from the `.env` (harmless) |
 | Linger | `loginctl enable-linger "$USER"`: worked without sudo (polkit allows it for your own account) |
 | Logs | `journalctl --user -u cxv-queue`; per-job logs under `~/.cache/cx-voice/queue/jobs/<id>/` |
 

@@ -83,6 +83,7 @@ Owner decision (2026-12-08): remove everything from the previous setup and rebui
 | R.11 | Host-memory hygiene (FR-O1): `--force-mem` preflight of `cxv data build`, `cxv eval select` and `drift score` against a running queue job (`ops/hostmem.py`); real sample times on the MLflow memory series; `job.container_mem_gb` series | 1 | implementer | In review |
 | R.12 | Worker code lineage (FR-O1, FR-O2): the worker stamps `worker_git_sha`, `worker_git_dirty`, `worker_git_untracked_code` on each job, tags the MLflow runs, passes `CXV_WORKER_GIT_SHA` | 0.25 | implementer | In review |
 | R.13 | Queue worker as a systemd user service (FR-O1): unit renders a stable checkout + the repo-root `.env`, installer guards (no session worktree, no /etc, floor >= 18, `--no-start`), installed on the GB10 with linger, runbook setup and reboot drill | 0.25 | implementer | In review |
+| R.14 | Enforce `CXV_MEM_FLOOR_GB >= 18` in code (`Settings` or the worker), not only in `deploy/systemd/install.sh` (R.13 review follow-up; `contract:` PR) | 0.25 | implementer | Proposed |
 
 ### M1 Dataset pipeline
 | # | Task | Est. | Status |

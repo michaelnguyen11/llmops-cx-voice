@@ -5,8 +5,8 @@
 # Settings and secrets come only from @ENV_FILE@, which cxv reads itself through CXV_ENV_FILE.
 # No EnvironmentFile=: it would turn empty .env keys (CXV_BASE_NAME=, CXV_SERVE_MODEL=) into
 # set-but-empty variables, which beat the code defaults and compose's --env-file, so serve
-# would never be restored after a job. Docker runs as plain `docker` (the user manager has
-# the docker group); CXV_DOCKER_CMD in the .env applies to shells, not to this unit.
+# would never be restored after a job. The job launcher runs plain `docker` (the user manager
+# has the docker group); deploy/serve/ctl.sh still honours CXV_DOCKER_CMD from the .env.
 [Unit]
 Description=CX Voice one-GPU job queue worker (with memory watchdog)
 After=network-online.target
