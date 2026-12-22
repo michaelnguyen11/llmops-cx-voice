@@ -726,6 +726,7 @@ def serve_set_stage(
         ready_timeout_s=ready_timeout,
     )
     opts = ss.StageOptions(session, task, pr)
+    ss.install_term_handler()
     code, payload = ss.run_set_stage(deps, stage.value, version, opts, _err)
     _emit(payload, code)
 

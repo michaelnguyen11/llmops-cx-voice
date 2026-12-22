@@ -723,8 +723,17 @@ class JobQueue:
         self._close_pending(deps)
 
     def _restore_serve(self, job: Job, deps: WorkerDeps) -> None:
+        """Start serve again after a job, under the claim lock without waiting: when a serve stage
+        change holds it, ``cxv serve set-stage`` owns serve and this restore is skipped."""
         if self._shutdown.is_set():
             return  # worker is stopping: do not start a model on the way out
+        with self._try_locked() as got:
+            if not got:
+                self._add_note(job, "serve restart skipped: a serve stage change holds the lock")
+                return
+            self._restart_serve(job, deps)
+
+    def _restart_serve(self, job: Job, deps: WorkerDeps) -> None:
         try:
             wanted = run_bounded(deps.uat_exists, deps.track_deadline_s)
         except Exception as exc:  # noqa: BLE001 - MLflow down: stay stopped, say why

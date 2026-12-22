@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import time
 import urllib.error
 import urllib.request
@@ -31,8 +32,8 @@ from typing import Any, Literal, Protocol
 
 import yaml
 
-from cx_voice.common.env import Settings, context_tags
-from cx_voice.common.think import has_think_tag
+from cx_voice.common.env import Settings, SettingsError, context_tags, get_env_value
+from cx_voice.common.think import has_think_tag, strip_non_thinking_prefix
 from cx_voice.common.tracking import (
     PromotionRefused,
     TrackingError,
@@ -58,6 +59,7 @@ REQUEST_TIMEOUT_S = 120.0
 CARD_FILES = ("README.md", "merged/config.json")
 FILTER_TAG = "cxv.filter_version"
 SMOKE_PATH = Path("configs") / "serve" / "smoke.yaml"
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 ENV_VALUE = re.compile(r"^[A-Za-z0-9._:/@+-]+$")
 FILTER_VERSION_RE = re.compile(r"^of-(\d+)$")
 DROP_TARGET_S = 300.0  # spec 7: rollback in under 5 minutes
@@ -178,7 +180,10 @@ class StageDeps:
         if self.hf_home is not None:
             return self.hf_home
         home = self.environ.get("HF_HOME")
-        return Path(home) if home else Path.home() / ".cache" / "huggingface"
+        if not home:  # like ctl.sh: process env, else .env, else the default
+            with suppress(SettingsError):
+                home = get_env_value("HF_HOME", environ=self.environ)
+        return Path(home).expanduser() if home else Path.home() / ".cache" / "huggingface"
 
 
 @dataclass(frozen=True)
@@ -216,10 +221,14 @@ def run_set_stage(
     except TrackingError as exc:
         return EXIT_ERROR, {"status": "error", "stage": stage, "tag": tag, "error": str(exc)}
     except Exception as exc:  # noqa: BLE001 - Hub or disk failure; the token never appears
-        token = deps.settings.hf_token.get_secret_value()
-        msg = str(exc).replace(token, "***") if token else str(exc)
-        err = f"{type(exc).__name__}: {msg}"[:500]
+        err = scrub(deps, f"{type(exc).__name__}: {exc}")[:500]
         return EXIT_ERROR, {"status": "error", "stage": stage, "tag": tag, "error": err}
+
+
+def scrub(deps: StageDeps, text: str) -> str:
+    """``text`` without the Hub token."""
+    token = deps.settings.hf_token.get_secret_value()
+    return text.replace(token, "***") if token else text
 
 
 def _set_stage(
@@ -230,10 +239,12 @@ def _set_stage(
     target = resolve_target(deps, tag)
     deps.tracker.check_promotable(deps.base_name, target.version, stage)
     check_card(deps, target)
-    if stage == "champion":
-        return _champion(deps, target, opts, started)
     gate_fv = check_filter_certified(target.tags.get(FILTER_TAG))
-    return _uat(deps, target, opts, gate_fv, started, log)
+    if stage == "champion":
+        check_tested_in_uat(deps, target)
+        return _champion(deps, target, opts, gate_fv, started)
+    env_text = serve_env_text(target)  # a bad value refuses here, before any restart
+    return _uat(deps, target, opts, gate_fv, env_text, started, log)
 
 
 # --- preconditions ----------------------------------------------------------------------------
@@ -250,6 +261,8 @@ def resolve_target(deps: StageDeps, tag: str) -> Target:
     repo, sha = info.tags.get("hub_repo", ""), info.tags.get("hub_model_revision", "")
     if not repo or not sha:
         raise Refused(f"version {version} lacks hub_repo or hub_model_revision: not published")
+    if not SHA_RE.fullmatch(sha):
+        raise Refused(f"version {version}: hub_model_revision is not a 40-hex commit sha")
     return Target(version, tag, repo, sha, info.tags)
 
 
@@ -265,6 +278,18 @@ def check_card(deps: StageDeps, target: Target) -> None:
     if hub_sha != target.sha:
         raise Refused(
             f"Hub tag {target.tag} is at {hub_sha[:12]} but MLflow records {target.sha[:12]}"
+        )
+
+
+def check_tested_in_uat(deps: StageDeps, target: Target) -> None:
+    """Only a UAT-tested version can become champion: it must be the one `uat` points at now."""
+    current = deps.tracker.get_alias(deps.base_name, "uat")
+    if current is None:
+        raise Refused("no `uat` alias: only a UAT-tested version can become champion (no bypass)")
+    if current != target.version:
+        raise Refused(
+            f"`uat` points at version {current}, not {target.version} ({target.tag}): only a "
+            "UAT-tested version can become champion (no bypass)"
         )
 
 
@@ -352,20 +377,22 @@ def _end_run(deps: StageDeps, run_id: str, ok: bool, why: str = "") -> None:
 # --- champion ---------------------------------------------------------------------------------
 
 
-def _champion(deps: StageDeps, target: Target, opts: StageOptions, started: float) -> Result:
+def _champion(
+    deps: StageDeps, target: Target, opts: StageOptions, gate_fv: str, started: float
+) -> Result:
     """Alias only: no restart, UAT keeps serving what it serves."""
     run_id = _open_run(deps, "champion", target, opts)
-    previous = _alias_info(deps, "champion")
     try:
+        previous = _alias_info(deps, "champion")
         deps.tracker.set_alias(deps.base_name, "champion", target.version, caller="serve")
-    except Exception as exc:
-        _end_run(deps, run_id, False, f"{type(exc).__name__}")
+    except BaseException as exc:
+        _end_run(deps, run_id, False, scrub(deps, type(exc).__name__))
         raise
     duration = deps.clock() - started
-    _record(deps, run_id, _params("champion", target, previous, None), {"duration_s": duration})
+    params = _params("champion", target, previous, gate_fv)
+    _record(deps, run_id, params, {"duration_s": duration})
     _end_run(deps, run_id, True)
-    out = _base_out("ok", "champion", target, previous, run_id, duration)
-    return EXIT_OK, out
+    return EXIT_OK, _base_out("ok", "champion", target, previous, run_id, duration)
 
 
 def _alias_info(deps: StageDeps, alias: str) -> dict[str, str | None]:
@@ -446,6 +473,7 @@ def _uat(
     target: Target,
     opts: StageOptions,
     gate_fv: str,
+    env_text: str,
     started: float,
     log: Callable[[str], None],
 ) -> Result:
@@ -454,18 +482,26 @@ def _uat(
         if running:
             raise Refused(f"GPU job {running[0]} is RUNNING: serve and a job must not overlap")
         run_id = _open_run(deps, "uat", target, opts)
-        saved = Saved(_read_env(deps.serve_env_path), _alias_info(deps, "uat"))
+        try:
+            saved = Saved(_read_env(deps.serve_env_path), _alias_info(deps, "uat"))
+        except BaseException as exc:
+            _end_run(deps, run_id, False, scrub(deps, f"{type(exc).__name__}: {exc}"))
+            raise
         params = _params("uat", target, saved.previous, gate_fv)
         try:
-            return _switch(deps, target, saved, run_id, params, started, log)
+            return _switch(deps, target, saved, env_text, run_id, params, started, log)
         except Exception as exc:  # noqa: BLE001 - every failure rolls back
             return _fail(deps, target, saved, run_id, params, started, exc, log)
+        except BaseException as exc:  # Ctrl-C, SIGTERM (SystemExit): roll back, then re-raise
+            _fail(deps, target, saved, run_id, params, started, exc, log)
+            raise
 
 
 def _switch(
     deps: StageDeps,
     target: Target,
     saved: Saved,
+    env_text: str,
     run_id: str,
     params: dict[str, str],
     started: float,
@@ -475,7 +511,7 @@ def _switch(
         deps.cache_root() / "hub" / f"models--{target.repo.replace('/', '--')}"
         / "snapshots" / target.sha / "merged" / "config.json"
     ).is_file()  # fmt: skip
-    write_serve_env(deps.serve_env_path, serve_env_text(target))
+    write_serve_env(deps.serve_env_path, env_text)
     log(f"restarting cx-voice-serve on {target.repo}:merged@{target.sha[:12]} ({target.tag})")
     deps.serve.stop()
     deps.serve.start()
@@ -485,7 +521,7 @@ def _switch(
     smoke = run_smoke(deps)
     if not smoke["ok"]:
         raise StageFailed(f"smoke test failed: {smoke['failures']}")
-    deps.tracker.set_alias(deps.base_name, "uat", target.version, caller="serve")
+    _set_uat_alias(deps, target)
     duration = deps.clock() - started
     metrics = {
         "duration_s": duration,
@@ -507,6 +543,20 @@ def _switch(
     return EXIT_OK, out
 
 
+def _set_uat_alias(deps: StageDeps, target: Target) -> None:
+    """Set alias ``uat``. If the call raised but the alias already is the target (a lost reply),
+    serve is up and the smoke test passed: the stage is done, not rolled back."""
+    try:
+        deps.tracker.set_alias(deps.base_name, "uat", target.version, caller="serve")
+    except Exception:
+        try:
+            landed = deps.tracker.get_alias(deps.base_name, "uat") == target.version
+        except Exception:  # noqa: BLE001 - cannot tell: report the original error
+            landed = False
+        if not landed:
+            raise
+
+
 def _fail(
     deps: StageDeps,
     target: Target,
@@ -514,12 +564,14 @@ def _fail(
     run_id: str,
     params: dict[str, str],
     started: float,
-    exc: Exception,
+    exc: BaseException,
     log: Callable[[str], None],
 ) -> Result:
-    why = f"{type(exc).__name__}: {exc}"[:300]
+    why = scrub(deps, f"{type(exc).__name__}: {exc}")[:300]
     log(f"stage failed ({why}); rolling back")
     rollback_err = rollback(deps, saved)
+    if rollback_err:
+        rollback_err = scrub(deps, rollback_err)
     rolled = rollback_err is None
     duration = deps.clock() - started
     _record(deps, run_id, {**params, "rolled_back": str(rolled).lower()}, {"duration_s": duration})
@@ -533,8 +585,8 @@ def _fail(
 
 
 def rollback(deps: StageDeps, saved: Saved) -> str | None:
-    """Previous ``serve.env`` back (or removed), previous model started again; the alias was never
-    moved. Returns an error text when the restore itself failed."""
+    """Previous ``serve.env`` back (or removed), previous model started again and ready; the alias
+    was never moved. Returns an error text when the restore itself failed."""
     try:
         if saved.env_text is None:
             deps.serve_env_path.unlink(missing_ok=True)
@@ -543,6 +595,7 @@ def rollback(deps: StageDeps, saved: Saved) -> str | None:
         deps.serve.stop()
         if saved.env_text is not None:
             deps.serve.start()
+            wait_ready(deps)  # bounded by ready_timeout_s: a restored model that is down is loud
     except Exception as exc:  # noqa: BLE001
         return f"{type(exc).__name__}: {exc}"
     return None
@@ -608,9 +661,11 @@ def check_reply(
     reasons = []
     if not result.text.strip():
         reasons.append("filtered_empty")
-    if has_think_tag(result.text) or has_think_tag(reply):
+    # swift deploy echoes the exact empty think block with thinking off; the filter strips it and
+    # counts only a think tag the model generated.
+    if has_think_tag(result.text) or result.counts.get("think_tag"):
         reasons.append("think_tag")
-    if claims_human(reply):
+    if claims_human(strip_non_thinking_prefix(reply)):
         reasons.append("claims_human")
     return reasons
 
@@ -640,3 +695,12 @@ def run_smoke(deps: StageDeps) -> dict[str, Any]:
         "failures": failures,
         "filter_counts": {k: v for k, v in sorted(filter_counts.items()) if v},
     }
+
+
+def install_term_handler() -> None:
+    """SIGTERM raises ``SystemExit`` so ``_uat`` rolls back before the process ends."""
+
+    def _raise(signum: int, _frame: object) -> None:
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _raise)

@@ -573,3 +573,19 @@ def test_lock_timeout_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
     monkeypatch.setenv("CXV_QUEUE_LOCK_TIMEOUT_S", "abc")
     with pytest.raises(ValueError, match="CXV_QUEUE_LOCK_TIMEOUT_S"):
         lock_timeout_s()
+
+
+def test_restore_serve_skipped_while_a_stage_change_holds_the_lock(
+    queue: JobQueue, make_deps: MakeDeps, serve: FakeServe
+) -> None:
+    job = queue.submit(["true"])
+    holder = _held_elsewhere(queue)
+    try:
+        queue._restore_serve(queue.status(job.job_id), make_deps(uat=True))
+    finally:
+        holder.release.set()  # type: ignore[attr-defined]
+        holder.join(5)
+    assert serve.events == []  # set-stage owns serve while it holds the lock
+    assert "serve stage change holds the lock" in queue.status(job.job_id).note
+    queue._restore_serve(queue.status(job.job_id), make_deps(uat=True))
+    assert serve.events  # lock free: the restore runs

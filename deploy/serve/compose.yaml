@@ -21,6 +21,9 @@
 #   --infer_backend            swift/arguments/infer_args.py:152
 #   --vllm_gpu_memory_utilization, --vllm_max_model_len  swift/rlhf_trainers/args_mixin.py:37,42
 #                              (VllmArguments, inherited by InferArguments, infer_args.py:128)
+#   --verbose                  swift/arguments/deploy_args.py:45 (default True); with it
+#                              swift/pipelines/infer/deploy.py:259-260 logs every request and reply
+#                              text. Customer text must not reach the logs: always `--verbose false`.
 #   --enable_thinking          swift/arguments/base_args/template_args.py:148 (thinking off)
 #   --host, --port, --served_model_name  swift/arguments/deploy_args.py:37,38,44
 name: cx-voice-serve
@@ -46,6 +49,8 @@ services:
       - "${CXV_SERVE_MAX_MODEL_LEN:-8192}"
       - --enable_thinking
       - "false"
+      - --verbose
+      - "false"
       - --host
       - 0.0.0.0 # inside the container; the port is published on loopback only
       - --port
@@ -60,12 +65,15 @@ services:
       HF_HOME: /hf-cache
       USE_HF: "1"
       HOME: /tmp/home
-      XDG_CACHE_HOME: /tmp/xdg
-      TRITON_CACHE_DIR: /tmp/triton
-      TORCHINDUCTOR_CACHE_DIR: /tmp/inductor
+      # Compile caches persist on the host (ctl.sh creates the dir, mode 700) so a restart or a
+      # rollback does not recompile (rollback target < 5 min, spec 7). HOME stays on tmpfs.
+      XDG_CACHE_HOME: /compile-cache/xdg # vLLM cache
+      TRITON_CACHE_DIR: /compile-cache/triton
+      TORCHINDUCTOR_CACHE_DIR: /compile-cache/inductor
       PYTHONDONTWRITEBYTECODE: "1"
     volumes:
       - ${HF_HOME:-${HOME}/.cache/huggingface}:/hf-cache
+      - ${CXV_SERVE_COMPILE_CACHE:?set by deploy/serve/ctl.sh}:/compile-cache
     tmpfs:
       - /tmp
     ipc: host

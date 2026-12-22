@@ -12,6 +12,7 @@ from cx_voice.ops.queue import DONE, RUNNING, Job
 REPO = "acme/cx-voice-qwen35-4b"
 SHA = "c" * 40
 OLD_SHA = "9" * 40
+PREFIX = "<think>\n\n</think>\n\n"  # swift deploy echoes it with thinking off
 REPLY = "Please open the licensing page of your MetaDefender Core console and re-enter the key."
 
 
@@ -146,11 +147,13 @@ class StageServe:
 
 
 class StageHttp:
-    def __init__(self, ev: Events) -> None:
+    def __init__(self, ev: Events, serve: StageServe) -> None:
         self.ev = ev
+        self.serve = serve
         self.not_ready_polls = 0
-        self.never_ready = False
-        self.reply: Any = REPLY
+        self.never_ready = False  # the new model (start 1) never answers
+        self.rollback_never_ready = False  # the restored model (start 2) never answers
+        self.reply: Any = PREFIX + REPLY
         self.status = 200
         self.posts: list[dict[str, Any]] = []
         self.polls = 0
@@ -160,7 +163,10 @@ class StageHttp:
     ) -> tuple[int, Any]:
         if method == "GET":
             self.polls += 1
-            if self.never_ready or self.polls <= self.not_ready_polls:
+            down = (self.never_ready and self.serve.starts == 1) or (
+                self.rollback_never_ready and self.serve.starts == 2
+            )
+            if down or self.polls <= self.not_ready_polls:
                 raise ConnectionRefusedError("down")
             self.ev.add("ready")
             return 200, {"data": [{"id": "cx-voice-uat"}]}

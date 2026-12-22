@@ -68,8 +68,22 @@ CXV_UID="$(id -u)"; CXV_GID="$(id -g)"
 export CXV_SERVE_PORT="${CXV_SERVE_PORT:-$(serve_cfg port)}"
 export CXV_SERVE_MAX_MODEL_LEN="${CXV_SERVE_MAX_MODEL_LEN:-$(serve_cfg max_model_len)}"
 export CXV_SERVE_GPU_MEM_UTIL="${CXV_SERVE_GPU_MEM_UTIL:-$(serve_cfg gpu_memory_utilization)}"
-# Compose interpolates the whole file even for down/logs; only `up` needs a real model.
-if [[ "${1:-}" != up ]]; then
+# Persistent compile caches (inductor, triton, vLLM) so a restart or rollback does not recompile.
+export CXV_SERVE_COMPILE_CACHE="${CXV_SERVE_COMPILE_CACHE:-$CACHE_DIR/serve/compile-cache}"
+mkdir -p -m 700 "$CXV_SERVE_COMPILE_CACHE"
+# Compose gives the process env precedence over --env-file and counts an empty value as set, and
+# the worker unit loads the whole .env (empty CXV_SERVE_MODEL=). So for `up`: serve.env wins over
+# the process env; without it, an empty value is unset (compose then fails with a clear message).
+serve_env_value() { grep -E "^$1=" "$SERVE_ENV" | tail -n1 | cut -d= -f2- || true; }
+if [[ "${1:-}" == up ]]; then
+  for var in CXV_SERVE_MODEL CXV_SERVE_REVISION; do
+    if [[ -f "$SERVE_ENV" ]]; then
+      export "$var=$(serve_env_value "$var")"
+    fi
+    [[ -n "${!var:-}" ]] || unset "$var"
+  done
+else
+  # Compose interpolates the whole file even for down/logs; only `up` needs a real model.
   export CXV_SERVE_MODEL="${CXV_SERVE_MODEL:-unset}" CXV_SERVE_REVISION="${CXV_SERVE_REVISION:-unset}"
 fi
 

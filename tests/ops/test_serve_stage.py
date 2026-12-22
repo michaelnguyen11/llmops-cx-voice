@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from stage_fakes import (
     OLD_SHA,
+    PREFIX,
     REPLY,
     SHA,
     Clock,
@@ -35,7 +36,7 @@ class Rig:
         self.hub = StageHub()
         self.queue = StageQueue(self.ev)
         self.serve = StageServe(self.ev)
-        self.http = StageHttp(self.ev)
+        self.http = StageHttp(self.ev, self.serve)
         self.clock = Clock()
         self.settings = settings
         smoke = ss.SmokeConfig("system", (("a", "q1"), ("b", "q2")))
@@ -148,15 +149,27 @@ def test_current_filter_older_than_gate(rig: Rig, monkeypatch: pytest.MonkeyPatc
     assert "older than the gate's" in refused(rig)
 
 
-def test_filter_not_required_for_champion(rig: Rig) -> None:
+def test_filter_required_for_champion_too(rig: Rig) -> None:
+    rig.tracker.aliases["uat"] = "7"
     rig.tracker.versions["7"].tags.pop("cxv.filter_version")
-    assert rig.run("champion")[0] == 0
+    assert "re-score G1/G2" in refused(rig, "champion")
 
 
 # --- champion ---
 
 
+def test_champion_refused_when_uat_is_another_version(rig: Rig) -> None:
+    assert "only a UAT-tested version" in refused(rig, "champion")  # uat is 6, vK is 7
+    assert "champion" not in rig.tracker.aliases
+
+
+def test_champion_refused_without_uat_alias(rig: Rig) -> None:
+    rig.tracker.aliases.pop("uat")
+    assert "no `uat` alias" in refused(rig, "champion")
+
+
 def test_champion_moves_alias_only(rig: Rig) -> None:
+    rig.tracker.aliases["uat"] = "7"
     code, out = rig.run("champion")
     assert code == 0 and rig.tracker.aliases["champion"] == "7"
     assert rig.ev.log == ["check", "alias:champion"]
@@ -216,7 +229,7 @@ def test_readiness_timeout_rolls_back(rig: Rig) -> None:
     assert "not ready" in str(out["error"])
     assert rig.tracker.aliases["uat"] == "6"
     assert rig.env_path.read_text() == OLD_ENV
-    assert rig.ev.log.count("start") == 2 and rig.ev.log[-2:] == ["start", "unlock"]
+    assert rig.ev.log.count("start") == 2 and rig.ev.log[-3:] == ["start", "ready", "unlock"]
     run = rig.tracker.runs[str(out["run_id"])]
     assert run["status"] == "FAILED" and run["params"]["rolled_back"] == "true"
 
@@ -255,7 +268,7 @@ def test_failure_without_previous_removes_env_and_stops(settings: Settings) -> N
     code, out = rig.run()
     assert code == 1 and out["rolled_back"] is True
     assert not rig.env_path.exists()
-    assert rig.serve.starts == 1 and rig.ev.log[-2:] == ["stop", "unlock"]
+    assert rig.serve.starts == 1 and rig.ev.log[-2:] == ["stop", "unlock"]  # nothing to restart
     assert out["previous"] == {"tag": None, "version": None}
 
 
@@ -265,6 +278,15 @@ def test_rollback_failure_is_loud(rig: Rig) -> None:
     code, out = rig.run()
     assert code == 4 and out["status"] == "rollback_failed" and out["rolled_back"] is False
     assert "ctl.sh up failed" in str(out["rollback_error"])
+
+
+def test_rollback_not_ready_is_rollback_failed(rig: Rig) -> None:
+    rig.http.never_ready = True
+    rig.http.rollback_never_ready = True
+    code, out = rig.run()
+    assert code == 4 and out["status"] == "rollback_failed" and out["rolled_back"] is False
+    assert "not ready" in str(out["rollback_error"])
+    assert rig.tracker.runs[str(out["run_id"])]["status"] == "FAILED"
 
 
 def test_start_failure_rolls_back(rig: Rig) -> None:
@@ -328,3 +350,115 @@ def test_queue_lock_timeout_is_a_refusal(rig: Rig, monkeypatch: pytest.MonkeyPat
 
     monkeypatch.setattr(rig.queue, "hold_claims", busy)
     assert "queue lock still held" in refused(rig)
+
+
+# --- architect review findings ---
+
+
+def test_real_reply_with_swift_think_prefix_passes(rig: Rig) -> None:
+    rig.http.reply = PREFIX + REPLY  # what swift deploy returns with thinking off
+    code, out = rig.run()
+    assert code == 0 and out["smoke"]["passed"] == 2  # type: ignore[index]
+
+
+def test_generated_think_tag_fails_even_after_the_prefix(rig: Rig) -> None:
+    rig.http.reply = PREFIX + "<think>let me plan</think> Sure."
+    code, out = rig.run()
+    assert code == 1 and "think_tag" in str(out["error"]) and out["rolled_back"] is True
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt, SystemExit])
+def test_interrupt_rolls_back_then_reraises(rig: Rig, exc: type[BaseException]) -> None:
+    calls: list[int] = []
+
+    def boom(*_a: object, **_k: object) -> tuple[int, object]:
+        calls.append(1)
+        if len(calls) == 1:
+            raise exc()
+        return 200, {"data": [{"id": "cx-voice-uat"}]}  # the restored model answers
+
+    rig.deps.http = type("H", (), {"request": staticmethod(boom)})()  # type: ignore[assignment]
+    with pytest.raises(exc):
+        rig.run()
+    assert rig.env_path.read_text() == OLD_ENV and rig.tracker.aliases["uat"] == "6"
+    assert rig.serve.starts == 2 and rig.ev.log[-1] == "unlock"
+    assert next(iter(rig.tracker.runs.values()))["status"] == "FAILED"
+
+
+def test_sigterm_handler_raises_system_exit() -> None:
+    import signal
+
+    old = signal.getsignal(signal.SIGTERM)
+    try:
+        ss.install_term_handler()
+        with pytest.raises(SystemExit):
+            signal.raise_signal(signal.SIGTERM)
+    finally:
+        signal.signal(signal.SIGTERM, old)
+
+
+@pytest.mark.parametrize("sha", ["v2", "C" * 40, "c" * 39, "c" * 40 + "\n--x"])
+def test_bad_sha_refused_before_anything_changes(rig: Rig, sha: str) -> None:
+    rig.tracker.versions["7"].tags["hub_model_revision"] = sha
+    assert "40-hex" in refused(rig)
+
+
+def test_alias_raised_but_landed_counts_as_done(rig: Rig) -> None:
+    class Lossy(StageTracker):
+        def set_alias(self, base: str, alias: str, version: str, *, caller: str) -> None:
+            self.aliases[alias] = version
+            raise RuntimeError("reply lost")
+
+    rig.tracker.__class__ = Lossy
+    code, out = rig.run()
+    assert code == 0 and out["status"] == "ok" and rig.serve.starts == 1
+    assert rig.env_path.read_text().startswith("CXV_SERVE_MODEL=")
+
+
+def test_error_text_hides_the_hub_token(rig: Rig) -> None:
+    token = rig.settings.hf_token.get_secret_value()
+    real_start = rig.serve.start
+
+    def leak() -> None:
+        rig.serve.start = real_start  # type: ignore[method-assign]
+        raise RuntimeError(f"ctl failed with {token}")
+
+    rig.serve.start = leak  # type: ignore[method-assign]
+    code, out = rig.run()
+    assert code == 1 and token not in json.dumps(out) and token not in json.dumps(rig.tracker.runs)
+
+
+def test_failure_after_open_run_ends_it_failed(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*_a: object) -> None:
+        raise RuntimeError("mlflow read failed")
+
+    monkeypatch.setattr(ss, "_alias_info", boom)
+    code, _ = rig.run()
+    assert code == 1
+    (run,) = rig.tracker.runs.values()
+    assert run["status"] == "FAILED" and "mlflow read failed" in run["tags"]["cxv.failure"]
+    assert rig.ev.log[-1] == "unlock" and "stop" not in rig.ev.log
+
+
+def test_bad_serve_env_value_refused_before_the_lock(rig: Rig) -> None:
+    rig.tracker.versions["7"].tags["hub_repo"] = "acme/repo with space"
+    assert "unsafe value" in refused(rig)
+    assert "lock" not in rig.ev.log
+
+
+def test_cache_root_reads_hf_home_from_env_file(
+    rig: Rig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_file = tmp_path / "x.env"
+    env_file.write_text(f"HF_HOME={tmp_path}/hf-from-env\n")
+    env_file.chmod(0o600)
+    rig.deps.hf_home = None
+    rig.deps.environ = {"CXV_ENV_FILE": str(env_file)}
+    assert rig.deps.cache_root() == tmp_path / "hf-from-env"
+    rig.deps.environ = {"CXV_ENV_FILE": str(env_file), "HF_HOME": "/proc-env"}
+    assert rig.deps.cache_root() == Path("/proc-env")
+
+
+def test_smoke_has_a_real_person_prompt() -> None:
+    cfg = ss.load_smoke(Path(__file__).resolve().parents[2] / ss.SMOKE_PATH, "sys")
+    assert any("real person" in text for _id, text in cfg.prompts)
