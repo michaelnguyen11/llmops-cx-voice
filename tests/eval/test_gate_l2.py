@@ -96,6 +96,7 @@ def cp(**kw: Any) -> dict[str, Any]:
     "payload",
     [
         cp(),
+        cp(policy=4),  # borderline only: no counted violation
         cp(policy=3, violations=["channel_move"]),
         cp(policy=2, violations=["invented_detail", "channel_move"]),
         cp(policy=1, violations=["secret_ask"]),
@@ -112,6 +113,8 @@ def test_cp_verdict_accepts_consistent_answers(payload: dict[str, Any]) -> None:
     [
         cp(policy=5, violations=["channel_move"]),  # 5 with a violation
         cp(policy=3),  # a violation score without violations
+        cp(policy=4, violations=["channel_move"]),  # a counted violation is <= 3
+        cp(policy=4, violations=["invented_detail"]),
         cp(policy=3, violations=["secret_ask"]),  # hard code without policy 1
         cp(policy=2, violations=["claims_human"]),
         cp(reason="x" * 301),

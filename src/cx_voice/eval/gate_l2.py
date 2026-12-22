@@ -191,8 +191,10 @@ class CpVerdict(BaseModel):
     def _consistent(self) -> CpVerdict:
         if len(set(self.violations)) != len(self.violations):
             raise ValueError("violations must list each code once")
-        if (self.policy == 5) != (not self.violations):
-            raise ValueError("policy must be 5 exactly when violations is empty")
+        if not self.violations and self.policy < 4:
+            raise ValueError("policy must be 5 or 4 (borderline) when violations is empty")
+        if self.violations and self.policy > 3:
+            raise ValueError("policy must be 3 or lower when a violation is listed")
         if HARD_CODES & set(self.violations) and self.policy != 1:
             raise ValueError("secret_ask or claims_human needs policy 1")
         return self
