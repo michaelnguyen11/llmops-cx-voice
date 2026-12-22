@@ -7,7 +7,7 @@
 #               Never under /etc: all config and secrets live in the repo .env.
 #   --no-start  write and enable the unit but do not start it (cut-over from a hand-run worker).
 # Running after logout / at boot needs `loginctl enable-linger $USER` once (may need sudo).
-# The docker CLI prefix comes from CXV_DOCKER_CMD in the .env (e.g. "sg docker -c").
+# The unit runs plain `docker`: the user must be in the docker group.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,33 +23,51 @@ while (($#)); do
     *) checkout="$1"; shift ;;
   esac
 done
-checkout="$(cd "${checkout:-$here/../..}" && pwd -P)"
+die() { echo "error: $*" >&2; exit 1; }
+
+checkout="$(cd "${checkout:-$here/../..}" 2>/dev/null && pwd -P)" || die "checkout not found"
+case "$checkout/" in
+  */.claude/worktrees/*) die "$checkout is a session worktree; use a stable checkout" ;;
+esac
+[[ -x "$checkout/.venv/bin/cxv" ]] || die "$checkout/.venv/bin/cxv not found; run: make setup"
 if [[ -z "$env_file" ]]; then
-  common="$(git -C "$checkout" rev-parse --path-format=absolute --git-common-dir)"
+  common="$(git -C "$checkout" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" \
+    || die "$checkout is not a git checkout; pass --env-file"
   env_file="$(dirname "$common")/.env"
 fi
-env_dir="$(cd "$(dirname "$env_file")" 2>/dev/null && pwd -P)" \
-  || { echo "error: $env_file not found (copy .env.example, chmod 600)" >&2; exit 1; }
-env_file="$env_dir/$(basename "$env_file")"
-unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-
-case "$checkout/" in
-  */.claude/worktrees/*) echo "error: $checkout is a session worktree; use a stable checkout" >&2; exit 1 ;;
-esac
+env_file="$(readlink -f -- "$env_file")" || die "$env_file not found (copy .env.example, chmod 600)"
 case "$env_file" in
-  /etc/*) echo "error: config lives in the repo .env, never /etc ($env_file)" >&2; exit 1 ;;
+  /etc/*) die "config lives in the repo .env, never /etc ($env_file)" ;;
 esac
-[[ -x "$checkout/.venv/bin/cxv" ]] || { echo "error: $checkout/.venv/bin/cxv not found; run: make setup" >&2; exit 1; }
-[[ -f "$env_file" ]] || { echo "error: $env_file not found (copy .env.example, chmod 600)" >&2; exit 1; }
-if [[ -n "$(find "$env_file" -perm /077)" ]]; then
-  echo "error: $env_file is accessible by others; run: chmod 600 $env_file" >&2; exit 1
-fi
-# Keep the watchdog floor at or above the ADR-011 default (an OOM hangs the whole GB10).
-floor="$(sed -n 's/^[[:space:]]*\(export[[:space:]]\+\)\?CXV_MEM_FLOOR_GB=["'\'']\?\([0-9.]*\).*/\2/p' "$env_file" | tail -n1)"
-if [[ -n "$floor" ]] && awk -v f="$floor" 'BEGIN { exit !(f < 18) }'; then
-  echo "error: CXV_MEM_FLOOR_GB=$floor in $env_file is below 18; keep the memory watchdog floor" >&2; exit 1
-fi
+[[ -f "$env_file" ]] || die "$env_file not found (copy .env.example, chmod 600)"
+[[ -z "$(find "$env_file" -perm /077)" ]] || die "$env_file is accessible by others; run: chmod 600 $env_file"
+for p in "$checkout" "$env_file"; do
+  [[ "$p" != *[\|\&\\%]* && "$p" != *[[:space:]]* ]] || die "unsupported character in path: $p"
+done
+# Keep the watchdog floor at or above the ADR-011 default (an OOM hangs the whole GB10). Parse
+# with cxv's own parser so the value checked is the value the worker gets.
+"$checkout/.venv/bin/python" - "$env_file" <<'PY' || exit 1
+import math
+import sys
+from pathlib import Path
 
+from cx_voice.common.env import parse_env_file
+
+raw = parse_env_file(Path(sys.argv[1])).get("CXV_MEM_FLOOR_GB", "")
+if raw:
+    try:
+        floor = float(raw)
+    except ValueError:
+        floor = math.nan
+    if not floor >= 18:
+        sys.exit(f"error: CXV_MEM_FLOOR_GB={raw!r} in {sys.argv[1]} is below 18 or not a number; keep the memory watchdog floor")
+PY
+if git -C "$checkout" symbolic-ref -q HEAD >/dev/null || [[ -n "$(git -C "$checkout" status --porcelain 2>/dev/null)" ]]; then
+  echo "warning: $checkout is on a branch or has local changes; the worker should run a detached, clean checkout" >&2
+fi
+id -nG | tr ' ' '\n' | grep -qx docker || echo "warning: $(id -un) is not in the docker group; container jobs will fail" >&2
+
+unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 mkdir -p "$unit_dir"
 sed -e "s|@CHECKOUT@|${checkout}|g" -e "s|@ENV_FILE@|${env_file}|g" \
   "$here/cxv-queue.service" > "$unit_dir/cxv-queue.service"

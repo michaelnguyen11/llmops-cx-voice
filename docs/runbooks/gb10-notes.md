@@ -140,11 +140,12 @@ Setup on this box (no sudo, nothing in /etc):
 |---|---|
 | Unit (rendered) | `~/.config/systemd/user/cxv-queue.service` (template `deploy/systemd/cxv-queue.service`), enabled under `default.target` |
 | Code the worker runs | `~/Desktop/workspace/llmops-cx-voice-worker`: a detached git worktree of this repo, own `.venv` (`uv sync --extra dev --extra data`, same packages as the earlier hand-run worker). Container jobs mount it as `/workspace` |
-| Config and secrets | the repo-root `.env` only (`~/Desktop/workspace/llmops-cx-voice/.env`, mode 600): `EnvironmentFile=` plus `CXV_ENV_FILE=`. `CXV_DOCKER_CMD`, `CXV_MEM_FLOOR_GB=18` come from there |
-| Linger | `loginctl enable-linger user`: worked without sudo (polkit allows it for your own account) |
+| Config and secrets | the repo-root `.env` only (`~/Desktop/workspace/llmops-cx-voice/.env`, mode 600), read by cxv through `CXV_ENV_FILE=` (`CXV_MEM_FLOOR_GB=18` etc.). No `EnvironmentFile=`: it would turn the empty keys `CXV_BASE_NAME=`, `CXV_SERVE_MODEL=`, `CXV_SERVE_REVISION=` into set-but-empty variables, which beat the code default and compose's `--env-file`, so serve would never be restored after a job |
+| Docker | plain `docker`: the user manager has the docker group (checked). `CXV_DOCKER_CMD="sg docker -c"` in the `.env` is for shells that lack the group; the unit does not read it |
+| Linger | `loginctl enable-linger "$USER"`: worked without sudo (polkit allows it for your own account) |
 | Logs | `journalctl --user -u cxv-queue`; per-job logs under `~/.cache/cx-voice/queue/jobs/<id>/` |
 
-Install or re-render (refuses a checkout under `.claude/worktrees/`, an env file under `/etc`, an env file others can read, and `CXV_MEM_FLOOR_GB` below 18):
+Install or re-render (refuses a checkout under `.claude/worktrees/`, an env file under `/etc` (symlinks resolved) or readable by others, and a `CXV_MEM_FLOOR_GB` below 18 or not a number, parsed with cxv's own parser; warns on a checkout that is on a branch or dirty, or a user without the docker group). Re-rendering a running unit needs `systemctl --user restart cxv-queue` afterwards, only while no job is `running`:
 
 ```bash
 deploy/systemd/install.sh ~/Desktop/workspace/llmops-cx-voice-worker            # enable + start
@@ -161,7 +162,7 @@ git -C ~/Desktop/workspace/llmops-cx-voice-worker rev-parse --short HEAD   # cod
 
 Never start a second `cxv queue worker` by hand while the unit runs: it exits 3 (`worker.lock` held). To run different code, move the worker checkout (steps 1-4 under "Pre-probe gate" above), not a session worktree.
 
-Cut-over from a hand-run worker (done 2026-12-22): install with `--no-start`; check the unit's environment with a probe (`systemd-run --user --pipe -p EnvironmentFile=<.env> -p Environment=CXV_ENV_FILE=<.env> -p WorkingDirectory=<checkout> <checkout>/.venv/bin/cxv queue list`); take `~/.cache/cx-voice/queue/queue.lock` with `flock`, check that no `job.json` is `running`, SIGTERM the old worker's python process and release the lock; wait for it to exit; `systemctl --user start cxv-queue`; check it is active and holds `worker.lock`.
+Cut-over from a hand-run worker (done 2026-12-22): install with `--no-start`; check the unit's environment with a probe (`systemd-run --user --pipe -p Environment=CXV_ENV_FILE=<.env> -p WorkingDirectory=<checkout> <checkout>/.venv/bin/cxv queue list`, and `systemd-run --user --pipe docker ps`); take `~/.cache/cx-voice/queue/queue.lock` with `flock`, check that no `job.json` is `running`, SIGTERM the old worker's python process and release the lock; wait for it to exit; `systemctl --user start cxv-queue`; check it is active and holds `worker.lock`.
 
 ### Reboot drill (do not reboot just to test it)
 
@@ -170,14 +171,15 @@ Before a planned reboot:
 1. `uv run cxv queue list`: no job `running`. Hold or cancel queued jobs you do not want started right after boot (they start as soon as the worker comes up).
 2. `loginctl show-user "$USER" -p Linger` is `Linger=yes`, and `systemctl --user is-enabled cxv-queue` is `enabled`.
 3. `systemctl --user stop cxv-queue` (clean stop; it does not restart serve).
+4. Serve has `restart: unless-stopped` (`deploy/serve/compose.yaml`): if it is up now, docker starts it again at boot and it holds GPU memory until the next job stops it. `make serve-down` first if it should stay down.
 
 After the reboot, before submitting anything (no login needed for the worker to start, but check):
 
 1. `systemctl --user is-active cxv-queue` is `active`; `journalctl --user -u cxv-queue -b` has no errors; `NRestarts` is 0.
 2. The worker holds `worker.lock` (daily check above) and runs from the worker checkout at the expected commit.
 3. A job that was `running` at a crash or power loss is marked failed when the worker starts (it fails leftovers under the worker lock). Check `cxv queue list` and resubmit if needed.
-4. The docker group applies (the user manager starts with the user's groups); if a job fails with a docker permission error, keep `CXV_DOCKER_CMD="sg docker -c"` in the `.env`.
-5. Serve and MLflow: MLflow compose comes up on its own (`restart` policy); serve stays down until the next job ends with a `uat` alias, or `make serve-up`.
+4. The docker group applies (the user manager starts with the user's groups): `systemd-run --user --pipe docker ps` works. If it does not, the unit's container jobs fail; fix the group, do not add `sg` to the unit by hand.
+5. `sg docker -c "docker ps"`: MLflow (`deploy/mlflow/compose.yaml`, `restart: unless-stopped`) is back if it was running before the reboot, else `deploy/mlflow/ctl.sh up`. `cx-voice-serve` is up only if it was up before (see step 4 above); otherwise it starts after the next job that ends while the MLflow alias `uat` exists, or with `make serve-up`.
 
 ## Unverified reports
 

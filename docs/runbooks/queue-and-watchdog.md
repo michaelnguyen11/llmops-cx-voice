@@ -69,8 +69,9 @@ silently drops `max_seconds` (its `Job` does not know the field) and runs the jo
 The worker runs as the `cxv-queue` systemd user unit from a stable checkout (a detached git
 worktree outside `.claude/worktrees/`, with its own `.venv` from `make setup`), never from a
 session worktree, which goes away with its session. Config and secrets come only from the
-repo-root `.env` (mode 600): the unit loads it with `EnvironmentFile=` and sets `CXV_ENV_FILE`
-to it. Nothing goes in `/etc`.
+repo-root `.env` (mode 600), which cxv reads through `CXV_ENV_FILE` (the unit sets only that; no
+`EnvironmentFile=`, which would turn empty keys into set-but-empty variables). Nothing goes in
+`/etc`. The unit runs plain `docker`, so the user needs the docker group.
 
 ```bash
 deploy/systemd/install.sh [--env-file <repo root>/.env] [--no-start] <stable checkout>
@@ -79,7 +80,7 @@ journalctl --user -u cxv-queue -n 50
 ```
 
 The installer refuses a checkout under `.claude/worktrees/`, an env file under `/etc` or readable
-by others, and `CXV_MEM_FLOOR_GB` below 18. `--no-start` enables the unit without starting it
+by others, and a `CXV_MEM_FLOOR_GB` below 18 or not a number. `--no-start` enables the unit without starting it
 (cut-over from a hand-run worker; see `gb10-notes.md`, "Queue worker as a systemd user service",
 for the GB10 setup, the cut-over and the reboot drill). The worker filters the environment before
 each job. Running after logout or at boot needs linger, once (on the GB10 this worked without
