@@ -58,7 +58,7 @@ Subagents in `.claude/agents/` carry the model for each kind of work. Delegate w
 
 | Complexity | Agent | Model | Typical tasks |
 |---|---|---|---|
-| High: novel ML, statistics, cross-cutting design | `ml-engineer`, `architect` | Opus | OPSD recipe and drift control (3.x), Qwen4-35B memory fit, L2 judge statistics and calibration (4.2–4.3), contract changes, final reviews |
+| High: novel ML, statistics, cross-cutting design | `ml-engineer`, `architect` | Opus | OPSD recipe and drift control (3.x), Qwen4-35B memory fit, L2 judge statistics and calibration (4.2–4.3), contract changes, design passes (the merge review is a reviewer session) |
 | Medium: well-specified features | `implementer`, `verifier` | Sonnet | Loaders, cleaning, redaction, `cxv train run` wrapper, L1 checks, publish/serve, UAT app, queue changes, running tests and acceptance checks |
 | Low: mechanical work | `test-writer`, `chore` | Haiku | Fixtures and unit tests from a spec, YAML configs, docstrings, runbooks, ADR files, deletions, lint fixes |
 

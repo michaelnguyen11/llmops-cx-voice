@@ -1,6 +1,6 @@
 # Reviewing a CX Voice PR
 
-Used by the reviewer session started for each PR (not the Claude PR review on GitHub) and anyone reviewing by hand. End with a verdict on the exact head SHA you reviewed: approve to merge, or the findings to fix.
+Used by the reviewer session started for each PR (not the Claude PR review on GitHub) and anyone reviewing by hand.
 
 **A finding is a failure only if it can cause one of these:** a wrong dataset, gate or alias
 (bad rows published, a gate that passes what it should fail); data, weights or a secret
@@ -17,4 +17,4 @@ code. No line, no finding.
 
 **Nits:** at most five, after the failures, marked as nits.
 
-**Verdict:** list blocking findings first. Approve only with none open and `scripts/check.sh` green.
+**Verdict:** name the exact head SHA you reviewed, then list blocking findings first. Approve only with none open and CI `lint-test` (`scripts/check.sh`) green on that head.
