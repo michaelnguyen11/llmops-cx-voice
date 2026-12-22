@@ -1,6 +1,6 @@
 # Reviewing a CX Voice PR
 
-Used by the review subagents (`architect`, `verifier`) and anyone reviewing by hand.
+Used by the reviewer session started for each PR (not the Claude PR review on GitHub) and anyone reviewing by hand. End with a verdict on the exact head SHA you reviewed: approve to merge, or the findings to fix.
 
 **A finding is a failure only if it can cause one of these:** a wrong dataset, gate or alias
 (bad rows published, a gate that passes what it should fail); data, weights or a secret
