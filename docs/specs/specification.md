@@ -385,6 +385,7 @@ The resolved file goes to `$CXV_RUNS_DIR/<run_id>/resolved.yaml` and is logged a
 
 - `swift`: the ms-swift YAML as returned by `load_yaml` (`${VAR}` expanded) **after** key injection, as a dict;
 - `data`, `gates`: the validated `DataConfig` and `GateThresholds` models, dumped with `model_dump(mode="json")` (defaults included);
+- which `data` (task 1.6): the repo config under `configs/data/` that built the dataset, i.e. whose `data_config_hash` equals the `config_hash` in the dataset revision's `manifest.json` (the variant default, `phase-minus-1.yaml` or `grounded-pilot.yaml`, is tried first). With no match, or no hash in the manifest, the variant default is used and the run logs a warning. Both runs are tagged `cxv.data_config` (repo-relative path) and `cxv.data_config_matched` (`true`/`false`), and `lineage.json` and the JSON output carry `data_config` and `data_config_matched`;
 - hash: first 12 hex chars of SHA-256 over `json.dumps([swift, data, gates], sort_keys=True, allow_nan=False)`, with integral floats normalised to ints. Pinned by a golden test on fixtures.
 
 `resolve_config`/`write_resolved` record each part by name plus the hash.
