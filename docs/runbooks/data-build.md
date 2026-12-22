@@ -374,7 +374,7 @@ Check (2026-12-22, main 335cb93): a local `--stored-only --no-publish --eval-ver
 | `opsd/base.jsonl` | `118a683c0188fa54` |
 | `eval/eval-v3.jsonl` | `d5efb2f46e6d28be` |
 
-That build is still PARTIAL (63,874 of 74,995 turns scored), so it cannot be approved. The approvable version (v3l) waits for the owner's dataset review and the decision on scoring the remaining turns. Scoring them changes `sft/train` and `opsd/voice`, so v3l will not be byte-identical to v3k.
+That build is still PARTIAL (63,874 of 74,995 turns scored), so it cannot be approved. The approvable version (v3l) waits for the owner's dataset review and the decision on scoring the remaining turns. Scoring them changes `sft/train` and `opsd/voice`, the files sized from them (`sft/base`, `opsd/base`), and `sft/test` where test turns are unscored (the voice eval rows take no score threshold), so v3l will not be byte-identical to v3k.
 
 ```bash
 uv run cxv data build --config configs/data/voice-tw50.yaml --eval-version 3 --stored-only --no-publish --out-dir <dir>
