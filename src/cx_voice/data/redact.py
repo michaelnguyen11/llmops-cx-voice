@@ -831,10 +831,7 @@ _POSSESSIVE = ("'s", "\u2019s")
 SELF_INTRO_AGENT_TURNS = 2
 """A self-introduction counts only in the agent's first this-many turns (ADR-014)."""
 
-# ABCD action slots (the loader keeps ``{"name", "values"}``; values are positional, no slot
-# names). Name slots by action; any other string value is typed by its shape.
-_NAME_ACTIONS_ALL = frozenset({"pull-up-account"})
-_NAME_ACTIONS_FIRST = frozenset({"verify-identity", "validate-purchase"})
+# ABCD action slot values (positional, no slot names): a string value is typed by its shape.
 _NAME_VALUE = re.compile(r"[A-Za-z][A-Za-z .'-]{1,60}")
 _ID_VALUE = re.compile(r"(?=[A-Za-z0-9-]*\d)[A-Za-z0-9][A-Za-z0-9-]{4,}")
 
@@ -1831,15 +1828,6 @@ def _redact_parallel(
         _stop_workers(ex)
         raise
     return out
-
-
-def sample_for_review(convs: list[Conversation], n: int, *, seed: int) -> list[Conversation]:
-    """Seeded random sample of ``n`` redacted conversations for the reviewer check.
-
-    Sorted by id first, so the sample does not depend on input order.
-    """
-    ordered = sorted(convs, key=lambda c: c.conversation_id)
-    return random.Random(seed).sample(ordered, min(n, len(ordered)))
 
 
 # TODO(M4 4.1): L1 PII-leak check: plant canary strings in a held-out set and assert none

@@ -1,6 +1,6 @@
 # ADR-012: ms-swift for SFT and on-policy self-distillation
 
-- **Status:** Accepted (2026-12-08, owner decision: follow ms-swift); amended by ADR-013 (training configs, serving). Pins are confirmed by the GB10 spike in `docs/runbooks/ms-swift-spike.md`.
+- **Status:** Accepted (2026-12-08, owner decision: follow ms-swift); amended by ADR-013 (training configs, serving). Pins are confirmed by the GB10 spike (GB10 facts in `docs/runbooks/gb10-notes.md`).
 - **Date:** 2026-12-08
 - **Task:** 3.1-3.3
 - **Serves:** FR-T1, FR-T2, NFR-4 (memory)

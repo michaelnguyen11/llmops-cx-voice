@@ -55,7 +55,7 @@ Why here:
   `common/` would make `common` import `eval` (layer inversion) or move the detectors (churn in
   WS C files, every importer changes). `eval/output_filter.py` imports only the standard library,
   `common.schemas`, `common.links`, `eval.brand_claims` and `eval.secret_ask`: no numpy, no
-  presidio, no `swift`/`vllm`/`trl`/`unsloth`, so the `uat` extra is enough. A test pins this
+  presidio, no `swift`/`vllm`/`trl`/`unsloth`, so the base install is enough. A test pins this
   import set (section 7).
 - **After `render_links`.** On the grounded path `render_links` already strips **every** raw URL,
   a grounded one included (ADR-018 amendment 5: an invented link is never sent) and turns

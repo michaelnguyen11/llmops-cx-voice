@@ -42,7 +42,6 @@ After `retrieve`, `cxv data build` on a grounded config asks the judge (same bac
 - Output: `meta["grounding_labels"]["<turn idx>"] = {chunks: {id: supports|partial|irrelevant}, has_factual_claims, all_claims_supported, unsupported_claims}`. A verdict that misses, repeats or invents a chunk number, is malformed or contradicts itself is counted under `label.failure.<reason>` and the turn gets no entry (fail closed).
 - Judge store: `$CXV_RUNS_DIR/label/judge-<digest>`; the digest covers model, `resources/grounding_rubric.md`, schema, effort and max tokens, so a rubric edit starts a new store. Re-runs and resumes reuse finished verdicts; a usage limit stops the run and it resumes later.
 - Plan line before the run: number of calls and the wall-time estimate (10 s/call assumed, `--judge-concurrency` way). Metrics `label.*` (labelled, failures by reason, chunk label counts, tokens, wall seconds) go to the manifest (`build.grounded.label`) and MLflow.
-- Pilot numbers: `reports/data/grounded-label-sample.md`.
 
 ## Links, no citation markers (task G.8, ADR-018 amendment 3)
 

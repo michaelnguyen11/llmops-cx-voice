@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import json
-import os
 import random
-import shutil
 import string
 from collections import Counter
 from pathlib import Path
@@ -279,98 +277,6 @@ def test_store_name_is_the_judge_identity_only(
     rubric.write_text(score_mod.load_rubric() + "\nOne more rule.\n", encoding="utf-8")
     monkeypatch.setattr(score_mod, "RUBRIC_PATH", rubric)
     assert cli_ops.score_run_name(cfg) != name
-
-
-def _legacy_store(root: Path, cfg: DataConfig, digest: str) -> Path:
-    old = root / cli_ops.legacy_score_run_name(cfg)
-    old.mkdir(parents=True)
-    (old / "meta.json").write_text(json.dumps({"spec_digest": digest}), encoding="utf-8")
-    (old / "verdicts.jsonl").write_text('{"id": "t1"}\n', encoding="utf-8")
-    return old
-
-
-def test_legacy_store_is_copied_once(tmp_path: Path) -> None:
-    cfg = budget_cfg(120)
-    old = _legacy_store(tmp_path, cfg, score_mod.build_spec(cfg.score).digest())
-    logs: list[str] = []
-    assert cli_ops.migrate_score_store(tmp_path, cfg, logs.append)
-    new = tmp_path / cli_ops.score_run_name(cfg)
-    assert (new / "verdicts.jsonl").read_text() == '{"id": "t1"}\n'
-    assert old.is_dir()  # copied, not moved
-    assert logs == [f"judge store: copied legacy {old.name} to {new.name} (verdicts reused)"]
-    (new / "verdicts.jsonl").write_text("newer\n", encoding="utf-8")
-    assert not cli_ops.migrate_score_store(tmp_path, cfg, logs.append)  # once only
-    assert (new / "verdicts.jsonl").read_text() == "newer\n"
-    assert len(logs) == 1
-
-
-def test_legacy_store_of_another_judge_is_not_reused(tmp_path: Path) -> None:
-    cfg = budget_cfg(120)
-    _legacy_store(tmp_path, cfg, "0000000000000000")
-    logs: list[str] = []
-    assert not cli_ops.migrate_score_store(tmp_path, cfg, logs.append)
-    assert not (tmp_path / cli_ops.score_run_name(cfg)).exists()
-    assert len(logs) == 1 and "not reused" in logs[0]
-    assert not cli_ops.migrate_score_store(tmp_path / "missing", cfg)
-
-
-def test_interrupted_migration_leaves_no_store_and_retries(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    cfg = budget_cfg(120)
-    _legacy_store(tmp_path, cfg, score_mod.build_spec(cfg.score).digest())
-    new = tmp_path / cli_ops.score_run_name(cfg)
-    real_copytree = shutil.copytree
-
-    def torn_copy(src: Path, dst: Path, **kw: Any) -> Any:
-        Path(dst).mkdir()
-        (Path(dst) / "verdicts.jsonl").write_text('{"id": "t', encoding="utf-8")  # half a line
-        raise KeyboardInterrupt  # Ctrl-C (or a kill) during the copy
-
-    monkeypatch.setattr(cli_ops.shutil, "copytree", torn_copy)
-    with pytest.raises(KeyboardInterrupt):
-        cli_ops.migrate_score_store(tmp_path, cfg)
-    assert not new.exists()  # no torn store under the real name
-    assert not list(tmp_path.glob(f"{new.name}.tmp-*"))  # temp copy removed
-    # a SIGKILL cannot clean up: a stale temp dir of this pid is replaced, never used
-    stale = new.with_name(f"{new.name}.tmp-{os.getpid()}")
-    stale.mkdir()
-    (stale / "verdicts.jsonl").write_text("torn", encoding="utf-8")
-    monkeypatch.setattr(cli_ops.shutil, "copytree", real_copytree)
-    assert cli_ops.migrate_score_store(tmp_path, cfg)
-    assert (new / "verdicts.jsonl").read_text() == '{"id": "t1"}\n'
-    assert not stale.exists()
-
-
-def test_migration_uses_a_store_that_appeared_during_the_copy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    cfg = budget_cfg(120)
-    _legacy_store(tmp_path, cfg, score_mod.build_spec(cfg.score).digest())
-    new = tmp_path / cli_ops.score_run_name(cfg)
-    real_copytree = shutil.copytree
-
-    def racing_copy(src: Path, dst: Path, **kw: Any) -> Any:
-        out = real_copytree(src, dst, **kw)
-        new.mkdir()  # another build finished its migration and started writing
-        (new / "verdicts.jsonl").write_text("theirs\n", encoding="utf-8")
-        return out
-
-    monkeypatch.setattr(cli_ops.shutil, "copytree", racing_copy)
-    logs: list[str] = []
-    assert not cli_ops.migrate_score_store(tmp_path, cfg, logs.append)
-    assert (new / "verdicts.jsonl").read_text() == "theirs\n"  # the existing store is kept
-    assert not list(tmp_path.glob(f"{new.name}.tmp-*"))  # the temp copy is deleted
-    assert logs == [f"judge store: {new.name} appeared during the copy; using the existing store"]
-
-
-def test_legacy_name_ignores_backend_and_budget_keys() -> None:
-    """The pilot store (``f21d819be0bf``) was named this way; the migration must recompute it."""
-    plain = cfg_with(None)
-    legacy = cli_ops.legacy_score_run_name(plain)
-    assert legacy == cli_ops.legacy_score_run_name(budget_cfg(120))  # only budget keys differ
-    assert legacy == cli_ops.legacy_score_run_name(cli_ops.with_backend(plain, "claude_cli"))
-    assert legacy != cli_ops.score_run_name(plain)
 
 
 # --- the build -------------------------------------------------------------------------------

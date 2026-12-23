@@ -458,7 +458,7 @@ def test_every_mined_closing_phrase_is_removed_whole() -> None:
 
 
 def _load_cases() -> Any:
-    """``render_cases.py`` next to this file: the generators ``render_diff.py`` shares."""
+    """``render_cases.py`` next to this file: the shared reply generators."""
     path = Path(__file__).resolve().parent / "render_cases.py"
     spec = importlib.util.spec_from_file_location("render_cases", path)
     assert spec and spec.loader

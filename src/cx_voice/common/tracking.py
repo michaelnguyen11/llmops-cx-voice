@@ -145,17 +145,6 @@ class VersionInfo:
     run_id: str | None
 
 
-@dataclass(frozen=True)
-class ResolvedVersion:
-    """Hub coordinates of a registry version."""
-
-    model_name: str
-    version: str
-    hub_repo: str
-    hub_revision: str
-    hub_tag: str | None
-
-
 def model_name(base: str) -> str:
     return f"cx-voice-{base}"
 
@@ -907,15 +896,3 @@ class Tracker:
             return None
         with self._guard("get_alias"):
             return str(self.client.get_model_version_by_alias(model_name(base), alias).version)
-
-    def resolve_alias(self, base: str, alias: str) -> ResolvedVersion:
-        """Alias to Hub coordinates (repo, revision, tag) from the version's tags."""
-        name = model_name(base)
-        with self._guard(f"resolve_alias ({alias})"):
-            mv = self.client.get_model_version_by_alias(name, alias)
-        tags = mv.tags or {}
-        if "hub_repo" not in tags or "hub_revision" not in tags:
-            raise TrackingError(f"{name} version {mv.version} has no Hub coordinates")
-        return ResolvedVersion(
-            name, str(mv.version), tags["hub_repo"], tags["hub_revision"], tags.get("hub_tag")
-        )

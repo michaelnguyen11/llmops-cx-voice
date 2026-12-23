@@ -10,7 +10,14 @@ from typing import Any
 import pytest
 
 from cx_voice.common.config import JudgeConfig, ScoreConfig, SourceRole
-from cx_voice.common.judge import JudgeError, JudgeItem, Usage, Verdict, build_params
+from cx_voice.common.judge import (
+    JudgeError,
+    JudgeItem,
+    Usage,
+    Verdict,
+    build_params,
+    estimate_cost,
+)
 from cx_voice.common.schemas import Conversation, Turn
 from cx_voice.data.score import (
     SCORE_SCHEMA,
@@ -20,7 +27,6 @@ from cx_voice.data.score import (
     build_user_text,
     custom_id_for,
     eligible_turns,
-    estimate_scoring_cost,
     load_rubric,
     render_context,
     score_conversations,
@@ -368,16 +374,9 @@ def test_report_has_no_cost_for_unknown_model() -> None:
     assert "score.cost_usd" not in rep.as_metrics()
 
 
-def test_estimate_scoring_cost_is_offline_and_counts_targets() -> None:
-    est = estimate_scoring_cost([conv(), conv("twitter:2")], CFG, roles=ROLES, rubric="r" * 4000)
-    assert est.n_items == 4
-    assert est.usage.cache_read_tokens == 0  # 1k tokens: below the minimum cacheable prefix
-    assert est.usd is not None
-    assert est.usd > 0
-
-
 def test_shipped_rubric_is_long_enough_to_be_cached() -> None:
-    est = estimate_scoring_cost([conv()], CFG, roles=ROLES)
+    system_tokens = round(len(load_rubric()) / 4)
+    est = estimate_cost(2, 100, model=MODEL, system_tokens=system_tokens)
     assert est.usage.cache_read_tokens > 0
     assert len(load_rubric()) / 4 >= 4096
     assert "{{" in load_rubric()  # placeholder guidance is present

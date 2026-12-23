@@ -210,21 +210,6 @@ def estimate_cost(
     return CostEstimate(n_items, usage, cost_usd(usage, model, batch=batch), batch)
 
 
-def count_tokens(
-    client: anthropic.Anthropic, *, model: str, system: str, user_texts: Sequence[str]
-) -> list[int]:
-    """Exact input tokens for a few sample items (live; one cheap call per sample)."""
-    out: list[int] = []
-    for text in user_texts:
-        resp = client.messages.count_tokens(
-            model=model,
-            system=system,
-            messages=[{"role": "user", "content": text}],
-        )
-        out.append(int(resp.input_tokens))
-    return out
-
-
 # --- data types ------------------------------------------------------------------------------
 
 
