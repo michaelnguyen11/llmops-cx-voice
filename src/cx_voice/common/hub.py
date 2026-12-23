@@ -30,12 +30,6 @@ class HubClient:
     def __repr__(self) -> str:
         return "HubClient()"
 
-    def ensure_repo(self, repo_id: str, repo_type: RepoType, *, private: bool = True) -> str:
-        if not private:
-            raise ValueError("Hub repos must be private")
-        self.api.create_repo(repo_id=repo_id, repo_type=repo_type, private=True, exist_ok=True)
-        return repo_id
-
     def upload_folder(
         self,
         repo_id: str,

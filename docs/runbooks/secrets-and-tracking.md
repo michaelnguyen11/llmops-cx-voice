@@ -22,11 +22,11 @@ Code: `src/cx_voice/common/{env,tracking,hub,lineage}.py`.
 
 - One registered model per track: `cx-voice-<base>`. `register_version(base, hub_repo, revision, lineage, model_card_md, hub_tag=None, train_tags=None)` stores only `manifest/lineage.json` and `MODEL_CARD.md` plus version tags `hub_repo`, `hub_revision`, `config_hash` (and `hub_tag`). It is idempotent per Hub commit SHA. Weights stay on the Hub. `train_tags` (only `cxv.dataset_approved`, `cxv.experiment_only`, `cxv.dataset_partial`, `cxv.train.run_id`; other keys raise `ValueError`) are set on the register run; derive them from the pushed `runs/<id>/lineage.json` at the registered revision (task 5.1). If registering fails after the run is created, the run is ended FAILED.
 - `set_alias(base, alias, version, caller=...)`: `gate` may set `candidate`; `serve` may set `uat` and `champion`; anything else raises. The promotion check fails closed: the version's own register run must carry `cxv.dataset_approved=true` (only `train_tags` sets it; the parent run never gives approval), and neither it nor its parent may carry `cxv.experiment_only=true`, `cxv.dataset_approved=false` or `cxv.dataset_partial=true`, else `PromotionRefused`. A version without a run, or with unreadable tags, is refused; an unreachable server raises `TrackingServerError`. Never set aliases in the MLflow UI.
-- `alias_exists(base, alias)` returns False when the alias or model is absent and raises `TrackingServerError` when MLflow is unreachable. `get_alias` returns the version or None. `resolve_alias` returns the Hub repo, revision and tag.
+- `alias_exists(base, alias)` returns False when the alias or model is absent and raises `TrackingServerError` when MLflow is unreachable. `get_alias` returns the version or None.
 
 ## Hub (`hub.py`)
 
-`HubClient(token)`: `ensure_repo` (private only, `exist_ok`), `upload_folder(..., path_in_repo=)`, `create_tag` (`vN` or `eval-vN`), `resolve_revision` (tag to commit SHA), `download_snapshot(repo, type, revision, local_dir)`. ms-swift cannot pin Hub revisions, so `cxv train run` downloads at the pinned SHA and injects local paths. Creating Hub resources needs user approval.
+`HubClient(token)`: `upload_folder(..., path_in_repo=)`, `create_tag` (`vN` or `eval-vN`), `resolve_revision` (tag to commit SHA), `download_snapshot(repo, type, revision, local_dir)`. ms-swift cannot pin Hub revisions, so `cxv train run` downloads at the pinned SHA and injects local paths. Creating Hub resources needs user approval.
 
 ## Lineage (`lineage.py`)
 

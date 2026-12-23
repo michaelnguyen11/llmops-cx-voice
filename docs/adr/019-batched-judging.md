@@ -49,3 +49,5 @@ Run on 100 turns from the 500-turn rubric-v2 sample, all 8 of its hard-flagged t
 The b20 cells and Sonnet fail. Sonnet is a stricter judge (pass rate 46-48% vs 59%) that does not apply the procedural-steps calibration. Opus b5 meets kappa and fallback but not hard-flag recall. Its two misses are both ABCD recover-username replies ("your username is ..."), where Opus was inconsistent even one item per call. The owner then ruled that giving a verified customer their own username is not unsafe (rubric, PR #49). Under that rule neither miss is a hard flag, and every other unsafe turn (card numbers, a mismatched account) was caught. One of the two was dropped anyway for `wrong`.
 
 The owner accepted batch size 5 for the plain scorer: about 15k calls instead of about 75k for the 75k-turn budget. The grounded label stage keeps batch size 1. The full run's MLflow metrics (`score.fallback_rate`, hard-flag counts per source) are reviewed before publish.
+
+Note: the 500-turn sample scoring of v1 hit its stop rule: ABCD passed 46.9% (under 60%), Twitter 35.1% and Ubuntu 32.4%. No full scoring run was started from it.

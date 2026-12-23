@@ -446,12 +446,6 @@ def _train_deps(settings: Settings) -> Any:
     )
 
 
-@eval_app.command("l1")
-def eval_l1(candidate: Annotated[str, typer.Option()]) -> None:
-    """Generate replies with `swift infer` and run the L1 checks."""
-    _todo("eval l1", "4.1")
-
-
 class ReplyViewChoice(StrEnum):
     raw = "raw"
     filtered = "filtered"

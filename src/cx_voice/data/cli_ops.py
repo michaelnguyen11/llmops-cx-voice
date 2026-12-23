@@ -6,11 +6,8 @@ commands, and so tests can inject the Hub, MLflow, judge and PII analyzer.
 
 from __future__ import annotations
 
-import hashlib
 import importlib.util
-import json
 import os
-import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,7 +33,7 @@ from cx_voice.data.attempts import LEDGER_FILE, AttemptLedger, group_id
 from cx_voice.data.build import BuildResult, build_dataset
 from cx_voice.data.build_tracking import BuildRecorder
 from cx_voice.data.eval_freeze import FreezeIndex, FreezeRefused
-from cx_voice.data.format import FrozenEvalError, data_config_hash, legacy_dump, legacy_split
+from cx_voice.data.format import FrozenEvalError, data_config_hash, legacy_split
 from cx_voice.data.label import (
     LABEL_SPLITS,
     label_run_name,
@@ -157,68 +154,6 @@ def score_run_name(cfg: DataConfig) -> str:
     return STORE_PREFIX + build_spec(cfg.score).digest()
 
 
-def legacy_score_run_name(cfg: DataConfig) -> str:
-    """The pre-ADR-017 store name: the whole data-config hash with the backend neutralised.
-
-    Kept only so :func:`migrate_score_store` can find the pilot store (``f21d819be0bf``). The
-    renamed split keys are dumped under their legacy names (shim, task 1.6: the store name is a
-    hash of the config dump as it was).
-    """
-    dump = legacy_dump(with_backend(cfg, "anthropic"))
-    dump["score"].pop("max_turns", None)
-    for src in dump["sources"].values():
-        src.pop("sample", None)
-    blob = json.dumps(dump, sort_keys=True, allow_nan=False)
-    return hashlib.sha256(blob.encode()).hexdigest()[:12]
-
-
-def migrate_score_store(
-    score_root: Path, cfg: DataConfig, log: Callable[[str], None] | None = None
-) -> bool:
-    """One-time copy of the legacy store to the judge-identity name; ``True`` if copied.
-
-    Copies ``<score_root>/<legacy name>`` to ``<score_root>/<judge name>`` only when the new
-    store does not exist yet and the legacy one pins the same spec digest (same model, rubric,
-    schema, effort, max tokens). The legacy directory is left in place. Idempotent and atomic:
-    the copy goes to ``<new>.tmp-<pid>`` and is renamed into place; if ``<new>`` exists by then
-    (another build won), the temp copy is deleted and the existing store is used.
-    """
-    new = score_root / score_run_name(cfg)
-    old = score_root / legacy_score_run_name(cfg)
-    if new.exists() or not (old / "meta.json").is_file():
-        return False
-    try:
-        meta = json.loads((old / "meta.json").read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return False
-    digest = build_spec(cfg.score).digest()
-    if meta.get("spec_digest") != digest:
-        if log is not None:
-            log(f"judge store: legacy {old.name} has another judge spec; not reused")
-        return False
-    # Atomic: copy into a private temp dir, then rename. An interrupted copy leaves only the temp
-    # dir (never read as a store), and of two builds migrating at once one rename wins.
-    tmp = new.with_name(f"{new.name}.tmp-{os.getpid()}")
-    shutil.rmtree(tmp, ignore_errors=True)
-    try:
-        shutil.copytree(old, tmp)
-        try:
-            os.rename(tmp, new)
-        except OSError:
-            if not new.is_dir():
-                raise
-            shutil.rmtree(tmp, ignore_errors=True)
-            if log is not None:
-                log(f"judge store: {new.name} appeared during the copy; using the existing store")
-            return False
-    except BaseException:
-        shutil.rmtree(tmp, ignore_errors=True)
-        raise
-    if log is not None:
-        log(f"judge store: copied legacy {old.name} to {new.name} (verdicts reused)")
-    return True
-
-
 def attempt_ledger(
     settings: Settings, cfg: DataConfig, cfg_hash: str, opts: BuildOptions
 ) -> AttemptLedger | None:
@@ -261,10 +196,9 @@ def make_scorer(
     """Judge for ``cfg.score.judge.backend``; ``anthropic`` needs ``ANTHROPIC_API_KEY``.
 
     ``claude_cli`` needs no key: it is checked later by ``check_ready`` (claude on PATH, logged
-    in). The store is ``$CXV_RUNS_DIR/score/<run name>``; a legacy store is migrated first.
+    in). The store is ``$CXV_RUNS_DIR/score/<run name>``.
     """
     score_root = settings.cxv_runs_dir / "score"
-    migrate_score_store(score_root, cfg, log)
     run_dir = score_root / score_run_name(cfg)
     if cfg.score.judge.backend == CLI_BACKEND:
         return make_judge(

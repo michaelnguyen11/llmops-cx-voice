@@ -19,7 +19,6 @@ runner = CliRunner()
 # (tests/train/test_cli_eval_l2.py) and eval calibrate are implemented;
 # the rest are stubs.
 SPEC_COMMANDS = [
-    ["eval", "l1", "--candidate", "c"],
     ["feedback", "export", "--since", "2026-12-01"],
 ]
 

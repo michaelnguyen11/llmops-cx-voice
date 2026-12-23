@@ -15,7 +15,7 @@ CX Voice is a five-step loop on one Dell Pro Max GB10. **ms-swift** does every m
 |---|---|---|
 | 1. Dataset | `cxv data build` (ours) | ms-swift JSONL at Hub tag `vN`, `approved` after review |
 | 2. Fine-tune | `swift sft`, then `swift rlhf --rlhf_type gkd` (OPSD), launched by `cxv train run` | Voice LoRA, then a student LoRA checkpoint |
-| 3. Gates | `cxv eval l1`, `cxv eval l2` (Claude judge), `cxv gate run` (ours) + `swift eval` (benchmarks) | Gate report; MLflow alias `candidate` |
+| 3. Gates | `cxv eval l2` (Claude judge), `cxv gate run` (ours) + `swift eval` (benchmarks) | Gate report; MLflow alias `candidate` |
 | 4. Publish + serve | `swift export` (merge, push) via `cxv publish`; `swift deploy` (vLLM) via `cxv serve` | Hub tag `vK`; alias `uat`; OpenAI-compatible endpoint |
 | 5. UAT + feedback | UAT app (ours) | Feedback traces → next dataset version |
 
@@ -91,7 +91,7 @@ flowchart TB
 | `common` | Typed configs (data, gates, serve), record schemas, Hub and MLflow clients, lineage | pydantic, huggingface_hub, mlflow |
 | `data` | Loaders, cleaning, Presidio redaction, de-macro, scoring, ms-swift formatting, splits, publish | datasets, presidio |
 | `train` | `cxv train run`: approved-data check, inject run keys into a swift YAML, MLflow parent run, queue submit; `privileged.py` builds `teacher_prompt` | (calls ms-swift in the image) |
-| `eval` | L1 checks, L2 pairwise judge, calibration, gate decision | anthropic / openai client, mlflow, numpy, scipy |
+| `eval` | L1 checks, L2 pairwise judge, calibration, gate decision | anthropic client, mlflow |
 | `publish` | `cxv publish` (swift export + Hub tag + model card), `cxv serve` (aliases + serve restart) | huggingface_hub, mlflow |
 | `ops` | One-GPU FIFO queue, memory watchdog, `docker run` launcher | psutil, systemd (user) |
 | `uat` | Blind review and draft editing; feedback as MLflow traces | FastAPI, openai client, mlflow |
@@ -101,27 +101,29 @@ flowchart TB
 
 ```text
 llmops-cx-voice/
-├── pyproject.toml            # uv; extras: data, eval, uat, dev (no training libs on the host)
-├── Makefile                  # setup lint test | data | sft opsd | gate publish serve | uat | mlflow-* | serve-*
-├── docker/swift.Dockerfile   # nvcr.io/nvidia/vllm:26.09-py3 + ms-swift@<commit>
-├── scripts/gb10/             # install-ms-swift.sh (build + verify)
+├── pyproject.toml            # uv; extras: data, eval, dev (no training libs on the host)
+├── Makefile                  # setup lint test | swift-image data sft opsd publish serve | serve-* mlflow-*
+├── docker/                   # swift.Dockerfile (NGC vLLM + ms-swift@<commit>), swift-eval.Dockerfile
+├── scripts/                  # check.sh (lint + types + tests); gb10/ (image build, smoke, drills)
+├── plugins/                  # ms-swift --external_plugins hooks (OPSD metrics, GB10 fixes)
 ├── configs/
-│   ├── swift/                # ms-swift argument files, one per stage x model
-│   │   ├── sft-qwen35-4b.yaml   opsd-qwen35-4b.yaml
-│   │   └── placeholders/{sft,opsd}-qwen4-35b.yaml
-│   ├── data/phase-minus-1.yaml
+│   ├── swift/                # ms-swift argument files, one per stage x model (placeholders/, smoke/)
+│   ├── data/                 # phase-minus-1.yaml, grounded-pilot*.yaml
+│   ├── train/opsd-metrics.yaml
 │   ├── gates/thresholds.yaml # reviewed PR only
-│   └── serve/serve.yaml      # swift deploy settings
+│   └── serve/                # serve.yaml (swift deploy settings), smoke.yaml
 ├── deploy/
 │   ├── mlflow/               # MLflow + PostgreSQL (Compose, user-level)
 │   ├── serve/                # cx-voice-serve (Compose, swift deploy)
 │   └── systemd/              # cxv-queue user unit
-├── resources/                # persona.md, slop_phrases.txt, judge_rubric.md, pii_canaries.txt
+├── resources/                # persona, prompts, rubrics, phrase lists, eval slices and holdouts
 ├── src/cx_voice/{common,data,train,eval,publish,ops}/ , cli.py
-├── uat/                      # FastAPI app
-├── tests/                    # unit, contract (CPU); smoke (GB10, swift image)
+├── reports/                  # committed data, eval and training reports (no data or weights)
+├── tests/                    # unit, contract (CPU); test_smoke_*.py (GB10, swift image)
 └── docs/
 ```
+
+The UAT app (M6) is not built yet.
 
 ## 5. Runtime on the GB10
 
@@ -252,5 +254,11 @@ Security: private HF repos. Tokens (`HF_TOKEN`, MLflow, `ANTHROPIC_API_KEY`) liv
 | [012](../adr/012-ms-swift-opsd.md) | ms-swift for SFT and OPSD; Qwen4-35B-A3B self-teacher | Accepted |
 | [013](../adr/013-ms-swift-native-repo.md) | ms-swift-native repo: keep data, gates, lineage, ops, UAT only | Accepted |
 | [014](../adr/014-agent-self-name.md) | Agent self-introductions map to the persona name, not a human name | Proposed |
+| [015](../adr/015-eval-provenance-student-prompt.md) | Eval item provenance and one shared student system prompt | Accepted |
+| [016](../adr/016-claude-cli-judge.md) | Claude Code CLI as a judge backend for the data scorer | Proposed |
 | [017](../adr/017-scoring-budget-sample.md) | Scoring budget: whole voice sources first, sampled sources by weight, whole conversations | Accepted |
+| [018](../adr/018-rag-grounded-voice.md) | RAG-grounded voice training (provisional prompt layout) | Accepted |
+| [019](../adr/019-batched-judging.md) | Batched judging for the claude_cli scorer | Accepted |
 | [020](../adr/020-serving-output-filter.md) | Host-side serving output filter (after `render_links`) reusing the L1 `secret_ask` and brand-swap detectors | Proposed |
+| [021](../adr/021-voice-source-share.md) | Per-source keep share for voice training files (`mix.voice_keep`) | Accepted |
+| [022](../adr/022-gate-l2.md) | Gate L2 judge: candidate and baseline each vs gold, paired difference | Proposed |

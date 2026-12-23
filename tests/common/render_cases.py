@@ -1,15 +1,13 @@
-"""Reply generators and chunk setups for the render tests and ``render_diff.py`` (task G.10).
+"""Reply generators and chunk setups for the render tests (task G.10).
 
-One place for the adversarial replies, so ``tests/common/test_links.py`` (property tests) and
-``reports/eval/render_diff.py`` (main versus PR comparison) run the same set. CPU only, no I/O
-except :func:`literals_of_test_file`.
+One place for the adversarial replies of ``tests/common/test_links.py`` (property tests).
+CPU only.
 """
 
 # ruff: noqa: E501
 
 from __future__ import annotations
 
-import ast
 import json
 from pathlib import Path
 
@@ -34,7 +32,7 @@ SETUPS: dict[str, list[RagChunk]] = {
     # nothing shown: every placeholder is unresolved
     "no_chunks": [],
 }
-"""The chunk setups both scripts use: a url chunk, MultiDoc2Dial no-url, non-linkable, unresolved."""
+"""The chunk setups of the tests: a url chunk, MultiDoc2Dial no-url, non-linkable, unresolved."""
 
 CONTENT = [
     "Rates vary by state",
@@ -139,71 +137,3 @@ def continuation_replies() -> list[tuple[str, str, str]]:
                     out.append((f"{label}{sep}{link} {cont}", label, cont))
                     out.append((f"Hi! {label}{sep}{link} {cont}", label, cont))
     return out
-
-
-def literals_of_test_file(path: Path | None = None) -> list[str]:
-    """Every string literal of ``tests/common/test_links.py`` that holds a placeholder, a URL
-    or a look-alike: the replies the unit tests already use."""
-    tree = ast.parse((path or ROOT / "tests" / "common" / "test_links.py").read_text("utf-8"))
-    seen: dict[str, None] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            v = node.value
-            if len(v) < 400 and ("{{" in v or "://" in v or ".gov" in v or "bit.ly" in v):
-                seen.setdefault(v)
-    return list(seen)
-
-
-REVIEW_REPLIES = [
-    # #60 / #68 review tables and the cases named in the reviews
-    "Fill it out, see {{link:2}}",
-    "Print the page, see {{link:2}}",
-    "Read more, see {{link:2}}",
-    "Before you go, check {{link:2}}",
-    "Sure, here's the link: {{link:2}}",
-    "Sure, here's the link: {{link:2}} You need your ID.",
-    "Sure, here you go, here's the link: {{link:2}}",
-    "Renew online, for more information, please visit {{link:2}}",
-    "Thanks! So, for more info, check out: {{link:2}}",
-    "See here - {{link:2}} - for rates.",
-    "You can check here: {{link:2}} Thanks",
-    "Turn it on {{link:2}}.",
-    "Switch auto-pay on: {{link:2}}",
-    "Where is this coming from {{link:2}}?",
-    "Call us, or visit {{link:2}}",
-    "It depends on {{link:2}}.",
-    "Calls from {{link:2}}",
-    "Fill it out {{link:2}}",
-    "Fill it out {{link:2}}\nThanks",
-    "Print the page {{link:2}}",
-    "Print the page: {{link:2}}",
-    "Rates vary by state - {{link:2}}",
-    "The fee is $25 - {{link:2}}",
-    "Your claim was approved: {{link:3}}",
-    "Use {{link:2}}, {{link:1}} or call us.",
-    "Apply online at {{link:2}}.",
-    "Thanks!{{link:1}}",
-    "Install guide: {{link:2}}",
-    "{{link:2}}",
-    "Here's the link: {{link:2}}",
-    "Check it out {{link:2}}",
-    "Here you go, check it out: {{link:2}}",
-    "Short link: {{link:2}}",
-    "Renewal article: {{link:2}}",
-    "Please take a look here: {{link:2}}",
-]
-
-
-def all_replies() -> list[str]:
-    """Every reply of the comparison, deduplicated, in a stable order."""
-    seen: dict[str, None] = {}
-    for r in REVIEW_REPLIES + literals_of_test_file():
-        seen.setdefault(r)
-    for r, _ in content_replies() + followed_replies():
-        seen.setdefault(r)
-    for r, _, _ in continuation_replies():
-        seen.setdefault(r)
-    for t in phrases():
-        for prefix in ("", "Renew online. ", "Renew online.\n"):
-            seen.setdefault(prefix + t)
-    return list(seen)

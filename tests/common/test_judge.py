@@ -26,7 +26,6 @@ from cx_voice.common.judge import (
     Usage,
     build_params,
     cost_usd,
-    count_tokens,
     estimate_cost,
     load_api_key,
     total_usage,
@@ -136,9 +135,7 @@ class FakeClient:
         self.create_error: Exception | None = None
         self.results_error: Exception | None = None
         self.sync_responses: dict[str, Any] = {}
-        self.messages = SimpleNamespace(
-            create=self._create, batches=FakeBatches(self), count_tokens=self._count
-        )
+        self.messages = SimpleNamespace(create=self._create, batches=FakeBatches(self))
         self.overrides: dict[str, MessageBatchIndividualResponse] = {}
 
     @property
@@ -155,9 +152,6 @@ class FakeClient:
         if isinstance(self.sync_responses.get(text), Exception):
             raise self.sync_responses[text]
         return Message.model_validate(self.sync_responses.get(text, message()))
-
-    def _count(self, **params: Any) -> SimpleNamespace:
-        return SimpleNamespace(input_tokens=len(params["messages"][0]["content"]))
 
 
 def judge(client: FakeClient, store: JudgeStore | None = None, **kw: Any) -> Judge:
@@ -308,11 +302,6 @@ def test_total_usage_splits_sync_and_batch() -> None:
     sync, batch = total_usage(vs)
     assert sync.input_tokens == 2
     assert batch.input_tokens == 1
-
-
-def test_count_tokens_uses_client() -> None:
-    c = FakeClient()
-    assert count_tokens(c, model=MODEL, system="S", user_texts=["ab", "abcd"]) == [2, 4]  # type: ignore[arg-type]
 
 
 # --- sync path -------------------------------------------------------------------------------

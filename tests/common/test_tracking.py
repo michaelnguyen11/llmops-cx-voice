@@ -136,8 +136,9 @@ def test_register_idempotent_per_sha(tracker: Tracker, lineage: LineageRecord) -
     v2 = tracker.register_version("qwen35-4b", "acme/cx-voice-qwen35-4b", "sha2", lineage, "card")
     assert (v1, again, v2) == ("1", "1", "2")
     tracker.set_alias("qwen35-4b", "candidate", v1, caller="gate")
-    r = tracker.resolve_alias("qwen35-4b", "candidate")
-    assert (r.hub_repo, r.hub_revision, r.hub_tag) == ("acme/cx-voice-qwen35-4b", "sha1", None)
+    tags = tracker.get_version("qwen35-4b", v1).tags
+    assert (tags["hub_repo"], tags["hub_revision"]) == ("acme/cx-voice-qwen35-4b", "sha1")
+    assert "hub_tag" not in tags
     assert tracker.get_alias("qwen35-4b", "candidate") == "1"
 
 
@@ -148,7 +149,8 @@ def test_register_hub_tag_validated(tracker: Tracker, lineage: LineageRecord) ->
         tracker.register_version("b", "o/r", "", lineage, "c")
     v = tracker.register_version("b", "o/r", "sha", lineage, "c", hub_tag="v1", train_tags=APPROVED)
     tracker.set_alias("b", "uat", v, caller="serve")
-    assert tracker.resolve_alias("b", "uat").hub_tag == "v1"
+    assert tracker.get_alias("b", "uat") == v
+    assert tracker.get_version("b", v).tags["hub_tag"] == "v1"
 
 
 def test_alias_guard() -> None:

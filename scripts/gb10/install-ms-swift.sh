@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and verify the ms-swift image on the GB10 (ADR-012, runbook ms-swift-spike.md step 0).
+# Build and verify the ms-swift image on the GB10 (ADR-012, runbook gb10-notes.md).
 # Usage: scripts/gb10/install-ms-swift.sh            # build + verify
 #        SKIP_BUILD=1 scripts/gb10/install-ms-swift.sh   # verify only
 set -euo pipefail

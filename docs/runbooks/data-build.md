@@ -82,9 +82,8 @@ just before redaction (not on a cache hit) and logs the available GB. Workers ru
 | `--label-limit N` / `--label-all` / `--no-label`, `--label-splits`, `--label-cache-only` | Grounded config only: label stage (G.3). See `docs/runbooks/grounded-retrieve.md` |
 
 With `backend: anthropic`, no `--no-score` and no `ANTHROPIC_API_KEY`, the build is refused (exit 3) and names
-`--judge-backend claude_cli` and `--no-score`. The `anthropic` backend uses the Batches API with a resumable store in `$CXV_RUNS_DIR/score/<config
-hash>`; a rerun reuses verdicts. The cost lands in the `score.cost_usd` metric (the offline
-estimate is `score.estimate_scoring_cost`).
+`--judge-backend claude_cli` and `--no-score`. The `anthropic` backend uses the Batches API with a resumable store in `$CXV_RUNS_DIR/score/judge-<spec
+digest>`; a rerun reuses verdicts. The cost lands in the `score.cost_usd` metric.
 
 ## Scoring with the Claude CLI
 
@@ -310,12 +309,11 @@ Known detector issues, not fixed in task 1.6: false hits that predate it on B2B 
 wording ("The kiosk requires a PIN for each scan session.", "We require a password of at least
 12 characters.", "Please enter the OTP on the sign-in screen to finish enrollment.", "Do you have
 a PIN set up on the kiosk?" by design); and list-span granularity: a list ask is reported
-as one span over the whole list, so the serving filter replaces the whole list sentence. The B2B eval slice ids (`resources/eval_slices/b2b-*.ids`) were regenerated as rule
+as one span over the whole list, so the serving filter replaces the whole list sentence. The B2B eval slice ids (`resources/eval_slices/b2b-eval-v3.ids`) were regenerated as rule
 `b2b-slice-3` (task 1.6c) from the same frozen inputs (v3h `sft/test` 2acbb674, `eval-v3`
 3e454e1f). `b2b-slice-2` was out of date after #165 (the widened detector) and #161 (of-3
 channel-move precision); every change below comes from those two, not from the #166 cues
-(regenerating with main's detector gives the same files): `sft-test` 773 → 765 items
-(8 ABCD items with a secret ask in the reference or history left), `eval-v3` 1,422 → 1,418
+(regenerating with main's detector gives the same file): `eval-v3` 1,422 → 1,418
 (4 ABCD and 2 Twitter items left on secret asks; 2 Twitter items joined because the of-3
 channel-move precision change in #161 no longer flags "send us a note here;" with its link
 stripped). Slices of different rules are not comparable.
@@ -358,27 +356,6 @@ task 1.6) runs last, on `sft/train` only. Check: every data file except `sft/tra
 `manifest.json` and the card differ as expected); `sft/train.jsonl` is v3g minus the
 rows counted in `skipped.contact_target` (each removed target has a `contact_spans` match), order kept.
 Expected on v3g: 17,316 → 17,286 (twitter −22, abcd −8).
-
-## Voice-only tw50 (`configs/data/voice-tw50.yaml`, task 1.6)
-
-The owner adopted the half-Twitter recipe (`mix.voice_keep: {twitter: 0.47}`, ADR-021) on 2026-12-22 and chose a voice-only dataset for promotion: no `grounded:` block, no multidoc2dial source, so approval does not wait for a final grounded eval. The config is `grounded-pilot-tw50.yaml` minus those two parts.
-
-Check (2026-12-22, main 335cb93): a local `--stored-only --no-publish --eval-version 3` build wrote the same six plain files as the published tw50 experiment (Hub tag v3k, d334a71f), byte for byte:
-
-| File | sha256 (first 16) |
-|---|---|
-| `sft/train.jsonl` | `e82eecccd2136321` |
-| `sft/test.jsonl` | `b3b43128e04c03ae` |
-| `sft/base.jsonl` | `4fbafb842d3e866a` |
-| `opsd/voice.jsonl` | `040ed26ffb273c46` |
-| `opsd/base.jsonl` | `118a683c0188fa54` |
-| `eval/eval-v3.jsonl` | `d5efb2f46e6d28be` |
-
-That build is still PARTIAL (63,874 of 74,995 turns scored), so it cannot be approved. The approvable version (v3l) waits for the owner's dataset review and the decision on scoring the remaining turns. Scoring them changes `sft/train` and `opsd/voice`, the files sized from them (`sft/base`, `opsd/base`), and `sft/test` where test turns are unscored (the voice eval rows take no score threshold), so v3l will not be byte-identical to v3k.
-
-```bash
-uv run cxv data build --config configs/data/voice-tw50.yaml --eval-version 3 --stored-only --no-publish --out-dir <dir>
-```
 
 ## Approve
 

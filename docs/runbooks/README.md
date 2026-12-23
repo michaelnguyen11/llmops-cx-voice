@@ -2,11 +2,13 @@
 
 | Runbook | Use it for |
 |---|---|
-| [ms-swift-spike.md](ms-swift-spike.md) | First ms-swift install and runs on the GB10 (Qwen3.5-4B, then the Qwen4-35B-A3B check) |
 | [gb10-notes.md](gb10-notes.md) | Verified facts about the GB10 (ARM64, sm_121, unified memory) and library versions |
 | [mlflow.md](mlflow.md) | MLflow server: start, stop, backup, restore |
 | [secrets-and-tracking.md](secrets-and-tracking.md) | `.env`, tokens and how runs reach MLflow |
 | [queue-and-watchdog.md](queue-and-watchdog.md) | One-GPU queue, memory watchdog and GPU container launcher (ADR-011) |
+| [train-run.md](train-run.md) | `cxv train run`: approved-data check, run keys, lineage, queue submit, `finish` and `generate` (task 2.1) |
+| [sweep-selection.md](sweep-selection.md) | Picking winners of a hyperparameter sweep with `cxv eval select` (tasks 4.1, 4.2) |
+| [gate-run.md](gate-run.md) | `cxv gate run`: evidence to produce, checks, exit codes (task 4.4) |
 | [publish.md](publish.md) | `cxv publish`: merge the `candidate`, push `adapter/` + `merged/` + card as model tag `vK`; refusals and resume (task 5.1) |
 | [serve.md](serve.md) | `cx-voice-serve` (`swift deploy`): start, stop, switch stage, roll back; the serving output filter (task 5.3) |
 | [data-redaction.md](data-redaction.md) | Presidio redaction with Faker surrogates: setup, entities, known misses (task 1.3) |

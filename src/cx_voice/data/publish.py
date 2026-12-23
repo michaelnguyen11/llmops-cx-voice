@@ -1033,7 +1033,3 @@ def approve(
         mlflow_tags["approved_unscored"] = "true"
     tracker.set_tags(run_id, mlflow_tags)
     return Approved(version, run_id, scored, already)
-
-
-def default_out_dir(cache_dir: Path, version_label: str) -> Path:
-    return cache_dir / "data" / version_label

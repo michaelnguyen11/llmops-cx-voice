@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from cx_voice.common.tracking import PromotionRefused, TrackingServerError, VersionInfo
-from cx_voice.ops.queue import DONE, RUNNING, Job
+from cx_voice.ops.queue import Job
 
 REPO = "acme/cx-voice-qwen35-4b"
 SHA = "c" * 40
@@ -188,7 +188,3 @@ class Clock:
 
     def sleep(self, s: float) -> None:
         self.t += s
-
-
-DONE_STATUS = DONE
-RUNNING_STATUS = RUNNING

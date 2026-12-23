@@ -301,11 +301,6 @@ def _rest(head: str) -> str:
     return head if kept is None else kept
 
 
-def _is_lead_in(clause: str) -> bool:
-    """The whole ``clause`` is a lead-in (:func:`_strip_lead_in`)."""
-    return _strip_lead_in(clause) == ""
-
-
 _CONJ_AFTER_LINK = re.compile(r"(\}\})\s+(?:and|or)\s*$")
 """``... {{link:1}} and`` at the end of a head: the conjunction joined the removed link."""
 _CONJ_BEFORE_LINK = re.compile(r"(?:and|or)\s+(?=\{\{link:)")

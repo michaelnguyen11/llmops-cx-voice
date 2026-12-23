@@ -5,7 +5,7 @@ data:
   output_repo: "${HF_ORG}/cx-voice-data"
   sources:
     # twitter and ubuntu are pinned to the commits the link-phrase mining read (G.5), so re-mining
-    # and builds are reproducible. Only this config pins; the plain v1 configs keep the default branch.
+    # and builds are reproducible. phase-minus-1.yaml does not pin (default branch).
     # Scoring budget (ADR-017): abcd is kept whole (not sampled); twitter and ubuntu are sampled by
     # whole conversation (sample: true) to fit score.max_turns, split by weight. Unsampled
     # conversations reach no output file (sft, opsd or eval).

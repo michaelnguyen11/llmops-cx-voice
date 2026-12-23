@@ -40,7 +40,7 @@ For these two configs (file stem ending `-grounded`) it injects the `grounded/..
 `val_dataset` out while `grounded/sft/test.jsonl` is empty (G.3 labels train turns only). The file
 was called `dev.jsonl` before task 1.6; for a dataset with no `test.jsonl` at all, `cxv train run` falls back to the legacy `dev.jsonl` (SFT only, tagged `cxv.val_legacy_split=true`).
 
-**By hand (fallback):** through the queue (as in `ms-swift-spike.md`). `swift <cmd> <file.yaml>`
+**By hand (fallback):** through the queue (as in `queue-and-watchdog.md`). `swift <cmd> <file.yaml>`
 expands the YAML into flags placed before the ones that follow, so later flags win
 (`swift/cli/main.py:38-71`). Note the flag names: `cxv train run --adapter <Hub ref>` (spec §1)
 but `swift rlhf --adapters <local dir>` (ms-swift).

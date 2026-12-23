@@ -88,7 +88,6 @@ LABEL_SPLITS: Final = ("train", "test", "eval")
 """Values ``--label-splits`` accepts (default: train only)."""
 Label = Literal["supports", "partial", "irrelevant"]
 LABELS: Final[tuple[str, ...]] = ("supports", "partial", "irrelevant")
-ACTS: Final = ("respond_solution", "query_condition", "other")
 
 LABEL_SCHEMA: dict[str, Any] = {
     "type": "object",

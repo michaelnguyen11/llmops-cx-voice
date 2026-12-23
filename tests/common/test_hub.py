@@ -36,14 +36,6 @@ def test_check_tag_variant_suffix() -> None:
             check_tag(bad)
 
 
-def test_ensure_repo_private_exist_ok() -> None:
-    api = MagicMock()
-    HubClient("tok", api).ensure_repo("acme/x", "model")
-    api.create_repo.assert_called_once_with(
-        repo_id="acme/x", repo_type="model", private=True, exist_ok=True
-    )
-
-
 def test_upload_folder_path_in_repo(tmp_path: Path) -> None:
     api = MagicMock()
     api.upload_folder.return_value = SimpleNamespace(oid="c0ffee")
@@ -77,13 +69,6 @@ def test_download_snapshot_pins_revision(tmp_path: Path) -> None:
 
 def test_token_not_in_repr() -> None:
     assert "supersecret" not in repr(HubClient("supersecret", MagicMock()))
-
-
-def test_ensure_repo_refuses_public() -> None:
-    api = MagicMock()
-    with pytest.raises(ValueError):
-        HubClient("tok", api).ensure_repo("acme/x", "model", private=False)
-    api.create_repo.assert_not_called()
 
 
 def test_repo_exists_list_tags_and_read_file(tmp_path: Path) -> None:

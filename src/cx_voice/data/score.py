@@ -57,7 +57,6 @@ from cx_voice.common.config import ScoreConfig, SourceRole
 from cx_voice.common.judge import (
     CLI_BACKEND,
     DEFAULT_EFFORT,
-    CostEstimate,
     Effort,
     Judge,
     JudgeError,
@@ -70,7 +69,6 @@ from cx_voice.common.judge import (
     Verdict,
     cli_usage,
     cost_usd,
-    estimate_cost,
     make_client,
     total_usage,
 )
@@ -602,39 +600,4 @@ def sft_target_indices(conv: Conversation, min_score: float) -> list[int]:
         int(i)
         for i, s in meta.get("turn_scores", {}).items()
         if s >= min_score and int(i) not in macros
-    )
-
-
-# --- dry run ---------------------------------------------------------------------------------
-
-
-def estimate_scoring_cost(
-    convs: Iterable[Conversation],
-    cfg: ScoreConfig,
-    *,
-    roles: Mapping[str, SourceRole],
-    rubric: str | None = None,
-    batch: bool = True,
-    avg_output_tokens: int = 400,
-    max_context_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
-    max_turn_chars: int = DEFAULT_MAX_TURN_CHARS,
-) -> CostEstimate:
-    """Offline estimate for ``cxv data build`` (no API call; tokens ~ characters / 4).
-
-    For exact input tokens of a few samples when live, use ``judge.count_tokens``.
-    """
-    rep = ScoreReport()
-    targets = _collect_targets(
-        list(convs), roles, rep, max_context_chars=max_context_chars, max_turn_chars=max_turn_chars
-    )
-    system = rubric if rubric is not None else load_rubric()
-    total_chars = sum(len(t.item.user_text) for t in targets)
-    avg_tokens = round(total_chars / 4 / len(targets)) if targets else 0
-    return estimate_cost(
-        len(targets),
-        avg_tokens,
-        model=cfg.judge.model,
-        system_tokens=round(len(system) / 4),
-        avg_output_tokens=avg_output_tokens,
-        batch=batch,
     )
