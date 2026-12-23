@@ -26,7 +26,7 @@ Code: `src/cx_voice/common/{env,tracking,hub,lineage}.py`.
 
 ## Hub (`hub.py`)
 
-`HubClient(token)`: `ensure_repo` (private only, `exist_ok`), `upload_folder(..., path_in_repo=)`, `create_tag` (`vN` or `eval-vN`), `resolve_revision` (tag to commit SHA), `download_snapshot(repo, type, revision, local_dir)`. ms-swift cannot pin Hub revisions, so `cxv train run` downloads at the pinned SHA and injects local paths. Creating Hub resources needs user approval.
+`HubClient(token)`: `upload_folder(..., path_in_repo=)`, `create_tag` (`vN` or `eval-vN`), `resolve_revision` (tag to commit SHA), `download_snapshot(repo, type, revision, local_dir)`. ms-swift cannot pin Hub revisions, so `cxv train run` downloads at the pinned SHA and injects local paths. Creating Hub resources needs user approval.
 
 ## Lineage (`lineage.py`)
 

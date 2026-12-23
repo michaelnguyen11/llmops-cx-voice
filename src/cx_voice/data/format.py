@@ -151,7 +151,7 @@ LEGACY_SPLIT_NAMES: Final = {"test": "dev"}
 """Deliberate compatibility shim (owner decision 2026-12-11, task 1.6): the ``test`` split was
 called ``dev`` until then. Local build directories, stage caches, attempt groups and label
 samples were keyed by the old name; :func:`legacy_split` keeps the old name in exactly those
-hash and name inputs (``data_config_hash`` and ``cli_ops.legacy_score_run_name`` via
+hash and name inputs (``data_config_hash`` via
 :func:`legacy_dump`, ``cli_ops.local_dir`` / ``attempt_ledger``, ``label.ordered_pool``) so a
 rename does not orphan existing builds. Nothing else uses it."""
 

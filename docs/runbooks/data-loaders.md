@@ -26,8 +26,8 @@ always `en` (no detection yet). `license` comes from the config, else `unknown`.
 Hugging Face carry `meta.hf_id` and `meta.hf_revision` (the dataset's commit sha when the Hub
 answers); ABCD rows carry `meta.git_commit`. A source with `hf_id` can set `revision: <40-hex commit>`; every Hugging Face loader (twitter,
 ubuntu, xlam, bitext) then reads exactly that commit, and `meta.hf_revision` records it. Without it
-the loader reads the default branch. Only `configs/data/grounded-pilot.yaml` pins (twitter and
-ubuntu, the commits the link-phrase mining read; task G.5); the plain v1 configs do not, so their
+the loader reads the default branch. The grounded configs (`configs/data/grounded-pilot*.yaml`) pin twitter and
+ubuntu (the commits the link-phrase mining read; task G.5); `phase-minus-1.yaml` does not, so its
 config hash and caches are unchanged. To re-mine: `python -m cx_voice.data.link_mining --config
 configs/data/grounded-pilot.yaml` (about 4 minutes; set `HF_ORG` and `CXV_JUDGE_MODEL`).
 

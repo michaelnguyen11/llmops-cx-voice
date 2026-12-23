@@ -1,6 +1,6 @@
 # tw50 (task 1.6, G2-raw lever; orchestrator 2026-12-19): grounded-pilot.yaml with the Twitter share
 # of the voice training files halved (mix.voice_keep). First built as experiment v3k; adopted, owner
-# 2026-12-22, pending approvable build (ADR-021).
+# 2026-12-22 (ADR-021).
 # Phase -1 grounded voice pilot (ADR-018, tasks G.1-G.7). Typed: DataConfig (spec 3.4).
 # A copy of phase-minus-1.yaml plus the multidoc2dial source and the `grounded:` block. The RAG
 # prompt layout is PROVISIONAL (cx_voice.common.rag_prompt, spec 2.7), not OSCAR's production one.
@@ -8,7 +8,7 @@ data:
   output_repo: "${HF_ORG}/cx-voice-data"
   sources:
     # twitter and ubuntu are pinned to the commits the link-phrase mining read (G.5), so re-mining
-    # and builds are reproducible. Only this config pins; the plain v1 configs keep the default branch.
+    # and builds are reproducible. phase-minus-1.yaml does not pin (default branch).
     # Scoring budget (ADR-017): abcd is kept whole (not sampled); twitter and ubuntu are sampled by
     # whole conversation (sample: true) to fit score.max_turns, split by weight. Unsampled
     # conversations reach no output file (sft, opsd or eval).

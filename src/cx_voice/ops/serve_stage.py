@@ -62,7 +62,6 @@ SMOKE_PATH = Path("configs") / "serve" / "smoke.yaml"
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 ENV_VALUE = re.compile(r"^[A-Za-z0-9._:/@+-]+$")
 FILTER_VERSION_RE = re.compile(r"^of-(\d+)$")
-DROP_TARGET_S = 300.0  # spec 7: rollback in under 5 minutes
 
 
 class Refused(Exception):

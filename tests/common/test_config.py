@@ -635,10 +635,10 @@ def test_plain_v1_config_hashes_and_store_keys_are_unchanged() -> None:
     """Constants computed on main before the field existed (env HF_ORG=org, judge model m).
 
     The paused v1 scoring run depends on all of them: the build-dir hash, the sample-stage key,
-    the judge store and the legacy store name.
+    and the judge store.
     """
     from cx_voice.data.build import _sample_key
-    from cx_voice.data.cli_ops import legacy_score_run_name, score_run_name
+    from cx_voice.data.cli_ops import score_run_name
     from cx_voice.data.format import data_config_hash
 
     cfg = load_data_config(ROOT / "configs/data/phase-minus-1.yaml", env=_GOLDEN_ENV)
@@ -648,13 +648,12 @@ def test_plain_v1_config_hashes_and_store_keys_are_unchanged() -> None:
     assert config_hash(cfg) == "a758d4026c78"
     # the sample key also hashes the score.py and schemas.py sources (task 1.7 added
     # StoredOnlyJudge, task 3.2 the SFT tool rows, G.11 the splits.py source, 1.6 the calls in voice
-    # histories); the sample stage
-    # is never cached (the key is only recorded), so a new value reuses nothing
+    # histories, 1.1 the removal of the unused estimate_scoring_cost from score.py); the sample
+    # stage is never cached (the key is only recorded), so a new value reuses nothing
     assert _sample_key("a" * 64, cfg) == (
-        "2ab18e7440d404d6b797d8dc21323bce9aad46e16d3c195911fdc44333d49db2"
+        "3e85e790a89d8c8995e2d2ac2c64a25949c5ec7b7c73112c6c9179edd6cd704b"
     )
     assert score_run_name(cfg) == "judge-d4828ac42a866e8a"
-    assert legacy_score_run_name(cfg) == "aff1052e54b2"
 
 
 def test_mix_sft_base_defaults_to_zero_and_reads_a_share() -> None:

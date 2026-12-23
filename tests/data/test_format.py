@@ -1867,12 +1867,10 @@ def test_real_config_hashes_do_not_move() -> None:
             "phase-minus-1.yaml",
             "grounded-pilot.yaml",
             "grounded-pilot-tw50.yaml",
-            "voice-tw50.yaml",
         )
     }
     assert got == {
         "phase-minus-1.yaml": "971e9bc17fa8",
         "grounded-pilot.yaml": "ee3827662253",
         "grounded-pilot-tw50.yaml": "9ec671d048dc",
-        "voice-tw50.yaml": "579091f09ad9",
     }

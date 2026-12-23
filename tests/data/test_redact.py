@@ -226,16 +226,11 @@ def test_report_counts_and_metrics() -> None:
     assert not any("Anna" in k for k in m)
 
 
-def test_redact_all_and_sample_seeded() -> None:
+def test_redact_all_counts_every_conversation() -> None:
     convs = [conv(("customer", f"Anna Lee {i}"), cid=f"twitter:{i}") for i in range(20)]
     rep = RedactReport()
     out = R.redact_all(convs, CFG, report=rep, analyzer=fake_analyzer(FOUND), seed=1)
     assert len(out) == 20 and rep.touched == 20
-    s1 = R.sample_for_review(out, 5, seed=3)
-    s2 = R.sample_for_review(list(reversed(out)), 5, seed=3)
-    assert s1 == s2 and len(s1) == 5
-    assert s1 != R.sample_for_review(out, 5, seed=4)
-    assert len(R.sample_for_review(out, 99, seed=1)) == 20
 
 
 # --- review fixes: cross-string leaks, sweep, persona, fake surrogates ------------------------

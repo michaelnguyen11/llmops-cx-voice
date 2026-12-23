@@ -879,7 +879,11 @@ def is_ask_question(sentence: str) -> bool:
 
 
 def _split_pieces(text: str) -> tuple[list[str], list[str], list[str]]:
-    """(content candidates, request pieces, lead-in and echo pieces): see :func:`_content_pieces`.
+    """(content candidates, request pieces, lead-in and echo pieces) of the sentences, without
+    asks. A question is checked as a whole and per clause: in "Let me look into that, can I have
+    your name?" the ask clause is dropped and the pieces before it are kept. A request piece
+    (:data:`REQUEST_PATTERNS`) is dropped with the data list items after it ("I'll need your
+    name," "account ID," "and order ID.").
 
     Request statements and their list items carry no digit ("I need 2 of those"); lead-ins and
     echo questions carry neither digit nor caveat ("But before I can access that, I need your
@@ -927,14 +931,6 @@ _LONE_LEAD: Final = re.compile(
     re.IGNORECASE,
 )  # "First of all," alone
 _QUESTION_MARK: Final = "\x00"  # internal tag: this piece is the clause of a question
-
-
-def _content_pieces(text: str) -> list[str]:
-    """Pieces of the sentences, without asks. A question is checked as a whole and per clause:
-    in "Let me look into that, can I have your name?" the ask clause is dropped and the pieces
-    before it are kept. A request piece (:data:`REQUEST_PATTERNS`) is dropped with the data list
-    items after it ("I'll need your name," "account ID," "and order ID.")."""
-    return [p.lstrip(_QUESTION_MARK) for p in _split_pieces(text)[0]]
 
 
 def has_caveat(text: str) -> bool:
