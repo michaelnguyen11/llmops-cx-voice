@@ -1,0 +1,32 @@
+# B2B technical support (docs/product/prd.md FR-D1..D9). Typed: DataConfig (spec 3.4).
+# The voice is software-vendor staff answering customers in public issue trackers. It replaces the
+# retail, social-media and IRC sources of phase-minus-1.yaml (owner decision 2026-12-23).
+data:
+  output_repo: "${HF_ORG}/cx-voice-data"
+  sources:
+    jira:    {role: voice, url: "https://zenodo.org/records/15719919/files/2025-06-23%20ThePublicJiraDataset.zip", license: "CC-BY-4.0"}
+    xlam:    {role: base,  hf_id: "Salesforce/xlam-function-calling-60k", weight: 1.0, license: "CC-BY-4.0"}
+    bitext:  {role: negative, hf_id: "bitext/Bitext-customer-support-llm-chatbot-training-dataset", license: "CDLA-Sharing-1.0"}
+  clean:
+    min_agent_turns: 1    # one good technical answer is a complete thread
+    strip: [signoffs]     # links and @names carry meaning in technical replies
+    drop_promo: false     # the promo rules target social-media posts
+  redact:
+    engine: presidio
+    surrogates: true
+  demacro:
+    minhash_threshold: 0.85
+  score:
+    # claude_cli = `claude -p` on the Claude subscription (no API key); anthropic = Batches API.
+    # The model is the same as l2.judge; the L2 gate keeps backend: anthropic.
+    # batch_size: items per `claude -p` call. 5 per owner decision 2026-12-10 after the 100-turn
+    # experiment (docs/adr/019-batched-judging.md, MLflow run judge-exp-claude-opus-5-5-b5-n100).
+    judge: {backend: claude_cli, model: "${CXV_JUDGE_MODEL}", batch_size: 5}
+    min_score: 0.6      # fixed; not lowered to grow the set
+  mix:
+    opd_prompts: {voice: 0.7, base: 0.3}
+  split:
+    by: conversation
+    test: 0.05
+    eval: 0.05
+    seed: 42
