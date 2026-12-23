@@ -24,7 +24,7 @@ Agent self-introductions ("this is Sarah", "Sarah here") become `AGENT_PERSONA_N
 
 ## Report and review sample
 
-`RedactReport.as_metrics()` gives `redact.seen`, `redact.touched`, `redact.agent_self_name`, `redact.entities.<TYPE>`, `redact.by_source.<source>.<TYPE>`, `redact.sweep.<TYPE>` and `redact.sweep.total` for MLflow. `sample_for_review(convs, n, seed=...)` returns a seeded sample of redacted conversations for the reviewer check.
+`RedactReport.as_metrics()` gives `redact.seen`, `redact.touched`, `redact.agent_self_name`, `redact.entities.<TYPE>`, `redact.by_source.<source>.<TYPE>`, `redact.sweep.<TYPE>` and `redact.sweep.total` for MLflow.
 
 ## ABCD action values
 
