@@ -65,7 +65,7 @@ def test_spec_digest_per_batch_size_and_model() -> None:
 
 def test_phase_config_batches_the_scorer_only() -> None:
     cfg = load_data_config(
-        ROOT / "configs/data/phase-minus-1.yaml", env={"CXV_JUDGE_MODEL": MODEL, "HF_ORG": "o"}
+        ROOT / "configs/data/b2b-support.yaml", env={"CXV_JUDGE_MODEL": MODEL, "HF_ORG": "o"}
     )
     assert cfg.score.judge.batch_size == 5
     assert with_backend(cfg, "anthropic").score.judge.batch_size == 1
@@ -83,7 +83,7 @@ def test_reasons_are_short() -> None:
 
 def test_select_items_is_exact_and_fails_closed_on_unknown_ids() -> None:
     cfg = load_data_config(
-        ROOT / "configs/data/phase-minus-1.yaml", env={"CXV_JUDGE_MODEL": MODEL, "HF_ORG": "o"}
+        ROOT / "configs/data/b2b-support.yaml", env={"CXV_JUDGE_MODEL": MODEL, "HF_ORG": "o"}
     )
     source = next(n for n, s in cfg.sources.items() if s.role == "voice")
     c = conv(f"{source}:c1", source=source)
@@ -98,7 +98,7 @@ def test_select_items_is_exact_and_fails_closed_on_unknown_ids() -> None:
 
 def test_with_judge_sets_model_and_batch_size() -> None:
     cfg = load_data_config(
-        ROOT / "configs/data/phase-minus-1.yaml", env={"CXV_JUDGE_MODEL": MODEL, "HF_ORG": "o"}
+        ROOT / "configs/data/b2b-support.yaml", env={"CXV_JUDGE_MODEL": MODEL, "HF_ORG": "o"}
     )
     out = with_judge(cfg, "claude-sonnet-5-5", 10)
     assert out.score.judge.model == "claude-sonnet-5-5" and out.score.judge.batch_size == 10

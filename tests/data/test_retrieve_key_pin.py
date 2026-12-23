@@ -47,7 +47,7 @@ def test_retrieve_code_hashes_are_pinned() -> None:
 
 @pytest.mark.skipif(sys.version_info[:2] != (3, 12), reason="key hashes the python minor version")
 def test_retrieve_key_is_pinned() -> None:
-    cfg = load_data_config(ROOT / "configs/data/grounded-pilot.yaml", env=ENV)
+    cfg = load_data_config(ROOT / "configs/data/b2b-grounded.yaml", env=ENV)
     key = sc.stage_key(
         sc.sha256_hex(b"fixed-input"),
         grounded._stage_config(cfg, md2d.INDEX_VERSION),

@@ -1,6 +1,6 @@
 # Grounded retrieve stage (task G.2, ADR-018)
 
-`cxv data build --config configs/data/grounded-pilot.yaml` runs a `retrieve` stage after `format` when `data.grounded` is set. Plain builds are unchanged.
+`cxv data build --config configs/data/b2b-grounded.yaml` runs a `retrieve` stage after `format` when `data.grounded` is set. Plain builds are unchanged.
 
 ## What it does
 
@@ -27,7 +27,7 @@ from pathlib import Path
 from cx_voice.common.config import load_data_config
 from cx_voice.data.grounded import run_retrieve
 
-cfg = load_data_config(Path("configs/data/grounded-pilot.yaml"))
+cfg = load_data_config(Path("configs/data/b2b-grounded.yaml"))
 res = run_retrieve(cfg, Path("/tmp/build"), limit=100)  # limit: dialogues
 print(res.report.as_dict())
 ```
@@ -55,8 +55,8 @@ Owner decision (2026-12-10): no `[n]` citation markers. The G.5 citation stage (
 
 ```bash
 # pilot: 300 labelled turns (needs --no-publish)
-uv run cxv data build --config configs/data/grounded-pilot.yaml --no-publish --label-limit 300
-uv run python -m cx_voice.data.grounded_report <build dir> reports/data/grounded-pilot-sample.md
+uv run cxv data build --config configs/data/b2b-grounded.yaml --no-publish --label-limit 300
+uv run python -m cx_voice.data.grounded_report <build dir> <out.md>
 ```
 
 - Flags, exactly one is required on a grounded build (exit 3 otherwise): `--label-limit N` / `--label-all` / `--no-label`. `--label-limit` needs `--no-publish` (exit 3). `--label-all` is a Claude run (owner approval first) and makes a full, publishable build (no cite stage any more).

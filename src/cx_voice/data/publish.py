@@ -447,11 +447,11 @@ def render_card(
         "",
         "## Tool turns",
         "",
-        "Tool turns (ABCD agent actions) are kept in the context of the SFT, OPSD voice and eval "
-        "rows as a `tool_call` message (action name and values) plus its `tool` result. They are "
-        "not loss targets: the loss of these SFT rows is only on the last assistant reply "
-        "(`loss_scale: last_round`). xLAM tool calls are SFT targets in `sft/base.jsonl` and "
-        "appear in the OPSD base prompts and eval items.",
+        "Tool turns (agent actions, where a voice source records them) are kept in the context "
+        "of the SFT, OPSD voice and eval rows as a `tool_call` message (action name and values) "
+        "plus its `tool` result. They are not loss targets: the loss of these SFT rows is only "
+        "on the last assistant reply (`loss_scale: last_round`). xLAM tool calls are SFT targets "
+        "in `sft/base.jsonl` and appear in the OPSD base prompts and eval items.",
         "",
         "## Scoring",
         "",

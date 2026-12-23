@@ -61,7 +61,7 @@ def deps(settings: Settings, tracker: Tracker, hub: FakeHub) -> RunDeps:
         queue=JobQueue(settings.cxv_cache_dir),
         repo=REPO,
         data_config=DEFAULT_CONFIG,
-        grounded_data_config=REPO / "configs" / "data" / "grounded-pilot.yaml",
+        grounded_data_config=REPO / "configs" / "data" / "b2b-grounded.yaml",
         base_name="qwen35-4b",
         now=lambda: datetime(2026, 12, 11, 9, 30, 0, tzinfo=UTC),
         sleep=lambda _s: None,

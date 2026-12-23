@@ -19,20 +19,23 @@ target. Targets stay real agent text; these are the only edits, in this order:
 4. **Append.** A reply with no link, whose main supporting chunk
    (:func:`~cx_voice.common.schemas.main_supporting_position`) is linkable, gets ONE closing line
    ``reply + "\\n" + line``; ``line`` is a mined real agent phrase
-   (:mod:`cx_voice.data.link_mining`) chosen by a seeded hash of the row id. Hard check: the
-   target minus that line is byte-identical to the reply, else the row is dropped,
+   (:data:`RESOURCE`, mined earlier from real chats) chosen by a seeded hash of the row id.
+   Hard check: the target minus that line is byte-identical to the reply, else the row is dropped,
    ``link_line_not_identical``. A non-linkable main chunk appends nothing, and neither does a
    line that would push the target over ``max_chars`` (the row is kept, ``append_skipped``).
 
 Placement is the agent's (rule 1: where the URL was) or the closing line (rule 3). No raw URL
-survives: every URL is a placeholder or the row is dropped. Pure and deterministic; no I/O.
+survives: every URL is a placeholder or the row is dropped. Deterministic; the only I/O is
+:func:`load_phrases`.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Final
 
 from cx_voice.common.links import chunk_for_url
@@ -48,7 +51,11 @@ from cx_voice.common.schemas import (
     supporting_positions,
     url_spans,
 )
-from cx_voice.data.link_mining import render_line
+
+PLACEHOLDER: Final = "{{link:n}}"
+"""Where the position goes in a template; :func:`render_line` fills it."""
+RESOURCE: Final = Path(__file__).resolve().parents[3] / "resources" / "link_phrases.json"
+"""The curated closing lines, each a phrase real agents wrote."""
 
 DROP_REASONS: Final = (
     "url_not_in_context",
@@ -77,6 +84,20 @@ class LinkTarget:
     main_linkable: bool | None = None
     """Whether the main supporting chunk is linkable (``None``: the row has no supporting chunk).
     Counted for every kept row, so rows with a non-linkable main chunk are visible."""
+
+
+def load_phrases(path: Path = RESOURCE) -> list[str]:
+    """The curated templates, in file order (each holds exactly one :data:`PLACEHOLDER`)."""
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    out = [str(p["template"]) for p in doc["phrases"]]
+    if not out or any(t.count(PLACEHOLDER) != 1 for t in out):
+        raise ValueError(f"{path}: every template needs exactly one {PLACEHOLDER}")
+    return out
+
+
+def render_line(template: str, n: int) -> str:
+    """``template`` with ``{{link:n}}`` for ``n`` (1-based chunk position)."""
+    return template.replace(PLACEHOLDER, "{{link:" + str(n) + "}}")
 
 
 def pick_template(phrases: Sequence[str], seed: int, row_id: str) -> str:

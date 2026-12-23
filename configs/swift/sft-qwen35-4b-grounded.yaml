@@ -15,9 +15,9 @@ lora_alpha: 128                             # swift/arguments/tuner_args.py:134
 target_modules: all-linear                  # swift/arguments/tuner_args.py:126
 loss_scale: last_round                      # swift/arguments/base_args/template_args.py:141 (strategies: swift/loss_scale/base.py:9)
 # G.6: 4096 -> 3072. Measured with the Qwen3.5-4B tokenizer (chat template, thinking off): grounded
-# SFT rows p99 713-731, max 1541 tokens (G.4 rows; whole MultiDoc2Dial train pool, 24.5k turns); ABCD-native
-# not_covered rows can reach ~2k (estimate: ABCD history max 860 + docs max 1099). 3072 covers all
-# of it with ~1k margin. A longer row is skipped, never cut: truncation_strategy defaults to 'delete'
+# SFT rows p99 713-731, max 1541 tokens (G.4 rows; whole MultiDoc2Dial train pool, 24.5k turns).
+# History: the earlier ABCD filler rows reached ~2k by estimate; Jira filler rows are not measured.
+# A longer row is skipped, never cut: truncation_strategy defaults to 'delete'
 # (template_args.py:133, :168-169), encoded as 'raise' (:182-184) and skipped on MaxLengthError
 # (swift/dataset/preprocessor/core.py:247, swift/dataset/utils.py:106). Batches pad to their longest
 # row, so 3072 is a ceiling, not a per-step cost.

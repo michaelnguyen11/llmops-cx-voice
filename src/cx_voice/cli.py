@@ -441,7 +441,7 @@ def _train_deps(settings: Settings) -> Any:
         queue=_queue(settings),
         repo=repo,
         data_config=cli_ops.DEFAULT_CONFIG,
-        grounded_data_config=repo / "configs" / "data" / "grounded-pilot.yaml",
+        grounded_data_config=repo / "configs" / "data" / "b2b-grounded.yaml",
         base_name=os.environ.get("CXV_BASE_NAME", DEFAULT_BASE_NAME),
     )
 

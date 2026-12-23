@@ -464,7 +464,7 @@ def test_not_covered_fallback_when_nothing_is_irrelevant() -> None:
     assert set(nc.record.distractor_ids or []) == {c.id for c in nc.chunks}
 
 
-def test_not_covered_target_is_a_real_abcd_hold_turn() -> None:
+def test_not_covered_target_is_a_real_filler_hold_turn() -> None:
     # unsupported claims: no grounded row, but a not_covered one (the docs are swapped out)
     free = [
         md_conv(f"n{k}", {"s1": "supports", "i1": "irrelevant"}, all_supported=False)
@@ -487,7 +487,7 @@ def test_hold_reuse_is_capped(monkeypatch: pytest.MonkeyPatch) -> None:
     assert sorted(g[0] for g in got[:2] if g) == ["a", "b"] and got[2] is None
 
 
-def test_abcd_native_not_covered_uses_retrieved_gov_chunks() -> None:
+def test_filler_native_not_covered_uses_retrieved_gov_chunks() -> None:
     md = [*(md_conv(f"g{k}", GOOD) for k in range(30)), *free_nc(7)]
     ret = FakeRetriever(GOV)
     res = build(md, abcd_pool(n_hold=8, n_small=20), retriever=ret)
@@ -528,19 +528,19 @@ def test_small_talk_rows_have_no_context() -> None:
 def test_plan_counts_never_trims_grounded() -> None:
     w = {"grounded": 0.6, "not_covered": 0.2, "small_talk": 0.2}
     # small talk is scarce: grounded stays whole, small talk is short of its target
-    p = plan_counts(grounded=100, nc_md2d=5, nc_abcd=100, small_talk=10, weights=w)
+    p = plan_counts(grounded=100, nc_md2d=5, nc_filler=100, small_talk=10, weights=w)
     assert p.grounded == 100 and p.target_small_talk == 33 and p.small_talk == 10
     # not_covered target 33: 5 MultiDoc2Dial rows allow 2 ABCD rows (5 / 7 >= 0.7)
-    assert p.target_not_covered == 33 and (p.nc_md2d, p.nc_abcd) == (5, 2)
-    q = plan_counts(grounded=100, nc_md2d=50, nc_abcd=100, small_talk=100, weights=w)
-    assert (q.grounded, q.nc_md2d, q.nc_abcd, q.small_talk) == (100, 33, 0, 33)
-    r = plan_counts(grounded=100, nc_md2d=20, nc_abcd=100, small_talk=100, weights=w)
-    assert (r.nc_md2d, r.nc_abcd) == (20, 8) and r.nc_md2d / (r.nc_md2d + r.nc_abcd) >= 0.7
-    assert plan_counts(grounded=0, nc_md2d=9, nc_abcd=9, small_talk=9, weights=w) == vm.Plan(
+    assert p.target_not_covered == 33 and (p.nc_md2d, p.nc_filler) == (5, 2)
+    q = plan_counts(grounded=100, nc_md2d=50, nc_filler=100, small_talk=100, weights=w)
+    assert (q.grounded, q.nc_md2d, q.nc_filler, q.small_talk) == (100, 33, 0, 33)
+    r = plan_counts(grounded=100, nc_md2d=20, nc_filler=100, small_talk=100, weights=w)
+    assert (r.nc_md2d, r.nc_filler) == (20, 8) and r.nc_md2d / (r.nc_md2d + r.nc_filler) >= 0.7
+    assert plan_counts(grounded=0, nc_md2d=9, nc_filler=9, small_talk=9, weights=w) == vm.Plan(
         0, 0, 0, 0, 0, 0
     )
     with pytest.raises(ValueError, match="grounded"):
-        plan_counts(grounded=1, nc_md2d=1, nc_abcd=1, small_talk=1, weights={"small_talk": 1})
+        plan_counts(grounded=1, nc_md2d=1, nc_filler=1, small_talk=1, weights={"small_talk": 1})
 
 
 def test_manifest_shows_planned_vs_realised(tmp_path: Path) -> None:
@@ -660,7 +660,7 @@ def test_files_have_uniform_keys_and_are_deterministic(tmp_path: Path) -> None:
 
     m1, m2 = run(tmp_path / "a"), run(tmp_path / "b")
     assert m1["files"] == m2["files"] and m1["template"] == template_info()
-    assert m1["origin_variant"]["train"]["abcd"]["not_covered"] >= 1
+    assert m1["origin_variant"]["train"]["filler"]["not_covered"] >= 1
     for name in m1["files"]:
         assert (tmp_path / "a" / name).read_bytes() == (tmp_path / "b" / name).read_bytes()
     assert (tmp_path / "a" / vm.GROUNDED_MANIFEST).read_bytes() == (
@@ -734,7 +734,7 @@ def test_report_renders_every_section(tmp_path: Path) -> None:
     ):
         assert head in text
     assert "<documents>" in text
-    assert "target = ABCD hold turn `abcd:h" in text and "Apache-2.0 AND MIT" in text
+    assert "target = filler hold turn `abcd:h" in text and "Apache-2.0 AND MIT" in text
 
 
 # --- owner decisions on PR #39 ---------------------------------------------------------------
@@ -822,10 +822,10 @@ def test_macro_greetings_are_small_talk_targets_only() -> None:
     hold = abcd_conv("m2", "Can you help me with this?", HOLDS[0])
     conv, hold = (c.model_copy(update={"meta": {"macro_turns": [1]}}) for c in (conv, hold))
     rep = VariantReport()
-    st, holds = vm._abcd_candidates(conv, make_cfg(), rep)
+    st, holds = vm._filler_candidates(conv, make_cfg(), rep)
     assert [c.variant for c in st] == ["small_talk"] and st[0].macro and not holds
-    nc, holds2 = vm._abcd_candidates(hold, make_cfg(), rep)
-    assert not nc and not holds2 and rep.drops["abcd.macro_target"] == 1
+    nc, holds2 = vm._filler_candidates(hold, make_cfg(), rep)
+    assert not nc and not holds2 and rep.drops["filler.macro_target"] == 1
     assert sum(rep.macro_small_talk.values()) == 1
 
 
@@ -842,21 +842,21 @@ def test_small_talk_supply_table() -> None:
     assert (sup["cap3"], sup["cap10"], sup["cap25"]) == (3, 10, 25)
 
 
-def test_abcd_not_covered_needs_a_request() -> None:
+def test_filler_not_covered_needs_a_request() -> None:
     rep = VariantReport()
     conv = abcd_conv("r", "Yes, everything is updated.", HOLDS[0])
-    cands, holds = vm._abcd_candidates(conv, make_cfg(), rep)
+    cands, holds = vm._filler_candidates(conv, make_cfg(), rep)
     assert not cands and holds  # still a hold text for MultiDoc2Dial rows
-    assert rep.drops["not_covered.abcd_not_a_request"] == 1
+    assert rep.drops["not_covered.filler_not_a_request"] == 1
 
 
-def test_abcd_hold_after_an_action_result_is_counted_not_used() -> None:
+def test_filler_hold_after_an_action_result_is_counted_not_used() -> None:
     rep = VariantReport()
     conv = abcd_conv("t", "Can you check my order?", HOLDS[0])
     conv.turns.insert(1, Turn(role="tool", text="Order found."))
-    cands, holds = vm._abcd_candidates(conv, make_cfg(), rep)
+    cands, holds = vm._filler_candidates(conv, make_cfg(), rep)
     assert not cands and holds
-    assert rep.drops["not_covered.abcd_prompt_not_on_customer"] == 1
+    assert rep.drops["not_covered.filler_prompt_not_on_customer"] == 1
 
 
 def test_missing_supports_chunk_drops_the_grounded_row_and_bans_its_article() -> None:
@@ -902,7 +902,7 @@ def test_hold_pool_texts_never_cross_splits() -> None:
     ]
     holds: dict[str, list[tuple[str, str]]] = {}
     for c in convs:
-        _, hs = vm._abcd_candidates(c, cfg, VariantReport())
+        _, hs = vm._filler_candidates(c, cfg, VariantReport())
         holds.setdefault(split_of(c, cfg.split), []).extend(hs)
     pools = vm._hold_pools(holds)
     assert len(pools) == 3
@@ -958,19 +958,19 @@ def test_opsd_rows_over_the_length_guard_are_dropped(monkeypatch: pytest.MonkeyP
 
 def test_plan_counts_converts_to_meet_the_not_covered_target() -> None:
     w = {"grounded": 0.6, "not_covered": 0.2, "small_talk": 0.2}
-    p = plan_counts(grounded=100, nc_md2d=5, nc_abcd=100, small_talk=100, weights=w, movable=90)
-    nc = p.nc_md2d + p.converted + p.nc_abcd
+    p = plan_counts(grounded=100, nc_md2d=5, nc_filler=100, small_talk=100, weights=w, movable=90)
+    nc = p.nc_md2d + p.converted + p.nc_filler
     assert p.grounded == 100 - p.converted and nc == p.target_not_covered
     assert p.target_not_covered == round((100 - p.converted) / 3)
     assert (p.nc_md2d + p.converted) / nc >= vm.NC_MD2D_MIN_SHARE
-    assert p.nc_abcd <= nc - math.ceil(0.7 * nc)  # ABCD fills at most its 30%
+    assert p.nc_filler <= nc - math.ceil(0.7 * nc)  # ABCD fills at most its 30%
     # the smallest conversion: one fewer would miss the target
     q = plan_counts(
-        grounded=100, nc_md2d=5, nc_abcd=100, small_talk=100, weights=w, movable=p.converted - 1
+        grounded=100, nc_md2d=5, nc_filler=100, small_talk=100, weights=w, movable=p.converted - 1
     )
-    assert q.nc_md2d + q.converted + q.nc_abcd < q.target_not_covered
+    assert q.nc_md2d + q.converted + q.nc_filler < q.target_not_covered
     # enough free MultiDoc2Dial turns: nothing converted
-    r = plan_counts(grounded=100, nc_md2d=40, nc_abcd=0, small_talk=0, weights=w, movable=90)
+    r = plan_counts(grounded=100, nc_md2d=40, nc_filler=0, small_talk=0, weights=w, movable=90)
     assert r.converted == 0 and r.grounded == 100
 
 
@@ -1180,10 +1180,10 @@ def test_dedup_leaves_label_stage_input_alone() -> None:
     assert json.dumps(conv.meta, sort_keys=True) == before
 
 
-def test_abcd_native_retrieval_drops_same_text() -> None:
+def test_filler_native_retrieval_drops_same_text() -> None:
     c = vm.Candidate(
         variant="not_covered",
-        origin="abcd",
+        origin="filler",
         split="train",
         domain="abcd",
         row_id="abcd:x#1",
@@ -1198,7 +1198,7 @@ def test_abcd_native_retrieval_drops_same_text() -> None:
         [chunk("g1#1", "dmv", SAME), chunk("g2#1", "dmv", SAME), chunk("g3#1", "dmv")]
     )
     filters: Counter[str] = Counter()
-    assert vm._retrieve_abcd(c, retr, 5, CLOCK(), filters)
+    assert vm._retrieve_filler(c, retr, 5, CLOCK(), filters)
     assert [x.id for x in c.chunks] == ["g1#1", "g3#1"]
     assert filters["dup_text.chunks"] == 1
 
@@ -1221,10 +1221,10 @@ def test_fillers_pick_keeps_drawing_until_n_distinct_texts() -> None:
     assert a == f.pick("train", "ssa", 3, random.Random(1), set())  # deterministic
 
 
-def test_abcd_retrieval_counts_dup_text_turns() -> None:
+def test_filler_retrieval_counts_dup_text_turns() -> None:
     c = vm.Candidate(
         variant="not_covered",
-        origin="abcd",
+        origin="filler",
         split="train",
         domain="abcd",
         row_id="abcd:y#1",
@@ -1237,7 +1237,7 @@ def test_abcd_retrieval_counts_dup_text_turns() -> None:
     )
     retr = FakeRetriever([chunk("g1#1", "dmv", SAME), chunk("g2#1", "dmv", SAME), chunk("g3#1")])
     filters: Counter[str] = Counter()
-    assert vm._retrieve_abcd(c, retr, 5, CLOCK(), filters)
+    assert vm._retrieve_filler(c, retr, 5, CLOCK(), filters)
     assert filters["dup_text.chunks"] == 1 and filters["dup_text.turns"] == 1
 
 
@@ -1380,7 +1380,7 @@ def test_build_drops_abcd_rows_whose_history_asks() -> None:
     res = build(md, [*abcd_pool(8, 20), *asking])
     rows = [*res.sft_train, *res.sft_test, *res.opsd_voice]
     assert not any(r.id.startswith("abcd:pin") for r in rows)
-    assert sum(v for k, v in res.report.drops.items() if k.endswith("abcd.history")) > 0
+    assert sum(v for k, v in res.report.drops.items() if k.endswith("filler.history")) > 0
 
 
 def test_unuse_hold_takes_a_dropped_row_out_of_the_hold_report() -> None:
@@ -1415,3 +1415,22 @@ def test_build_keeps_the_sft_row_when_only_the_opsd_prompt_offers_a_secret(
     assert "multidoc2dial:off#1" in {r.id for r in res.sft_train}  # voice rule: SFT row stays
     assert "multidoc2dial:off#1" not in {r.id for r in res.opsd_voice}
     assert res.report.drops["secret_ask.opsd.md2d.offered"] == 1
+
+
+def test_the_filler_source_is_taken_from_the_config() -> None:
+    cfg = make_cfg()
+    assert cfg.grounded is not None
+    g = cfg.grounded.model_copy(update={"filler_source": "jira"})
+    cfg = cfg.model_copy(update={"grounded": g})
+    pool = [
+        c.model_copy(
+            update={"source": "jira", "conversation_id": c.conversation_id.replace("abcd", "jira")}
+        )
+        for c in abcd_pool(n_hold=8, n_small=20)
+    ]
+    md = [*(md_conv(f"g{k}", GOOD) for k in range(30)), *free_nc(7)]
+    res = build(md, pool, cfg)
+    origins = {(origin, v) for (_, origin, v), n in res.report.origin_variant.items() if n}
+    assert {("filler", "not_covered"), ("filler", "small_talk")} <= origins
+    domains = {d for _, d, _ in res.report.domain_variant}
+    assert "jira" in domains and "abcd" not in domains
