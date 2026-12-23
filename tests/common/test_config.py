@@ -631,6 +631,15 @@ def test_absent_revision_keeps_the_source_dump() -> None:
     assert src.revision is None and "revision" not in src.model_dump(mode="json")
 
 
+def test_b2b_support_config_has_one_voice_source_scored_like_v1() -> None:
+    cfg = load_data_config(ROOT / "configs/data/b2b-support.yaml", env=_GOLDEN_ENV)
+    v1 = load_data_config(ROOT / "configs/data/phase-minus-1.yaml", env=_GOLDEN_ENV)
+    assert [n for n, s in cfg.sources.items() if s.role == "voice"] == ["jira"]
+    assert cfg.clean.min_agent_turns == 1 and cfg.clean.strip == ["signoffs"]
+    assert cfg.score.judge == v1.score.judge and cfg.score.min_score == v1.score.min_score
+    assert cfg.score.max_turns is None
+
+
 def test_plain_v1_config_hashes_and_store_keys_are_unchanged() -> None:
     """Constants computed on main before the field existed (env HF_ORG=org, judge model m).
 

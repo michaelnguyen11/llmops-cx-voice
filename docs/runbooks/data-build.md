@@ -5,6 +5,9 @@
 # `claude` logged in, and the existing private repo; see "Scoring with the Claude CLI")
 uv run cxv data build --config configs/data/phase-minus-1.yaml
 
+# B2B technical support: Jira threads as the only voice source, every eligible reply scored
+uv run cxv data build --config configs/data/b2b-support.yaml --no-publish
+
 # local only: files under $CXV_CACHE_DIR/data/..., no Hub push; the build still gets an MLflow run
 uv run cxv data build --config configs/data/phase-minus-1.yaml --no-publish --limit 50
 
