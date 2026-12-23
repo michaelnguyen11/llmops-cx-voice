@@ -22,6 +22,11 @@ from cx_voice.data.target_rules import claims_change, strip_signature, strip_sig
             "Any news?\n\nRichard Moore\nConfluence BugMaster\nAtlassian",
             "Any news?",
         ),
+        (
+            "It works.\n\nCheers,\nLaura\n\n[1] http://x.example",
+            "It works.\n\n[1] http://x.example",
+        ),
+        ("It works.\n\nThanks,\nAdam\n\nPS: see 2.", "It works.\n\nThanks.\n\nPS: see 2."),
     ],
 )
 def test_signature_is_removed(text: str, clean: str) -> None:
@@ -36,6 +41,8 @@ def test_signature_is_removed(text: str, clean: str) -> None:
         "Try this.\n\nHope this helps.",
         "Try this.\n\nThanks in advance",
         "Please send:\n- server\n- mongos",
+        "Which driver?\n- Java\n- Christian",
+        "Did that help?\nMichael\nHi,\nplease try 3.4.",  # a greeting
         "Which of these do you use?\n\n* Michael",  # a list item
         "Run\n\n```\nshutdown\n```\n\nThen restart Nexus.",
         "I would ask support.\nAtlassian",  # a company alone is not a signature
@@ -56,6 +63,13 @@ def test_other_last_lines_stay(text: str) -> None:
         "I've updated the code to resolve this issue.",
         "We've rolled out a fix for this.",
         "Fixed, thanks.",
+        "I have deleted the repository. You can give it another try.",
+        "I've manually reset your repo state.",
+        "I have reset your password and sent you an email.",
+        "I've rebuilt the repo metadata, it should work now.",
+        "I've removed the old invitations, so you can try again.",
+        "I manually changed your repository's state.",
+        "We've set the repo back to available.",
         "added debugging - can you re-test tomorrow",
     ],
 )
@@ -68,6 +82,11 @@ def test_change_claims(text: str) -> None:
     [
         "We fixed this in 3.4, please upgrade.",
         "This is fixed in 3.4.",
+        "Hi, we just released Compass 1.18-beta.",
+        "Updated drivers are available on the download page.",
+        "I've deleted your attachment so these logs are not public.",
+        "I've removed the link to JRA-24169 to avoid confusion.",
+        "Once I removed the user from the group, the page disappeared.",
         "Fixed in Confluence 5.4.2, requires a reindex.",
         "I've filed SERVER-17455 to track this.",
         "I've added DOCS-13573 to get the documentation changed.",

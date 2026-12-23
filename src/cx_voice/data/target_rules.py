@@ -29,6 +29,8 @@ _CLOSING_LINE = re.compile(
     r"(?i:(?:(?:thanks|thank you) (?:&|and) )?(?:(?:best|kind|warm|many) )?regards?"
     r"|cheers|all the best|best(?: wishes)?|sincerely|gratefully|yours)[ ,.!]*"
 )
+_THANKS_LINE = re.compile(r"(?i:(?:many )?(?:thanks|thank you)\b[^.?]{0,40})[,.!]*")
+_LIST_ITEM = re.compile(r"[-\u2013]\s")
 MAX_TITLE_LINES: Final = 2
 
 
@@ -45,25 +47,38 @@ def _is_name_line(line: str) -> bool:
     return m is not None and m[1].casefold() in _first_names()
 
 
-def strip_signature(text: str) -> str:
-    """Remove a name on the last line, the job title under it and the closing word above it.
+def _drop_signature(lines: list[str], at: int, end: int) -> list[str]:
+    """Remove ``lines[at:end]`` (name and titles) and the closing word above them."""
+    head = "\n".join(lines[:at]).rstrip().split("\n")
+    if len(head) > 1 and _CLOSING_LINE.fullmatch(head[-1].strip()):
+        head = "\n".join(head[:-1]).rstrip().split("\n")
+    if head[-1].endswith(","):  # "Hope this helps,"
+        head[-1] = head[-1][:-1] + "."
+    return head + lines[end:]
 
-    Only a line of its own counts, below other text, so a reply that is just a name is unchanged.
+
+def strip_signature(text: str) -> str:
+    """Remove a signature: a name line, the job title under it and the closing word above it.
+
+    The name stands on a line of its own below other text: on the last line, above a job title, or
+    under a closing word with a footnote or postscript after it.
     """
     lines = text.rstrip().split("\n")
-    for titles in range(MAX_TITLE_LINES + 1):
-        at = len(lines) - 1 - titles
-        if at < 1:
-            break
-        if _is_name_line(lines[at].strip()):
-            lines = "\n".join(lines[:at]).rstrip().split("\n")
-            if len(lines) > 1 and _CLOSING_LINE.fullmatch(lines[-1].strip()):
-                lines = "\n".join(lines[:-1]).rstrip().split("\n")
-            if lines[-1].endswith(","):  # "Hope this helps,"
-                lines[-1] = lines[-1][:-1] + "."
-            return "\n".join(lines)
-        if not _TITLE_LINE.fullmatch(lines[at].strip()):
-            break
+    for at in range(len(lines) - 1, 0, -1):
+        line = lines[at].strip()
+        if not _is_name_line(line):
+            continue
+        above = next((x.strip() for x in reversed(lines[:at]) if x.strip()), "")
+        if _LIST_ITEM.match(line) and _LIST_ITEM.match(above):
+            continue
+        end = at + 1
+        while end < min(len(lines), at + 1 + MAX_TITLE_LINES) and _TITLE_LINE.fullmatch(
+            lines[end].strip()
+        ):
+            end += 1
+        closed = _CLOSING_LINE.fullmatch(above) or _THANKS_LINE.fullmatch(above)
+        if end == len(lines) or end > at + 1 or closed:
+            return "\n".join(_drop_signature(lines, at, end))
     return text
 
 
@@ -94,12 +109,20 @@ def strip_signatures(
 _REST = r"(?:[^.!?\n]|[.!?](?=\S)){0,80}"  # up to 80 characters of the same sentence
 _I = r"\bi(?:'ve| have)? "
 _WE = r"\bwe(?:'ve| have)? "
-_ADVERB = r"(?:(?:just|also|now|already|recently|actually|gone ahead and|went ahead and) )*"
+_ADVERB = (
+    r"(?:(?:just|also|now|already|recently|actually|since|manually|gone ahead and|"
+    r"went ahead and) )*"
+)
 _NOT_PRODUCT = (  # the customer's code, a test, or the ticket itself
-    r" (?:your|my)\b| (?:(?:the|this|that|an?)(?: [\w']+)? )?"
-    r"(?:ticket|issue|bug|summary|title|subject|description|comment)\b"
+    r" my\b| your (?:code|quer|program|test|example|sample)"
+    r"| (?:(?:the|this|that|an?)(?: [\w']+)? )?(?:ticket|issue|bug|summary|title|subject|description|comment)\b"
     r"| (?-i:[A-Z]{2,}-\d)|" + _REST + r"\b(?:my test|test program|bugs to fix)\b"
 )
+_ON_TICKET = (
+    r"(?!" + _REST + r"\b(?:attachments?|tickets?|issue|comments?|image|screenshot|zip|watcher|"
+    r"link|locally)\b)"
+)
+_REPO = r"(?:the|your) (?:[\w']+ )?(?:repo(?:sitory)?(?:'s)?|account|parameter|state)\b"
 _PRODUCT = (
     r"(?:fix(?:es)?|hotfix|patch|workaround|commit|pull request|pr|changes?|modifications?|"
     r"improvements?|code|class|script|config|defaults?|specs?|extension|check|handling|"
@@ -116,12 +139,18 @@ _CLAIMS = re.compile(
     rf"(?!{_NOT_PRODUCT}){_REST}\b{_PRODUCT}\b"
     rf"|{_I}{_ADVERB}(?:opened|created|submitted) an? (?:[\w-]+ ){{0,3}}"
     r"(?:pull request|pr|fix|patch)\b"
+    # a customer's data or a service: "I've deleted the repository", "we've reset your account"
+    rf"|(?:{_I}|{_WE}){_ADVERB}(?:deleted|reset|cleared|rebuilt|re-?enabled|deactivated|"
+    rf"cleaned (?:it|them|this) up)\b{_ON_TICKET}"
+    rf"|(?:{_I}|{_WE}){_ADVERB}(?:changed|updated|set) {_REPO}"
+    rf"|\bi(?:'ve| have) {_ADVERB}removed\b{_ON_TICKET}"
     # "we fixed this in 3.4" is a fact about a release and stays; work done just now is a claim
     rf"|{_WE}{_ADVERB}(?:pushed|committed|deployed|rolled out|put (?:out|in) a)\b"
-    rf"|{_WE}(?:just|now) (?:fixed|merged|released|added|changed|updated(?! to))\b"
+    rf"|{_WE}(?:just|now) (?:fixed|merged|added|changed|updated(?! to))\b"
     # "Fixed, thanks", "added debugging": the same without a subject
     r"|\A(?:fixed(?! (?:in|by|as|due|with)\b)|added(?! (?-i:[A-Z]{2,}-\d))|pushed|committed|"
-    r"merged|patched|removed|implemented|updated|released)\b",
+    r"merged|patched|removed|implemented|updated|released)\b"
+    r"(?! \w+ (?:is|are|was|were|will|can)\b)",
     re.I,
 )
 _FENCE = re.compile(r"```.*?(?:```|\Z)|^>.*?$", re.S | re.M)
