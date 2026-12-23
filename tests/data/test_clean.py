@@ -162,6 +162,14 @@ def test_normalise_whitespace_keeps_single_blank_line() -> None:
     assert normalise_whitespace("a  b\n\n\n\nc \n d") == "a b\n\nc\nd"
 
 
+def test_normalise_whitespace_keeps_code_blocks() -> None:
+    code = "```\ndef f():\n    if  x:\n        return 1\n\n\n\n    y\n```"
+    assert normalise_whitespace(f"Try  this:\n {code}  \n  and  that") == (
+        f"Try this:\n {code}  \nand that"
+    )
+    assert normalise_whitespace("```\n  open  block") == "```\nopen block"
+
+
 # --- turn structure --------------------------------------------------------------------------
 
 

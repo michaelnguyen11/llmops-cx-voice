@@ -167,6 +167,7 @@ _PROMO = re.compile(
 
 _SPACE_BEFORE_PUNCT = re.compile(r"[^\S\n]+(?=[,.;:!?](?:\s|$))")
 _HSPACE = re.compile(r"[^\S\n]+")
+_CODE_BLOCK = re.compile(r"(^[^\S\n]*```.*?^[^\S\n]*```[^\S\n]*$)", re.S | re.M)
 _BLANKS = re.compile(r"\n{3,}")
 
 
@@ -207,9 +208,15 @@ def _strip_one_signoff(text: str) -> str:
 
 
 def normalise_whitespace(text: str) -> str:
-    """Collapse runs of spaces/tabs, trim each line, cap blank lines at one, trim the text."""
-    lines = (_HSPACE.sub(" ", ln).strip() for ln in text.replace("\r\n", "\n").split("\n"))
-    return _BLANKS.sub("\n\n", "\n".join(lines)).strip()
+    """Collapse runs of spaces/tabs, trim each line, cap blank lines at one, trim the text.
+
+    Fenced code blocks keep their whitespace: indentation has meaning there.
+    """
+    pieces = _CODE_BLOCK.split(text.replace("\r\n", "\n"))
+    for i in range(0, len(pieces), 2):  # outside code blocks only
+        lines = (_HSPACE.sub(" ", ln).strip() for ln in pieces[i].split("\n"))
+        pieces[i] = _BLANKS.sub("\n\n", "\n".join(lines))
+    return "".join(pieces).strip()
 
 
 def _strip(text: str, rx: re.Pattern[str], key: str, report: CleanReport) -> str:
