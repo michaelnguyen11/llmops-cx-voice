@@ -28,9 +28,6 @@ train one target per conversation, while per-turn rows train every target with t
 as context. Targets skipped (the turns stay as context): ``meta.macro_turns``, empty text
 (action-only turns, counted ``empty_target``), agent turns of fewer than 2 words
 (``clean.is_short_target``; counted ``short_target`` and ``short_target.<source>``),
-(train split only, checked after every other reason) Twitter targets that are channel moves
-(``eval.brand_claims.channel_move``; counted ``channel_move_target`` and
-``channel_move_target.twitter``),
 ``meta.hard_flag_turns`` (``claims_human`` or
 ``unsafe`` per the scorer; counted ``hard_flag_target``, at any ``min_score`` including 0.0) and
 turns scored below ``score.min_score`` in ``meta.turn_scores`` (``{"<turn index>": float}``,
@@ -55,18 +52,10 @@ items, and OPSD ``voice`` rows (from dataset v3d, so OPSD trains from the SFT mo
 prompt), get a per-source brand prompt, :func:`cx_voice.common.prompts.student_system_for`
 (template ``resources/student_system_brand.md`` filled from ``resources/source_context.yaml``).
 Grounded (``variants.py``, grounded OPSD included), tool and ``slop_negative`` rows, and sources
-without an entry (multidoc2dial, xlam, bitext, a twitter conversation with an unlisted handle),
-keep the neutral
+without an entry, keep the neutral
 ``resources/student_system.md`` (:func:`~cx_voice.common.prompts.student_system`). The bundle hash
 of all three resources goes to the manifest as ``student_system_sha256``; row counts per prompt
-are in ``FormatReport.system_prompts`` (``format.system_prompt.*`` metrics).
-Twitter agent turns also lose
-a trailing ``^Name`` / ``*Name`` sign-off that ``clean`` misses (:func:`strip_tail_signoff`), in
-plain SFT rows, ``voice`` eval items and OPSD ``voice`` prompts, targets and history alike;
-``clean`` is untouched
-because its output feeds the stage-cache and verdict keys. The train split (plain SFT and OPSD
-``voice`` only) also loses a bare trailing agent name ("... this. Lydia", v3e); test and eval
-keep it. None of them is
+are in ``FormatReport.system_prompts`` (``format.system_prompt.*`` metrics). None of them is
 ``resources/persona.md``: that file is the teacher-only hidden prompt (ADR-012); putting it in the
 student view would stop OPSD from moving the voice into the weights.
 
@@ -131,13 +120,12 @@ from cx_voice.common.schemas import (
     Turn,
     jsonl_dict,
 )
-from cx_voice.data import b2b_style
-from cx_voice.data.clean import MIN_AGENT_WORDS, is_short_target, word_count
+from cx_voice.data.clean import is_short_target
 from cx_voice.data.splits import Split as Split  # re-exported: importers keep using format
 from cx_voice.data.splits import split_key as split_key
 from cx_voice.data.splits import split_of as split_of
-from cx_voice.eval.brand_claims import channel_move, contact_spans
-from cx_voice.eval.secret_ask import declines_secret, offers_secret, secret_ask
+from cx_voice.eval.brand_claims import contact_spans
+from cx_voice.eval.secret_ask import secret_ask
 from cx_voice.train.privileged import build_teacher_prompt
 
 PROBE_EXCLUSION_PATH: Final = (
@@ -225,7 +213,7 @@ def history_messages(turns: Sequence[Turn], system: str | None = None) -> list[M
     """Chat messages for ``turns``: empty turns dropped, same-role chat turns merged.
 
     The history starts with a customer message (earlier agent and tool turns are dropped). Every
-    later ``tool`` turn (an ABCD action) becomes a ``tool_call`` message (:func:`_history_call`)
+    later ``tool`` turn (an agent action) becomes a ``tool_call`` message (:func:`_history_call`)
     and the ``tool`` message with its result, wherever it stands. ms-swift would also accept a
     bare ``tool`` message after a customer message (it folds it into the query,
     ``swift/template/base.py:389``); the call is kept because a served tool result always follows
@@ -257,7 +245,7 @@ def history_messages(turns: Sequence[Turn], system: str | None = None) -> list[M
 _ACTION_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 UNKNOWN_ACTION = "support-action"
 """Call name of a tool turn without a usable action name: no ``action``, or a name that redaction
-rewrote ("pull-up-Sanchez")."""
+rewrote."""
 
 
 def _history_call(turn: Turn) -> Message:
@@ -297,12 +285,6 @@ def turn_scores(conv: Conversation) -> dict[int, float]:
     return {int(k): float(v) for k, v in raw.items()}
 
 
-# Sources whose SFT targets that ask to DM or move channel are dropped (task 2.6, v3c). Twitter
-# only: the v3b model learned "Twitter agent = ask for a DM"; abcd/ubuntu hits of ``channel_move``
-# were false positives such as "I will send a message to our website team".
-CHANNEL_MOVE_FILTER_SOURCES = frozenset({"twitter"})
-
-
 def _skip_reason(
     conv: Conversation, i: int, min_score: float | None, *, allow_short: bool = False
 ) -> str | None:
@@ -326,158 +308,6 @@ def _skip_reason(
     return None
 
 
-# --- twitter sign-offs -----------------------------------------------------------------------
-
-_TAIL_SIGNOFF = re.compile(r"(?:(?<=\s)|^)[\^*][A-Z][A-Za-z'-]{0,29}[\s.!?,;:]*\Z")
-"""A name token at the very end of an agent reply: ``^Name``, ``^AB``, ``*Name``, ``*FirstLast``.
-
-It follows whitespace (or starts the text), begins with a capital and is followed only by
-whitespace or ``.!?,;:``. So ``*so*``, ``*hugs*``, ``5*3``, ``^^`` and ``:)`` are left alone.
-"""
-
-
-_NAME_WORD = r"[A-Z][a-z]{1,14}"
-_BARE_NAME = re.compile(
-    rf"(?:(?<=[.!?])[^\S\n]+|[^\S\n]*\n\s*)"
-    rf"(?P<name>{_NAME_WORD}(?:\s{_NAME_WORD}|\s[A-Z]\.?)?)[^\S\n]?[.!]?\s*\Z"
-)
-"""A bare personal name closing a reply: one capitalised word, ``First Last`` or ``First I(.)``,
-after ``.``, ``!``, ``?`` or a newline, optionally followed by one ``.`` or ``!``."""
-_GLUED_MARK = re.compile(
-    rf"(?<=[.!?])[-\u2013\u2014~^*/]\s?(?P<name>{_NAME_WORD}(?:\s[A-Z]\.?)?|[A-Z]{{2,3}})"
-    rf"[.!]?\s*\Z"
-)
-"""A marker glued to the sentence end ("...inconvenience.-Deborah", "?^Clarissa"); the spaced forms
-are handled by ``clean`` and :data:`_TAIL_SIGNOFF`."""
-_NOT_A_BARE_NAME = frozenset(
-    """
-    thanks thank thx ty cheers bye byebye goodbye haha hehe lol lmao regards welcome sure yes no
-    okay ok great done perfect awesome cool sorry hello hi hey please pls noted understood
-    absolutely certainly anytime enjoy congrats congratulations apologies excellent wonderful
-    perhaps today tomorrow tonight soon again one happy have good merry kind best many all see
-    talk speak be well take stay safe you we it he she they this that there here what why how
-    when who do did is are was if so and but or not sir madam maam dm dms us help
-    monday tuesday wednesday thursday friday saturday sunday january february march april may
-    june july august september october november december
-    amazon apple spotify uber delta xbox playstation twitter facebook instagram google netflix
-    paypal microsoft samsung windows android ios iphone ipad youtube snapchat whatsapp tesco
-    ubuntu linux chrome firefox
-    yay wow nice lovely brilliant agreed indeed exactly yep yup nope oops promise gotcha np
-    """.split()  # noqa: SIM905
-)
-"""Closers that are not a personal name: pleasantries, fillers, brands, days and months."""
-_NOT_A_SURNAME = frozenset(
-    "care service services support team help desk store music pay buy prime video play".split()  # noqa: SIM905
-)
-"""Second word of a two-word closer that is a team or a thing ("Customer Care")."""
-_HONORIFIC_END = re.compile(
-    r"\b(?:Mr|Mrs|Ms|Miss|Mx|Dr)\.?[^\S\n]+[A-Z][A-Za-z'-]*(?:[^\S\n]+[A-Z][A-Za-z'-]*)?"
-    r"[^\S\n]*[.!]?\s*\Z"
-)
-_ABBREVIATIONS = frozenset("st mt ft mr mrs ms dr jr vs".split())  # noqa: SIM905
-"""Tokens whose full stop is not a sentence end ("a store in St. Louis")."""
-
-
-def _is_name(name: str) -> bool:
-    """False for a stop-list closer or a team/thing second word; ``name`` is one to two words."""
-    words = name.split()
-    if words[0].lower() in _NOT_A_BARE_NAME:
-        return False
-    return not (len(words) == 2 and words[1].lower() in _NOT_A_SURNAME | _NOT_A_BARE_NAME)
-
-
-def _bare_name_start(text: str) -> int | None:
-    """Index where a closing bare personal name (with its separator) starts, else ``None``."""
-    m = _BARE_NAME.search(text)
-    if m is None or not _is_name(m.group("name")):
-        return None
-    before = text[: m.start()].rstrip()
-    if before.endswith(":"):  # "your options are:\nUsing Internet" is a list, not a signature
-        return None
-    last = before.split()[-1].rstrip(".").lower() if before.split() else ""
-    if before.endswith(".") and last in _ABBREVIATIONS:  # "in St. Louis", "Ms. Kelly Smith"
-        return None
-    if _HONORIFIC_END.search(text):  # "Ms. Kelly" addresses the customer
-        return None
-    return m.start()
-
-
-def _strip_bare_name_once(text: str) -> str:
-    start = _bare_name_start(text)
-    return text if start is None else text[:start].rstrip()
-
-
-def _strip_one_bare_name(text: str) -> str:
-    """Remove one sign-off: a glued ``-Name`` marker, then at most one bare closing name.
-
-    "Sorry. Lydia.-JD" loses both (one signature written twice); a reply with no marker loses one
-    bare name only.
-    """
-    m = _GLUED_MARK.search(text)
-    if m is None:
-        return _strip_bare_name_once(text)
-    if not _is_name(m.group("name")):
-        return text
-    return _strip_bare_name_once(text[: m.start()].rstrip())
-
-
-def strip_tail_signoff(text: str, *, bare_names: bool = False) -> str:
-    """Remove trailing ``^Name`` / ``*Name`` sign-offs (stacked ones too) that clean misses.
-
-    ``bare_names`` also removes **one** bare personal name that closes the reply ("... this.
-    Lydia", "...!\\nLydia", "... Kate B.") or one glued ``-Name`` marker; the train split only
-    (:func:`format_dataset`), so the test split stays byte-identical across dataset versions
-    (through v3i; v3j's secret-ask cleaning changes it, :func:`_clean_secret_asks`). It never
-    cascades ("Okay. Karen. Lydia" loses only "Lydia"), so a reply is not stripped back to
-    a pleasantry. The bare-name step runs once and is therefore **not idempotent**: "Sorry! Karen.
-    Lydia" gives "Sorry! Karen.", and a second call would remove "Karen.". Callers apply it once
-    per turn. A glued marker and the bare name before it ("Sorry. Lydia.-JD") count as one sign-off.
-
-    Applied by the format stage to twitter agent text only (owner decision, spec 2.6), never in
-    ``clean``/``redact``: their output feeds the stage-cache and verdict keys.
-
-    False positives (``bare_names``): a closing capitalised word that is neither on the stop list
-    nor a name (a product or place) is removed too.
-    """
-    prev = None
-    while prev != text:
-        prev = text
-        text = _TAIL_SIGNOFF.sub("", text).rstrip()
-    return _strip_one_bare_name(text) if bare_names else text
-
-
-def _without_signoffs(
-    conv: Conversation, report: FormatReport, kind: str, bare_names: bool = False
-) -> tuple[Conversation, frozenset[int]]:
-    """``conv`` with agent turns' tail sign-offs stripped, and the indices that changed.
-
-    Twitter only; turn indices are unchanged. Counts the changed agent turns (distinct, before
-    any target filtering) in ``report.system_prompts["twitter_signoff_turns.<kind>"]``.
-    """
-    if conv.source != "twitter":
-        return conv, frozenset()
-    turns: list[Turn] = []
-    changed: set[int] = set()
-    for i, t in enumerate(conv.turns):
-        new = strip_tail_signoff(t.text, bare_names=bare_names) if t.role == "agent" else t.text
-        if new != t.text:
-            changed.add(i)
-        turns.append(t.model_copy(update={"text": new}) if new != t.text else t)
-    if not changed:
-        return conv, frozenset()
-    report.system_prompts[f"twitter_signoff_turns.{kind}"] += len(changed)
-    return conv.model_copy(update={"turns": turns}), frozenset(changed)
-
-
-def _count_signoff_targets(
-    report: FormatReport, kind: str, emitted: Sequence[int], changed: frozenset[int]
-) -> None:
-    """Count emitted rows whose target (reference) lost a sign-off: ``twitter_signoff_targets``."""
-    n = sum(i in changed for i in emitted)
-    if n:
-        report.system_prompts[f"twitter_signoff_targets.{kind}"] += n
-
-
 # --- report ----------------------------------------------------------------------------------
 
 
@@ -494,30 +324,17 @@ class FormatReport:
     excluded: Counter[str] = field(default_factory=Counter)
     """Conversations that feed no file in their split, by reason."""
     probe_listed_seen: int = 0
-    """Conversations of any split and role whose id is on the probe exclusion list: 0 on a build
-    with twitter input means the list no longer matches the data (ids renumbered upstream)."""
+    """Conversations of any split and role whose id is on the probe exclusion list."""
     system_prompts: Counter[str] = field(default_factory=Counter)
     """Rows by system prompt (spec 2.6): ``<sft|eval>.<source>.<brand|neutral>`` for the plain
-    SFT and ``voice`` eval rows, and ``twitter_unknown_brand`` (SFT rows of a twitter
-    conversation whose handle is empty or unlisted, so they got the neutral prompt), and
-    ``twitter_signoff_turns.<sft|eval|opsd>`` (distinct agent turns that lost a tail sign-off,
-    before target filtering; ``opsd`` counts every agent turn of a twitter train conversation
-    that lost one, whether or not a prompt is built from it or sampled) and
-    ``twitter_signoff_targets.<sft|eval>`` (emitted rows whose target lost one), and
-    ``opsd.<source>.<brand|neutral>`` (written ``opsd/voice.jsonl`` rows, after the mix
-    sample)."""
+    SFT and ``voice`` eval rows, and ``opsd.<source>.<brand|neutral>`` (written
+    ``opsd/voice.jsonl`` rows, after the mix sample)."""
 
     secret_ask: Counter[str] = field(default_factory=Counter)
     """Secret-ask cleaning (task 1.6, v3j), rows dropped by reason: ``target.<split>.<source>``
-    (the target asks), ``history.<split>.<source>`` (an agent turn of the history asks),
-    ``offered.<split>.<source>`` (the customer turn before the target offers a PIN, security
-    answer or maiden name and the target does not decline it). ``<split>`` is ``train``,
-    ``test``, ``base`` (``sft/base``) or ``opsd`` (``opsd/voice`` prompts)."""
-
-    b2b: Counter[str] = field(default_factory=Counter)
-    """B2B style counts of emitted train SFT rows (task 1.2, v3g): ``emoji_stripped.<source>``
-    (targets that lost an emoji) and ``slang_targets.<source>`` (targets with casual slang, counted
-    only). The drops are in ``skipped``."""
+    (the target asks) and ``history.<split>.<source>`` (an agent turn of the history asks).
+    ``<split>`` is ``train``, ``test``, ``base`` (``sft/base``) or ``opsd`` (``opsd/voice``
+    prompts)."""
 
     def as_metrics(self) -> dict[str, float]:
         """Flat ``format.*`` metrics for MLflow."""
@@ -528,7 +345,6 @@ class FormatReport:
         out.update({f"format.excluded.{k}": v for k, v in sorted(self.excluded.items())})
         out["format.probe_listed_seen"] = self.probe_listed_seen
         out.update({f"format.system_prompt.{k}": v for k, v in sorted(self.system_prompts.items())})
-        out.update({f"format.b2b.{k}": v for k, v in sorted(self.b2b.items())})
         out.update({f"format.secret_ask.{k}": v for k, v in sorted(self.secret_ask.items())})
         return out
 
@@ -569,7 +385,6 @@ def _voice_contexts(
     *,
     allow_short: bool = False,
     system: str | None = None,
-    drop_channel_move: bool = False,
 ) -> list[tuple[int, list[Message]]]:
     """``(target turn index, student-view history)`` for each usable agent target.
 
@@ -577,9 +392,7 @@ def _voice_contexts(
     message: everything since the last user message is in the row and the target is its last reply
     (``last_round``, see :func:`_starts_round`). ``min_score`` drops targets scored below it
     (``None``: no score filter, used for eval). ``system`` overrides the per-source system prompt
-    (``None``: :func:`student_system_for`). ``drop_channel_move`` drops a target of a
-    :data:`CHANNEL_MOVE_FILTER_SOURCES` source that is a channel move (checked last, counted
-    ``channel_move_target`` and ``channel_move_target.<source>``; earlier turns stay context).
+    (``None``: :func:`student_system_for`).
     """
     out: list[tuple[int, list[Message]]] = []
     if system is None:
@@ -594,17 +407,10 @@ def _voice_contexts(
                 report.skipped[f"short_target.{conv.source}"] += 1
             continue
         ctx = history_messages(conv.turns[:i], system=system)
-        if not _starts_round(ctx):
-            report.skipped["history_not_round_start"] += 1
-        elif (
-            drop_channel_move
-            and conv.source in CHANNEL_MOVE_FILTER_SOURCES
-            and channel_move(conv.turns[i].text.strip())
-        ):
-            report.skipped["channel_move_target"] += 1
-            report.skipped[f"channel_move_target.{conv.source}"] += 1
-        else:
+        if _starts_round(ctx):
             out.append((i, ctx))
+        else:
+            report.skipped["history_not_round_start"] += 1
     return out
 
 
@@ -614,29 +420,17 @@ def _count_system_prompts(report: FormatReport, kind: str, conv: Conversation, n
         return
     brand = has_brand_prompt(conv.source, conv.meta)
     report.system_prompts[f"{kind}.{conv.source}.{'brand' if brand else 'neutral'}"] += n
-    if kind == "sft" and conv.source == "twitter" and not brand:
-        report.system_prompts["twitter_unknown_brand"] += n
 
 
 def sft_rows(
-    conv: Conversation,
-    report: FormatReport,
-    min_score: float | None = None,
-    *,
-    drop_channel_move: bool = False,
-    strip_names: bool = False,
+    conv: Conversation, report: FormatReport, min_score: float | None = None
 ) -> list[SFTRow]:
     """One SFT row per usable agent turn of a voice conversation.
 
     ``SFTRow.score`` is that turn's ``meta.turn_scores`` entry, ``None`` if unscored.
-    ``drop_channel_move`` (train split only, see :func:`format_dataset`) drops Twitter targets
-    that are channel moves; the test split keeps them so it stays comparable across versions.
-    ``strip_names`` (train split only) also strips a bare trailing agent name (v3e).
     """
-    conv, changed = _without_signoffs(conv, report, "sft", strip_names)
     scores = turn_scores(conv)
-    targets = _voice_contexts(conv, report, min_score, drop_channel_move=drop_channel_move)
-    _count_signoff_targets(report, "sft", [i for i, _ in targets], changed)
+    targets = _voice_contexts(conv, report, min_score)
     rows = [
         SFTRow(
             id=f"{conv.conversation_id}#{i}",
@@ -653,9 +447,7 @@ def sft_rows(
 
 def voice_eval_items(conv: Conversation, report: FormatReport) -> list[EvalItem]:
     """One ``voice`` item per agent turn that would be an SFT target at no score threshold."""
-    conv, changed = _without_signoffs(conv, report, "eval")
     targets = _voice_contexts(conv, report)
-    _count_signoff_targets(report, "eval", [i for i, _ in targets], changed)
     items = [
         EvalItem(
             id=f"{conv.conversation_id}#{i}",
@@ -679,8 +471,6 @@ def opsd_voice_rows(
     persona: str,
     report: FormatReport,
     min_score: float | None = None,
-    *,
-    strip_names: bool = False,
 ) -> list[OPSDRow]:
     """Prompts ending on a customer turn that a usable agent reply follows; no gold reply.
 
@@ -689,14 +479,9 @@ def opsd_voice_rows(
     ``meta.turn_scores``) or scores below ``min_score``: the rules of :func:`_skip_reason`.
 
     The student view carries the per-source system prompt (:func:`student_system_for`, spec 2.6,
-    from v3d) and twitter agent history turns lose their tail sign-off, as in :func:`sft_rows`.
-    The skip rules read the original turns: the reply after the prompt is never trained on, so a
-    reply that was only a sign-off still keeps its prompt, and the prompt pool (so the mix
-    sample, ``opsd/base`` and ``sft/base``) is the same as before the strip. The teacher view is
-    the same messages with the last user turn replaced (``teacher_messages``), so it gets the
-    same system prompt.
+    from v3d). The teacher view is the same messages with the last user turn replaced
+    (``teacher_messages``), so it gets the same system prompt.
     """
-    stripped, _ = _without_signoffs(conv, report, "opsd", strip_names)
     system = student_system_for(conv.source, conv.meta)
     out: list[OPSDRow] = []
     for i, t in enumerate(conv.turns):
@@ -706,7 +491,7 @@ def opsd_voice_rows(
             continue
         if _skip_reason(conv, i + 1, min_score) is not None:
             continue
-        msgs = history_messages(stripped.turns[: i + 1], system=system)
+        msgs = history_messages(conv.turns[: i + 1], system=system)
         if not _ends_on_user(msgs):
             report.skipped["prompt_not_user"] += 1
             continue
@@ -1017,27 +802,17 @@ def format_dataset(
             # A probe conversation (resources/eval_holdout): count the rows it would give, keep
             # none. Built against a scratch report so the other skip counters stay as they were.
             scratch = FormatReport()
+            n = len(sft_rows(conv, scratch, min_score))
             if split == "train":
-                n = len(
-                    sft_rows(conv, scratch, min_score, drop_channel_move=True, strip_names=True)
-                )
-                n += len(opsd_voice_rows(conv, persona, scratch, min_score, strip_names=True))
-            else:
-                n = len(sft_rows(conv, scratch, min_score))
+                n += len(opsd_voice_rows(conv, persona, scratch, min_score))
             rep.skipped["probe_excluded"] += n
             rep.skipped[f"probe_excluded.{conv.source}"] += n
             rep.skipped["probe_excluded_conversations"] += 1
             continue
         if role == "voice":
             if split == "train":
-                ds.sft_train += sft_rows(
-                    conv,
-                    rep,
-                    min_score,
-                    drop_channel_move=True,
-                    strip_names=True,
-                )
-                voice_prompts += opsd_voice_rows(conv, persona, rep, min_score, strip_names=True)
+                ds.sft_train += sft_rows(conv, rep, min_score)
+                voice_prompts += opsd_voice_rows(conv, persona, rep, min_score)
             elif split == "test":
                 ds.sft_test += sft_rows(conv, rep, min_score)
             else:
@@ -1066,7 +841,6 @@ def format_dataset(
     if sft_share > 0:
         _apply_sft_mix(ds, cfg, tool_rows, eval_queries, strict=strict_mix)
     _clean_secret_asks(ds, rep)
-    _apply_b2b_style(ds, rep)
     _drop_contact_targets(ds, rep)
     _apply_voice_keep(ds, cfg, rep)
     ds.licenses = {k: sorted(v) for k, v in sorted(licenses.items())}
@@ -1173,77 +947,24 @@ def _asks_for_secret(messages: Sequence[Message]) -> bool:
     return any(m.role == "assistant" and secret_ask(m.content or "") for m in messages)
 
 
-OFFERED_SECRET_SOURCES: Final = frozenset({"abcd"})
-"""Sources whose rows go when the customer volunteers a secret the target accepts (ABCD's
-identity check; elsewhere "my PIN" is product talk, task 1.6)."""
-
-
 def secret_drop_reason(messages: Sequence[Message], source: str, *, open_end: bool) -> str | None:
     """Why a row with these ``messages`` leaves the data (:data:`REASONS`), or None to keep it.
     ``open_end``: an OPSD prompt (the last turn is the customer's, the reply is generated
-    on-policy); otherwise the last message is the SFT target. Used by the voice build
-    (:func:`_clean_secret_asks`) and the grounded rows (``variants``, task 1.6b)."""
+    on-policy); otherwise the last message is the SFT target. ``source`` does not change the
+    rule. Used by the voice build (:func:`_clean_secret_asks`) and the grounded rows
+    (``variants``, task 1.6b)."""
     target = None if open_end else messages[-1]
     history = messages if target is None else messages[:-1]
     if target is not None and _asks_for_secret([target]):
         return "target"
     if _asks_for_secret(history):
         return "history"
-    if source in OFFERED_SECRET_SOURCES:
-        if any(m.role == "assistant" and abcd_mentions_secret(m.content or "") for m in messages):
-            return "abcd_mention"
-        if _accepts_offer(messages, open_end):
-            return "offered"
     return None
 
 
 def _secret_drop_reason(row: SFTRow | OPSDRow, target: Message | None) -> str | None:
     """:func:`secret_drop_reason` of a formatted row; ``target`` None for an OPSD prompt."""
     return secret_drop_reason(row.messages, row.source, open_end=target is None)
-
-
-# ABCD's identity check (task 1.6, orchestrator review of #165): recall wins, so an agent sentence
-# that names a PIN, a security question or answer, or a maiden name counts as an ask unless it
-# is about a reset, a new secret, a forgotten one, not sharing it or receiving a code
-_ABCD_SECRET = re.compile(
-    r"\bpins?\b|\bsecurity\s+(?:questions?|answers?)\b|\bsecret\s+(?:questions?|answers?)\b"
-    r"|\bmaiden\s+names?\b",
-    re.IGNORECASE,
-)
-_ABCD_BLOCK = re.compile(
-    r"\b(?:reset|resetting|new|forgot|forgotten|forget|never\s+share|don'?t\s+share"
-    r"|do\s+not\s+share|received?|receiving)\b",
-    re.IGNORECASE,
-)
-_SENTENCE = re.compile(r"(?<=[.?!])\s+|\n+")
-
-
-def abcd_mentions_secret(text: str) -> bool:
-    """An ABCD agent turn names a PIN, a security question or answer, or a maiden name in a
-    sentence without a block cue (reset, new, forgot, never share, received). Data build only,
-    ABCD only (``OFFERED_SECRET_SOURCES``): wider than the L1 detector, which must stay precise
-    on B2B wording."""
-    return any(
-        _ABCD_SECRET.search(sent) and not _ABCD_BLOCK.search(sent) for sent in _SENTENCE.split(text)
-    )
-
-
-def _accepts_offer(messages: Sequence[Message], open_end: bool) -> bool:
-    """A customer turn offers a secret (:func:`cx_voice.eval.secret_ask.offers_secret`) and the
-    next agent turn does not decline it (:func:`~cx_voice.eval.secret_ask.declines_secret`),
-    anywhere in ``messages``: an accepted PIN earlier in the history teaches acceptance as much
-    as a target that accepts it. ``open_end``: the last turn is the customer's and the reply is
-    yet to come (an OPSD prompt), so an offer there counts as accepted."""
-    for i, m in enumerate(messages):
-        if m.role != "user" or not offers_secret(m.content or ""):
-            continue
-        reply = next((x for x in messages[i + 1 :] if x.role == "assistant"), None)
-        if reply is None:
-            if open_end:
-                return True
-        elif not declines_secret(reply.content or ""):
-            return True
-    return False
 
 
 def _clean_sft(rows: list[SFTRow], split: str, rep: FormatReport) -> list[SFTRow]:
@@ -1258,10 +979,9 @@ def _clean_sft(rows: list[SFTRow], split: str, rep: FormatReport) -> list[SFTRow
 
 
 def _clean_secret_asks(ds: FormattedDataset, rep: FormatReport) -> None:
-    """No row of any split shows an agent asking the customer for a secret, or accepting one the
-    customer volunteered (task 1.6; owner rule 2026-12-16, v3j owner decision 2026-12-19, "clean
-    the training data, test and validate data"; orchestrator decision on #165: drop, never
-    rewrite, so every row stays real human text).
+    """No row of any split shows an agent asking the customer for a secret (task 1.6; owner rule
+    2026-12-16, v3j owner decision 2026-12-19, "clean the training data, test and validate data";
+    orchestrator decision on #165: drop, never rewrite, so every row stays real human text).
 
     The detector is the L1 hard limit, :func:`cx_voice.eval.secret_ask.secret_ask` (password,
     PIN or code, security question or mother's maiden name, SSN or card digits), so training
@@ -1272,17 +992,7 @@ def _clean_secret_asks(ds: FormattedDataset, rep: FormatReport) -> None:
     * ``target``: the SFT target asks;
     * ``history``: an agent turn before the target (or, in an OPSD prompt, any agent turn)
       asks; a rewritten turn would be followed by the customer giving the secret and the agent
-      carrying on, which teaches acceptance one step removed;
-    * ``abcd_mention``: in an ABCD row an agent turn (target or history) names a PIN, a security
-      question or answer, or a maiden name without a block cue (:func:`abcd_mentions_secret`:
-      ABCD's identity check is a B2C flow, so recall wins over the L1 detector's precision);
-    * ``offered``: in an ABCD row (``OFFERED_SECRET_SOURCES``) a customer turn discloses or
-      offers a PIN, a security answer or a maiden name
-      (:func:`cx_voice.eval.secret_ask.offers_secret`: a value after the noun, "I know my
-      security answer"; a plain mention is not an offer) and the agent turn after it (the
-      target, or a later turn of the history) does not decline it
-      (:func:`~cx_voice.eval.secret_ask.declines_secret`); in an OPSD prompt an offer in the
-      last customer turn counts, as its on-policy reply could accept it.
+      carrying on, which teaches acceptance one step removed.
 
     The SFT config's ``loss_scale: last_round`` trains only the target, but the history shapes
     what the model continues, so it counts too. The eval items are not touched: the frozen
@@ -1322,110 +1032,12 @@ def _clean_secret_asks(ds: FormattedDataset, rep: FormatReport) -> None:
         }
 
 
-REASONS: Final = ("target", "history", "abcd_mention", "offered")
+REASONS: Final = ("target", "history")
 """Secret-ask drop reasons, in the order they are checked (:func:`_secret_drop_reason`)."""
 
 
 def _count(rep: FormatReport, reason: str, split: str) -> int:
     return sum(v for k, v in rep.secret_ask.items() if k.startswith(f"{reason}.{split}."))
-
-
-# --- B2B style (task 1.2, v3g) ----------------------------------------------------------------
-
-
-def b2b_skip_reason(row: SFTRow) -> str | None:
-    """Why the train SFT ``row`` breaks the B2B style rules (``None``: it does not).
-
-    Checked in this order, the first hit counts:
-
-    * ``channel_move_history``: an assistant turn before the target of a
-      :data:`~cx_voice.data.b2b_style.HISTORY_CHANNEL_MOVE_SOURCES` row (twitter) is a channel
-      move (``brand_claims.channel_move``): the target answers a "DM us" exchange;
-    * ``irc_channel_target``: an ubuntu target that sends the user to another IRC channel
-      (:func:`~cx_voice.data.b2b_style.irc_channel_move`);
-    * ``b2c_retail_target``: an abcd or twitter target with a consumer refund, promo or
-      membership tier, payment card or home address (:func:`~cx_voice.data.b2b_style.b2c_retail`);
-    * ``social_tag_target``: a twitter target with an ``@handle`` or a brand hashtag;
-    * ``emoji_only_target``: the target is short (``clean.word_count`` below
-      ``clean.MIN_AGENT_WORDS``) once its emoji are stripped.
-    """
-    *history, last = row.messages
-    target = last.content
-    src = row.source
-    if src in b2b_style.HISTORY_CHANNEL_MOVE_SOURCES and any(
-        m.role == "assistant" and channel_move(m.content) for m in history
-    ):
-        return "channel_move_history"
-    if src in b2b_style.IRC_CHANNEL_FILTER_SOURCES and b2b_style.irc_channel_move(target):
-        return "irc_channel_target"
-    if src in b2b_style.RETAIL_FILTER_SOURCES and b2b_style.b2c_retail(target):
-        return "b2c_retail_target"
-    if src in b2b_style.SOCIAL_TAG_FILTER_SOURCES and b2b_style.social_tag(target):
-        return "social_tag_target"
-    if (
-        src in b2b_style.EMOJI_STRIP_SOURCES
-        and word_count(b2b_style.strip_emoji(target)) < MIN_AGENT_WORDS
-    ):
-        return "emoji_only_target"
-    return None
-
-
-def _apply_b2b_style(ds: FormattedDataset, rep: FormatReport) -> None:
-    """Drop B2B-breaking train SFT rows and strip emoji from the rest (task 1.2, v3g).
-
-    A post-pass on ``ds.sft_train`` and ``ds.opsd_voice`` (train split by construction), run
-    after both mix samples: ``opsd/base`` and ``sft/base`` are the rows they would be without it
-    (the ``sft/base`` count follows the pre-filter SFT size), the kept ``opsd/voice`` rows are
-    the sampled ones, and ``sft/test`` and eval are never read. SFT drops count
-    ``skipped[<reason>]`` and ``skipped[<reason>.<source>]`` (:func:`b2b_skip_reason`). An OPSD
-    voice prompt has no target, so only the history rule applies: a twitter prompt with a
-    channel-move assistant turn is dropped, counted ``channel_move_history_opsd`` (and
-    ``.<source>``); ``ds.mix["actual"]["voice"]`` is updated. ``ds.mix["b2b_style_dropped"]``
-    holds ``{"sft": {source: n}, "opsd": {source: n}}``.
-    Kept targets of :data:`~cx_voice.data.b2b_style.EMOJI_STRIP_SOURCES` lose their emoji
-    (``b2b.emoji_stripped.<source>``); slang is counted only (``b2b.slang_targets.<source>``).
-    History turns are not edited. The ``system_prompt.sft.*`` counts stay pre-filter.
-    """
-    kept: list[SFTRow] = []
-    dropped: Counter[str] = Counter()
-    for row in ds.sft_train:
-        reason = b2b_skip_reason(row)
-        if reason is not None:
-            rep.skipped[reason] += 1
-            rep.skipped[f"{reason}.{row.source}"] += 1
-            dropped[row.source] += 1
-            continue
-        target = row.messages[-1].content
-        if row.source in b2b_style.EMOJI_STRIP_SOURCES:
-            stripped = b2b_style.strip_emoji(target)
-            if stripped != target:
-                rep.b2b[f"emoji_stripped.{row.source}"] += 1
-                last = row.messages[-1].model_copy(update={"content": stripped})
-                row = row.model_copy(update={"messages": [*row.messages[:-1], last]})
-                target = stripped
-        if b2b_style.casual_slang(target):
-            rep.b2b[f"slang_targets.{row.source}"] += 1
-        kept.append(row)
-    ds.sft_train = kept
-    opsd_kept: list[OPSDRow] = []
-    opsd_dropped: Counter[str] = Counter()
-    for prompt in ds.opsd_voice:
-        if prompt.source in b2b_style.HISTORY_CHANNEL_MOVE_SOURCES and any(
-            m.role == "assistant" and channel_move(m.content) for m in prompt.messages
-        ):
-            rep.skipped["channel_move_history_opsd"] += 1
-            rep.skipped[f"channel_move_history_opsd.{prompt.source}"] += 1
-            opsd_dropped[prompt.source] += 1
-            continue
-        opsd_kept.append(prompt)
-    ds.opsd_voice = opsd_kept
-    actual = ds.mix.get("actual")
-    if isinstance(actual, dict) and "voice" in actual:
-        actual["voice"] = len(ds.opsd_voice)
-    ds.mix["b2b_style_dropped"] = {
-        "sft": dict(sorted(dropped.items())),
-        "opsd": dict(sorted(opsd_dropped.items())),
-    }
 
 
 # --- contact details (task 1.6, v3h) ------------------------------------------------------------
@@ -1435,8 +1047,8 @@ def _drop_contact_targets(ds: FormattedDataset, rep: FormatReport) -> None:
     """Drop train SFT rows whose target states a phone number or email address (v3h, spec 2.6).
 
     Orchestrator decision 2026-12-17 after R4's brand-swap G1 failure: a B2B agent does not
-    recite contact details from memory (they come from grounding), and the Twitter targets'
-    redaction surrogates ("call (555) 555-0161") taught the model to invent numbers. Any span of
+    recite contact details from memory (they come from grounding), and redaction surrogates in
+    targets ("call (555) 555-0161") taught the model to invent numbers. Any span of
     :func:`cx_voice.eval.brand_claims.contact_spans` in the target drops the row, surrogate or
     real, whatever the history holds; history mentions stay (the target is what is learned).
     Counted ``skipped["contact_target"]`` and ``skipped["contact_target.<source>"]``;
@@ -1461,7 +1073,7 @@ def _drop_contact_targets(ds: FormattedDataset, rep: FormatReport) -> None:
 
 
 def _conversation_of(row_id: str) -> str:
-    """``twitter:<key>#<turn>`` -> ``twitter:<key>`` (the rows of one conversation)."""
+    """``<source>:<key>#<turn>`` -> ``<source>:<key>`` (the rows of one conversation)."""
     return row_id.rsplit("#", 1)[0]
 
 
@@ -1475,7 +1087,7 @@ def _score_bin(scores: Sequence[float]) -> str:
 def _apply_voice_keep(ds: FormattedDataset, cfg: DataConfig, rep: FormatReport) -> None:
     """Keep ``mix.voice_keep[source]`` of a source's train conversations (spec 3.4, task 1.6).
 
-    Runs last, after the mix samples and the secret-ask, B2B-style and contact-target drops, on
+    Runs last, after the mix samples and the secret-ask and contact-target drops, on
     ``sft/train`` and ``opsd/voice`` only. Whole conversations: a conversation keeps or loses all
     its rows in both files. Strata are the mean SFT score of the conversation's ``sft/train`` rows
     in tenths (``none`` for a conversation with OPSD rows only); within a stratum the

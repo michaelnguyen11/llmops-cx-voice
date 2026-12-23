@@ -46,7 +46,7 @@ from cx_voice.eval.secret_ask import (
     sentence_ranges,
 )
 
-FILTER_VERSION: Final = "of-8"  # of-8 (task 1.6): offers_secret precision (data build only)
+FILTER_VERSION: Final = "of-8"  # of-8 (task 1.6): a data-build rule, since removed; L1 unchanged
 # of-7 (task 1.6 follow-up 3): account-noun precision
 # of-6 (task 1.6 follow-up 2): work email, account-tied files
 # of-5 (task 1.6 follow-up): modal paste/post asks, list turns

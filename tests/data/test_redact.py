@@ -470,23 +470,24 @@ def test_order_number_is_not_a_phone() -> None:
     assert not rep.sweep and rep.entities[("twitter", R.ORDER_ID)] == 1
 
 
-def abcd_conv(turns: list[Any], action: dict[str, Any], tool_text: str) -> Conversation:
+def action_conv(turns: list[Any], action: dict[str, Any], tool_text: str) -> Conversation:
     ts = [Turn(role=r, text=t) for r, t in turns]
     ts.append(Turn(role="tool", text=tool_text, action=action))
-    return conv(*ts, cid="abcd:1", source="abcd")
+    return conv(*ts, cid="cx:1", source="cx")
 
 
-def test_action_values_propagate_to_text_by_slot() -> None:
+def test_action_values_propagate_to_text_by_shape() -> None:
     action = {
         "name": "pull-up-account",
         "values": ["crystal minh", "cminh@email.com", "ZZ0IRL8FAK", "(977) 625-2661", "94107"],
     }
-    c = abcd_conv(
+    c = action_conv(
         [("customer", "I need to return an item. Crystal Minh, zip 94107")],
         action,
         "Account has been pulled up for Crystal Minh (cminh@email.com) ZZ0IRL8FAK.",
     )
-    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer({}), seed=1)
+    found = {"Crystal Minh": R.PERSON}  # a bare name has no shape: the detector finds it
+    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer(found), seed=1)
     blob = all_text(out) + str(out.turns[-1].action)
     for secret in ("rystal", "inh", "cminh", "ZZ0IRL8FAK", "625-2661", "94107"):
         assert secret not in blob, secret
@@ -495,20 +496,9 @@ def test_action_values_propagate_to_text_by_slot() -> None:
     assert act["values"][0] in out.turns[-1].text and act["values"][1] in out.turns[-1].text
 
 
-def test_verify_identity_only_first_plain_value_is_a_name() -> None:
-    action = {"name": "verify-identity", "values": ["jane doe", "refund", "JD12345"]}
-    c = abcd_conv([("customer", "hi")], action, "Verified jane doe, refund.")
-    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer({}), seed=1)
-    act = out.turns[-1].action
-    assert act is not None
-    assert act["values"][0] != "jane doe" and act["values"][1] == "refund"
-    assert act["values"][2] != "JD12345" and "refund" in out.turns[-1].text
-    assert "jane" not in out.turns[-1].text
-
-
-def test_other_actions_keep_plain_values() -> None:
+def test_action_values_without_a_pii_shape_are_kept() -> None:
     action = {"name": "search-faq", "values": ["boots", "30", "crystal"]}
-    c = abcd_conv([("customer", "hi")], action, "Searched boots.")
+    c = action_conv([("customer", "hi")], action, "Searched boots.")
     out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer({}), seed=1)
     assert out.turns[-1].action == action and out.turns[-1].text == "Searched boots."
 
@@ -526,22 +516,10 @@ def test_obfuscated_email_and_short_links() -> None:
 # --- review round 3 ----------------------------------------------------------------------------
 
 
-def test_slot_value_beats_partial_ner_span() -> None:
-    """NER finds only "joseph"; the action slot registers "joseph banter"; no surname leaks."""
-    action = {"name": "verify-identity", "values": ["joseph banter", "33186", "(116)-048-7515"]}
-    c = abcd_conv([("customer", "joseph banter here, i need help")], action, "Verifying.")
-    out = redact_conversation(
-        c, CFG, report=RedactReport(), analyzer=fake_analyzer({"joseph": R.PERSON}), seed=1
-    )
-    blob = all_text(out) + str(out.turns[-1].action)
-    assert "banter" not in blob and "joseph" not in blob
-    assert out.turns[0].text.removesuffix(" here, i need help") == out.turns[-1].action["values"][0]  # type: ignore[index]
-
-
-def test_enter_details_address_slot_and_lowercase_address() -> None:
+def test_action_address_value_and_lowercase_address() -> None:
     addr = "2481 kennedy st monterey, wa 97444"
     action = {"name": "enter-details", "values": [addr]}
-    c = abcd_conv([("customer", f"please ship to {addr}")], action, "Details entered.")
+    c = action_conv([("customer", f"please ship to {addr}")], action, "Details entered.")
     out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer({}), seed=1)
     blob = all_text(out) + str(out.turns[-1].action)
     for secret in ("2481", "kennedy", "97444", "monterey"):
@@ -557,23 +535,12 @@ def test_lowercase_street_and_state_zip_in_text() -> None:
     assert out2.startswith("is 3 days on the way")  # "way" is not a lowercase street suffix
 
 
-def test_positional_slots_type_bare_digits_as_ids() -> None:
-    action = {"name": "verify-identity", "values": ["chloe zhang", "f5kcd5qpaw", "6820094438"]}
-    c = abcd_conv([("customer", "ids f5kcd5qpaw and 6820094438")], action, "ok")
-    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer({}), seed=1)
-    act = out.turns[-1].action
-    assert act is not None
-    new_id = act["values"][2]
-    assert len(new_id) == 10 and new_id.isdigit() and "555-01" not in new_id  # not a phone
-    assert act["values"][1] != "f5kcd5qpaw" and act["values"][1] in out.turns[0].text
-
-
-def test_validate_purchase_slots() -> None:
+def test_action_username_email_and_order_id_values() -> None:
     action = {
         "name": "validate-purchase",
         "values": ["cminh730", "cminh730@email.com", "3348917502"],
     }
-    c = abcd_conv([("customer", "hi")], action, "ok")
+    c = action_conv([("customer", "hi")], action, "ok")
     rep = RedactReport()
     out = redact_conversation(c, CFG, report=rep, analyzer=fake_analyzer({}), seed=1)
     act = out.turns[-1].action
@@ -597,37 +564,10 @@ def test_possessive_location_becomes_person() -> None:
 # --- review round 4 ----------------------------------------------------------------------------
 
 
-def test_lone_surname_and_first_name_are_replaced_consistently() -> None:
-    action = {"name": "verify-identity", "values": ["joseph banter", "6820094438", "j@email.com"]}
-    c = abcd_conv([("customer", "banter is my last name, joseph is first")], action, "ok")
-    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer({}), seed=1)
-    text = out.turns[0].text
-    assert "banter" not in text and "joseph" not in text
-    assert out.turns[-1].action is not None
-    first, last = out.turns[-1].action["values"][0].split()
-    assert text == f"{last} is my last name, {first} is first"
-
-
-def test_name_tokens_are_case_insensitive_and_skip_common_words() -> None:
-    action = {"name": "pull-up-account", "values": ["will smith"]}
-    c = abcd_conv([("customer", "SMITH here. I will pay later, Will?")], action, "ok")
-    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer({}), seed=1)
-    text = out.turns[0].text
-    assert "SMITH" not in text and "smith" not in text.casefold()
-    assert "I will pay later, Will?" in text  # "will" is a common word: only the full name goes
-
-
-def test_short_slot_name_token_matches_any_case() -> None:
-    action = {"name": "pull-up-account", "values": ["ann lee"]}
-    c = abcd_conv([("customer", "I am Ann LEE")], action, "ok")
-    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer({}), seed=1)
-    assert "Ann" not in out.turns[0].text and "LEE" not in out.turns[0].text
-
-
 def test_bare_digits_in_action_are_ids_even_if_detector_says_phone() -> None:
     action = {"name": "verify-identity", "values": ["jo li", "f5kcd5qpaw", "6820094438"]}
     for found in ({}, {"6820094438": R.PHONE}):
-        c = abcd_conv([("customer", "order id 6820094438")], action, "ok")
+        c = action_conv([("customer", "order id 6820094438")], action, "ok")
         out = redact_conversation(
             c, CFG, report=RedactReport(), analyzer=fake_analyzer(found), seed=1
         )
@@ -651,7 +591,6 @@ def test_bare_digits_in_action_are_ids_even_if_detector_says_phone() -> None:
         ("Full Name", True),
         ("Email Adress", True),
         ("Bronze, Silver", True),
-        ("AcmeBrands", True),
         ("Nate Silver", False),
         ("Order's", True),
         ("Order#", True),
@@ -669,9 +608,15 @@ def test_is_field_label(value: str, label: bool) -> None:
 
 
 def test_field_label_tagged_as_person_is_kept_everywhere() -> None:
-    found = {"Order": R.PERSON, "Email Address": R.PERSON, "Zip Code": R.LOCATION, **FOUND}
+    found = {
+        "Order": R.PERSON,
+        "Email Address": R.PERSON,
+        "Zip Code": R.LOCATION,
+        "Anna": R.PERSON,
+        **FOUND,
+    }
     action = {"name": "pull-up-account", "values": ["Anna Lee"]}
-    c = abcd_conv(
+    c = action_conv(
         [
             ("customer", "Hi, I am Anna Lee, my order never came."),
             ("agent", "I also need your Username, email address and Order ID."),
@@ -694,26 +639,17 @@ def test_field_label_tagged_as_person_is_kept_everywhere() -> None:
         assert secret not in text, secret
     first = t[0].removeprefix("Hi, I am ").split()[0]
     assert t[3].startswith(f"Thanks {first},")
-    assert not rep.entities[("abcd", R.LOCATION)]
+    assert not rep.entities[("cx", R.LOCATION)]
 
 
 def test_membership_tier_tagged_as_location_is_kept() -> None:
-    found = {"Bronze": R.LOCATION, "AcmeBrands": R.PERSON}
+    found = {"Bronze": R.LOCATION}
     c = conv(
-        ("agent", "Thanks for contacting AcmeBrands. What is your membership level?"),
+        ("agent", "Thanks for contacting us. What is your membership level?"),
         ("customer", "Bronze. I have been a bronze member for years."),
     )
     out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer(found), seed=1)
     assert [t.text for t in out.turns] == [t.text for t in c.turns]
-
-
-def test_slot_name_token_that_is_a_label_word_is_still_replaced() -> None:
-    action = {"name": "pull-up-account", "values": ["jade silver"]}
-    c = abcd_conv([("customer", "Silver here, Jade Silver.")], action, "ok")
-    found = {"Silver": R.PERSON}
-    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer(found), seed=1)
-    assert "silver" not in out.turns[0].text.casefold()
-    assert "jade" not in out.turns[0].text.casefold()
 
 
 def test_one_word_ner_original_does_not_spread_to_lowercase_words() -> None:
@@ -773,39 +709,6 @@ def test_place_never_spreads_to_lowercase_even_if_a_name() -> None:
     c = conv(("customer", "I live in Jordan."), ("customer", "jordan again"))
     out = redact_conversation(c, CFG, report=RedactReport(), analyzer=fake_analyzer(found), seed=1)
     assert "Jordan" not in out.turns[0].text and out.turns[1].text == "jordan again"
-
-
-def test_name_merged_into_a_brand_span_is_kept_as_a_name() -> None:
-    found = {"Michael Kors Anna": R.PERSON, "Calvin Klein Jeans": R.PERSON}
-    text = "Michael Kors Anna asked about Calvin Klein Jeans."
-    out = redact_conversation(
-        conv(("customer", text)), CFG, report=RedactReport(), analyzer=fake_analyzer(found), seed=1
-    )
-    t = out.turns[0].text
-    assert t.startswith("Michael Kors ") and t.endswith(" asked about Calvin Klein Jeans.")
-    assert "Anna" not in t
-
-
-@pytest.mark.parametrize(
-    "brand",
-    [
-        "Calvin Klein",
-        "Calvin Kline",
-        "Michael Kors",
-        "Micheal Kors",
-        "Michael Kores",
-        "Tommy Hilfiger",
-        "Tommy Hilfinger",
-    ],
-)
-def test_abcd_brand_tagged_as_person_is_kept(brand: str) -> None:
-    text = f"I bought a {brand} jacket, Michael."
-    found = {f"{brand} jacket": R.PERSON, "Michael": R.PERSON}
-    out = redact_conversation(
-        conv(("customer", text)), CFG, report=RedactReport(), analyzer=fake_analyzer(found), seed=1
-    )
-    assert out.turns[0].text.startswith(f"I bought a {brand} jacket, ")
-    assert not out.turns[0].text.endswith("Michael.")
 
 
 def test_name_next_to_a_label_word_is_still_redacted() -> None:
@@ -882,24 +785,6 @@ def test_real_presidio_keeps_field_labels_and_redacts_names(real: R.Analyzer) ->
     assert out.turns[3].text.endswith(", I see the order.")
     text = all_text(out)
     for secret in ("Maria", "Gonzalez", "maria.gonzalez"):
-        assert secret not in text, secret
-
-
-@pytest.mark.presidio
-@needs_model
-def test_real_presidio_keeps_brands_and_still_redacts_names(real: R.Analyzer) -> None:
-    c = conv(
-        (
-            "customer",
-            "Hi, I am Maria Gonzalez. I bought a Calvin Klein jacket and Michael Kors jeans.",
-        ),
-        ("agent", "Thanks Maria, which calvin klein size? maria, please confirm."),
-    )
-    out = redact_conversation(c, CFG, report=RedactReport(), analyzer=real, seed=1)
-    text = all_text(out)
-    assert "Calvin Klein jacket and Michael Kors jeans." in text
-    assert "calvin klein size" in text
-    for secret in ("Maria", "maria", "Gonzalez"):
         assert secret not in text, secret
 
 

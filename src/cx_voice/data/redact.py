@@ -649,7 +649,7 @@ def _map_turn(turn: Turn, fn: StringFn) -> Turn:
 
 LITERAL_SCORE = 0.95
 """Score of a literal match of a collected original: above the detectors' usual 0.85-0.9, so the
-whole slot-derived value ("joseph banter") beats a partial NER span ("joseph")."""
+whole collected value ("joseph banter") beats a partial NER span ("joseph")."""
 
 _POSSESSIVE_TARGETS = re.compile(
     r"\s+(?:account|order|profile|ticket|case|refund|card|address|email|subscription|plan)\b",
@@ -714,12 +714,7 @@ FIELD_LABEL_WORDS = frozenset(
 """Words of CX form-field labels ("Order ID", "Email Address", "Zip Code", "Membership level")
 and membership tiers. spaCy tags them as PERSON or LOCATION; the literal pass would then replace
 the word everywhere in the conversation (case-insensitive), so "order" became a fake name. A span
-is dropped only when every token is a non-name word ("Nate Silver" is kept)."""
-
-ABCD_STORE_WORDS = frozenset({"acme", "acmebrands"})
-"""The fictional ABCD store name ("Thanks for contacting AcmeBrands"), read as PERSON."""
-
-NON_NAME_WORDS = FIELD_LABEL_WORDS | ABCD_STORE_WORDS
+is dropped only when every token is such a word ("Nate Silver" is kept)."""
 
 _LABEL_ENTITIES = frozenset({PERSON, LOCATION})
 _TOKEN_EDGE = ".,;:!?()[]\"'#"
@@ -729,10 +724,10 @@ def _label_token(tok: str) -> bool:
     t = tok.strip(_TOKEN_EDGE).casefold()
     for poss in _POSSESSIVE:
         t = t.removesuffix(poss)
-    if not t or t in NON_NAME_WORDS:
+    if not t or t in FIELD_LABEL_WORDS:
         return True
     parts = t.split("-")  # "zip-code"
-    return len(parts) > 1 and all(p in NON_NAME_WORDS for p in parts)
+    return len(parts) > 1 and all(p in FIELD_LABEL_WORDS for p in parts)
 
 
 def _is_field_label(value: str) -> bool:
@@ -740,62 +735,13 @@ def _is_field_label(value: str) -> bool:
     return bool(toks) and all(_label_token(t) for t in toks)
 
 
-ABCD_BRANDS = re.compile(
-    r"\b(?:calvin\s+kl(?:ei|i)ne?|mich(?:ae|ea)l\s+kore?s|tommy\s+hilf\w*)\b", re.IGNORECASE
-)
-"""ABCD product brands and their common typos, read as PERSON: "a Calvin Klein jacket"."""
-
-PRODUCT_WORDS = frozenset(
-    {"boot", "boots", "shirt", "shirts", "tshirt", "jacket", "jackets", "jean", "jeans", "coat"}
-    | {"dress", "shoes"}
-)
-"""ABCD product words that follow a brand ("Calvin Klein Jeans"): not names either."""
-
-_WORD = re.compile(r"[\w'\u2019-]+")
-
-
-def _trim_brands(text: str, spans: list[Span]) -> list[Span]:
-    """Keep PERSON/LOCATION spans off ABCD brand mentions. Such a span overlapping a brand keeps
-    only the pieces outside it that still hold a capitalized non-label word ("Michael Kors Anna"
-    -> "Anna"); "Calvin Klein jacket" or "Michael Kors Jeans" is dropped. Other entities stay."""
-    brands = [m.span() for m in ABCD_BRANDS.finditer(text)]
-    if not brands:
-        return spans
-    out: list[Span] = []
-    for s in spans:
-        cuts = [(a, b) for a, b in brands if a < s.end and b > s.start]
-        if not cuts or s.entity not in _LABEL_ENTITIES:
-            out.append(s)
-            continue
-        start = s.start
-        pieces = []
-        for a, b in sorted(cuts):
-            pieces.append((start, max(start, a)))
-            start = max(start, b)
-        pieces.append((start, s.end))
-        for a, b in pieces:
-            words = [m for m in _WORD.finditer(text, a, b)]
-            names = [
-                m
-                for m in words
-                if m.group(0)[:1].isupper()
-                and not _label_token(m.group(0))
-                and m.group(0).casefold() not in PRODUCT_WORDS
-            ]
-            if names:
-                out.append(Span(s.entity, names[0].start(), names[-1].end(), s.score))
-    return out
-
-
 def _drop_field_labels(text: str, spans: list[Span]) -> list[Span]:
-    """Drop NER person/location spans made only of non-name words (``NON_NAME_WORDS``), and keep
-    every span off ABCD brand mentions (:func:`_trim_brands`)."""
-    kept = [
+    """Drop NER person/location spans made only of form-label words (``FIELD_LABEL_WORDS``)."""
+    return [
         s
         for s in spans
         if s.entity not in _LABEL_ENTITIES or not _is_field_label(text[s.start : s.end])
     ]
-    return _trim_brands(text, kept)
 
 
 class _Detector:
@@ -823,16 +769,15 @@ class _Collected:
     """Normalised original to ``(entity, original)``; first sighting wins."""
     self_names: set[str] = field(default_factory=set)
     ci_keys: set[str] = field(default_factory=set)
-    """Originals from action slots (names and name tokens): always matched case-insensitively,
-    ABCD action values are lowercased while the text is not."""
+    """Originals from action values: always matched case-insensitively (a value may be written in
+    another case in the text)."""
 
 
 _POSSESSIVE = ("'s", "\u2019s")
 SELF_INTRO_AGENT_TURNS = 2
 """A self-introduction counts only in the agent's first this-many turns (ADR-014)."""
 
-# ABCD action slot values (positional, no slot names): a string value is typed by its shape.
-_NAME_VALUE = re.compile(r"[A-Za-z][A-Za-z .'-]{1,60}")
+# Action values carry no slot names: a string value is typed by its shape.
 _ID_VALUE = re.compile(r"(?=[A-Za-z0-9-]*\d)[A-Za-z0-9][A-Za-z0-9-]{4,}")
 
 
@@ -841,21 +786,12 @@ _ADDRESS_VALUE = re.compile(
     re.IGNORECASE,
 )
 _FORMATTED_PHONE = re.compile(r"\+?\(?\d[\d ().-]{5,}\d")
-# Positional slots (ABCD v1.1 ontology, checked on the cached data): values carry no slot names.
-#   pull-up-account  [name]
-#   verify-identity  [name, account id | zip, phone | email | order id]
-#   validate-purchase [username, email, order id]
-_POSITIONAL: dict[str, tuple[str, ...]] = {
-    "pull-up-account": (PERSON,),
-    "verify-identity": (PERSON, "id_or_zip", "contact"),
-    "validate-purchase": (USERNAME, EMAIL, ORDER_ID),
-}
 
 
 def _slot_entity(value: str) -> str | None:
     """Entity of an action value by shape (address, email, zip, phone, id), else None.
 
-    A bare digit string is an id (ABCD order ids are 10 digits), a phone only when formatted.
+    A bare digit string is an id (order ids are often 10 digits), a phone only when formatted.
     """
     v = value.strip()
     if _EMAIL_RX.fullmatch(v):
@@ -871,31 +807,16 @@ def _slot_entity(value: str) -> str | None:
     return None
 
 
-def _positional_entity(kind: str, value: str) -> str | None:
-    v = value.strip()
-    shaped = _slot_entity(v)
-    if kind == PERSON:
-        return shaped or (PERSON if _NAME_VALUE.fullmatch(v) else None)
-    if kind == USERNAME:
-        return shaped or (USERNAME if re.fullmatch(r"[\w.@-]{3,}", v) else None)
-    if kind in (EMAIL, ORDER_ID):
-        return shaped or (kind if re.fullmatch(r"[\w.@+-]{4,}", v) else None)
-    return shaped  # "id_or_zip" and "contact": by shape, a bare plain word is not PII
-
-
 def action_originals(action: dict[str, Any] | None) -> list[tuple[str, str]]:
-    """``(entity, value)`` for the PII slots of an action (ABCD ontology; see runbook)."""
-    if not action:
-        return []
-    values = action.get("values")
+    """``(entity, value)`` for the values of an action that have a PII shape."""
+    values = (action or {}).get("values")
     if not isinstance(values, list):
         return []
-    slots = _POSITIONAL.get(str(action.get("name")), ())
     out: list[tuple[str, str]] = []
-    for i, raw in enumerate(values):
+    for raw in values:
         if not isinstance(raw, str) or not raw.strip():
             continue
-        ent = _positional_entity(slots[i], raw) if i < len(slots) else _slot_entity(raw)
+        ent = _slot_entity(raw)
         if ent is not None:
             out.append((ent, raw.strip()))
     return out
@@ -992,8 +913,8 @@ COMMON_WORD_NAMES = frozenset(
         "dean",
     }
 )
-"""Name tokens that are also everyday words. A slot name's tokens are replaced on their own
-(a lone surname leaks otherwise), except these: only the full name is replaced for them."""
+"""Name tokens that are also everyday words. In technical text a name's tokens are replaced on
+their own (a lone surname leaks otherwise), except these."""
 
 
 def _name_tokens(name: str) -> list[str]:
@@ -1008,10 +929,6 @@ def _collect_action(turn: Turn, det: _Detector, got: _Collected) -> None:
     for ent, v in action_originals(turn.action):
         got.originals[_norm(v)] = (ent, v)
         got.ci_keys.add(_norm(v))
-        if ent == PERSON:
-            for tok in _name_tokens(v):
-                got.originals[_norm(tok)] = (PERSON, tok)
-                got.ci_keys.add(_norm(tok))
 
     def visit(text: str) -> str:
         for sp in det.spans(text):
@@ -1306,7 +1223,7 @@ def _ner_name(text: str, span: Span) -> Span | None:
     keys = [w[0].strip(_TOKEN_EDGE).removesuffix("'s").casefold() for w in words]
     ambiguous = keys[0] in TECHNICAL_NAMES | COMMON_WORD_NAMES
     if keys[0] not in ticket_names() or ambiguous:
-        named = ambiguous or keys[0] not in NON_NAME_WORDS
+        named = ambiguous or keys[0] not in FIELD_LABEL_WORDS
         if len(keys) < 2 or not named or keys[-1] not in known_surnames():
             return None
         if span.entity == LOCATION:  # "New York"
@@ -1327,7 +1244,7 @@ def _called_names(text: str) -> list[Span]:
         for rx in _CALLED_NAMES
         for s in _group_spans(rx, PERSON, text, 0.9)
         if not any(
-            w in _NOT_A_CALLED_NAME or w in NON_NAME_WORDS
+            w in _NOT_A_CALLED_NAME or w in FIELD_LABEL_WORDS
             for w in text[s.start : s.end].casefold().split()
         )
     ]
@@ -1515,7 +1432,6 @@ class _Redactor:
                 ent = PERSON if self._det.technical else self._entity.get(_norm(m.group(0)))
                 if ent is not None:
                     spans.append(Span(ent, m.start(), m.end(), LITERAL_SCORE))
-        spans = _trim_brands(text, spans)
         text = self._replace(text, resolve(text, spans, self._url_has_pii), count=True)
         return self._sweep(text)
 

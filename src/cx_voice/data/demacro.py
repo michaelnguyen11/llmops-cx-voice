@@ -5,7 +5,7 @@ first, so the normalised macro templates in :class:`DemacroReport` hold surrogat
 
 Rules per source role (spec 3.4, ``SourceRole``)
 ------------------------------------------------
-``voice`` (ABCD, Twitter, Ubuntu, CX): every rule below.
+``voice`` (Jira, CX, feedback): every rule below.
     1. Template macros: an agent turn (without an ``action``) whose normalised text occurs more
        than ``macro_min_count`` (K, default 20) times across all voice conversations is a macro.
        Normalisation: lower case, URLs and @handles removed, names after greetings and
@@ -18,8 +18,7 @@ Rules per source role (spec 3.4, ``SourceRole``)
        context and 1.6 builds SFT rows from agent turns. 1.6 must not use a marked turn as a
        training target (it may stay as context). A conversation whose agent turns are *all*
        macros has no training value and is dropped.
-    4. ``meta.dialogue_key`` groups (overlapping windows of one dialogue): keep the longest.
-    5. Near-duplicates: MinHash + LSH over the normalised agent+customer text at Jaccard
+    4. Near-duplicates: MinHash + LSH over the normalised agent+customer text at Jaccard
        ``demacro.minhash_threshold``; one representative per cluster (longest, ties by id).
 ``base`` (xLAM): exact-duplicate removal only (identical turns, actions, ``meta.tools`` and
 ``meta.answers``); never MinHash: tool rows share boilerplate queries and must not collapse.
@@ -35,8 +34,7 @@ greedy against representatives, processed longest first, so there is no chaining
 with fewer than :data:`MIN_SHINGLES` shingles are compared by exact normalised text only.
 
 Known false positives: a short, polite, very common reply repeated more than K times; seed
-phrases inside a longer, otherwise specific reply; a long dialogue that is the prefix of a
-longer one (collapsed on purpose).
+phrases inside a longer, otherwise specific reply.
 
 Memory: conversations are held in a list; signatures are compact ``array('Q')`` (1 KiB each).
 """
@@ -85,7 +83,6 @@ SEED_PHRASES: tuple[str, ...] = (
 """Known slop/macro phrases, matched on normalised text (voice sources only)."""
 
 DROP_ALL_MACRO = "all_agent_turns_macro"
-DROP_DIALOGUE = "dialogue_key_window"
 DROP_NEAR_DUP = "near_duplicate"
 DROP_EXACT_DUP = "exact_duplicate"
 KIND_TEMPLATE = "template"
@@ -135,7 +132,7 @@ class DemacroReport:
     macro_turns_by_kind: Counter[str] = field(default_factory=Counter)
     dropped: Counter[str] = field(default_factory=Counter)
     dup_clusters: int = 0
-    """Clusters (near-dup, dialogue_key or exact) that lost at least one member."""
+    """Clusters (near-dup or exact) that lost at least one member."""
     seed_hits_long: int = 0
     """Seed-phrase marks on replies over :data:`LONG_REPLY_WORDS` words (false-positive risk)."""
     macro_min_count: int = DEFAULT_MACRO_MIN_COUNT
@@ -338,23 +335,6 @@ def _lsh_match(
     return None if best is None else best[1]
 
 
-def _dialogue_drops(items: list[_Item], report: DemacroReport) -> set[int]:
-    groups: dict[tuple[str, str], list[_Item]] = {}
-    for it in items:
-        key = (it.conv.meta or {}).get("dialogue_key")
-        if key is not None:
-            groups.setdefault((it.conv.source, str(key)), []).append(it)
-    dropped: set[int] = set()
-    for members in groups.values():
-        if len(members) < 2:
-            continue
-        report.dup_clusters += 1
-        for it in sorted(members, key=_rank)[1:]:
-            dropped.add(it.index)
-            report.dropped[DROP_DIALOGUE] += 1
-    return dropped
-
-
 def _without_key(c: Conversation) -> Conversation:
     if not c.meta or DEDUPE_KEY not in c.meta:
         return c
@@ -434,9 +414,7 @@ def demacro_all(
                 rep.dropped[DROP_ALL_MACRO] += 1
             else:
                 voice_items.append(_item(i, marked))
-    drop = _dialogue_drops(voice_items, rep)
-    rest = [it for it in voice_items if it.index not in drop]
-    drop |= _near_dups(rest, cfg.minhash_threshold, rep)
+    drop = _near_dups(voice_items, cfg.minhash_threshold, rep)
     drop |= _exact_drops(base, rep)
     for it in voice_items:
         if it.index not in drop:
