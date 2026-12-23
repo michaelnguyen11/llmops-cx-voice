@@ -1328,14 +1328,10 @@ def test_secret_reason_agency_is_kept() -> None:
     assert vm._secret_reason(c, ok, "train") == (None, None)
 
 
-def test_secret_reason_offer_in_last_turn_is_opsd_only() -> None:
+def test_secret_reason_a_volunteered_secret_is_kept() -> None:
     c = _grounded_cand()
-    c.source = "abcd"
     c.prompt = [Message(role="user", content="my pin number is 049714")]
-    # the SFT target declines it: the SFT row stays, only the OPSD prompt goes (voice rule)
-    target = "Please don't share that here, I can verify you another way."
-    assert vm._secret_reason(c, target, "test") == (None, None)
-    assert vm._secret_reason(c, target, "train") == (None, "offered")
+    assert vm._secret_reason(c, "Okay, I can use that.", "train") == (None, None)
 
 
 def test_build_drops_asking_grounded_rows_and_counts_them() -> None:

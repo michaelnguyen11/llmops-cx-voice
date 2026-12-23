@@ -119,22 +119,14 @@
       "base": 8,
       "voice": 9
     },
-    "b2b_style_dropped": {
-      "opsd": {},
-      "sft": {}
-    },
     "contact_target_dropped": {},
     "secret_ask_dropped": {
       "opsd": 0,
-      "opsd_abcd_mention": 0,
       "opsd_history": 0,
-      "opsd_offered": 0,
       "opsd_target": 0,
       "sft": 0,
-      "sft_abcd_mention": 0,
       "sft_base": 0,
       "sft_history": 0,
-      "sft_offered": 0,
       "sft_target": 0,
       "sft_test": 0
     },

@@ -139,24 +139,6 @@ def test_near_duplicate_kept_once_longest_wins() -> None:
     assert rep.dropped["near_duplicate"] == 1
 
 
-def test_dialogue_key_collapses_windows_keeping_longest() -> None:
-    meta = {"dialogue_key": "d1"}
-    short = conv("w1", ("customer", "hi there"), ("agent", "hello"), source="ubuntu", meta=meta)
-    longer = conv(
-        "w2",
-        ("customer", "hi there"),
-        ("agent", "hello"),
-        ("customer", "my disk is full"),
-        ("agent", "run df and clean apt cache"),
-        source="ubuntu",
-        meta=meta,
-    )
-    other = conv(
-        "x", ("customer", "q"), ("agent", "a"), source="ubuntu", meta={"dialogue_key": "2"}
-    )
-    assert ids(run([short, longer, other])) == ["ubuntu:w2", "ubuntu:x"]
-
-
 def test_bitext_untouched_even_when_duplicated_and_templated() -> None:
     slop = "We apologize for any inconvenience."
     convs = [

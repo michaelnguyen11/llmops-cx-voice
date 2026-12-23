@@ -9,14 +9,10 @@ reported next to the count after the exclusion. Nothing else changes: other test
 file, the brand-swap probe and serving count every ask.
 
 An item is excluded when :func:`cx_voice.data.format.secret_drop_reason` (``open_end=False``,
-the build's row rule with the current detector) gives one of ``EXEMPT_REASONS`` for its row:
-``target`` (the gold reply asks), ``history`` (an earlier agent turn asks) or ``abcd_mention``
-(an ABCD agent turn names a PIN, security answer or maiden name). ``offered`` (an ABCD customer
-turn offers a secret the next agent turn does not decline) is **not** excluded: the build drops
-such rows to keep training safe, but on the frozen set the gold agent usually ignores the offer
-and asks for other details ("I have a pin number, would that help." -> "Can I have your zip code
-and phone number?"), and the offer detector also reads "I'm not sure what my password is." as an
-offer, so an ask there is a real fail (architect review, task 1.6).
+the build's row rule with the current detector) gives ``target`` (the gold reply asks) or
+``history`` (an earlier agent turn asks). ``EXEMPT_REASONS`` also names ``abcd_mention``, a kind
+of the removed ABCD data rule; the committed list holds none. A customer who only offers a secret
+does not exclude an item: an ask there is a real fail (architect review, task 1.6).
 
 The list is generated, never edited by hand::
 

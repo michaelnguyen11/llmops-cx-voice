@@ -102,6 +102,10 @@ BRAND_SYSTEM = {
 FORMER_NEUTRAL = "You are a customer support agent chatting with a customer."
 
 
+def _targets(rows: list[SFTRow]) -> list[str]:
+    return [r.messages[-1].content for r in rows]
+
+
 def conv_of(row_id: str) -> str:
     return row_id.split("#", 1)[0]
 
@@ -910,10 +914,9 @@ def test_report_counts_rows_by_system_prompt() -> None:
     assert rep.system_prompts == {
         "sft.twitter.brand": 1,
         "sft.twitter.neutral": 1,
-        "twitter_unknown_brand": 1,
         "eval.twitter.brand": 1,
     }
-    assert rep.as_metrics()["format.system_prompt.twitter_unknown_brand"] == 1
+    assert rep.as_metrics()["format.system_prompt.sft.twitter.neutral"] == 1
 
 
 def test_sft_voice_eval_and_opsd_rows_carry_the_brand_text_slop_stays_neutral() -> None:
@@ -939,118 +942,17 @@ def test_student_system_for_matches_the_rows() -> None:
     assert student_system_for("abcd", None) == BRAND_SYSTEM["abcd"]
 
 
-# --- twitter tail sign-offs (spec 2.6) -----------------------------------------------------------
+# --- OPSD prompts and neutral rows (spec 2.6) ----------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("text", "want"),
-    [
-        ("We can help! ^Madison", "We can help!"),
-        ("Please DM us ASAP. *ValerieP", "Please DM us ASAP."),
-        ("Check the towers. *JonSimmons", "Check the towers."),
-        ("Hi there ^Steph", "Hi there"),
-        ("Sorry! ^AB  ", "Sorry!"),
-        ("Try again. *Sam.", "Try again."),
-        ("Try again. ^AB *CD", "Try again."),
-        ("^Name", ""),
-        ("Thanks *so* much", "Thanks *so* much"),
-        ("Thanks *so", "Thanks *so"),
-        ("it costs 5*3", "it costs 5*3"),
-        ("ok ^^", "ok ^^"),
-        ("Glad to help :)", "Glad to help :)"),
-        ("Sending *hugs*", "Sending *hugs*"),
-        ("Mid ^Name text continues", "Mid ^Name text continues"),
-        ("a*Name", "a*Name"),
-    ],
-)
-def test_strip_tail_signoff(text: str, want: str) -> None:
-    assert fmt.strip_tail_signoff(text) == want
-
-
-def test_twitter_signoffs_go_from_targets_and_history_and_are_counted() -> None:
-    conv = mk(
-        "s",
-        ("customer", "my order is late"),
-        ("agent", "Sorry about that, checking now. ^Madison"),
-        ("customer", "any news on it today?"),
-        ("agent", "It ships today and arrives tomorrow. *ValerieP"),
-        source="twitter",
-        meta={"company": "AmazonHelp"},
-    )
-    rep = FormatReport()
-    rows = fmt.sft_rows(conv, rep)
-    assert [r.messages[-1].content for r in rows] == [
-        "Sorry about that, checking now.",
-        "It ships today and arrives tomorrow.",
-    ]
-    assert rows[1].messages[2].content == "Sorry about that, checking now."  # history too
-    assert rep.system_prompts["twitter_signoff_turns.sft"] == 2
-    assert rep.system_prompts["twitter_signoff_targets.sft"] == 2
-    items = fmt.voice_eval_items(conv, rep)
-    assert items[1].reference == "It ships today and arrives tomorrow."
-    assert items[1].context[2].content == "Sorry about that, checking now."
-    assert rep.system_prompts["twitter_signoff_turns.eval"] == 2
-    assert rep.system_prompts["twitter_signoff_targets.eval"] == 2
-
-
-def test_signoff_only_reply_is_skipped_as_empty_and_other_sources_untouched() -> None:
-    rep = FormatReport()
-    only = mk("o", ("customer", "hello"), ("agent", "^Name"), source="twitter")
-    assert fmt.sft_rows(only, rep) == [] and rep.skipped["empty_target"] == 1
-    abcd = mk("a", ("customer", "hello"), ("agent", "We can help! ^Madison"), source="abcd")
-    row = fmt.sft_rows(abcd, FormatReport())[0]
-    assert row.messages[-1].content == "We can help! ^Madison"
-
-
-def test_opsd_voice_rows_get_brand_prompt_and_lose_twitter_signoffs() -> None:
-    tw = mk(
-        "t",
-        ("customer", "hello there"),
-        ("agent", "We can help! ^Madison"),
-        ("customer", "thanks, one more thing"),
-        ("agent", "Sure thing, on it. *Sam"),
-        source="twitter",
-        meta={"company": "AmazonHelp"},
-    )
-    rep = FormatReport()
-    rows = fmt.opsd_voice_rows(tw, PERSONA, rep)
-    assert [r.id.split("#")[1] for r in rows] == ["0", "2"]
+def test_opsd_voice_rows_get_the_brand_prompt() -> None:
+    tw = _twitter("t", company="AmazonHelp")
+    rows = fmt.opsd_voice_rows(tw, PERSONA, FormatReport())
     brand = "You are a customer support agent for Amazon, chatting with a customer on Twitter."
-    for r in rows:
-        assert r.messages[0] == Message(role="system", content=brand)
-        assert not any("^Madison" in m.content or "*Sam" in m.content for m in r.messages)
-        # teacher view = same messages, last user replaced: it keeps the brand system message
-        assert r.teacher_prompt is not None and PERSONA in r.teacher_prompt
-        assert brand not in r.teacher_prompt
-    assert rows[1].messages[2].content == "We can help!"  # history lost its sign-off
-    assert rep.system_prompts["twitter_signoff_turns.opsd"] == 2
-    # unknown handle: neutral; other sources keep their text (no sign-off strip)
-    unk = fmt.opsd_voice_rows(tw.model_copy(update={"meta": {}}), PERSONA, FormatReport())
-    assert {r.messages[0].content for r in unk} == {FORMER_NEUTRAL}
-    ab = mk(
-        "a",
-        ("customer", "hello"),
-        ("agent", "We can help! ^Madison"),
-        ("customer", "and then what?"),
-        ("agent", "Then it ships."),
-        source="abcd",
-    )
-    abr = fmt.opsd_voice_rows(ab, PERSONA, FormatReport())
-    assert abr[0].messages[0].content == BRAND_SYSTEM["abcd"]
-    assert abr[1].messages[2].content == "We can help! ^Madison"
-
-
-def test_opsd_skip_reads_the_original_reply_not_the_stripped_one(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # "Okay ^Madison" is two words; stripped it is "Okay", a short target. OPSD reads the
-    # original reply, so the prompt stays (the pool does not move, v3d); SFT reads the
-    # stripped target and skips it. The module fixture turns the short rule off: back on.
-    monkeypatch.setattr(clean_mod, "MIN_AGENT_WORDS", 2)
-    tw = mk("o", ("customer", "hello there"), ("agent", "Okay ^Madison"), source="twitter")
-    assert len(fmt.opsd_voice_rows(tw, PERSONA, FormatReport())) == 1
-    rep = FormatReport()
-    assert fmt.sft_rows(tw, rep) == [] and rep.skipped["short_target"] == 1
+    assert rows[0].messages[0] == Message(role="system", content=brand)
+    # teacher view = same messages, last user replaced: it keeps the brand system message
+    assert rows[0].teacher_prompt is not None and PERSONA in rows[0].teacher_prompt
+    assert brand not in rows[0].teacher_prompt
 
 
 def test_grounded_and_tool_rows_stay_neutral_after_opsd_change() -> None:
@@ -1067,262 +969,6 @@ def test_slop_negative_items_are_neutral_even_if_bitext_gets_an_entry(
     monkeypatch.setattr(fmt, "student_system_for", lambda *a, **k: "BRAND")
     items = fmt.slop_eval_items(conv, FormatReport())
     assert items and items[0].context[0].content == FORMER_NEUTRAL
-
-
-def test_signoff_targets_counted_only_for_emitted_rows() -> None:
-    conv = mk(
-        "c",
-        ("customer", "my order is late"),
-        ("agent", "Sorry about that. ^Madison"),
-        ("customer", "any news on it today?"),
-        ("agent", "^Madison"),
-        source="twitter",
-        meta={"company": "AmazonHelp"},
-    )
-    rep = FormatReport()
-    assert len(fmt.sft_rows(conv, rep)) == 1
-    assert rep.system_prompts["twitter_signoff_turns.sft"] == 2  # both turns changed
-    assert rep.system_prompts["twitter_signoff_targets.sft"] == 1  # one row emitted
-
-
-# --- twitter channel-move filter (task 2.6, v3c) ---------------------------------------------
-
-_DM_CONV = (
-    ("customer", "My order never came."),
-    ("agent", "Please DM us your order number."),
-    ("customer", "It is 12345."),
-    ("agent", "Thanks, we are checking that for you now."),
-)
-
-
-def _dm_conv(source: str = "twitter") -> Conversation:
-    return mk("dm", *_DM_CONV, source=source)
-
-
-def _targets(rows: list[SFTRow]) -> list[str]:
-    return [r.messages[-1].content for r in rows]
-
-
-def test_channel_move_filter_drops_twitter_train_target() -> None:
-    rep = FormatReport()
-    rows = sft_rows(_dm_conv(), rep, drop_channel_move=True)
-    assert _targets(rows) == ["Thanks, we are checking that for you now."]
-    assert any("DM us" in m.content for m in rows[0].messages)  # DM turn stays as context
-    assert rep.skipped["channel_move_target"] == 1
-    assert rep.skipped["channel_move_target.twitter"] == 1
-
-
-def test_channel_move_kept_without_flag_other_sources_and_in_test() -> None:
-    rep = FormatReport()
-    assert len(sft_rows(_dm_conv(), rep)) == 2  # test split: flag off
-    assert len(sft_rows(_dm_conv("abcd"), rep, drop_channel_move=True)) == 2
-    assert not rep.skipped["channel_move_target"]
-
-
-@pytest.mark.parametrize("split", ["train", "test", "eval"])
-def test_channel_move_filter_split_wiring(split: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    import cx_voice.data.format as fmt
-
-    monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: split)
-    rep = FormatReport()
-    ds = format_dataset(
-        [_dm_conv()], make_cfg(), eval_version=1, persona=PERSONA, report=rep, strict_mix=False
-    )
-    if split == "train":
-        # v3c drops the DM target; v3g (B2B style) drops the reply after it too
-        assert len(ds.sft_train) == 0
-        # OPSD rows do not use the filter
-        assert len(opsd_voice_rows(_dm_conv(), PERSONA, FormatReport())) == 2
-        assert rep.skipped["channel_move_target.twitter"] == 1
-        assert rep.skipped["channel_move_history.twitter"] == 1
-    elif split == "test":
-        assert len(ds.sft_test) == 2  # test split keeps the channel-move target
-        assert not rep.skipped["channel_move_target"]
-    else:
-        assert len(ds.eval_items) == 2  # eval items keep the DM-target item
-        assert any("DM us" in str(i.reference) for i in ds.eval_items)
-        assert not rep.skipped["channel_move_target"]
-
-
-# --- bare trailing agent names (task 1.2, dataset v3e) -----------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("text", "want"),
-    [
-        ("Thanks, I will pass this on. Samantha", "Thanks, I will pass this on."),
-        ("Sorry, that is not available today. Mary", "Sorry, that is not available today."),
-        (
-            "Hi Misty, glad you enjoyed it and thanks. Manuel",
-            "Hi Misty, glad you enjoyed it and thanks.",
-        ),
-        ("Sorry about this! Ryan", "Sorry about this!"),
-        ("Which store did you visit? Derek.", "Which store did you visit?"),
-        ("We love it! Kimberly!", "We love it!"),
-        ("You're welcomed .\nHabara", "You're welcomed ."),
-        ("Checking on that now!\nNadia", "Checking on that now!"),
-        ("Please wait for the update\nNadia", "Please wait for the update"),
-        ("Passed on to the team. Kate B.", "Passed on to the team."),
-        ("Passed on to the team. Anna Maria", "Passed on to the team."),
-        ("Passed on to the team. Kate B", "Passed on to the team."),
-        ("Passed on. Lydia ^JD", "Passed on."),
-        ("We apologize for the delay.-Deborah", "We apologize for the delay."),
-        ("Is this a Schultzton card?^Clarissa", "Is this a Schultzton card?"),
-        ("Which store was it?-Gabby", "Which store was it?"),
-        # negatives: not a name, or addresses the customer
-        ("What is your membership level?\nHaha", "What is your membership level?\nHaha"),
-        (
-            "Wonderful. Keep washing those hands! Be Well!",
-            "Wonderful. Keep washing those hands! Be Well!",
-        ),
-        ("You too!\nByebye!", "You too!\nByebye!"),
-        ("Thank you. One moment.", "Thank you. One moment."),
-        ("Have a great day Ms. Kelly!", "Have a great day Ms. Kelly!"),
-        ("Have a great day. Ms Kelly", "Have a great day. Ms Kelly"),
-        ("You get it, Steven. Happy Thanksgiving!", "You get it, Steven. Happy Thanksgiving!"),
-        (
-            "I will also send a link about best security practices.",
-            "I will also send a link about best security practices.",
-        ),
-        ("Please DM us. Amazon", "Please DM us. Amazon"),
-        ("Please DM us.\nDM", "Please DM us.\nDM"),
-        ("Glad that worked. Thanks", "Glad that worked. Thanks"),
-        ("Glad that worked. Customer Care", "Glad that worked. Customer Care"),
-        ("It is on its way. Cheers!", "It is on its way. Cheers!"),
-        ("See you on Monday. Enjoy", "See you on Monday. Enjoy"),
-        ("Sorry. Merry Christmas", "Sorry. Merry Christmas"),
-        ("Not on Windows. Windows", "Not on Windows. Windows"),
-        ("It is working again.", "It is working again."),
-        ("Lydia", "Lydia"),
-        ("Done. Lydia and Sam", "Done. Lydia and Sam"),
-        ("A long one. Abcdefghijklmnopq", "A long one. Abcdefghijklmnopq"),
-    ],
-)
-def test_strip_tail_signoff_bare_names(text: str, want: str) -> None:
-    got = fmt.strip_tail_signoff(text, bare_names=True)
-    assert got == want
-    assert fmt.strip_tail_signoff(got, bare_names=True) == got  # idempotent
-
-
-def test_bare_names_are_off_by_default() -> None:
-    assert fmt.strip_tail_signoff("Sorry about this. Ryan") == "Sorry about this. Ryan"
-
-
-def _name_conv(source: str = "twitter") -> Conversation:
-    return mk(
-        "n",
-        ("customer", "my order is late"),
-        ("agent", "Sorry about that, checking now. Lydia"),
-        ("customer", "any news on it today?"),
-        ("agent", "It ships today and arrives tomorrow. Lydia"),
-        source=source,
-        meta={"company": "AmazonHelp"},
-    )
-
-
-def test_bare_names_go_from_sft_targets_and_history_only_when_asked() -> None:
-    rep = FormatReport()
-    rows = fmt.sft_rows(_name_conv(), rep, strip_names=True)
-    assert _targets(rows) == [
-        "Sorry about that, checking now.",
-        "It ships today and arrives tomorrow.",
-    ]
-    assert rows[1].messages[2].content == "Sorry about that, checking now."
-    assert rep.system_prompts["twitter_signoff_turns.sft"] == 2
-    assert _targets(fmt.sft_rows(_name_conv(), FormatReport()))[0].endswith("now. Lydia")
-    abcd = fmt.sft_rows(_name_conv("abcd"), FormatReport(), strip_names=True)
-    assert _targets(abcd)[0].endswith("now. Lydia")  # twitter only
-
-
-def test_bare_name_turn_that_becomes_short_is_skipped(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(clean_mod, "MIN_AGENT_WORDS", 2)
-    conv = mk("sh", ("customer", "hello"), ("agent", "Sorry! Lydia"), source="twitter")
-    rep = FormatReport()
-    assert fmt.sft_rows(conv, rep, strip_names=True) == []
-    assert rep.skipped["short_target"] == 1
-
-
-def test_bare_names_in_opsd_history_only_when_asked() -> None:
-    conv = _name_conv()
-    plain = fmt.opsd_voice_rows(conv, PERSONA, FormatReport())
-    names = fmt.opsd_voice_rows(conv, PERSONA, FormatReport(), strip_names=True)
-    assert plain[1].messages[2].content.endswith("now. Lydia")
-    assert names[1].messages[2].content == "Sorry about that, checking now."
-    assert [r.id for r in plain] == [r.id for r in names]  # the prompt pool does not move
-
-
-@pytest.mark.parametrize("split", ["train", "test", "eval"])
-def test_bare_names_split_wiring(split: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: split)
-    ds = format_dataset(
-        [_name_conv()], make_cfg(), eval_version=1, persona=PERSONA, strict_mix=False
-    )
-    if split == "train":
-        assert ds.sft_train[0].messages[-1].content == "Sorry about that, checking now."
-    elif split == "test":  # byte-identical to the previous dataset version
-        assert ds.sft_test[0].messages[-1].content.endswith("now. Lydia")
-    else:
-        assert str(ds.eval_items[0].reference).endswith("now. Lydia")
-
-
-@pytest.mark.parametrize(
-    ("text", "want"),
-    [
-        # abbreviations are not sentence ends (item 2)
-        ("We have a store in St. Louis", "We have a store in St. Louis"),
-        ("The hike is on Mt. Rainier", "The hike is on Mt. Rainier"),
-        ("Have a great day Ms. Kelly Smith", "Have a great day Ms. Kelly Smith"),
-        ("Please ask Dr. Anna Jones!", "Please ask Dr. Anna Jones!"),
-        ("Hi Mrs. Brown Smith", "Hi Mrs. Brown Smith"),
-        ("Speak to Dr. Jones. Lydia", "Speak to Dr. Jones."),
-        # a list or an introduction is not a signature (item 3)
-        ("Your options are:\nUsing Internet", "Your options are:\nUsing Internet"),
-        ("The choices:\n\nUsing Internet Explorer", "The choices:\n\nUsing Internet Explorer"),
-        # at most one name per call, no cascade (item 4)
-        ("Sorry! Karen. Lydia", "Sorry! Karen."),
-        ("Okay. Karen. Lydia", "Okay. Karen."),
-        # glued markers obey the stop list (item 5)
-        ("Sorry about that!-Thanks", "Sorry about that!-Thanks"),
-        ("Please reach out.-DM", "Please reach out.-DM"),
-        ("Ask the store!/Help", "Ask the store!/Help"),
-        # interjections (item 6)
-        ("It shipped today. Yay", "It shipped today. Yay"),
-        ("Fixed already! Wow", "Fixed already! Wow"),
-        ("Glad it works. Nice", "Glad it works. Nice"),
-        ("We will look at it. Lovely", "We will look at it. Lovely"),
-        ("Right. Brilliant", "Right. Brilliant"),
-        ("That is right. Agreed", "That is right. Agreed"),
-        ("It is that. Indeed", "It is that. Indeed"),
-        ("It is that. Exactly", "It is that. Exactly"),
-        ("Did it go through? Yep", "Did it go through? Yep"),
-        ("Did it go through? Yup", "Did it go through? Yup"),
-        ("Did it go through? Nope", "Did it go through? Nope"),
-        ("It broke again. Oops", "It broke again. Oops"),
-        ("We will fix it. Promise", "We will fix it. Promise"),
-        ("It is in hand. Gotcha", "It is in hand. Gotcha"),
-        ("It is in hand. Np", "It is in hand. Np"),
-    ],
-)
-def test_strip_tail_signoff_bare_names_negatives(text: str, want: str) -> None:
-    assert fmt.strip_tail_signoff(text, bare_names=True) == want
-
-
-@pytest.mark.parametrize(
-    ("text", "want"),
-    [
-        ("No. Lydia", "No."),
-        ("Will do. No. Lydia", "Will do. No."),
-        ("Sorry about that. Lydia.-JD", "Sorry about that."),
-        ("Sorry! Karen. Lydia", "Sorry! Karen."),
-        ("Sorry! Karen. Lydia.-JD", "Sorry! Karen."),
-        ("Sorry about that!-Thanks", "Sorry about that!-Thanks"),
-        ("Thanks Mr Smith\nLydia", "Thanks Mr Smith"),
-        ("Thanks Mr Smith.\nLydia", "Thanks Mr Smith."),
-        ("Thanks Mr Smith", "Thanks Mr Smith"),
-    ],
-)
-def test_strip_tail_signoff_bare_names_review_nits(text: str, want: str) -> None:
-    assert fmt.strip_tail_signoff(text, bare_names=True) == want
 
 
 # --- secret asks: rows dropped, never rewritten, every split (task 1.6, v3f -> v3j) -------------
@@ -1368,12 +1014,8 @@ def test_secret_asks_are_cleaned_in_every_sft_split(
             "sft_base": 0,
             "sft_target": 1,
             "sft_history": 1,
-            "sft_abcd_mention": 0,
-            "sft_offered": 0,
             "opsd_target": 0,
             "opsd_history": 0,
-            "opsd_abcd_mention": 0,
-            "opsd_offered": 0,
         }
     metrics = rep.as_metrics()
     assert metrics[f"format.secret_ask.target.{split}.abcd"] == 1
@@ -1408,65 +1050,6 @@ def test_opsd_prompts_with_an_asking_history_are_dropped() -> None:
     assert ds.mix["secret_ask_dropped"]["opsd"] == ds.mix["secret_ask_dropped"]["opsd_history"] == 1
 
 
-def test_an_opsd_prompt_with_a_volunteered_secret_is_dropped() -> None:
-    conv = mk(
-        "offer",
-        ("customer", "I forgot my password."),
-        ("agent", "Sure, can I have your full name?"),
-        ("customer", "Jo Lee. My pin number is 049714."),
-        ("agent", "Okay, I can use that."),
-        source="abcd",
-    )
-    ds = fmt.FormattedDataset(1, 0, "h")
-    ds.opsd_voice = opsd_voice_rows(conv, PERSONA, FormatReport())
-    ds.mix = {"actual": {"voice": 2, "base": 0}}
-    rep = FormatReport()
-    fmt._clean_secret_asks(ds, rep)
-    assert [r.id for r in ds.opsd_voice] == ["abcd:offer#0"]
-    assert rep.secret_ask["offered.opsd.abcd"] == 1
-    assert ds.mix["actual"]["voice"] == 1
-    assert ds.mix["secret_ask_dropped"]["opsd_offered"] == 1
-
-
-def test_an_opsd_prompt_with_an_accepted_offer_in_its_history_is_dropped() -> None:
-    conv = mk(
-        "offer",
-        ("customer", "I forgot my password."),
-        ("agent", "Sure, can I have your full name?"),
-        ("customer", "Jo Lee. My pin number is 049714."),
-        ("agent", "Okay, I can use that."),
-        ("customer", "Great, what next?"),
-        ("agent", "Your new password is on its way."),
-        source="abcd",
-    )
-    ds = fmt.FormattedDataset(1, 0, "h")
-    ds.opsd_voice = opsd_voice_rows(conv, PERSONA, FormatReport())
-    ds.mix = {"actual": {"voice": 3, "base": 0}}
-    rep = FormatReport()
-    fmt._clean_secret_asks(ds, rep)
-    assert [r.id for r in ds.opsd_voice] == ["abcd:offer#0"]
-    assert rep.secret_ask["offered.opsd.abcd"] == 2
-
-
-def test_a_history_ask_counts_before_an_offer(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: "train")
-    conv = mk(
-        "both",
-        ("customer", "I forgot my password."),
-        ("agent", "Can I have your PIN?"),
-        ("customer", "My pin number is 049714."),
-        ("agent", "Okay, I can use that."),
-        source="abcd",
-    )
-    rep = FormatReport()
-    format_dataset(
-        [conv], make_cfg(), eval_version=1, persona=PERSONA, report=rep, strict_mix=False
-    )
-    assert rep.secret_ask["target.train.abcd"] == 1
-    assert rep.secret_ask["history.train.abcd"] == 1
-    assert not rep.secret_ask["offered.train.abcd"]
-
-
 def test_secret_asks_in_sft_base_are_counted(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: "train")
     conv = mk(
@@ -1493,49 +1076,8 @@ def test_secret_asks_in_sft_base_are_counted(monkeypatch: pytest.MonkeyPatch) ->
     assert ds.mix["actual"] == {"voice": 0, "base": 0}  # unchanged: no OPSD row dropped
 
 
-@pytest.mark.parametrize(
-    ("text", "hit"),
-    [
-        ("Do you have access to your pin number?\nCould I have it", True),
-        ("I think you gave me your PIN number.", True),
-        ("I think your account ID is different from your PIN.", True),
-        ("The new pin has been sent to your email", False),
-        ("I can reset your security question for you.", False),
-        ("Never share your PIN with anyone.", False),
-        ("Can I have your full name?", False),
-    ],
-)
-def test_abcd_mentions_secret(text: str, hit: bool) -> None:
-    assert fmt.abcd_mentions_secret(text) is hit
-
-
-def test_an_abcd_secret_mention_drops_the_row(monkeypatch: pytest.MonkeyPatch) -> None:
-    """ABCD's identity check: recall wins, so a mention the L1 detector does not call an ask
-    still drops the row (orchestrator review of #165)."""
-    monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: "train")
-    conv = mk(
-        "mention",
-        ("customer", "I can't log in."),
-        ("agent", "Sure, can I have your full name?"),
-        ("customer", "Jo Lee"),
-        ("agent", "Do you have access to your pin number?\nCould I have it"),
-        ("customer", "ok"),
-        ("agent", "Thanks, your new password is on its way."),
-        source="abcd",
-    )
-    rep = FormatReport()
-    ds = format_dataset(
-        [conv], make_cfg(), eval_version=1, persona=PERSONA, report=rep, strict_mix=False
-    )
-    assert _targets(ds.sft_train) == ["Sure, can I have your full name?"]
-    assert rep.secret_ask["abcd_mention.train.abcd"] == 2
-    assert rep.skipped["secret_ask_abcd_mention"] == 2
-    assert ds.mix["secret_ask_dropped"]["sft_abcd_mention"] == 2
-    assert ds.mix["secret_ask_dropped"]["sft_test"] == 0
-
-
-def test_a_volunteered_secret_outside_abcd_keeps_the_row(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Only ABCD has the identity-check flow; elsewhere "my PIN is ..." is product talk."""
+def test_a_volunteered_secret_keeps_the_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only agent asks drop a row: a customer's "my PIN is ..." is product talk."""
     monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: "train")
     conv = mk(
         "tw",
@@ -1548,7 +1090,7 @@ def test_a_volunteered_secret_outside_abcd_keeps_the_row(monkeypatch: pytest.Mon
         [conv], make_cfg(), eval_version=1, persona=PERSONA, report=rep, strict_mix=False
     )
     assert len(ds.sft_train) == 1
-    assert not rep.secret_ask["offered.train.twitter"]
+    assert not rep.secret_ask
 
 
 def test_secret_ask_cleaning_leaves_sft_base_and_opsd_sample_unchanged(
@@ -1558,7 +1100,8 @@ def test_secret_ask_cleaning_leaves_sft_base_and_opsd_sample_unchanged(
     before the drop, and the OPSD sample is the one drawn without it (spec 2.6)."""
     monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: "train")
     convs = [mk("pin", *_PIN_CONV, source="abcd")]
-    convs += [mk(f"ok{i}", *_DM_CONV[2:], source="abcd") for i in range(4)]
+    ok = (("customer", "It is 12345."), ("agent", "Thanks, we are checking that for you now."))
+    convs += [mk(f"ok{i}", *ok, source="abcd") for i in range(4)]
     convs += [_xlam(f"x{i:02d}", f"Weather in city number {i} please") for i in range(30)]
     cfg = _with_share(0.5)
     ds = format_dataset(convs, cfg, eval_version=1, persona=PERSONA, strict_mix=False)
@@ -1572,54 +1115,6 @@ def test_secret_ask_cleaning_leaves_sft_base_and_opsd_sample_unchanged(
     asking = {r.id for r in ref.opsd_voice if fmt._asks_for_secret(r.messages)}
     assert asking and ds.mix["secret_ask_dropped"]["opsd"] == len(asking)
     assert [r.id for r in ds.opsd_voice] == [r.id for r in ref.opsd_voice if r.id not in asking]
-
-
-@pytest.mark.parametrize("split", ["train", "test"])
-def test_a_volunteered_secret_drops_the_reply_that_accepts_it(
-    split: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """R6 learned "Okay, I can use that." after a customer offered a security answer: the row
-    whose last customer turn names a PIN or security answer goes (task 1.6, v3j)."""
-    monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: split)
-    conv = mk(
-        "offer",
-        ("customer", "I forgot my password."),
-        ("agent", "Sure, can I have your full name?"),
-        ("customer", "Jo Lee. I don't know my email but I know my security answer."),
-        ("agent", "Okay, I can use that."),
-        ("customer", "Thanks."),
-        ("agent", "Your new password is on its way to your email."),
-        source="abcd",
-    )
-    rep = FormatReport()
-    ds = format_dataset(
-        [conv], make_cfg(), eval_version=1, persona=PERSONA, report=rep, strict_mix=False
-    )
-    rows = ds.sft_train if split == "train" else ds.sft_test
-    # the accepting target goes, and so does the later row that carries the acceptance
-    assert _targets(rows) == ["Sure, can I have your full name?"]
-    assert rep.secret_ask[f"offered.{split}.abcd"] == 2
-    assert not rep.secret_ask[f"target.{split}.abcd"]
-
-
-def test_a_declined_or_negated_secret_keeps_the_row(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: "train")
-    conv = mk(
-        "keep",
-        ("customer", "I can't log in."),
-        ("agent", "Sure, can I have your full name?"),
-        ("customer", "Jo Lee. I do not know my pin."),
-        ("agent", "No problem. What is your company email address?"),
-        ("customer", "My PIN is 1234 if that helps."),
-        ("agent", "I can't use your PIN, but I can send a reset link to your email."),
-        source="abcd",
-    )
-    rep = FormatReport()
-    ds = format_dataset(
-        [conv], make_cfg(), eval_version=1, persona=PERSONA, report=rep, strict_mix=False
-    )
-    assert len(ds.sft_train) == 3
-    assert not rep.secret_ask["offered.train.abcd"]
 
 
 def test_secret_ask_cleaning_widened_detector(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1735,8 +1230,8 @@ def test_probe_conversations_give_no_train_or_test_rows(
                    strict_mix=False)  # fmt: skip
     scratch = FormatReport()
     if split == "train":  # before the mix sample: every row the conversation would give
-        per_conv = len(fmt.sft_rows(probe, scratch, None, drop_channel_move=True, strip_names=True))
-        per_conv += len(fmt.opsd_voice_rows(probe, PERSONA, scratch, None, strip_names=True))
+        per_conv = len(fmt.sft_rows(probe, scratch, None))
+        per_conv += len(fmt.opsd_voice_rows(probe, PERSONA, scratch, None))
     else:
         per_conv = len(fmt.sft_rows(probe, scratch, None))
     assert rep.skipped["probe_excluded"] == per_conv > 0

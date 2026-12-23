@@ -78,8 +78,7 @@ def test_pin_item_excluded_password_retrieval_item_not() -> None:
     assert ids["abcd:7070#9"] == "target"  # gold: "What's the pin number?"
     # gold "Do you have your username?": an ask there is a real fail
     assert "abcd:5705#5" not in ids
-    # offered (a build drop reason) is not excluded: the gold agent ignores the offer, or the
-    # "offer" is a detector false hit ("I'm not sure what my password is.")
+    # an offer alone is not excluded: the gold agent ignores it and asks for other details
     for rid in ("abcd:10313#7", "abcd:10313#10", "abcd:9446#5"):
         assert rid not in ids
 
@@ -122,7 +121,7 @@ def test_exempt_rows_reads_gold_and_history() -> None:
         ),
     ]
     offered = [Message.model_validate(m) for m in rows[3]["messages"]]  # type: ignore[attr-defined]
-    assert secret_drop_reason(offered, "abcd", open_end=False) == "offered"
+    assert secret_drop_reason(offered, "abcd", open_end=False) is None
     assert fe.exempt_rows(rows) == [("a#1", "target"), ("b#3", "history")]
     text = fe.render(rows, "f" * 64)
     assert "# excluded from L1 secret_ask: 2/4 (history 1, target 1)" in text
