@@ -12,7 +12,7 @@
 | [publish.md](publish.md) | `cxv publish`: merge the `candidate`, push `adapter/` + `merged/` + card as model tag `vK`; refusals and resume (task 5.1) |
 | [serve.md](serve.md) | `cx-voice-serve` (`swift deploy`): start, stop, switch stage, roll back; the serving output filter (task 5.3) |
 | [data-redaction.md](data-redaction.md) | Presidio redaction with Faker surrogates: setup, entities, known misses (task 1.3) |
-| [data-loaders.md](data-loaders.md) | Source loaders (ABCD, Twitter, Ubuntu, xLAM, Bitext): usage, fetch layer, network tests |
+| [data-loaders.md](data-loaders.md) | Source loaders (Jira, xLAM, Bitext, MultiDoc2Dial): usage, fetch layer, network tests |
 | [grounded-retrieve.md](grounded-retrieve.md) | Retrieve stage of the grounded build: MultiDoc2Dial loader, BM25 and `oscar_rag` retrievers, caching, recall@k (task G.2) |
 | [gate-l2.md](gate-l2.md) | `cxv eval l2`: gate L2 judge and the stock baseline report, spend guard, exit codes (task 4.2) |
 | [eval-grounded.md](eval-grounded.md) | `cxv eval grounded`: plain vs grounded comparison report, hard limits, exit codes (task G.7) |

@@ -295,8 +295,7 @@ channel-move precision change in #161 no longer flags "send us a note here;" wit
 stripped). Slices of different rules are not comparable.
 
 Grounded rows (task 1.6b): selected train and test rows with a secret ask in the prompt or target
-are dropped after selection, so every kept row is byte-identical. A train prompt that ends on a
-volunteered secret loses only its OPSD row (voice rule); frozen eval items that would be drops are
+are dropped after selection, so every kept row is byte-identical. Frozen eval items that would be drops are
 counted in the grounded manifest's `secret_ask_kept`.
 
 Known cost of the file-password exemption (the malware-sample "infected" convention, ADR-020
