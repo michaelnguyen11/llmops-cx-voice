@@ -646,12 +646,13 @@ def test_plain_v1_config_hashes_and_store_keys_are_unchanged() -> None:
     # config_hash (training-run lineage, spec 3.3) dumps field names: 1.6 moved it from
     # 178277d0926f when split.dev became split.test; data_config_hash above has the legacy shim
     assert config_hash(cfg) == "a758d4026c78"
-    # the sample key also hashes the score.py and schemas.py sources (task 1.7 added
+    # the sample key also hashes the score.py, clean.py and schemas.py sources (task 1.7 added
     # StoredOnlyJudge, task 3.2 the SFT tool rows, G.11 the splits.py source, 1.6 the calls in voice
-    # histories, 1.1 the jira source and the removal of the unused estimate_scoring_cost); the
+    # histories, 1.1 the jira source and the removal of the unused estimate_scoring_cost,
+    # 1.2 the whitespace kept in code blocks); the
     # sample stage is never cached (the key is only recorded), so a new value reuses nothing
     assert _sample_key("a" * 64, cfg) == (
-        "f992e10051c135e114d378207da7266502a082d1bb8e361928cfd41778fe8d6d"
+        "72819eb73b7d74ebb366614f1d09a750a137591a00d4aa64162038ecb31c1879"
     )
     assert score_run_name(cfg) == "judge-d4828ac42a866e8a"
 
