@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 
 from cx_voice.common.links import normalise_url
@@ -14,8 +17,12 @@ from cx_voice.common.schemas import (
     urls_in,
 )
 from cx_voice.data import link_targets as lt
-from cx_voice.data.link_mining import render_line
-from cx_voice.data.link_targets import build_link_target, pick_template
+from cx_voice.data.link_targets import (
+    build_link_target,
+    load_phrases,
+    pick_template,
+    render_line,
+)
 
 PHRASES = ["Here's the article: {{link:n}}", "More info here: {{link:n}}", "Steps here: {{link:n}}"]
 SEED = 42
@@ -233,3 +240,28 @@ def test_closing_line_over_the_cap_is_skipped_and_the_row_kept() -> None:
     exact = len(reply) + 1 + len(render_line(pick_template(PHRASES, SEED, "r"), 1))
     on_cap = build_link_target(reply, [RENEW], rec, PHRASES, seed=SEED, row_id="r", max_chars=exact)
     assert on_cap.appended is not None  # exactly at the cap still fits
+
+
+def test_render_line_and_load_phrases(tmp_path: Path) -> None:
+    assert render_line("Docs here: {{link:n}}", 3) == "Docs here: {{link:3}}"
+    path = tmp_path / "p.json"
+    path.write_text(json.dumps({"phrases": [{"template": "Docs here: {{link:n}}"}]}))
+    assert load_phrases(path) == ["Docs here: {{link:n}}"]
+    for bad in ([{"template": "No placeholder"}], []):
+        path.write_text(json.dumps({"phrases": bad}))
+        with pytest.raises(ValueError, match="exactly one"):
+            load_phrases(path)
+
+
+def test_committed_phrases_are_distinct_and_hold_no_url_or_number() -> None:
+    phrases = load_phrases()
+    assert len(set(phrases)) == len(phrases) == 9
+    for t in phrases:
+        rest = t.replace(lt.PLACEHOLDER, "")
+        assert urls_in(rest) == [] and not any(c.isdigit() for c in rest), t
+    # owner decision 2026-12-11 (tone): exactly these three are not used
+    assert not set(phrases) & {
+        "Look here: {{link:n}}",
+        "Check out: {{link:n}}",
+        "Check this out: {{link:n}}",
+    }

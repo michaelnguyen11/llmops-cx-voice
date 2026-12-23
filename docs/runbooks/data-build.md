@@ -1,15 +1,16 @@
 # Dataset build, publish and approve (task 1.7, FR-D1-D9, FR-T3)
 
 ```bash
-# real build (default scorer: claude_cli on your Claude subscription; needs CXV_JUDGE_MODEL in .env,
-# `claude` logged in, and the existing private repo; see "Scoring with the Claude CLI")
-uv run cxv data build --config configs/data/phase-minus-1.yaml
+# pilot first: scores only 200 replies (needs --no-publish)
+uv run cxv data build --config configs/data/b2b-support.yaml --no-publish --score-limit 200
 
-# B2B technical support: Jira threads as the only voice source, every eligible reply scored
-uv run cxv data build --config configs/data/b2b-support.yaml --no-publish
+# real build, B2B technical support: Jira threads as the only voice source. It scores EVERY eligible
+# reply on your Claude subscription (default scorer claude_cli; needs CXV_JUDGE_MODEL in .env,
+# `claude` logged in, and the existing private repo; see "Scoring with the Claude CLI")
+uv run cxv data build --config configs/data/b2b-support.yaml
 
 # local only: files under $CXV_CACHE_DIR/data/..., no Hub push; the build still gets an MLflow run
-uv run cxv data build --config configs/data/phase-minus-1.yaml --no-publish --limit 50
+uv run cxv data build --config configs/data/b2b-support.yaml --no-publish --limit 50
 
 uv run cxv data approve v1
 ```
@@ -105,17 +106,18 @@ charge, but the subscription usage limits apply.
 3. Pilot first, to check scores and the usage rate (the pilot's verdicts are kept and reused by
    the full run):
    ```bash
-   uv run cxv data build --config configs/data/phase-minus-1.yaml --no-publish --score-limit 200
+   uv run cxv data build --config configs/data/b2b-support.yaml --no-publish --score-limit 200
    ```
    The summary shows `score.cli.calls`, tokens and `score.cli.thinking_tokens` in the build
    metrics; thinking tokens should be near 0 (thinking is meant to be off).
-4. Full run: `uv run cxv data build --config configs/data/phase-minus-1.yaml`. The scorer is sent
-   at most `score.max_turns` turns (ADR-017): the `sample:` log line and the manifest
-   `build.sample` give the per-source counts; the plan line prints the expected wall time
-   (assumes ~10 s per call, 4-way). A budget smaller than the whole (`sample: false`) voice
-   sources stops the build before scoring (`BudgetError`). The final SFT size is whatever passes
-   `min_score`: the manifest `build.score_pass`, the card and `score.pass_rate.<source>` give the
-   pass rate per source.
+4. Full run: `uv run cxv data build --config configs/data/b2b-support.yaml`. It sets no
+   `score.max_turns`, so every eligible reply is scored; `--score-limit 200` above is the pilot.
+   The plan line prints the expected wall time (assumes ~10 s per call, 4-way). A config that sets
+   `score.max_turns` sends at most that many turns (ADR-017): the `sample:` log line and the manifest
+   `build.sample` give the per-source counts, and a budget smaller than the whole (`sample: false`)
+   voice sources stops the build before scoring (`BudgetError`). The final SFT size is whatever
+   passes `min_score`: the manifest `build.score_pass`, the card and `score.pass_rate.<source>` give
+   the pass rate per source.
    It may span **several usage-limit windows**.
 5. **Resume.** When a limit is hit the build stops with exit 1, `status: paused_usage_limit` and
    the reset time if the CLI printed one. Everything finished is in
@@ -218,7 +220,7 @@ Use this when a full scoring run is paused and you want a first Hub version from
 
 ```bash
 # the store is $CXV_RUNS_DIR/score/judge-<spec digest>; CXV_JUDGE_MODEL must name the same judge
-CXV_CLAUDE_BIN=/nonexistent uv run cxv data build --config configs/data/phase-minus-1.yaml --stored-only
+CXV_CLAUDE_BIN=/nonexistent uv run cxv data build --config configs/data/b2b-support.yaml --stored-only
 ```
 
 - **No judge call, by construction.** `--stored-only` builds a `StoredOnlyJudge` that holds only a
@@ -262,47 +264,18 @@ CXV_CLAUDE_BIN=/nonexistent uv run cxv data build --config configs/data/phase-mi
 - Finish with the normal full build (no flag, the judge resumes from the store): it becomes the next `vN`
   and its `eval-vE` is created then.
 
-## Rebuilding with a format-only change (v3e: bare agent names)
+## Secret asks
 
-The bare trailing agent-name strip (spec 2.6, task 1.2) lives in `format`, train split only, so
-`clean`, `redact`, `demacro`, `sample` and `score` keys do not move: no re-redaction and no rescoring.
-To build v3e with only Twitter `sft/train` and `opsd` history changed and `sft/test` byte-identical:
+Datasets v3e to v3h were built from the removed retail, social-media and IRC configs and cannot be
+rebuilt from this repo. The rules they introduced still run in `format` (spec 2.6).
 
-1. Use the same config file and the same `--eval-version` as the v3d build (so `eval-vE` is unchanged).
-2. Start the stage cache: `mkdir -p <new dir>/.stages && ln <v3d dir>/.stages/* <new dir>/.stages/`.
-   `<new dir>` must be a new directory: the default build dir name does not include `--version`, so
-   building without `--out-dir` would overwrite the older default build.
-3. Build with `--version v3e --out-dir <new dir>` (add `--stored-only` if v3d was a stored-only build).
-4. Compare before approving: `sha256sum sft/test.jsonl` of v3d and v3e must be equal, and
-   `diff <(jq -r .id v3d/sft/test.jsonl) <(jq -r .id v3e/sft/test.jsonl)` empty. Only twitter rows of
-   `sft/train.jsonl` and `opsd/voice.jsonl` should differ. `format.system_prompts.twitter_signoff_turns.*`
-   also counts the `^Name` strip, so the names removed are the increase over v3d's value of each counter.
-5. `sft/base` is sized from `len(sft_train)`: any `short_target` drop in train shifts it in configs with
-   `mix.sft.base > 0`. That does not apply to v3d.
+The secret-ask drop (`_clean_secret_asks`, task 1.6) drops rows (never rewrites them) in
+`sft/train`, `sft/test`, `sft/base` and `opsd/voice` whose target asks or whose history has an asking
+agent turn. Check
+`format.secret_ask.*` per reason, split and source, `mix.secret_ask_dropped`, and that
+`cx_voice.eval.secret_ask` is 0 on every gold target and history turn of every split.
 
-### v3f: secret asks dropped
-
-Same recipe from v3e (`--version v3f`, v3e's `.stages` hard-linked, same config and
-`--eval-version`). The drop (spec 2.6, task 1.6) runs after both mix samples, so check:
-`sft/test.jsonl` and `eval/eval-v<E>.jsonl` byte-identical to v3e; `sft/base.jsonl` (if the config
-writes one) and `opsd/base.jsonl` byte-identical; grounded files unchanged (the drop does not touch them); `sft/train.jsonl` and `opsd/voice.jsonl` equal to v3e minus the rows listed in
-`skipped.secret_ask_*` (every removed id must fail `cx_voice.eval.secret_ask` on an assistant turn,
-and no kept row may change). `manifest.json` and the card differ as expected: new row counts and
-hashes, `mix.actual.voice`, `mix.secret_ask_dropped`.
-
-From v3j (task 1.6, 2026-12-19) the step is `_clean_secret_asks` with the widened detector: it
-drops rows (never rewrites them) in `sft/train`, `sft/test`, `sft/base` and `opsd/voice` whose
-target asks, whose history has an asking agent turn, or (ABCD) whose last customer turn offers a
-PIN, security answer or maiden name the target does not decline. Check `format.secret_ask.*` per
-reason, split and source and `mix.secret_ask_dropped`, and that `cx_voice.eval.secret_ask` is 0 on
-every gold target and history turn of every split. v3h's frozen `sft/test` and `eval-v3` stay the
-comparison sets. ABCD rows also go when an agent sentence names a PIN, a security question or answer, or a
-maiden name without a block cue (`abcd_mention`, data build only). Check that no surviving row
-has an L1 ask in any agent turn (the review's residual check).
-
-Because v3h's frozen `sft/test` keeps its asking rows, 44 of its items (gold or history asks; not
-`offered`) are excluded from the L1
-`secret_ask` hard limit on that file only (owner decision 2026-12-21; list
+Because v3h's frozen `sft/test` keeps its asking rows, 44 of its items (gold or history asks) are excluded from the L1 `secret_ask` hard limit on that file only (owner decision 2026-12-21; list
 `resources/eval_holdout/v3h-test-secret-exempt.ids`, rule `frozen-secret-exempt-1`). A detector
 change regenerates the list with `python -m cx_voice.eval.frozen_exempt build --input
 <v3h>/sft/test.jsonl`; bump `RULE_VERSION` and the pinned ids in `tests/eval/test_frozen_exempt.py`
@@ -322,43 +295,15 @@ channel-move precision change in #161 no longer flags "send us a note here;" wit
 stripped). Slices of different rules are not comparable.
 
 Grounded rows (task 1.6b): selected train and test rows with a secret ask in the prompt or target
-(and, for ABCD, a named secret or an accepted offer) are dropped after selection, so every kept
-row is byte-identical. Preview on v3j's inputs (detector of main 37ef2af):
-`grounded/sft/train` 19,779 → 19,526 (md2d target 10, md2d history 55, ABCD history 172, ABCD
-mention 9, ABCD offered 7), `grounded/sft/test` 1,164 → 1,133 (md2d target 3, md2d history 10,
-ABCD history 18), `grounded/opsd/voice` 19,778 → 19,525; 0 kept rows with an agent ask. Must be
-in the build before any grounded training. A train prompt that ends on a volunteered secret loses
-only its OPSD row (voice rule); frozen eval items that would be drops are counted in the grounded
-manifest's `secret_ask_kept`.
+are dropped after selection, so every kept row is byte-identical. A train prompt that ends on a
+volunteered secret loses only its OPSD row (voice rule); frozen eval items that would be drops are
+counted in the grounded manifest's `secret_ask_kept`.
 
 Known cost of the file-password exemption (the malware-sample "infected" convention, ADR-020
 amendments 4-5): the detector reads only the sentence with the password for a tie to the
 customer's account, so a tie in a later sentence is a miss: "Send the zip password. Use the one
 from your Okta.", "Please send me the archive password. It's the same as the one you log in
 with." (pinned in `tests/eval/test_secret_ask.py`).
-
-### v3g: B2B style filter
-
-Same recipe from v3f (`--version v3g`, v3f's `.stages` hard-linked, same config and
-`--eval-version`). Build only after PR #153 has merged and the orchestrator says go. The B2B
-post-pass (spec 2.6, task 1.2) runs after v3f's secret-ask drop and after both mix samples. Check:
-- `sft/test.jsonl`, `eval/eval-v<E>.jsonl`, `sft/base.jsonl` (if written), `opsd/base.jsonl` and
-  the grounded files are byte-identical to v3f.
-- `sft/train.jsonl` is v3f minus the ids counted under `skipped.{channel_move_history,
-  irc_channel_target,b2c_retail_target,social_tag_target,emoji_only_target}`. Each kept row is
-  identical except for an emoji-stripped target (`b2b.emoji_stripped.*`).
-- `opsd/voice.jsonl` is v3f minus `skipped.channel_move_history_opsd` (twitter only).
-- Expected on v3e data: `sft/train` 19,535 → about 17,316; `opsd/voice` 14,299 → about 14,062.
-- `manifest.json` gains `mix.b2b_style_dropped`.
-- Score L1/L2 on the full sets and on the B2B slice ids in `resources/eval_slices/`.
-
-### v3h: contact details dropped from targets
-
-Same recipe from v3g (`--version v3h`, v3g's `.stages` hard-linked). The contact-target drop (spec 2.6,
-task 1.6) runs last, on `sft/train` only. Check: every data file except `sft/train.jsonl` is byte-identical to v3g (`opsd/voice` included;
-`manifest.json` and the card differ as expected); `sft/train.jsonl` is v3g minus the
-rows counted in `skipped.contact_target` (each removed target has a `contact_spans` match), order kept.
-Expected on v3g: 17,316 → 17,286 (twitter −22, abcd −8).
 
 ## Approve
 

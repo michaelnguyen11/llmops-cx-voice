@@ -32,7 +32,7 @@ flowchart LR
         UAT["UAT app"]
         ML["MLflow server<br/>runs · registry · traces"]
     end
-    SRC["Public datasets<br/>ABCD, Twitter, Ubuntu, xLAM, Bitext"]
+    SRC["Public datasets<br/>Jira, xLAM, Bitext, MultiDoc2Dial"]
     HUB["Hugging Face Hub<br/>private dataset + model repos"]
     CL["Claude API<br/>L2 judge, data scorer"]
     ENG["ML engineer"]
@@ -108,7 +108,7 @@ llmops-cx-voice/
 ├── plugins/                  # ms-swift --external_plugins hooks (OPSD metrics, GB10 fixes)
 ├── configs/
 │   ├── swift/                # ms-swift argument files, one per stage x model (placeholders/, smoke/)
-│   ├── data/                 # phase-minus-1.yaml, grounded-pilot*.yaml
+│   ├── data/                 # b2b-support.yaml, b2b-grounded.yaml
 │   ├── train/opsd-metrics.yaml
 │   ├── gates/thresholds.yaml # reviewed PR only
 │   └── serve/                # serve.yaml (swift deploy settings), smoke.yaml
@@ -157,7 +157,7 @@ sequenceDiagram
     participant J as Claude (scorer)
     participant H as HF Hub
     participant W as MLflow
-    Eng->>P: cxv data build --config configs/data/phase-minus-1.yaml
+    Eng->>P: cxv data build --config configs/data/b2b-support.yaml
     P->>P: load → clean → redact → de-macro → sample (score.max_turns, ADR-017)
     P->>J: score agent turns
     J-->>P: scores

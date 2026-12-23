@@ -106,7 +106,7 @@ support. `not_covered` shape on the same turns: 1–3 non-gold chunks and a fixe
 G.4 picks supports and distractors from Claude's labels, which changes which chunks are shown but
 not materially how long they are. G.4's drop rules (target over 1,000 characters, docs over 12,000,
 URL in the target) applied (8 dropped). The same procedure over the whole pool (24,475 turns)
-checks the tail. The 281 real G.4 rows (`reports/data/grounded-pilot-sample.md`, 170 grounded /
+checks the tail. The 281 real G.4 rows (the G.4 sample report under `reports/data/`, 170 grounded /
 54 not_covered / 57 small_talk) check the approximation: their p99 is within 3%.
 
 **G.8 layout change (not re-tokenised).** `provisional-last-user-v1` drops the `[n]` markers from
@@ -143,6 +143,7 @@ targets and chunks as the v0 build) a row grows by 51.5 characters on average an
 
 Chunks shown per grounded row: 2–4 in the approximation (mean 2.3); G.4 shows 2–5 (72% two).
 All MultiDoc2Dial agent replies with two markers: 0.07% are over 128 tokens, 0.004% over 256.
+Historical measurement (the retail, IRC and social-media sources are removed; Jira is not measured).
 Plain OPSD prompts by source (whole file, 48,838 rows): ABCD max 860, Ubuntu max 1,080, Twitter
 max 2,266 (teacher view 2,357).
 
@@ -157,8 +158,8 @@ max 2,266 (teacher view 2,357).
   `tests/test_swift_configs.py`: measured teacher-view max (1,630) + `max_completion_length` ≤
   `max_length`.
 - OPSD `max_length: 4096` (unchanged from the plain config; owner decision). Measured need is
-  1,630 + 128 = 1,758, and ABCD-native `not_covered` rows (MultiDoc2Dial chunks on ABCD histories,
-  max 860) are estimated up to ~2k. With G.4's docs cap (being lowered) the theoretical bound is
+  1,630 + 128 = 1,758, and the earlier ABCD-native `not_covered` rows (MultiDoc2Dial chunks on ABCD
+  histories, max 860) were estimated up to ~2k; filler-native rows from Jira are not measured. With G.4's docs cap (being lowered) the theoretical bound is
   ~3.1k, so 3072 had no margin left.
 - SFT `max_length: 3072`. An SFT row over it is skipped, not fatal; the longest measured row is
   1,541. Batches pad to their longest row, so either value is a ceiling, not a per-step cost.
@@ -192,6 +193,8 @@ grounded SFT run; plain SFT on v1 peaked at 42.2 GiB with group_by_length (longe
 
 ## Expected rows
 
+Historical estimates from the G.4 pilot with ABCD filler; not measured with Jira filler.
+
 - **Grounded, as G.4 stands: ~3.6k train rows.** `plan_counts` takes the largest N that fills
   60/20/20, and `small_talk` binds: the train split has 715 small-talk pairs (G.4 report: 57 kept +
   658 trimmed), and MultiDoc2Dial small talk needs no label, so labelling all ~26.5k train turns
@@ -200,8 +203,6 @@ grounded SFT run; plain SFT on v1 peaked at 42.2 GiB with group_by_length (longe
   (open risk for G.4 / the owner).
 - **Grounded, if small talk does not bind: ~25k rows.** 170 of 300 labelled turns became grounded
   rows (57%), so ~15k grounded rows from 26.5k turns, and N ≈ 15k / 0.6.
-- **Plain SFT: ~38k rows** (`configs/data/phase-minus-1.yaml`: 75k turns sent to scoring, ~38k
-  expected to pass `min_score`).
 - **OPSD** stops at `max_steps: 500` × 16 prompts = 8,000 prompts in both runs (2.2 passes over a
   3.6k-row grounded prompt file).
 
@@ -209,7 +210,7 @@ grounded SFT run; plain SFT on v1 peaked at 42.2 GiB with group_by_length (longe
 
 MultiDoc2Dial repeats a section under several `doc_id`s (`...#1_0#8`, `...#2_0#8`). The variants
 stage drops a shown chunk whose casefolded, whitespace-collapsed text matches one already chosen
-(`variants.dedup_labels`, fillers, ABCD-native retrieval). It runs at row assembly, after labelling:
+(`variants.dedup_labels`, fillers, filler-native retrieval). It runs at row assembly, after labelling:
 the label stage's prompts and cache keys do not change, so no label is re-requested. Check
 `chunk_filters.dup_text.*` in `grounded/manifest.json`. Full-train mix: rows per variant unchanged
 (14,107 / 4,699 / 3,113), rows showing duplicate text 1,294 + 497 -> 0, one-support grounded rows
@@ -217,7 +218,7 @@ the label stage's prompts and cache keys do not change, so no label is re-reques
 
 ## Option C re-split (G.9)
 
-`data.grounded.resplit` (set in `configs/data/grounded-pilot.yaml`) moves 5% + 5% of the train
+`data.grounded.resplit` (set in `configs/data/b2b-grounded.yaml`) moves 5% + 5% of the train
 conversations (whole, per domain, seed 42) to test and eval; the conversations `data.split` put in
 test / eval are not used. Build with `--label-splits train,test,eval`: moved conversations keep their label
 `custom_id`, so the verdicts come from the label store and nothing new is sent. Check
@@ -227,19 +228,18 @@ documents also appear in train (ADR-018 amendment 4, accepted).
 
 ## Full CPU build with no judge call (G.9)
 
-`cxv data build --config configs/data/grounded-pilot.yaml --no-score --no-publish --label-all
+`cxv data build --config configs/data/b2b-grounded.yaml --no-score --no-publish --label-all
 --label-splits train,test,eval --label-cache-only` runs load, clean, redact, de-macro, sample, format,
 retrieve, label (store only), variants and write, and logs one MLflow run. What can call `claude`:
 
-- **score** (v1 scoring, `claude_cli`): skipped with `--no-score`. The score stores hold about a
-  thousand verdicts, far from the 75k turns the budget sends, so they cannot be reused. Without
-  scores the ABCD filler conversations are not filtered by `min_score`, and the plain files are
-  unscored (not published: `--no-publish`).
+- **score** (v1 scoring, `claude_cli`): skipped with `--no-score`. Without scores the filler
+  conversations are not filtered by `min_score`, and the plain files are unscored (not published:
+  `--no-publish`).
 - **label**: `--label-cache-only` builds a `CacheOnlyJudge` over `$CXV_RUNS_DIR/label/judge-<digest>`;
   it starts no process (not even `claude auth status`) and raises `LabelCacheMiss` on any turn
   without a stored verdict. A dry run is the same call without the rest of the build.
 - Redact has no cache hit after the redact library list changed (the cache key covers library
-  versions): expect about 45 minutes for 797k conversations on 8 workers. It needs
+  versions). It needs
   `uv sync --extra dev --extra data` (Presidio, spaCy model).
 - `--label-cache-only` needs `--no-score` or `--stored-only` (exit 3 otherwise: the score stage would run
   `claude auth status` and `claude -p`) and a non-empty label store (checked before the pipeline).
@@ -333,11 +333,9 @@ the first build only because their rows carry the new retrieval time (`called_at
 `chunks_not_linkable`, `drops` (`url_not_in_context`, `url_not_supporting`, `too_many_links`,
 `link_malformed`, `link_line_not_identical`), `phrases` and `phrases_sha256`. The pilot's chunks are
 MultiDoc2Dial pages (no url), so rule 1 cannot fire there: every URL in a real reply drops the row
-(`url_not_in_context`) and every kept row gets a closing line. Re-mine the phrases (3 to 5 minutes,
-needs the raw ABCD file and the Twitter and Ubuntu HF datasets in the local cache):
-`uv run python -m cx_voice.data.link_mining --config configs/data/grounded-pilot.yaml`
-(writes `resources/link_phrases.json`; review the diff: every phrase must read like a generic link
-line). A new phrase list changes the targets, so it means a new dataset `vN`.
+(`url_not_in_context`) and every kept row gets a closing line. The phrases are the fixed list in
+`resources/link_phrases.json`; the miner that made it was removed with its sources. A changed list
+changes the targets, so it means a new dataset `vN`: every phrase must read like a generic link line.
 
 A grounded build uses prompt template v2, so its eval is a new version: `--eval-version 2` writes
 `grounded/eval/eval-grounded-v2.jsonl` in a new directory (`<hash>-e2-...`); the frozen

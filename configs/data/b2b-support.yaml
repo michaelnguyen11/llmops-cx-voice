@@ -1,6 +1,6 @@
 # B2B technical support (docs/product/prd.md FR-D1..D9). Typed: DataConfig (spec 3.4).
-# The voice is software-vendor staff answering customers in public issue trackers. It replaces the
-# retail, social-media and IRC sources of phase-minus-1.yaml (owner decision 2026-12-23).
+# The voice is software-vendor staff answering customers in public issue trackers. It replaced the
+# retail, social-media and IRC sources (owner decision 2026-12-23).
 data:
   output_repo: "${HF_ORG}/cx-voice-data"
   sources:

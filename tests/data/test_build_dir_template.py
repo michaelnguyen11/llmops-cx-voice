@@ -17,7 +17,7 @@ from cx_voice.data.format import data_config_hash
 ROOT = Path(__file__).resolve().parents[2]
 ENV = {"HF_ORG": "acme", "CXV_JUDGE_MODEL": "claude-judge"}
 S = Settings.model_construct(cxv_cache_dir=Path("/c"))
-PHASE_MINUS_1_HASH = "853cdbf3d6ad"  # as in tests/data/test_split_rename.py
+B2B_SUPPORT_HASH = "c32779bfcb36"  # as in tests/data/test_split_rename.py
 
 
 def _golden(name: str) -> str:
@@ -32,25 +32,25 @@ def _opts(**kw: object) -> cli_ops.BuildOptions:
     return cli_ops.BuildOptions(Path("x.yaml"), no_score=True, no_publish=True, **kw)  # type: ignore[arg-type]
 
 
-def test_plain_name_is_unchanged_for_phase_minus_1() -> None:
-    cfg = load_data_config(ROOT / "configs/data/phase-minus-1.yaml", env=ENV)
+def test_plain_name_is_unchanged_for_b2b_support() -> None:
+    cfg = load_data_config(ROOT / "configs/data/b2b-support.yaml", env=ENV)
     h = data_config_hash(cfg)
-    assert h == PHASE_MINUS_1_HASH
-    assert cli_ops.local_dir(S, _opts(), h, cfg).name == "853cdbf3d6ad-e1-unscored"
-    assert cli_ops.local_dir(S, _opts(limit=5), h, cfg).name == "853cdbf3d6ad-e1-unscored-limit5"
+    assert h == B2B_SUPPORT_HASH
+    assert cli_ops.local_dir(S, _opts(), h, cfg).name == "c32779bfcb36-e1-unscored"
+    assert cli_ops.local_dir(S, _opts(limit=5), h, cfg).name == "c32779bfcb36-e1-unscored-limit5"
 
 
 def test_grounded_name_gets_a_short_safe_template_token() -> None:
     tok = rag_prompt.template_token()
     assert re.fullmatch(r"[0-9a-f]{8}", tok)
     opts = _opts(label_limit=5, label_splits=("train", "test", "eval"))
-    cfg = load_data_config(ROOT / "configs/data/grounded-pilot.yaml", env=ENV)
+    cfg = load_data_config(ROOT / "configs/data/b2b-grounded.yaml", env=ENV)
     name = cli_ops.local_dir(S, opts, "4bf059a15474", cfg).name
     assert name == f"4bf059a15474-e1-unscored-label5-lstrain+dev+eval-t{tok}"
 
 
 def test_a_new_template_gets_a_new_dir_but_no_hash_moves(monkeypatch: pytest.MonkeyPatch) -> None:
-    cfg = load_data_config(ROOT / "configs/data/grounded-pilot.yaml", env=ENV)
+    cfg = load_data_config(ROOT / "configs/data/b2b-grounded.yaml", env=ENV)
 
     def snapshot() -> tuple[str, ...]:
         return (
@@ -69,13 +69,13 @@ def test_a_new_template_gets_a_new_dir_but_no_hash_moves(monkeypatch: pytest.Mon
 
 def test_golden_hashes_do_not_read_the_template(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(rag_prompt, "TEMPLATE_ID", "other")
-    cfg = load_data_config(ROOT / "configs/data/phase-minus-1.yaml", env=ENV)
-    assert data_config_hash(cfg) == PHASE_MINUS_1_HASH
+    cfg = load_data_config(ROOT / "configs/data/b2b-support.yaml", env=ENV)
+    assert data_config_hash(cfg) == B2B_SUPPORT_HASH
     assert _golden("GOLDEN_HASH") == "3b9faea8aeeb"  # run_config_hash golden, test_config.py
 
 
 def test_out_dir_skips_the_token() -> None:
-    cfg = load_data_config(ROOT / "configs/data/grounded-pilot.yaml", env=ENV)
+    cfg = load_data_config(ROOT / "configs/data/b2b-grounded.yaml", env=ENV)
     opts = _opts(out_dir=Path("/o/mine"))
     assert cli_ops.local_dir(S, opts, "h", cfg) == Path("/o/mine")
 
@@ -98,7 +98,7 @@ def test_template_change_at_the_same_e_lands_in_a_new_dir_but_the_index_refuses(
 
     from cx_voice.data.format import FrozenEvalError
 
-    cfg = load_data_config(ROOT / "configs/data/grounded-pilot.yaml", env=ENV)
+    cfg = load_data_config(ROOT / "configs/data/b2b-grounded.yaml", env=ENV)
     s = Settings.model_construct(cxv_cache_dir=tmp_path / "cache")
     opts = _opts()
     dir_a = cli_ops.local_dir(s, opts, "h", cfg)

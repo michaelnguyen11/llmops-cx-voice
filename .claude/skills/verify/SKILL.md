@@ -24,7 +24,7 @@ source datasets. Never copy `.env` anywhere.
 
 ```bash
 out="$(uv run --no-sync python -c 'from cx_voice.common.env import resolve_runs_dir as r; print(r())')/verify-$(date +%Y%m%d-%H%M%S)"
-uv run cxv data build --config configs/data/grounded-pilot.yaml \
+uv run cxv data build --config configs/data/b2b-grounded.yaml \
   --no-publish --no-score --no-label --limit 5 --out-dir "$out"
 ```
 

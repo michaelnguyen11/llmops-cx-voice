@@ -5,7 +5,7 @@ is not part of ``cxv data build`` and nothing in the build imports it.
 
     uv run python -m cx_voice.data.score_experiment \\
         --conversations <file.jsonl> --ids <ids.txt> --batch-size 20 --model <model id> \\
-        --out <dir> [--config configs/data/phase-minus-1.yaml] [--concurrency 4] \\
+        --out <dir> [--config configs/data/b2b-support.yaml] [--concurrency 4] \\
         [--baseline <results.json>] [--no-mlflow]
 
 * ``--conversations``: JSONL of :class:`Conversation` (for example a build's cleaned and
@@ -66,7 +66,7 @@ from cx_voice.data.score import (
 )
 from cx_voice.ops.launcher import git_state
 
-DEFAULT_CONFIG = "configs/data/phase-minus-1.yaml"
+DEFAULT_CONFIG = "configs/data/b2b-support.yaml"
 EXPERIMENT_TAGS = {"cxv.kind": "experiment", "cxv.experiment": "judge-batch-model"}
 
 

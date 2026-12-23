@@ -2,6 +2,7 @@
 
 - **Status:** Accepted (owner decision 2026-12-09: 75,000 turns sent to scoring)
 - **Date:** 2026-12-09
+- **Partly superseded (2026-12-23):** the ABCD, Twitter and Ubuntu sources were removed (they do not fit B2B technical support), so the 75k split between them no longer applies and no repo config sets a budget; the keys and the allocation rule stay.
 - **Serves:** task 1.7; FR-D5 (and FR-D6, FR-D7 through the sample)
 
 ## Context

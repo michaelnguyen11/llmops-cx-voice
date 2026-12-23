@@ -57,7 +57,7 @@ def label(manifest: dict[str, Any]) -> dict[str, Any]:
 
 def test_full_run_not_a_pilot(label: dict[str, Any]) -> None:
     assert label["label_limit"] is None, "a --label-limit pilot, not the --label-all run"
-    # grounded-pilot.yaml resplits train into test / eval, so the build labels all three.
+    # b2b-grounded.yaml resplits train into test / eval, so the build labels all three.
     assert label["label_splits"] == LABEL_SPLITS
     assert label["cache_only"] is False, "a --label-cache-only rebuild, not a labelling run"
 

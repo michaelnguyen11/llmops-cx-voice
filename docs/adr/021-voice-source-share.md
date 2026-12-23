@@ -2,6 +2,7 @@
 
 - **Status:** Accepted (2026-12-21). Contract change; owner approval 2026-12-21 ("Yes, approve the voice_keep change"). Proposed 2026-12-19. Adopted for promotion, owner 2026-12-22 ("let promote"): the Twitter keep 0.47 recipe is the voice mix going forward, pending an approvable build (non-partial, with a final grounded eval or none).
 - **Date:** 2026-12-19
+- **Partly superseded (2026-12-23):** the Twitter source and its configs were removed (they do not fit B2B technical support), so the Twitter keep 0.47 recipe no longer applies; `mix.voice_keep` itself stays.
 - **Serves:** task 1.6 (the G2-raw lever); FR-D6, FR-D7. Builds on ADR-017 (scoring budget and sample).
 
 ## Context

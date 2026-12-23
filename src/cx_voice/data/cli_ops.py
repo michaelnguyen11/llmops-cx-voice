@@ -56,7 +56,7 @@ from cx_voice.ops.launcher import git_state
 
 EXIT_ERROR, EXIT_REFUSED = 1, 3
 REPO_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_CONFIG = REPO_ROOT / "configs" / "data" / "phase-minus-1.yaml"
+DEFAULT_CONFIG = REPO_ROOT / "configs" / "data" / "b2b-support.yaml"
 NO_SCORE_WARNING = (
     "WARNING: building WITHOUT quality scores (--no-score): scored=false is recorded in the "
     "manifest, the dataset card and the MLflow run; approval needs --allow-unscored."

@@ -18,7 +18,7 @@ swift-image:      ## Build and verify the ms-swift image on the GB10 (docker/swi
 	scripts/gb10/install-ms-swift.sh
 
 data:             ## Build a dataset version
-	uv run cxv data build --config configs/data/phase-minus-1.yaml
+	uv run cxv data build --config configs/data/b2b-support.yaml
 
 # Training is ms-swift (configs/swift/*.yaml); `cxv train run` adds lineage and queues the job.
 sft:              ## Voice LoRA: make sft DATA=v1

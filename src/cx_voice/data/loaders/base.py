@@ -53,7 +53,7 @@ def hf_rows(
     """Stream rows of a Hugging Face dataset (HF_HOME cache, HF_TOKEN from the env).
 
     Each row also carries ``_hf_id`` and ``_hf_revision`` (see :func:`lineage_meta`). Pass
-    ``revision`` (a commit sha) to read exactly that revision, e.g. across two passes.
+    ``revision`` (a commit sha) to read exactly that revision.
     """
     from datasets import load_dataset
     from datasets.exceptions import DatasetNotFoundError

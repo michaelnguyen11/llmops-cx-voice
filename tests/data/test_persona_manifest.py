@@ -68,9 +68,9 @@ def test_card_and_params_show_persona() -> None:
 
 
 def test_plain_config_hash_and_judge_store_are_pinned() -> None:
-    """The persona is not part of the data config: the v1 config hash (for this org stand-in)
-    and the v1 judge store name stay as they were before task 3.6."""
+    """The persona is not part of the data config: the config hash (for this org stand-in)
+    and the judge store name are pinned."""
     env = {"HF_ORG": "example-org", "CXV_JUDGE_MODEL": "claude-opus-5-5"}
-    cfg = load_data_config(REPO / "configs" / "data" / "phase-minus-1.yaml", env=env)
-    assert data_config_hash(cfg) == "3da375e14954"
+    cfg = load_data_config(REPO / "configs" / "data" / "b2b-support.yaml", env=env)
+    assert data_config_hash(cfg) == "11625ac03338"
     assert score_run_name(cfg) == "judge-b6aac62a598b7319"

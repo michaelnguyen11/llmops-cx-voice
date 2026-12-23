@@ -310,7 +310,7 @@ def test_rubric_is_part_of_the_spec_digest() -> None:
     assert "supports" in lb.load_rubric() and "partial" in lb.load_rubric()
 
 
-GROUNDED = Path(__file__).resolve().parents[2] / "configs" / "data" / "grounded-pilot.yaml"
+GROUNDED = Path(__file__).resolve().parents[2] / "configs" / "data" / "b2b-grounded.yaml"
 
 
 def test_cli_guard_refuses_unlabelled_grounded_build(settings: Any, tmp_path: Path) -> None:
@@ -338,7 +338,7 @@ def test_grounded_build_is_no_longer_refused_for_publish(
 
     monkeypatch.setattr(cli_ops, "_preflight", past)  # publish path
     monkeypatch.setattr(cli_ops, "git_state", past)  # --no-publish path
-    plain = Path(__file__).resolve().parents[2] / "configs" / "data" / "phase-minus-1.yaml"
+    plain = Path(__file__).resolve().parents[2] / "configs" / "data" / "b2b-support.yaml"
     runs = [
         cli_ops.BuildOptions(plain, no_score=True),
         cli_ops.BuildOptions(
@@ -438,7 +438,7 @@ def test_metrics_include_gold_split_and_thinking() -> None:
 
 
 def test_cli_label_flag_rules(settings: Any, tmp_path: Path) -> None:
-    plain = Path(__file__).resolve().parents[2] / "configs" / "data" / "phase-minus-1.yaml"
+    plain = Path(__file__).resolve().parents[2] / "configs" / "data" / "b2b-support.yaml"
     code, out = cli_ops.run_build(
         settings, cli_ops.BuildOptions(plain, no_publish=True, label_limit=5), print
     )
@@ -566,7 +566,7 @@ def test_label_cache_only_flag_rules() -> None:
     # without --no-score the score stage would start claude: refused (exit 3)
     scored = check(opts(p, no_publish=True, label_all=True, label_cache_only=True)) or ""
     assert "--no-score" in scored
-    plain = Path(__file__).resolve().parents[2] / "configs" / "data" / "phase-minus-1.yaml"
+    plain = Path(__file__).resolve().parents[2] / "configs" / "data" / "b2b-support.yaml"
     from cx_voice.common.config import load_data_config
 
     cfg = load_data_config(plain, env={"HF_ORG": "o", "CXV_JUDGE_MODEL": "m"})

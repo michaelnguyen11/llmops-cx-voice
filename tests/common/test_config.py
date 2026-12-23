@@ -57,16 +57,16 @@ def _write(tmp_path: Path, data: Any, name: str = "c.yaml") -> Path:
 
 
 def test_repo_configs_load() -> None:
-    data = load_data_config(ROOT / "configs/data/phase-minus-1.yaml", env=ENV)
+    data = load_data_config(ROOT / "configs/data/b2b-support.yaml", env=ENV)
     assert data.output_repo == "acme/cx-voice-data"
     assert data.score.judge.model == "claude-judge"
-    assert set(data.sources) == {"abcd", "twitter", "ubuntu", "xlam", "bitext"}
+    assert set(data.sources) == {"jira", "xlam", "bitext"}
     gates = load_gates(ROOT / "configs/gates/thresholds.yaml", env=ENV)
     assert gates.l2.judge.backend == "anthropic"  # L2 (M4) stays on the API
     assert data.score.judge.backend == "claude_cli"  # the data scorer defaults to the CLI
-    # ADR-017: subscription scoring budget; abcd whole, twitter and ubuntu sampled.
-    assert data.score.max_turns == 75000 and data.score.min_score == 0.6
-    assert {k for k, s in data.sources.items() if s.sample} == {"twitter", "ubuntu"}
+    # no scoring budget: every eligible Jira reply is scored
+    assert data.score.max_turns is None and data.score.min_score == 0.6
+    assert not any(s.sample for s in data.sources.values())
     serve = load_serve_config(ROOT / "configs/serve/serve.yaml", env=ENV)
     assert serve.model_name("uat") == "cx-voice-uat"
     assert serve.host == "127.0.0.1"
@@ -408,16 +408,16 @@ def _grounded_data(**grounded: Any) -> dict[str, Any]:
     }
 
 
-def test_grounded_pilot_config_loads() -> None:
-    data = load_data_config(ROOT / "configs/data/grounded-pilot.yaml", env=ENV)
-    plain = load_data_config(ROOT / "configs/data/phase-minus-1.yaml", env=ENV)
+def test_b2b_grounded_config_is_b2b_support_plus_grounded() -> None:
+    data = load_data_config(ROOT / "configs/data/b2b-grounded.yaml", env=ENV)
+    plain = load_data_config(ROOT / "configs/data/b2b-support.yaml", env=ENV)
     g = data.grounded
     assert g is not None and plain.grounded is None
     assert data.sources["multidoc2dial"].role == "grounded"
     assert data.sources["multidoc2dial"].license == "Apache-2.0"
     assert (g.docs_source, g.filler_source, g.retriever.backend) == (
         "multidoc2dial",
-        "abcd",
+        "jira",
         "multidoc2dial",
     )
     assert g.retriever.top_k == 3 and g.retriever.url is None
@@ -430,20 +430,8 @@ def test_grounded_pilot_config_loads() -> None:
         0.05,
         42,
     )
-    # everything else is phase-minus-1 unchanged
-    rest = {k: v for k, v in data.sources.items() if k != "multidoc2dial"}
-    # ... except the two pinned Hugging Face revisions (G.5); the plain config pins nothing
-    assert {k: v.revision for k, v in rest.items() if v.revision} == {
-        "twitter": "878553003db208b7cb8797b26a43a461896db940",
-        "ubuntu": "aa91178b6788fcddc58c378df3cdb07270197e68",
-    }
-    assert all(v.revision is None for v in plain.sources.values())
-    unpinned = {k: v.model_copy(update={"revision": None}) for k, v in rest.items()}
-    assert unpinned == plain.sources
-    # same scorer batch (5) as plain, so both read the same score store (G.11)
-    assert plain.score.judge.batch_size == data.score.judge.batch_size == 5
-    # ... and the SFT tool share (task 3.2): the v3 build is a grounded-pilot build; the plain
-    # config stays at 0 so the paused v1 scoring keeps its pinned build dir
+    # everything else is b2b-support unchanged, plus the SFT tool share (task 3.2)
+    assert {k: v for k, v in data.sources.items() if k != "multidoc2dial"} == plain.sources
     assert data.mix.sft.base == 0.10 and plain.mix.sft.base == 0.0
     exclude = {"sources": True, "grounded": True, "mix": {"sft": True}}
     assert data.model_dump(exclude=exclude) == plain.model_dump(exclude=exclude)
@@ -631,37 +619,30 @@ def test_absent_revision_keeps_the_source_dump() -> None:
     assert src.revision is None and "revision" not in src.model_dump(mode="json")
 
 
-def test_b2b_support_config_has_one_voice_source_scored_like_v1() -> None:
+def test_b2b_support_config_has_one_voice_source() -> None:
     cfg = load_data_config(ROOT / "configs/data/b2b-support.yaml", env=_GOLDEN_ENV)
-    v1 = load_data_config(ROOT / "configs/data/phase-minus-1.yaml", env=_GOLDEN_ENV)
     assert [n for n, s in cfg.sources.items() if s.role == "voice"] == ["jira"]
     assert cfg.clean.min_agent_turns == 1 and cfg.clean.strip == ["signoffs"]
-    assert cfg.score.judge == v1.score.judge and cfg.score.min_score == v1.score.min_score
+    assert (cfg.score.judge.batch_size, cfg.score.min_score) == (5, 0.6)
     assert cfg.score.max_turns is None
 
 
-def test_plain_v1_config_hashes_and_store_keys_are_unchanged() -> None:
-    """Constants computed on main before the field existed (env HF_ORG=org, judge model m).
+def test_b2b_support_config_hashes_and_store_keys_are_pinned() -> None:
+    """Constants for env HF_ORG=org, judge model m: the build-dir hash, the run-lineage hash,
+    the sample-stage key and the judge store (the same store name the removed v1 config had).
 
-    The paused v1 scoring run depends on all of them: the build-dir hash, the sample-stage key,
-    and the judge store.
+    The sample key hashes the score.py, clean.py, splits.py and schemas.py sources among others;
+    the sample stage is never cached (the key is only recorded), so a new value reuses nothing.
     """
     from cx_voice.data.build import _sample_key
     from cx_voice.data.cli_ops import score_run_name
     from cx_voice.data.format import data_config_hash
 
-    cfg = load_data_config(ROOT / "configs/data/phase-minus-1.yaml", env=_GOLDEN_ENV)
-    assert data_config_hash(cfg) == "971e9bc17fa8"
-    # config_hash (training-run lineage, spec 3.3) dumps field names: 1.6 moved it from
-    # 178277d0926f when split.dev became split.test; data_config_hash above has the legacy shim
-    assert config_hash(cfg) == "a758d4026c78"
-    # the sample key also hashes the score.py, clean.py and schemas.py sources (task 1.7 added
-    # StoredOnlyJudge, task 3.2 the SFT tool rows, G.11 the splits.py source, 1.6 the calls in voice
-    # histories, 1.1 the jira source and the removal of the unused estimate_scoring_cost,
-    # 1.2 the whitespace kept in code blocks); the
-    # sample stage is never cached (the key is only recorded), so a new value reuses nothing
+    cfg = load_data_config(ROOT / "configs/data/b2b-support.yaml", env=_GOLDEN_ENV)
+    assert data_config_hash(cfg) == "b0d7c7e71c64"
+    assert config_hash(cfg) == "7fba229119f6"
     assert _sample_key("a" * 64, cfg) == (
-        "72819eb73b7d74ebb366614f1d09a750a137591a00d4aa64162038ecb31c1879"
+        "9aa013872fc7f5b5390a6761ee8fb4cd3bf1ee860ff0285303a8dfc6fee26b9f"
     )
     assert score_run_name(cfg) == "judge-d4828ac42a866e8a"
 

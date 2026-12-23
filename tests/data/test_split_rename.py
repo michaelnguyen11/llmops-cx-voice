@@ -32,10 +32,10 @@ from cx_voice.data.format import (
 ROOT = Path(__file__).resolve().parents[2]
 ENV = {"HF_ORG": "acme", "CXV_JUDGE_MODEL": "claude-judge"}
 
-# data_config_hash of the repository configs, computed on main BEFORE the rename (env above).
-# The pilot hash moved on purpose in G.11 (#91: score.judge.batch_size 1 -> 5, was bbc2ed99a71a).
-PHASE_MINUS_1_HASH = "853cdbf3d6ad"
-GROUNDED_PILOT_HASH = "8c7a8ab94bb8"
+# data_config_hash of the repository configs (env above); the grounded one without its
+# mix.sft.base share.
+B2B_SUPPORT_HASH = "c32779bfcb36"
+B2B_GROUNDED_HASH = "77828284d80c"
 
 # sha256 of repr([(conv, turn, split initial), ...]) of ordered_pool(targets(), 42), computed
 # with the pre-rename code (the middle split was called "dev", shown as "d").
@@ -71,14 +71,14 @@ def _raw(name: str) -> dict[str, Any]:
 
 
 def test_old_keys_in_a_data_yaml_are_refused(tmp_path: Path) -> None:
-    raw = _raw("grounded-pilot")["data"]
+    raw = _raw("b2b-grounded")["data"]
     raw["split"] = {"dev": 0.05, "eval": 0.05, "seed": 42}
     p = tmp_path / "old-split.yaml"
     p.write_text(yaml.safe_dump({"data": raw}), encoding="utf-8")
     with pytest.raises(ValueError, match=r"data\.split\.dev was renamed to data\.split\.test"):
         load_data_config(p, env=ENV)
 
-    raw = _raw("grounded-pilot")["data"]
+    raw = _raw("b2b-grounded")["data"]
     raw["grounded"]["resplit"] = {"from": "train", "dev": 0.05, "eval": 0.05, "seed": 42}
     p = tmp_path / "old-resplit.yaml"
     p.write_text(yaml.safe_dump({"data": raw}), encoding="utf-8")
@@ -98,26 +98,24 @@ def test_dev_label_splits_value_is_refused_with_the_rename() -> None:
 # --- shim point 1: data_config_hash ---
 
 
-def test_repo_config_hashes_are_unchanged_by_the_rename() -> None:
+def test_repo_config_hashes_are_pinned() -> None:
     for name, want in (
-        ("phase-minus-1", PHASE_MINUS_1_HASH),
-        ("grounded-pilot", GROUNDED_PILOT_HASH),
+        ("b2b-support", B2B_SUPPORT_HASH),
+        ("b2b-grounded", B2B_GROUNDED_HASH),
     ):
         cfg = load_data_config(ROOT / f"configs/data/{name}.yaml", env=ENV)
-        # task 3.2 set mix.sft.base in grounded-pilot (a new build on purpose); without it the
-        # hash is still the pre-rename one
         base = cfg.model_copy(update={"mix": cfg.mix.model_copy(update={"sft": SFTMixConfig()})})
         assert data_config_hash(base) == want, name
 
 
-def test_grounded_pilot_hash_with_the_sft_tool_share() -> None:
-    cfg = load_data_config(ROOT / "configs/data/grounded-pilot.yaml", env=ENV)
+def test_grounded_hash_with_the_sft_tool_share() -> None:
+    cfg = load_data_config(ROOT / "configs/data/b2b-grounded.yaml", env=ENV)
     assert cfg.mix.sft.base == 0.10
-    assert data_config_hash(cfg) == "eb4825a58c9f" != GROUNDED_PILOT_HASH
+    assert data_config_hash(cfg) == "e4015665b667" != B2B_GROUNDED_HASH
 
 
 def test_hash_dumps_the_legacy_keys() -> None:
-    cfg = load_data_config(ROOT / "configs/data/grounded-pilot.yaml", env=ENV)
+    cfg = load_data_config(ROOT / "configs/data/b2b-grounded.yaml", env=ENV)
     dump = cfg.model_dump(mode="json")
     dump["split"] = {("dev" if k == "test" else k): v for k, v in dump["split"].items()}
     rs = dump["grounded"]["resplit"]
@@ -130,8 +128,8 @@ def test_hash_dumps_the_legacy_keys() -> None:
 
 
 def test_hash_without_grounded_block() -> None:
-    cfg: DataConfig = load_data_config(ROOT / "configs/data/phase-minus-1.yaml", env=ENV)
-    assert cfg.grounded is None and data_config_hash(cfg) == PHASE_MINUS_1_HASH
+    cfg: DataConfig = load_data_config(ROOT / "configs/data/b2b-support.yaml", env=ENV)
+    assert cfg.grounded is None and data_config_hash(cfg) == B2B_SUPPORT_HASH
 
 
 # --- shim point 2: the -ls<splits> directory suffix ---
@@ -139,7 +137,7 @@ def test_hash_without_grounded_block() -> None:
 
 def test_local_dir_suffix_keeps_the_legacy_names() -> None:
     s = Settings.model_construct(cxv_cache_dir=Path("/c"))
-    cfg = load_data_config(ROOT / "configs/data/phase-minus-1.yaml", env=ENV)
+    cfg = load_data_config(ROOT / "configs/data/b2b-support.yaml", env=ENV)
     opts = cli_ops.BuildOptions(
         Path("x.yaml"), no_score=True, no_publish=True, label_limit=5,
         label_splits=("train", "test", "eval"),
@@ -155,7 +153,7 @@ def test_local_dir_suffix_keeps_the_legacy_names() -> None:
 
 
 def test_attempt_group_carries_the_legacy_label_splits(tmp_path: Path) -> None:
-    cfg = load_data_config(ROOT / "configs/data/grounded-pilot.yaml", env=ENV)
+    cfg = load_data_config(ROOT / "configs/data/b2b-grounded.yaml", env=ENV)
     s = Settings.model_construct(cxv_runs_dir=tmp_path)
     opts = cli_ops.BuildOptions(
         Path("x.yaml"), label_all=True, label_splits=("train", "test", "eval"), eval_version=2

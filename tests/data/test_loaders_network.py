@@ -1,6 +1,6 @@
 """Real-download checks, one per source. Skipped unless ``CXV_NETWORK_TESTS=1``.
 
-Sources come from ``configs/data/phase-minus-1.yaml``. Run:
+Sources come from ``configs/data/b2b-support.yaml``. Run:
 ``CXV_NETWORK_TESTS=1 uv run --extra data pytest tests/data -m network``
 (HF_TOKEN comes from the environment; xLAM is gated and needs its terms accepted on the Hub).
 """
@@ -22,7 +22,7 @@ pytestmark = [
     ),
 ]
 
-CONFIG = Path(__file__).resolve().parents[2] / "configs" / "data" / "phase-minus-1.yaml"
+CONFIG = Path(__file__).resolve().parents[2] / "configs" / "data" / "b2b-support.yaml"
 # The YAML interpolates these; the loaders do not use them.
 SOURCES = load_data_config(
     CONFIG, env={**os.environ, "HF_ORG": "unused", "CXV_JUDGE_MODEL": "unused"}
@@ -40,6 +40,6 @@ def test_load_five_rows(name: str) -> None:
         pytest.fail(str(e))
     assert len(convs) == 5
     assert all(c.source == name and c.turns for c in convs)
-    if name == "twitter":
+    if name == "jira":
         roles = {t.role for c in convs for t in c.turns}
         assert {"customer", "agent"} <= roles

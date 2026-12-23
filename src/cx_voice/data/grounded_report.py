@@ -1,4 +1,4 @@
-"""Grounded pilot report (task G.4): ``reports/data/grounded-pilot.md`` from a build directory.
+"""Grounded build report (task G.4): a Markdown report from a build directory.
 
 Reads ``grounded/manifest.json`` and the grounded JSONL files written by the variants stage
 (:mod:`cx_voice.data.variants`) and writes a Markdown report: variant counts, drops by reason,
@@ -9,7 +9,7 @@ train/serve gap of the PROVISIONAL prompt layout.
 
 Usage::
 
-    uv run python -m cx_voice.data.grounded_report <build dir> reports/data/grounded-pilot.md \\
+    uv run python -m cx_voice.data.grounded_report <build dir> <out.md> \\
         [--title ...] [--note ...]...
 
 Host code: standard library and the row contracts only.
@@ -88,7 +88,7 @@ def _example(row: SFTRow | EvalItem, hold_sources: Mapping[str, str]) -> list[st
         )
     hold = hold_sources.get(row.id)
     if hold:
-        extra += f"; target = ABCD hold turn `{hold}`; license `{row.license}`"
+        extra += f"; target = filler hold turn `{hold}`; license `{row.license}`"
     head = (
         f"**`{row.id}`** ({variant}; {len(row.rag_context or [])} chunks; "
         f"{turns - 1} earlier turns not shown{extra})"
@@ -117,7 +117,7 @@ def _sum_split(m: Mapping[str, Mapping[str, int]], key: str) -> int:
 def render_report(
     build_dir: Path,
     *,
-    title: str = "Grounded pilot: variants (task G.4)",
+    title: str = "Grounded build: variants (task G.4)",
     notes: Sequence[str] = (),
     examples: int = EXAMPLES_PER_VARIANT,
 ) -> str:
@@ -224,9 +224,9 @@ def _domain_section(m: Mapping[str, Any]) -> list[str]:
     out = ["", "## Domain x variant", ""]
     out += [
         "Domain = MultiDoc2Dial domain of the conversation (`dmv`, `ssa`, `studentaid`, `va`) "
-        "or `abcd`. ABCD-native `not_covered` rows show MultiDoc2Dial chunks retrieved for a "
-        "retail message: **assumed irrelevant** (government docs vs a retail question), not "
-        "labelled.",
+        "or the filler source. Filler-native `not_covered` rows show MultiDoc2Dial chunks "
+        "retrieved for a filler message: **assumed irrelevant** (government docs vs another "
+        "source's question), not labelled.",
         "",
     ]
     dv: dict[str, dict[str, int]] = {}
@@ -254,7 +254,7 @@ def _drops_section(m: Mapping[str, Any]) -> list[str]:
         "all (`no_label`: the label stage did not cover the turn; `label_failed`: sent but no "
         "usable verdict; `history_not_user`: another agent turn comes right before). "
         "`grounded.*` / `not_covered.*`: why a labelled turn is no candidate of that variant "
-        "(one turn can count in both). `abcd.*`: ABCD hold / small-talk turns that are no "
+        "(one turn can count in both). `filler.*`: filler hold / small-talk turns that are no "
         "target under the plain rules (macro, short, hard flag, unscored, low score). "
         "`*.ratio_trim`: surplus not_covered / small-talk candidates over their target "
         "(grounded is trimmed only by option (a) conversion); `small_talk.duplicate`: "
@@ -285,9 +285,9 @@ def _planned_section(m: Mapping[str, Any]) -> list[str]:
         "min(target, available). not_covered is at least 70% MultiDoc2Dial; when the "
         "MultiDoc2Dial turns that cannot be grounded are too few, grounded-eligible turns are "
         "converted (option (a), owner decision 2026-12-10: supports and partial chunks removed, "
-        "ABCD hold target), the fewest that meet the target; grounded is trimmed only by them "
+        "filler hold target), the fewest that meet the target; grounded is trimmed only by them "
         "(`converted`: minus on grounded, plus on not_covered). `planned` = selected by the mix; "
-        "`realised` = rows written (after hold-text and ABCD retrieval drops).",
+        "`realised` = rows written (after hold-text and filler retrieval drops).",
         "",
     ]
     rows = []
@@ -355,9 +355,9 @@ def _supply_section(m: Mapping[str, Any]) -> list[str]:
     out = ["", "## Small-talk supply", ""]
     out += [
         "Small-talk candidates (customer greeting / thanks / closing answered by an agent "
-        "greeting / thanks / closing), all MultiDoc2Dial and ABCD conversations (no labels "
+        "greeting / thanks / closing), all MultiDoc2Dial and filler conversations (no labels "
         "needed), by duplicate cap (identical exchanges kept per split), with and without the "
-        "ABCD agent turns that de-macro flags as macros. Macro-flagged greetings and thanks are "
+        "filler agent turns that de-macro flags as macros. Macro-flagged greetings and thanks are "
         "allowed as small-talk targets only (ADR-018 amendment 1). Chosen cap: "
         f"**{sup.get('chosen_cap', m['constants'].get('max_small_talk_dup'))}**.",
         "",
@@ -379,8 +379,8 @@ def _supply_section(m: Mapping[str, Any]) -> list[str]:
     mc = sup.get("macro_candidates") or {}
     out += [
         "",
-        f"ABCD small-talk candidates whose target is macro-flagged (lost to `abcd.macro_target` "
-        f"before amendment 1), by split and origin: {mc or 'none'}.",
+        "Filler small-talk candidates whose target is macro-flagged (lost to "
+        f"`filler.macro_target` before amendment 1), by split and origin: {mc or 'none'}.",
     ]
     return out
 
@@ -388,9 +388,9 @@ def _supply_section(m: Mapping[str, Any]) -> list[str]:
 def _mix_section(m: Mapping[str, Any]) -> list[str]:
     ov = m["origin_variant"]
     md_nc = _sum_split({s: per.get("md2d", {}) for s, per in ov.items()}, "not_covered")
-    ab_nc = _sum_split({s: per.get("abcd", {}) for s, per in ov.items()}, "not_covered")
+    fill_nc = _sum_split({s: per.get("filler", {}) for s, per in ov.items()}, "not_covered")
     md_st = _sum_split({s: per.get("md2d", {}) for s, per in ov.items()}, "small_talk")
-    ab_st = _sum_split({s: per.get("abcd", {}) for s, per in ov.items()}, "small_talk")
+    fill_st = _sum_split({s: per.get("filler", {}) for s, per in ov.items()}, "small_talk")
     g = _sum_split(m["rows"], "grounded")
     fill = m["fillers"]
     out = ["", "## Domain-shortcut checks", ""]
@@ -399,11 +399,11 @@ def _mix_section(m: Mapping[str, Any]) -> list[str]:
         [
             [
                 "not_covered from MultiDoc2Dial (supports + partial removed)",
-                f"{md_nc} ({_pct(md_nc, md_nc + ab_nc)})",
+                f"{md_nc} ({_pct(md_nc, md_nc + fill_nc)})",
             ],
             [
-                "not_covered ABCD-native (assumed-irrelevant MultiDoc2Dial chunks)",
-                f"{ab_nc} ({_pct(ab_nc, md_nc + ab_nc)})",
+                "not_covered filler-native (assumed-irrelevant MultiDoc2Dial chunks)",
+                f"{fill_nc} ({_pct(fill_nc, md_nc + fill_nc)})",
             ],
             [
                 "MultiDoc2Dial not_covered with in-domain chunks (labelled irrelevant, from an "
@@ -428,7 +428,7 @@ def _mix_section(m: Mapping[str, Any]) -> list[str]:
                 "grounded rows whose supports chunk is a gold section the retriever did NOT return",
                 f"{m['gold_injected']} ({_pct(m['gold_injected'], g)})",
             ],
-            ["small_talk from MultiDoc2Dial / ABCD", f"{md_st} / {ab_st}"],
+            ["small_talk from MultiDoc2Dial / filler", f"{md_st} / {fill_st}"],
             [
                 "shown chunks containing a bracketed number (MultiDoc2Dial span-id artifact)",
                 m.get("chunks_with_bracket_numbers", "n/a"),
@@ -449,7 +449,7 @@ def _hold_section(m: Mapping[str, Any]) -> list[str]:
     h = m["hold"]
     out = ["", "## Hold-text reuse (MultiDoc2Dial not_covered targets)", ""]
     out += [
-        "Pool: real ABCD agent turns of the same split with hold / check / escalate phrasing, "
+        "Pool: real filler agent turns of the same split with hold / check / escalate phrasing, "
         "3-20 words, no question, digits, URL, retail / account nouns or names, and a "
         "target under the plain rules (not a macro, not hard-flagged, scored >= min_score when "
         "scored). Pick: seeded hash of the row id into the sorted distinct texts, next text "
@@ -590,8 +590,8 @@ def _open_items(m: Mapping[str, Any]) -> list[str]:
         "A raw URL the model writes fails the eval hard limit `raw_url`; a malformed, unresolved "
         "or not-linkable placeholder fails `bad_link`.",
         "- **Lineage of MultiDoc2Dial not_covered rows** (owner decision): `source` stays "
-        "`multidoc2dial` (the prompt), `license` is the SPDX expression `Apache-2.0 AND MIT` "
-        "(the target is an ABCD hold turn); the ABCD turn id is in `grounded/manifest.json` "
+        "`multidoc2dial` (the prompt), `license` is the SPDX expression of both licences "
+        "(the target is a filler hold turn); its turn id is in `grounded/manifest.json` "
         "`hold_sources` and in the examples above.",
         "",
     ]
@@ -611,7 +611,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0] if __doc__ else None)
     p.add_argument("build_dir", type=Path)
     p.add_argument("out", type=Path)
-    p.add_argument("--title", default="Grounded pilot: variants (task G.4)")
+    p.add_argument("--title", default="Grounded build: variants (task G.4)")
     p.add_argument("--note", action="append", default=[])
     a = p.parse_args(argv)
     write_report(a.build_dir, a.out, title=a.title, notes=a.note)

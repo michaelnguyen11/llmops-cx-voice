@@ -10,15 +10,12 @@ from itertools import islice
 
 from cx_voice.common.config import SourceConfig
 from cx_voice.common.schemas import Conversation
-from cx_voice.data.loaders import abcd, bitext, jira, multidoc2dial, twitter, ubuntu, xlam
+from cx_voice.data.loaders import bitext, jira, multidoc2dial, xlam
 from cx_voice.data.loaders.base import LoaderError
 
 Loader = Callable[[SourceConfig], Iterator[Conversation]]
 
 LOADERS: dict[str, Loader] = {
-    "abcd": abcd.load,
-    "twitter": twitter.load,
-    "ubuntu": ubuntu.load,
     "xlam": xlam.load,
     "bitext": bitext.load,
     "multidoc2dial": multidoc2dial.load,
