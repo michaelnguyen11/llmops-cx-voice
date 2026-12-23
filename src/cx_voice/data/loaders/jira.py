@@ -45,6 +45,7 @@ EXPECTED_MD5: Final = "02f85309d966092ea130ca0797aea795"
 DUMP_SUFFIX: Final = "mongodump-JiraReposAnon.archive"
 DUMP_MAGIC: Final = 0x8199E26D
 END: Final = b"\xff\xff\xff\xff"
+EXTRACT_VERSION: Final = 1
 
 PROJECTS: Final[dict[str, frozenset[str]]] = {
     "MongoDB": frozenset((
@@ -74,13 +75,18 @@ MAX_CODE_LINES: Final = 30
 _CODE = re.compile(r"\{(code|noformat)(?::[^}]*)?\}(.*?)\{\1\}", re.S)
 _QUOTE = re.compile(r"\{quote\}(.*?)\{quote\}", re.S)
 _IMAGE = re.compile(r"!([^!\s][^!\n]*\.(?:png|jpe?g|gif|bmp))(?:\|[^!\n]*)?!", re.I)
-_LEAD_MENTION = re.compile(r"^((?:hi|hello|hey|dear|thanks|thank you)\b)?[\s,]*\[~[^\]\n]*\]", re.I)
+_LEAD_MENTION = re.compile(
+    r"^(?:((?:hi|hello|hey|dear|thanks|thank you)\b)[\s,]*\[~[^\]\n]*\]"
+    r"|[\s,]*\[~[^\]\n]*\][ ,:;.]*(?:- )?)",
+    re.I,
+)
 _MARKUP: Final = (
     (re.compile(r"\{\{(.+?)\}\}"), r"`\1`"),
     (re.compile(r"\{(?:color|panel|anchor)(?::[^}]*)?\}"), ""),
     (re.compile(r"\[([^|\]\n]+)\|(https?://[^\]\s|]+)(?:\|[^\]]*)?\]"), r"\1 (\2)"),
     (re.compile(r"\[(https?://[^\]\s|]+)\]"), r"\1"),
     (re.compile(r"\[\^([^\]\n]+)\]"), r"\1"),
+    (re.compile(r"[ \t]*\\\\[ \t]*(?:\n|$)"), "\n"),  # forced line break
     (re.compile(r"^h[1-6]\.\s*", re.M), ""),
     (re.compile(r"^#+ ", re.M), "1. "),
 )
@@ -99,10 +105,11 @@ _GREETING = re.compile(
     re.M,
 )
 _SIGNOFF = re.compile(
-    r"\n\W*(?i:(?:(?:best|kind|warm|many)\s+)?(?:regards|thanks|thank you|cheers|sincerely|best))"
-    r"[,.! -]*(?:\n+[^\n]{1,40}){0,4}\s*$"
+    r"\n[^\w`\n]*(?i:(?:(?:best|kind|warm|many)\s+)?"
+    r"(?:regards|thanks|thank you|cheers|sincerely|best))"
+    r"[,.! -]*(?:\n+[^\n?`]{1,40}){0,4}\s*$"
 )
-_DASH_NAME = re.compile(rf"\s*(?:\n\s*|\s)[-~\u2013\u2014]+ ?{_NAME}\s*$")
+_DASH_NAME = re.compile(rf"(?:\s*\n\s*|(?<=[.!?)])\s+)[-~\u2013\u2014]+ ?{_NAME}\s*$")
 
 
 # --- archive ----------------------------------------------------------------------------------
@@ -227,9 +234,14 @@ def slim(doc: dict[str, Any]) -> dict[str, Any]:
 
 
 def extract(archive: Path, dest: Path) -> None:
-    """Write ``<tracker>.jsonl`` (commented tickets of :data:`PROJECTS`) for every tracker."""
+    """Write ``<tracker>.jsonl`` (commented tickets of :data:`PROJECTS`) for every tracker.
+
+    ``extracted.json`` marks finished files; bump :data:`EXTRACT_VERSION` when :func:`slim` or the
+    parser changes, so old files are not reused.
+    """
     done = dest / "extracted.json"
-    wanted = json.dumps({name: sorted(keys) for name, keys in PROJECTS.items()})
+    projects = {name: sorted(keys) for name, keys in PROJECTS.items()}
+    wanted = json.dumps({"version": EXTRACT_VERSION, "projects": projects})
     if done.exists() and done.read_text(encoding="utf-8") == wanted:
         return
     parts = {name: (dest / f"{name}.jsonl.part").open("w", encoding="utf-8") for name in PROJECTS}
@@ -377,7 +389,12 @@ def load_tracker(path: Path, tracker: str, cfg: SourceConfig) -> Iterator[Conver
         assigned[row["assignee"]] += 1
         reported[row["reporter"]] += 1
     staff = frozenset(u for u, n in assigned.items() if u and n >= STAFF_MIN_ASSIGNED)
+    done: set[str] = set()
     for row in tickets(path):
+        if row["key"] in done:  # the dump repeats a few tickets
+            drop(SOURCE, "duplicate_ticket")
+            continue
+        done.add(row["key"])
         reporter = row["reporter"]
         if not reporter or reporter in staff or reported[reporter] > CUSTOMER_MAX_REPORTED:
             drop(SOURCE, "reporter_not_customer")

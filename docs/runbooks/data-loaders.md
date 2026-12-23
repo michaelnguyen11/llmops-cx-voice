@@ -54,12 +54,15 @@ so are Sonatype's templated repository requests (`OSSRH`).
 
 - **Roles are inferred.** Authors are pseudonyms, so staff are the people assigned at least five
   commented tickets of a tracker. The customer is a reporter who is not staff and reported at most 20.
+  In about 165 threads the customer also commented on 20 or more other people's tickets, so a few
+  may be staff or partners.
 - **Only two-way support threads.** Product requests are dropped, and the customer must answer a
   staff reply. A thread is cut at the first comment that breaks the dialogue: another customer, a
   second staff member talking over the first, housekeeping, a reply after 90 days, a comment naming
   a colleague, or a staff screenshot or long code block. The counts are `jira.cut_<reason>`.
 - **Names are in the text.** The source masks authors, not comment bodies. The loader removes
-  greeting and sign-off names; redaction must handle the rest. The extracted `<tracker>.jsonl` files
+  greeting and sign-off names; redaction must handle the rest (about 10% of threads still contain a
+  word that was greeted as a name in that ticket). The extracted `<tracker>.jsonl` files
   in the cache are unredacted: keep them on this host.
 - **Rights.** CC BY 4.0 covers the dataset. The rights in individual comments are less clear.
 

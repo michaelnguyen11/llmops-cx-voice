@@ -131,10 +131,13 @@ def test_bare_mention_is_not_a_turn() -> None:
         ("[docs|https://a.b/c]", "docs (https://a.b/c)"),
         ("# one\n# two", "1. one\n1. two"),
         ("h3. Steps", "Steps"),
+        ("one\\\\\ntwo \\\\host\\x", "one\ntwo \\\\host\\x"),
         ("{quote}why?{quote}", "> why?"),
         ("!a b.png|width=3!", "(screenshot)"),
         ("we&#x27;re on it", "we're on it"),
         ("Hi [~acc123], sure", "Hi, sure"),
+        ("[~acc123], can you share the log?", "can you share the log?"),
+        ("[~acc123] - see below", "see below"),
         ("Hey! Now! It works!", "Hey! Now! It works!"),
     ],
 )
@@ -151,6 +154,10 @@ def test_markdown(wiki: str, markdown: str) -> None:
         ("Hi All, it works.", "Hi All, it works."),
         ("It works.\n\nRegards,\nNick Smith\nSupport", "It works."),
         ("It works.\n\n-Nick", "It works."),
+        ("Try:\n```\nif (x) {\n}\n```\n\nThank you,\nNick", "Try:\n```\nif (x) {\n}\n```"),
+        ("It works. - Nick", "It works."),
+        ("Crash on start - Windows", "Crash on start - Windows"),
+        ("Got it.\nThanks!\nWhich version?", "Got it.\nThanks!\nWhich version?"),
         ("Restart the server", "Restart the server"),
         ("Thanks for the log. It shows a crash.", "Thanks for the log. It shows a crash."),
     ],
@@ -187,7 +194,7 @@ def test_load_from_the_archive(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
             ("Apache", [raw_issue("HADOOP-1", talk)]),
             ("MongoDB", issues[:2]),
             ("Sonatype", [raw_issue("OSSRH-1", talk)]),
-            ("MongoDB", [*issues[2:], raw_issue("DOCS-1", talk), raw_issue("SERVER-9", [])]),
+            ("MongoDB", [*issues[1:], raw_issue("DOCS-1", talk), raw_issue("SERVER-9", [])]),
         ]
     )
     monkeypatch.setattr(jira, "cache_dir", lambda: tmp_path)
@@ -196,6 +203,7 @@ def test_load_from_the_archive(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
     convs = list(load_source("jira", CFG))
     assert [c.conversation_id for c in convs] == [f"jira:SERVER-{i}" for i in range(5)]
     assert list(load_source("jira", CFG)) == convs  # from the extracted files
+    assert drop_counts()["jira.duplicate_ticket"] == 2  # SERVER-1, once per load
 
 
 def test_truncated_dump_fails() -> None:
