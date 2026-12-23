@@ -18,6 +18,8 @@ Detected spans are replaced by Faker surrogates (a plausible name, email, phone 
   emails, private IPs.
 * Agent self-introductions ("this is Sarah from ...") map to ``AGENT_PERSONA_NAME``, never to a
   new human name (hard rule: the model never claims to be human; ADR-014).
+* Sources in ``TECHNICAL_SOURCES`` (software support tickets) use :func:`technical_spans` instead:
+  the general detectors read product names, log lines and ticket keys as PII there.
 * Counts only: originals are never logged, stored or put in the report.
 
 Detection is an :class:`Analyzer` (a callable returning :class:`Span` s). The default is Presidio
@@ -34,6 +36,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import hashlib
+import ipaddress
 import logging
 import math
 import multiprocessing
@@ -352,7 +355,9 @@ def _url_has_pii(url: str) -> bool:
     )
 
 
-def resolve(text: str, spans: Iterable[Span]) -> list[Span]:
+def resolve(
+    text: str, spans: Iterable[Span], url_has_pii: Callable[[str], bool] = _url_has_pii
+) -> list[Span]:
     """Pick the spans to replace: PII URLs whole (they outrank what is inside), non-PII URLs left
     intact (nothing inside them is replaced), then higher score, then longer span; sorted."""
     spans = list(spans)
@@ -361,12 +366,12 @@ def resolve(text: str, spans: Iterable[Span]) -> list[Span]:
         for s in spans
         if s.entity == URL
         and _URL_RX.fullmatch(text[s.start : s.end])
-        and not _url_has_pii(text[s.start : s.end])
+        and not url_has_pii(text[s.start : s.end])
     ]
     cand = [
         Span(URL, s.start, s.end, 1.0) if s.entity == URL else s
         for s in spans
-        if s.entity != URL or _url_has_pii(text[s.start : s.end])
+        if s.entity != URL or url_has_pii(text[s.start : s.end])
     ]
     cand = [
         c
@@ -591,6 +596,7 @@ class Surrogates:
             if key not in self._map:
                 default = "first_name" if i == 0 else "last_name"
                 self._map[key] = self._name_token(self._kinds.get(norm, default), norm)
+                self.issued.add(self._map[key])
             out.append(self._map[key])
         return " ".join(out)
 
@@ -792,12 +798,16 @@ def _drop_field_labels(text: str, spans: list[Span]) -> list[Span]:
 class _Detector:
     """Cached detection: the analyzer runs once per distinct string."""
 
-    def __init__(self, analyzer: Analyzer):
+    def __init__(self, analyzer: Analyzer, *, technical: bool = False):
         self._analyzer = analyzer
+        self.technical = technical
         self._cache: dict[str, list[Span]] = {}
 
     def spans(self, text: str) -> list[Span]:
-        if text not in self._cache:
+        if text not in self._cache and self.technical:
+            found = technical_spans(text, self._analyzer(text))
+            self._cache[text] = resolve(text, found, _technical_url_has_pii)
+        elif text not in self._cache:
             found = _drop_field_labels(text, self._analyzer(text))
             found = _fix_possessive_location(text, found)
             self._cache[text] = resolve(text, [*found, *regex_spans(text)])
@@ -1122,6 +1132,281 @@ def known_names() -> frozenset[str]:
     return frozenset(names - COMMON_WORD_NAMES - LEXICON_STOPWORDS)
 
 
+@functools.cache
+def known_surnames() -> frozenset[str]:
+    """Casefolded ASCII last names from Faker's ``NAME_LOCALES``; many are everyday words, so use
+    them only next to other evidence of a name."""
+    import importlib
+
+    names: set[str] = set()
+    for loc in NAME_LOCALES:
+        provider = importlib.import_module(f"faker.providers.person.{loc}").Provider
+        names.update(n.casefold() for n in getattr(provider, "last_names", ()) if n.isascii())
+    return frozenset(names - COMMON_WORD_NAMES)
+
+
+# --- technical text --------------------------------------------------------------------------
+
+TECHNICAL_SOURCES = frozenset({"jira"})
+"""Sources of software support tickets: stack traces, logs, ticket keys and product names."""
+
+
+def _words(text: str) -> frozenset[str]:
+    return frozenset(text.split())
+
+
+TECHNICAL_NAMES = _words(
+    """
+    ada aurora bas catalina chad conan conn crystal danish dev dex don florence german geronimo
+    gerrit guy hudson india israel ivy jackson jade jan jasper job jordan julia kingston lot man
+    mar maven max paris pascal phoenix roman ruby sad santiago sep sierra sofia sydney travis
+    vienna virginia
+    """
+)
+"""First names that mostly mean something else in tickets (months, words, software, places):
+replaced only with a known surname."""
+
+TICKET_NAMES = _words(
+    """
+    akira amit asya benoit bernie deepak didier dima dmitri dmitry doug eliot ernie gerry jörg
+    kiran kris matt neal oren rajendra rob sergey vitaly yoav zbynek
+    """
+)
+"""First names common in the tickets that Faker's lists lack."""
+
+_NOT_A_CALLED_NAME = _words(
+    """
+    aborted additional after again all also and any artifactory as at atlassian bamboo best
+    bitbucket but cheers clarification closed confluence crowd crucible dear docker done edit
+    error everybody everyone false fisheye fixed folks for github gitlab greetings guys hello hey
+    hi hiya how however if in is it java jenkins jfrog jira key linux madam mine mongo mongodb
+    mysterious nexus no none note notes null oh ok okay on please python regards reproduced
+    reproduction resolved shell similar sir so sonatype sorry sourcetree stash steps strange
+    support sure team thank thanks thanx the there this thks thx to trace true ubuntu
+    unfortunately unknown update we well what windows workaround yes you
+    """
+)
+"""Words that stand where a called or signing name would, or inside a name-like span."""
+
+_FENCE = re.compile(r"```.*?(?:```|\Z)|`[^`\n]+`", re.S)
+_NAME_TOKEN = re.compile(r"[^\W\d_a-z][^\W\d_]*(?:['\u2019-][^\W\d_]+)*")
+_TEXT_NAME = re.compile(
+    r"(?<![\w./\\@:-])(?P<first>[A-Z][a-z]{2,})(?: (?P<last>[A-Z][\w'-]+))?(?![\w/\\(=-]|[.:]\w)"
+)
+_CAP = r"[^\W\d_a-z][^\W\d_]*[^\W\d_A-Z]"  # "Matt", "KaiJun", "Jörg"
+_CALLED_NAMES = (
+    # "Thanks Rusi!", "Sorry, Kris.", "Thank you, Ernie for your effort"
+    re.compile(
+        r"\b(?i:hi|hello|hey|hallo|hola|ola|dear|thanks|thank you|thx|thanx|sorry|ok)[ ,]+"
+        rf"(?P<id>{_CAP}(?: {_CAP})?)(?=\s*(?:[,.!?:;\n-]|$| for\b))"
+    ),
+    # "Regards, Jaap", "Thanks in advance,\nRomain"
+    re.compile(
+        r"\b(?i:regards|greetings|cheers|sincerely|br|thanks|thank you|thanx|thx|advance|again)"
+        rf"[ ,.!]*\n*[ -]*(?P<id>{_CAP}(?: {_CAP})?)[ .]*(?=\n|$)"
+    ),
+    # "Roshan,\n\nWhen this problem ..." opens the turn
+    re.compile(rf"\A(?P<id>{_CAP}(?: {_CAP})?) ?, *(?=\n)"),
+    # the last line is only a name
+    re.compile(rf"\n[ -]*(?P<id>{_CAP}(?: {_CAP})?)[ .]*\Z"),
+)
+_GIT_AUTHOR = re.compile(
+    r"(?P<id>[A-Z][\w'-]+(?: [A-Z][\w'.-]*)+)(?: [(\[]\w+[)\]])?\"? ?<[\w.+-]+@"
+)
+_MENTION = re.compile(
+    r"(?<![\w.+@/-])@(?P<user>[A-Za-z][\w-]*(?:\.[A-Za-z]\w*)*)(?P<last> [A-Z][\w'-]+)?"
+    r"(?![\w/(-]|\s*(?:=|\|\|))"  # a path, a call or a Ruby variable
+)
+_MENTION_BEFORE = re.compile(
+    r"(?:^|\n|\b(?:hi|hello|hey|thanks|thank you|cc|by|from|and))[\s,:]*$", re.I
+)
+_MENTION_AFTER = re.compile(r" |[,:!?]|\n\n|$")
+_ANNOTATIONS = _words(
+    """
+    after author autowired before component deprecated entity id ignore override param return see
+    since suppresswarnings test transactional
+    """
+)
+_URL_USERINFO = re.compile(
+    r"\b[a-z][a-z+]*://(?P<id>[^\s:/@<>\"'$*{\[]+(?::[^\s/<>\"'$*{]+)?)@(?=[\w.-])", re.I
+)
+_HOME_DIR = re.compile(r"(?:/home/|/Users/|\b[A-Z]:\\{1,2}Users\\{1,2})(?P<id>[A-Za-z][\w.-]*\w)")
+_GENERIC_USERS = _words(
+    """
+    admin administrator app apps artifactory atlassian bamboo bar build centos confluence data
+    default deploy dev ec2-user example foo gentoo git help hg info jboss jenkins jira master me
+    mongo mongodb name nexus no-reply noreply notifications opt owner pass password postmaster
+    public pwd reply root runner sales shared ssh support test tomcat travis ubuntu user username
+    users usr vagrant web www www-data you your
+    """
+)
+"""User names, mailboxes and placeholders that identify no person."""
+_IP_IS_VERSION = re.compile(r"(?:\brv:|\bv|\bversion:?\s*|[\w)]/|[-_])$", re.I)
+_PHONE_FORMATTED = re.compile(r"(?<![\w.+(-])\+\d[\d ().-]{7,}\d(?![\w.:])")
+_PHONE_LABELLED = re.compile(
+    r"\b(?:phone|tel|telephone|mobile|cell|fax|whatsapp)\b[^\d\n+(]{0,12}"
+    r"(?P<id>[+(]?\d[\d ().-]{5,}\d)(?!\w)",
+    re.I,
+)
+_CARD_BEFORE = re.compile(r"\bcard\b[^\d\n]{0,20}$", re.I)
+_SHARED_FILE_URL = re.compile(r"//(?:docs|drive)\.google\.com/|//(?:www\.)?dropbox\.com/", re.I)
+_URL_SECRET = re.compile(
+    r"[?&;](?:user|username|email|e-mail|mail|token|access_token|session|sid|auth|api_?key|"
+    r"password|sig|signature)=",
+    re.I,
+)
+
+
+def ticket_names() -> frozenset[str]:
+    return known_names() | TICKET_NAMES
+
+
+def _code_ranges(text: str) -> list[tuple[int, int]]:
+    return [m.span() for m in _FENCE.finditer(text)]
+
+
+def _technical_url_has_pii(url: str) -> bool:
+    """Issue, commit and documentation links stay; emails, secrets and shared files do not."""
+    return any(rx.search(url) for rx in (_EMAIL_RX, _URL_SECRET, _SHARED_FILE_URL))
+
+
+def _ner_name(text: str, span: Span) -> Span | None:
+    """The person name an NER span starts with, if the name lexicon agrees with the model."""
+    words: list[re.Match[str]] = []
+    for m in re.finditer(r"\S+", text[span.start : span.end].split("\n")[0]):
+        word = m[0].strip(_TOKEN_EDGE).removesuffix("'s")
+        if not _NAME_TOKEN.fullmatch(word) or (len(word) > 1 and word.isupper()):
+            break
+        words.append(m)
+    if not words or any(w[0].strip(_TOKEN_EDGE).casefold() in _NOT_A_CALLED_NAME for w in words):
+        return None
+    keys = [w[0].strip(_TOKEN_EDGE).removesuffix("'s").casefold() for w in words]
+    ambiguous = keys[0] in TECHNICAL_NAMES | COMMON_WORD_NAMES
+    if keys[0] not in ticket_names() or ambiguous:
+        named = ambiguous or keys[0] not in NON_NAME_WORDS
+        if len(keys) < 2 or not named or keys[-1] not in known_surnames():
+            return None
+        if span.entity == LOCATION:  # "New York"
+            return None
+    # not the start of an identifier ("Max.java", "Chris_1")
+    first, last = words[0], words[-1]
+    start = span.start + first.start() + len(first[0]) - len(first[0].lstrip(_TOKEN_EDGE))
+    end = span.start + last.start() + len(last[0].rstrip(_TOKEN_EDGE).removesuffix("'s"))
+    if re.match(r"[\w/\\(=]|[.:]\w", text[end:]) or re.search(r"[\w./\\@]$", text[:start]):
+        return None
+    return Span(PERSON, start, end, span.score)
+
+
+def _called_names(text: str) -> list[Span]:
+    """Names given away by their place: called ("Thanks Rusi!") or signing."""
+    return [
+        s
+        for rx in _CALLED_NAMES
+        for s in _group_spans(rx, PERSON, text, 0.9)
+        if not any(
+            w in _NOT_A_CALLED_NAME or w in NON_NAME_WORDS
+            for w in text[s.start : s.end].casefold().split()
+        )
+    ]
+
+
+def _text_names(text: str) -> list[Span]:
+    """Known first names the model missed, with the surname when it is known too."""
+    out = []
+    for m in _TEXT_NAME.finditer(text):
+        first, last = m["first"].casefold(), (m["last"] or "").casefold()
+        with_last = last in known_surnames() - _NOT_A_CALLED_NAME  # "Job Jenkins"
+        if first in ticket_names() and (with_last or first not in TECHNICAL_NAMES):
+            out.append(Span(PERSON, m.start(), m.end("last" if with_last else "first"), 0.8))
+    return out
+
+
+def _mentions(text: str) -> list[Span]:
+    """``@name`` of a person, not a Java annotation, Ruby variable or npm scope."""
+    out = []
+    for m in _MENTION.finditer(text):
+        user, end = m["user"], m.end("user")
+        known = user.split(".")[0].casefold() in ticket_names() | COMMON_WORD_NAMES
+        greeted = _MENTION_BEFORE.search(text[: m.start()]) and _MENTION_AFTER.match(text, end)
+        if user.casefold() in _ANNOTATIONS or not (known or greeted):
+            continue
+        last = (m["last"] or "").strip().casefold()
+        if last and (last in known_surnames() or re.match(r"[,.!?:]|\n|$", text[m.end() :])):
+            end = m.end()
+        out.append(Span(HANDLE, m.start(), end, 0.9))
+    return out
+
+
+def _public_ip(text: str, span: Span) -> bool:
+    try:
+        ip = ipaddress.ip_address(text[span.start : span.end])
+    except ValueError:
+        return False
+    if re.search(r"[\w.]$", text[: span.start]):  # inside a longer version
+        return False
+    port = re.match(r":\d", text[span.end :])
+    version = _IP_IS_VERSION.search(text[max(0, span.start - 12) : span.start])
+    small = ip.version == 4 and max(ip.packed) < 32  # "Rails 5.2.4.1"
+    return ip.is_global and (port is not None or not (version or small))
+
+
+def _personal_email(value: str) -> bool:
+    user, _, host = value.casefold().rpartition("@")
+    tld = host.rsplit(".", 1)[-1]
+    shared = any(part in _GENERIC_USERS for part in (user, *re.split(r"[-_.]", user)))
+    return len(tld) > 1 and tld.isalpha() and not shared and not host.startswith("example.")
+
+
+def technical_spans(text: str, ner: Iterable[Span] = ()) -> list[Span]:
+    """PII in a software support ticket.
+
+    Everywhere, code included: emails, credentials in URLs, home-directory user names, public IPs
+    and the names in git author lines. Outside code only: names (the lexicon must confirm what NER
+    found), mentions, labelled or ``+`` phone numbers, card numbers and street addresses. Ticket
+    keys, versions, timestamps, plain numbers, private IPs and place names are kept.
+    """
+    ner = list(ner)
+    spans = [
+        s
+        for s in _whole_spans(_EMAIL_RX, EMAIL, text, 0.95)
+        if _personal_email(text[s.start : s.end])
+    ]
+    for rx in (_URL_USERINFO, _HOME_DIR):
+        for s in _group_spans(rx, USERNAME, text, 0.97):
+            if not all(w in _GENERIC_USERS for w in text[s.start : s.end].casefold().split(":")):
+                spans.append(s)
+    for s in _group_spans(_GIT_AUTHOR, PERSON, text, 0.97):
+        if not _NOT_A_CALLED_NAME & set(text[s.start : s.end].casefold().split()):
+            spans.append(s)
+    spans += [s for s in ner if s.entity == IP and _public_ip(text, s)]
+    logins = [m.start() for m in _URL_USERINFO.finditer(text)]  # replace the login, not the URL
+    spans += [s for s in _whole_spans(_URL_RX, URL, text, 0.7) if s.start not in logins]
+
+    prose = [n for s in ner if s.entity in _CASED_ENTITIES if (n := _ner_name(text, s))]
+    prose += _text_names(text) + _called_names(text) + _mentions(text)
+    prose += _whole_spans(_PHONE_FORMATTED, PHONE, text, 0.8)
+    prose += _group_spans(_PHONE_LABELLED, PHONE, text, 0.8)
+    prose += [s for s in ner if s.entity == CREDIT_CARD and _CARD_BEFORE.search(text[: s.start])]
+    prose += [
+        s
+        for rx in (_ADDRESS, _ADDRESS_FOREIGN)
+        for s in _whole_spans(rx, ADDRESS, text, 0.9)
+        if "\n" not in text[s.start : s.end]
+    ]
+    code = _code_ranges(text)
+    return spans + [s for s in prose if all(s.end <= a or s.start >= b for a, b in code)]
+
+
+def _technical_names(originals: Iterable[tuple[str, str]]) -> re.Pattern[str] | None:
+    """Exact-case match of every person name found in the conversation and of its parts."""
+    names = {v for entity, v in originals if entity == PERSON}
+    names |= {t for v in names for t in _name_tokens(v) if t.casefold() not in TECHNICAL_NAMES}
+    if not names:
+        return None
+    body = "|".join(map(re.escape, sorted(names, key=lambda n: (-len(n), n))))
+    return re.compile(rf"(?<![\w./\\@-])(?:{body})(?![\w/\\(=-]|[.:]\w)")
+
+
 _CASED_ENTITIES = frozenset({PERSON, LOCATION})
 
 
@@ -1141,7 +1426,7 @@ def _literal_part(entity: str, v: str, ci_keys: frozenset[str]) -> str:
     if len(v) < 4:
         return body
     one_word = entity in _CASED_ENTITIES and len(v.split()) == 1
-    if one_word and v != v.lower() and not (entity == PERSON and norm in known_names()):
+    if one_word and v != v.lower() and not (entity == PERSON and norm in ticket_names()):
         # any casing but the all-lowercase one ("BhanuShankar" still matches "Bhanushankar")
         return f"(?!{re.escape(v.lower())}(?!\\w))(?i:{body})"
     return f"(?i:{body})"
@@ -1167,8 +1452,14 @@ class _Redactor:
     def __init__(self, det: _Detector, sur: Surrogates, got: _Collected):
         self._det = det
         self._sur = sur
+        self._url_has_pii = _technical_url_has_pii if det.technical else _url_has_pii
+        self._sweep_spans = technical_spans if det.technical else sweep_spans
         self._entity = {k: e for k, (e, _) in got.originals.items()}
-        self._literal = _literal_regex(got.originals.values(), frozenset(got.ci_keys))
+        self._literal = (
+            _technical_names(got.originals.values())
+            if det.technical
+            else _literal_regex(got.originals.values(), frozenset(got.ci_keys))
+        )
         self.counts: Counter[str] = Counter()
         self.sweep: Counter[str] = Counter()
         self.self_name = 0
@@ -1176,12 +1467,15 @@ class _Redactor:
     def __call__(self, text: str, _agent: bool = False) -> str:
         spans = list(self._det.spans(text))
         if self._literal is not None:
+            code = _code_ranges(text) if self._det.technical else []
             for m in self._literal.finditer(text):
-                ent = self._entity.get(_norm(m.group(0)))
+                if any(a < m.end() and m.start() < b for a, b in code):
+                    continue
+                ent = PERSON if self._det.technical else self._entity.get(_norm(m.group(0)))
                 if ent is not None:
                     spans.append(Span(ent, m.start(), m.end(), LITERAL_SCORE))
         spans = _trim_brands(text, spans)
-        text = self._replace(text, resolve(text, spans), count=True)
+        text = self._replace(text, resolve(text, spans, self._url_has_pii), count=True)
         return self._sweep(text)
 
     def _replace(self, text: str, spans: list[Span], *, count: bool) -> str:
@@ -1210,7 +1504,7 @@ class _Redactor:
         keep = self._protected(text)
         hits = [
             s
-            for s in resolve(text, sweep_spans(text))
+            for s in resolve(text, self._sweep_spans(text), self._url_has_pii)
             if all(s.end <= a or s.start >= b for a, b in keep)
         ]
         return self._replace(text, hits, count=False)
@@ -1230,7 +1524,10 @@ def redact_conversation(
     ``seed`` must be the dataset seed (``data.split.seed``). With ``surrogates: false`` spans
     become ``<ENTITY>`` placeholders. ``analyzer`` defaults to Presidio.
     """
-    det = _Detector(analyzer if analyzer is not None else default_analyzer())
+    det = _Detector(
+        analyzer if analyzer is not None else default_analyzer(),
+        technical=conv.source in TECHNICAL_SOURCES,
+    )
     got = _collect(conv, det)
     sur = Surrogates(
         faker if faker is not None else _new_faker(),

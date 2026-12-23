@@ -42,6 +42,26 @@ A sweep hit is a PHONE only with a leading `+` or `(`, or next to a phone keywor
 
 Only an agent turn can trigger the persona mapping, and only in the agent's first two turns, never for a possessive ("Maria's agent") and never for a name a customer used earlier. A customer's "Sarah Jones" is not captured by an agent "Sarah".
 
+## Technical sources (`jira`)
+
+The detectors above read support tickets badly: products become people (`Mongo`, `Jira`), `::` an IP
+address, log timestamps phone numbers, ticket keys order ids. Sources in `TECHNICAL_SOURCES` use
+`technical_spans` instead.
+
+- **Everywhere, code included:** personal emails, logins in URLs (`https://user:pass@host`; the rest
+  of the URL stays), user names in home directories, public IPs, the names in `Name <email>` lines,
+  and links to shared files (Google Drive, Dropbox) or with a token.
+- **Outside code only:** names, `@mentions`, phone numbers with `+` or a label, card numbers after
+  "card", and street addresses.
+- **A name needs evidence besides the model:** a known first name (`ticket_names()`), or its place in
+  the text ("Thanks Rusi!", a signature, a name alone on the first or last line). It is then replaced
+  in the whole thread, in the same casing.
+- **Kept:** ticket keys, versions, timestamps, plain numbers, private IPs, shared mailboxes
+  (`support@`), place names, and first names that are mostly something else (`TECHNICAL_NAMES`:
+  Ruby, Jan, Hudson), unless a known surname follows.
+- **Known misses:** unusual names in mid-sentence, lowercase names, initials ("JC"), names in code
+  comments, and account names in repository URLs.
+
 ## Known misses and false positives
 
 - Misses: lowercase or rare names ("my name is priya"), non-English and non-US addresses, ids without a keyword or prefix, names inside URLs.
