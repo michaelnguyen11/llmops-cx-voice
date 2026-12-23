@@ -1,7 +1,7 @@
 # Data loaders (task 1.1, FR-D1)
 
 `cx_voice.data.loaders.load_source(name, cfg, limit=None)` yields `Conversation` rows lazily for
-`abcd`, `twitter`, `ubuntu`, `xlam` and `bitext`. `cfg` is the `SourceConfig` from
+`abcd`, `twitter`, `ubuntu`, `jira`, `xlam`, `bitext` and `multidoc2dial`. `cfg` is the `SourceConfig` from
 `configs/data/*.yaml`. Needs the `data` extra (`uv sync --extra dev --extra data`); host code only,
 no swift/vllm imports.
 
@@ -19,6 +19,7 @@ for conv in load_source("bitext", cfg.sources["bitext"], limit=5): ...
 | abcd | `raw.githubusercontent.com` at a pinned commit, cached in `$HF_HOME/cx-voice/abcd/`, sha256 checked | 120 MB JSON, read whole (about 1 GB RAM). `action` entries become `tool` turns. Licence MIT (config) |
 | twitter, bitext | HF `datasets` streaming | |
 | ubuntu | HF mirror `rojagtap/ubuntu_dialogs_corpus` (named in the config, read as named) | the canonical id is a loading script that `datasets` no longer runs. Licence `unknown` (see below) |
+| jira | Zenodo record 15719919 (5.8 GB zip, md5 checked), cached in `$HF_HOME/cx-voice/jira/` | Zenodo throttles one connection to about 1.5 MB/s, so the first download takes about an hour; extracting takes about 2 minutes, later runs about 10 seconds. Licence CC BY 4.0 (dataset) |
 | xlam | HF `datasets` streaming | **gated**: accept the terms on the dataset page with the `HF_TOKEN` account |
 
 `HF_TOKEN` is read from the environment by `huggingface_hub`; it is never printed. `language` is
@@ -44,6 +45,23 @@ configs/data/grounded-pilot.yaml` (about 4 minutes; set `HF_ORG` and `CXV_JUDGE_
   with a small `limit`.
 - Licence: the original corpus is tagged `license:unknown`; the mirror's MIT tag cannot relicense
   it. The config says `unknown` explicitly.
+
+## Jira: which tickets, roles and names
+
+Public tickets of four software vendors (`jira.PROJECTS`): MongoDB, Atlassian, JFrog and Sonatype
+Nexus. Red Hat, Qt, Spring and Apache are left out (mostly developers talking to developers), and
+so are Sonatype's templated repository requests (`OSSRH`).
+
+- **Roles are inferred.** Authors are pseudonyms, so staff are the people assigned at least five
+  commented tickets of a tracker. The customer is a reporter who is not staff and reported at most 20.
+- **Only two-way support threads.** Product requests are dropped, and the customer must answer a
+  staff reply. A thread is cut at the first comment that breaks the dialogue: another customer, a
+  second staff member talking over the first, housekeeping, a reply after 90 days, a comment naming
+  a colleague, or a staff screenshot or long code block. The counts are `jira.cut_<reason>`.
+- **Names are in the text.** The source masks authors, not comment bodies. The loader removes
+  greeting and sign-off names; redaction must handle the rest. The extracted `<tracker>.jsonl` files
+  in the cache are unredacted: keep them on this host.
+- **Rights.** CC BY 4.0 covers the dataset. The rights in individual comments are less clear.
 
 ## Dropped rows
 
