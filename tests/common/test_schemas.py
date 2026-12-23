@@ -52,6 +52,20 @@ def test_conversation_ok() -> None:
     assert c.turns[1].role == "agent"
 
 
+def test_jira_is_a_source() -> None:
+    row = {
+        "conversation_id": "jira:SERVER-42",
+        "source": "jira",
+        "license": "CC-BY-4.0",
+        "language": "en",
+        "turns": [{"role": "customer", "text": "mongod exits"}, {"role": "agent", "text": "logs?"}],
+    }
+    assert Conversation.model_validate(row).source == "jira"
+    assert SFTRow.model_validate(_sft(id="jira:SERVER-42#1", source="jira")).source == "jira"
+    with pytest.raises(ValidationError):
+        Conversation.model_validate({**row, "conversation_id": "abcd:42"})  # prefix != source
+
+
 @pytest.mark.parametrize(
     "patch",
     [

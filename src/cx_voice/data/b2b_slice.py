@@ -17,8 +17,7 @@ B2C item, while a train filter must not drop good rows). Only ``voice`` eval ite
 (tool and ``slop_negative`` items are not voice style). The files are generated, never edited by
 hand::
 
-    python -m cx_voice.data.b2b_slice --input eval-v3.jsonl --input sft/test.jsonl \\
-        --out resources/eval_slices
+    python -m cx_voice.data.b2b_slice --input eval-v3.jsonl --out resources/eval_slices
 
 Each output file ``b2b-<name>.ids`` (:func:`slice_name`) starts with ``#`` header lines
 (generator, input name and sha256, rule version, counts per source) and then one id per line, in
