@@ -115,7 +115,52 @@ def test_thread_is_cut_where_the_dialogue_breaks(bad: dict[str, Any], reason: st
 
 def test_one_way_ticket_is_dropped() -> None:
     assert convert(comment("cust", "Any news?"), comment("sam", "Duplicate of SERVER-2.")) is None
-    assert drop_counts() == {"jira.no_dialogue": 1}
+    assert drop_counts() == {"jira.cut_ticket_admin": 1, "jira.no_dialogue": 1}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "I'm closing this issue for now.",
+        "Please reopen if it happens again.",
+        "Please create a support ticket at https://support.atlassian.com.",
+        "The SERVER project is for reporting bugs.",
+        "This is a duplicate of SERVER-2.",
+        "I've added it to our backlog.",
+        "In code review.",
+        "Scope the query. Closed by 6591de929defcbef71ff5a9862338d2bd820eb05.",
+    ],
+)
+def test_ticket_admin_ends_the_thread(body: str) -> None:
+    conv = convert(comment("sam", "Which version?"), comment("cust", "4.2"), comment("sam", body))
+    assert conv is not None and len(conv.turns) == 3
+    assert drop_counts() == {"jira.cut_ticket_admin": 1}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "We put out a fix this morning to resolve the issue.",
+        "It throws a duplicate key error; close the cursor and reopen the connection.",
+        "The cursor leaks because it was closed twice.",
+        "Add them to the jira-users user group, then drag the story to the backlog.",
+    ],
+)
+def test_technical_replies_are_not_ticket_admin(body: str) -> None:
+    conv = convert(comment("sam", body), comment("cust", "Thanks"))
+    assert conv is not None and conv.turns[1].text == body
+
+
+def test_only_a_quick_follow_up_belongs_to_the_reply() -> None:
+    def at(minute: int, author: str, body: str) -> dict[str, Any]:
+        return {**comment(author, body), "created": f"2020-01-02T10:{minute:02d}:00.000+0000"}
+
+    start = [at(0, "sam", "Which version?"), at(1, "cust", "4.2"), at(2, "sam", "Try 4.4.")]
+    quick = convert(*start, at(12, "sam", "Or 4.6."))
+    late = convert(*start, at(13, "sam", "Any news?"))
+    assert quick is not None and quick.turns[-1].text == "Or 4.6."
+    assert late is not None and late.turns[-1].text == "Try 4.4."
+    assert drop_counts() == {"jira.cut_staff_follow_up": 1}
 
 
 def test_bare_mention_is_not_a_turn() -> None:

@@ -11,6 +11,8 @@ bodies stay unredacted there, as in the source.
 - The first turn is the summary and description, then the comments in order. A thread is kept up to
   the first comment that breaks the dialogue (:func:`_stop_reason`), so every kept turn follows the
   real one before it.
+- Replies about running the tracker (closing, sending elsewhere, duplicates, code review) and a
+  staff comment added well after the previous one are such breaks: they are not support answers.
 - Names typed inside the text are **not** masked in the source. Greeting and sign-off names are
   removed here (:func:`strip_names`); redaction must handle the rest.
 - Only support dialogues are kept: no product requests (:data:`REQUEST_TYPES`), and the customer
@@ -70,6 +72,8 @@ STAFF_MIN_ASSIGNED: Final = 5
 CUSTOMER_MAX_REPORTED: Final = 20
 MAX_REPLY_GAP: Final = timedelta(days=90)
 """A staff comment later than this after the turn before it is housekeeping, not a reply."""
+MAX_FOLLOW_UP: Final = timedelta(minutes=10)
+"""Staff comments in a row are one reply when posted within this; a later one stands alone."""
 MAX_CODE_LINES: Final = 30
 
 _CODE = re.compile(r"\{(code|noformat)(?::[^}]*)?\}(.*?)\{\1\}", re.S)
@@ -94,6 +98,34 @@ _BOT = re.compile(
     r"^\W*(?:author:|\{?'?username|branch:|message:|commit\b|pull request\b)|githook"
     r"|this is a bulk update|\bbulk clos|(?:has not|have not|hasn't) been updated (?:for|in) "
     r"|automatically (?:closed|generated)|^\W*\{panel",
+    re.I,
+)
+_TICKET_ADMIN = re.compile(  # closing, sending elsewhere, duplicates, code review
+    r"\bclos(?:e|ed|ing) (?:off |out )?(?:this|the|your|it)\b"
+    r"(?: (?:issue|ticket|bug|report|case|jira|one|out|off|as|for now|since|because|down)\b"
+    r"|[.,!]|$)"
+    r"|\bresolv(?:e|ed|ing) (?:this|the|your) (?:ticket|bug|report|case|issue as)\b"
+    r"|\bresolv(?:e|ed|ing) (?:this|it) as\b|\b(?:i'll|i will|i am|i'm) resolv(?:e|ing) this\b"
+    r"|\b(?:issue|ticket|bug|this) (?:is|has been|was|will be|can be) (?:now )?"
+    r"(?:closed|resolved as)\b"
+    r"|\bmark(?:ing|ed)? (?:this|it)(?: \w+)? as\b|\bwon'?t ?fix\b"
+    r"|\bi'?ll (?:go ahead and )?close\b"
+    r"|\bre-?open(?:ing|ed)?\b(?! (?:the )?(?:connection|file|browser|app|window))"
+    r"|\b(?:project|tracker|system|jira|forum|place|site) is (?:\w+ )?"
+    r"(?:for|intended|meant|reserved|only)\b"
+    r"|\b(?:mongodb user|google|discussion) ?groups?\b|\bgroups\.google\b|\bmongodb-user\b"
+    r"|\b(?:community|support|developer|our|user|the) forums?\b|\bstack ?(?:overflow|exchange)\b"
+    r"|\bserver ?fault\b|\bmailing list\b|\batlassian answers\b|\banswers\.atl\w+"
+    r"|\bcommunity\.\w+\.(?:com|org)\b|\bsupport\.(?:atlassian|mongodb|sonatype|jfrog)\b"
+    r"|\b(?:support|sales)@"
+    r"|\bsupport (?:ticket|request|case|team|engineer|channel|contract|portal|issue)s?\b"
+    r"|\b(?:contact|email|ask) (?:our |the )?(?:\w+ )?support\b"
+    r"|\bduplicat(?:e|es|ed|ing) (?:of|by|with|issue|ticket|to)\b|\bdup of\b"
+    r"|\b(?:a|is|likely|possible|as) (?:a )?(?:dup|dupe|duplicate)\b"
+    r"(?! \w*(?:key|id|index|name|value))"
+    r"|\b(?:watch|vote)\b[^.\n]{0,40}\b(?:issue|ticket|updates|[A-Z]+-\d+)\b"
+    r"|\b(?:our|team'?s) backlog\b|\btriag"
+    r"|\bcode ?review\b|\bgerrit|\bclosed (?:by|in|via) [0-9a-f]{7}",
     re.I,
 )
 
@@ -328,10 +360,15 @@ def _stop_reason(
     body = comment["body"]
     if _BOT.search(body):
         return "housekeeping"
+    if _TICKET_ADMIN.search(body):
+        return "ticket_admin"
     if last and last["role"] == "agent" and last["author"] != comment["author"]:
         return "staff_to_staff"
-    if _when(comment["created"]) - _when(since) > MAX_REPLY_GAP:
+    gap = _when(comment["created"]) - _when(since)
+    if gap > MAX_REPLY_GAP:
         return "late_reply"
+    if last and last["role"] == "agent" and gap > MAX_FOLLOW_UP:
+        return "staff_follow_up"
     if "[~" in _LEAD_MENTION.sub("", body, count=1):
         return "names_a_colleague"
     if _IMAGE.search(body) or _long_code(body):
