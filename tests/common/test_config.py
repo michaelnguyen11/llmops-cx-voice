@@ -648,10 +648,10 @@ def test_plain_v1_config_hashes_and_store_keys_are_unchanged() -> None:
     assert config_hash(cfg) == "a758d4026c78"
     # the sample key also hashes the score.py and schemas.py sources (task 1.7 added
     # StoredOnlyJudge, task 3.2 the SFT tool rows, G.11 the splits.py source, 1.6 the calls in voice
-    # histories); the sample stage
+    # histories, 1.1 the jira source); the sample stage
     # is never cached (the key is only recorded), so a new value reuses nothing
     assert _sample_key("a" * 64, cfg) == (
-        "2ab18e7440d404d6b797d8dc21323bce9aad46e16d3c195911fdc44333d49db2"
+        "8d513af27b55dd2df3a65abb05f4329a4a56305ccd37dd0640e9f2bad011d1ee"
     )
     assert score_run_name(cfg) == "judge-d4828ac42a866e8a"
     assert legacy_score_run_name(cfg) == "aff1052e54b2"
