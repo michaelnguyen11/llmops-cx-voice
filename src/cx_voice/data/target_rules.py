@@ -115,7 +115,8 @@ _ADVERB = (
 )
 _NOT_PRODUCT = (  # the customer's code, a test, or the ticket itself
     r" my\b| your (?:code|quer|program|test|example|sample)"
-    r"| (?:(?:the|this|that|an?)(?: [\w']+)? )?(?:ticket|issue|bug|summary|title|subject|description|comment)\b"
+    r"| (?:(?:the|this|that|an?)(?: [\w']+)? )?"
+    r"(?:ticket|issue|bug|summary|title|subject|description|comment)\b"
     r"| (?-i:[A-Z]{2,}-\d)|" + _REST + r"\b(?:my test|test program|bugs to fix)\b"
 )
 _ON_TICKET = (
