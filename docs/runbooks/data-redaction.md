@@ -62,7 +62,8 @@ address, log timestamps phone numbers, ticket keys order ids. Sources in `TECHNI
   Ruby, Jan, Hudson), unless a known surname follows.
 - **Known misses:** unusual names in mid-sentence, lowercase names, initials ("JC"), names in code
   comments, account names in repository URLs, national phone numbers without a label outside the US
-  shape, and passwords without a digit or a label.
+  shape, passwords without a digit or a label, and passwords
+  that contain `$` or brackets.
 
 ## Known misses and false positives
 

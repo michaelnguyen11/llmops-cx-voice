@@ -964,6 +964,8 @@ def ticket(text: str, found: dict[str, str] | None = None) -> str:
         "Clone git@bitbucket.org:x/y.git or write to support@acme.com",
         "See https://github.com/a/b/commit/3b42ad598aa011223344 and https://a.b/browse/CONF-47480",
         "String password = getPassword1(); token: ${TOKEN1}",
+        "From San Francisco, on Debian Jessie with SDK 1.11.68.1",
+        "'jsonwebtoken': '8.5.1' and MyToken=x1y2z3",
         "System.Web, PublicKeyToken=b03f5f7f11d50a3a",
         "In /home/ubuntu/app and mongodb://user:password@host1",
         "Thanks Team, the Job Jenkins runs works in Ruby since Jan 12 with 4 GB RAM in New York",
@@ -1002,6 +1004,10 @@ def test_technical_text_is_kept(text: str) -> None:
         ("Please call me at 0171 5551234", "5551234"),
         ("http://54.210.33.4:8081/x", "54.210.33.4"),
         ("```\ndb.password=hunter22\n```", "hunter22"),
+        ("https://a.b/x?atl_token=ab12cd34&y=1", "ab12cd34"),
+        ("aws_secret_access_key=abc123def456", "abc123def456"),
+        ("mysql --password hunter22", "hunter22"),
+        ("{:password => 'hunter22'}", "hunter22"),
         ("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
         ("-----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY-----", "MIIEow"),
         ("Our licence is SEN-1234567", "1234567"),
@@ -1051,7 +1057,9 @@ def test_technical_persona_survives_the_sweep() -> None:
     assert report.sweep == {}
 
 
-@pytest.mark.parametrize("piece", ["Word ", "\n ", "-----BEGIN PRIVATE KEY-----", "Thanks Word\n"])
+@pytest.mark.parametrize(
+    "piece", ["Word ", "\n ", "-----BEGIN PRIVATE KEY-----", "Thanks Word\n", "@Ab "]
+)
 def test_technical_patterns_are_not_quadratic(piece: str) -> None:
     start = time.perf_counter()
     R.technical_spans(piece * (60_000 // len(piece)))

@@ -1160,10 +1160,10 @@ def _words(text: str) -> frozenset[str]:
 
 TECHNICAL_NAMES = _words(
     """
-    ada aurora bas catalina chad conan conn crystal danish dev dex don florence german geronimo
-    gerrit guy hudson india israel ivy jackson jade jan jasper job jordan julia kingston lot man
-    mar maven max paris pascal phoenix roman ruby sad santiago sep sierra sofia sydney travis
-    vienna virginia
+    ada aurora bas carolina catalina chad conan conn crystal danish dev dex diego don florence
+    francisco german geronimo gerrit guy hudson india iris israel ivy jackson jade jan jasper
+    jessie job jordan julia kingston lot man mar maven max mina paris pascal phoenix roman ruby
+    sad santiago sep sierra sofia sydney travis vienna virginia
     """
 )
 """First names that mostly mean something else in tickets (months, words, software, places):
@@ -1223,7 +1223,7 @@ _MENTION = re.compile(
     r"(?![\w/(-]|\s*(?:=|\|\|))"  # a path, a call or a Ruby variable
 )
 _MENTION_BEFORE = re.compile(
-    r"(?:^|\n|\b(?:hi|hello|hey|thanks|thank you|cc|by|from|and))[\s,:]*$", re.I
+    r"(?:\A|\n|\b(?:hi|hello|hey|thanks|thank you|cc|by|from|and))[\s,:]*$", re.I
 )
 _MENTION_AFTER = re.compile(r" |[,:!?]|\n\n|$")
 _ANNOTATIONS = _words(
@@ -1260,8 +1260,9 @@ _PHONE_LABELLED = re.compile(
 _IPV4 = re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w]|\.\d)")
 _SECRETS = (
     re.compile(
-        r"(?:password|passwd|pwd|secret|api[_-]?key|(?<!publickey)token)"
-        r"[\"']?[ \t]*[:=][ \t]*[\"']?"
+        r"(?:password|passwd|pwd|secret(?:[_-]?access)?(?:[_-]?key)?|api[_-]?key"
+        r"|(?<![a-z])(?:[a-z]+[_-])?token)"
+        r"(?:[\"']?[ \t]*(?:=>|[:=])[ \t]*|(?<=--password) +)[\"']?"
         r"(?P<id>(?=[^\s\"',;<>&]*\d)[^\s\"',;<>&(){}\[\]|$*]{4,}+)(?![(){}\[$*])",
         re.I,
     ),
@@ -1352,7 +1353,9 @@ def _mentions(text: str) -> list[Span]:
     for m in _MENTION.finditer(text):
         user, end = m["user"], m.end("user")
         known = user.split(".")[0].casefold() in ticket_names() | COMMON_WORD_NAMES
-        greeted = _MENTION_BEFORE.search(text[: m.start()]) and _MENTION_AFTER.match(text, end)
+        greeted = _MENTION_BEFORE.search(
+            text[max(0, m.start() - 24) : m.start()]
+        ) and _MENTION_AFTER.match(text, end)
         if user.casefold() in _ANNOTATIONS or not (known or greeted):
             continue
         last = (m["last"] or "").strip().casefold()
@@ -1371,7 +1374,8 @@ def _public_ip(text: str, span: Span) -> bool:
         return False
     port = re.match(r":\d", text[span.end :])
     version = _IP_IS_VERSION.search(text[max(0, span.start - 12) : span.start])
-    small = ip.version == 4 and max(ip.packed) < 32  # "Rails 5.2.4.1"
+    # "Rails 5.2.4.1", "SDK 1.11.68.1"
+    small = ip.version == 4 and (max(ip.packed) < 32 or ip.packed[0] == 1 and ip.packed[1] < 32)
     return ip.is_global and (port is not None or not (version or small))
 
 
@@ -1407,8 +1411,8 @@ def technical_spans(text: str, ner: Iterable[Span] = ()) -> list[Span]:
     spans += [s for s in found if _public_ip(text, s)]
     for rx in _SECRETS:
         spans += _group_spans(rx, SECRET, text, 0.96)
-    # a kept URL shields what is inside it, so leave out those with a login or a public address
-    inner = [s.start for s in spans if s.entity in (USERNAME, IP)]
+    # a kept URL shields what is inside it, so leave out those with a login, secret or public IP
+    inner = [s.start for s in spans if s.entity in (USERNAME, IP, SECRET)]
     spans += [
         u
         for u in _whole_spans(_URL_RX, URL, text, 0.7)
