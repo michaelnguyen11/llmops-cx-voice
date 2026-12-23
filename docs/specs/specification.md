@@ -72,7 +72,7 @@ JSONL rows pushed to the dataset repo. Training files use **ms-swift's dataset f
 | Field | Type | Notes |
 |---|---|---|
 | `conversation_id`* | string | `<source>:<original id>` (`^[a-z0-9_]+:.+$`); the prefix must equal `source` |
-| `source`* | enum | `abcd`, `twitter`, `ubuntu`, `xlam`, `bitext`, `multidoc2dial` (grounded docs + dialogues, ADR-018), `feedback`, later `cx` |
+| `source`* | enum | `abcd`, `twitter`, `ubuntu`, `xlam`, `bitext`, `multidoc2dial` (grounded docs + dialogues, ADR-018), `jira` (public issue-tracker threads between customers and software-vendor staff, from the Public Jira Dataset, CC BY 4.0; task 1.1, owner-approved 2026-12-23), `feedback`, later `cx` |
 | `license`* | string | SPDX-style id or `unknown` |
 | `turns`* | list | At least one; `{role: customer\|agent\|tool, text, ts?, action?}` |
 | `intent` | string | Optional |
