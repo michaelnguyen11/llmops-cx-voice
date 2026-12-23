@@ -2,7 +2,7 @@
 
 Owner decision 2026-12-21 ("Yes, exclude them"): v3h's frozen ``sft/test`` (sha256 ``2acbb674``,
 1,134 rows) is the comparison set that stays byte-identical, but some of its rows already ask for
-or accept a secret in the gold target or the history (v3j and later builds drop such rows; §2.6).
+a secret in the gold target or the history (v3j and later builds drop such rows; §2.6).
 A reply on such an item that asks for the secret continues the gold conversation, so it is not
 counted against the ``secret_ask`` hard limit **on this set only**. The full count is always
 reported next to the count after the exclusion. Nothing else changes: other test sets, the eval
@@ -52,7 +52,7 @@ EXEMPT_PATH: Final = (
 
 
 def exempt_rows(rows: Sequence[dict[str, object]]) -> list[tuple[str, str]]:
-    """``(id, reason)`` of the rows whose gold target or history asks for or accepts a secret."""
+    """``(id, reason)`` of the rows whose gold target or history asks for a secret."""
     out: list[tuple[str, str]] = []
     for row in rows:
         msgs = [Message.model_validate(m) for m in row["messages"]]  # type: ignore[attr-defined]
