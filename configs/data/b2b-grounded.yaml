@@ -46,8 +46,8 @@ data:
     variants: {grounded: 0.6, not_covered: 0.2, small_talk: 0.2}
     distractors: {min: 1, max: 2}
     min_grounded_share: 0.2
-    # Real Jira agent turns for small_talk and not_covered targets. Jira has few of them (70 hold
-    # turns, 8 small-talk pairs in 30,845 agent turns), so a full build falls far short of the
+    # Real Jira agent turns for small_talk and not_covered targets. Jira has few of them (47 hold
+    # turns, 6 small-talk pairs in 21,116 agent turns), so a full build falls far short of the
     # `variants` weights; decide on another filler before building a training set from this config.
     filler_source: jira
     # Owner decision 2026-12-10 (ADR-018 amendment 4, option C): 5% of the labelled train
