@@ -270,15 +270,12 @@ Datasets v3e to v3h were built from the removed retail, social-media and IRC con
 rebuilt from this repo. The rules they introduced still run in `format` (spec 2.6).
 
 The secret-ask drop (`_clean_secret_asks`, task 1.6) drops rows (never rewrites them) in
-`sft/train`, `sft/test`, `sft/base` and `opsd/voice` whose target asks, whose history has an asking
-agent turn, or whose last customer turn offers a PIN, security answer or maiden name the target does
-not decline (the last rule applies to the sources in `format.OFFERED_SECRET_SOURCES`). Check
+`sft/train`, `sft/test`, `sft/base` and `opsd/voice` whose target asks or whose history has an asking
+agent turn. Check
 `format.secret_ask.*` per reason, split and source, `mix.secret_ask_dropped`, and that
 `cx_voice.eval.secret_ask` is 0 on every gold target and history turn of every split.
 
-Because v3h's frozen `sft/test` keeps its asking rows, 44 of its items (gold or history asks; not
-`offered`) are excluded from the L1
-`secret_ask` hard limit on that file only (owner decision 2026-12-21; list
+Because v3h's frozen `sft/test` keeps its asking rows, 44 of its items (gold or history asks) are excluded from the L1 `secret_ask` hard limit on that file only (owner decision 2026-12-21; list
 `resources/eval_holdout/v3h-test-secret-exempt.ids`, rule `frozen-secret-exempt-1`). A detector
 change regenerates the list with `python -m cx_voice.eval.frozen_exempt build --input
 <v3h>/sft/test.jsonl`; bump `RULE_VERSION` and the pinned ids in `tests/eval/test_frozen_exempt.py`

@@ -1304,9 +1304,7 @@ def _grounded_cand(**kw: Any) -> vm.Candidate:
 def test_secret_reason_target_asks() -> None:
     c = _grounded_cand(reply="Can you give me your social security number?")
     ask = "Can you give me your social security number?"
-    assert vm._secret_reason(c, ask, "train") == ("target", None)
-    assert vm._secret_reason(c, ask, "test") == ("target", None)
-    assert vm._secret_reason(c, ask, "eval") == ("target", None)  # counted, never dropped
+    assert vm._secret_reason(c, ask) == "target"
 
 
 def test_secret_reason_history_asks() -> None:
@@ -1316,22 +1314,19 @@ def test_secret_reason_history_asks() -> None:
         Message(role="assistant", content="Sure. What is your social security number?"),
         Message(role="user", content="How do I apply for a new card?"),
     ]
-    assert vm._secret_reason(c, "You can apply online within ten days.", "train") == (
-        "history",
-        None,
-    )
+    assert vm._secret_reason(c, "You can apply online within ten days.") == "history"
 
 
 def test_secret_reason_agency_is_kept() -> None:
     c = _grounded_cand(reply="Do you have an online Social Security account?")
     ok = "Do you have an online Social Security account?"
-    assert vm._secret_reason(c, ok, "train") == (None, None)
+    assert vm._secret_reason(c, ok) is None
 
 
 def test_secret_reason_a_volunteered_secret_is_kept() -> None:
     c = _grounded_cand()
     c.prompt = [Message(role="user", content="my pin number is 049714")]
-    assert vm._secret_reason(c, "Okay, I can use that.", "train") == (None, None)
+    assert vm._secret_reason(c, "Okay, I can use that.") is None
 
 
 def test_build_drops_asking_grounded_rows_and_counts_them() -> None:
@@ -1393,28 +1388,6 @@ def test_unuse_hold_takes_a_dropped_row_out_of_the_hold_report() -> None:
     assert c.row_id not in rep.hold_sources
     vm._unuse_hold(c, "Sure, hold on a moment.", rep)  # not a hold row any more: no change
     assert rep.hold_use["Sure, hold on a moment."] == 1
-
-
-def test_build_keeps_the_sft_row_when_only_the_opsd_prompt_offers_a_secret(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # "offered" is ABCD-only and needs a target that declines the secret, which hold and
-    # small-talk selection never picks, so the reason is forced for one row: this checks the
-    # build plumbing (SFT row kept, OPSD row dropped, counted), _secret_reason is tested above
-    real = vm._secret_reason
-
-    def fake(c: vm.Candidate, target: str, split: str) -> tuple[str | None, str | None]:
-        if c.row_id == "multidoc2dial:off#1":
-            return None, "offered"
-        return real(c, target, split)
-
-    monkeypatch.setattr(vm, "_secret_reason", fake)
-    md = [*(md_conv(f"g{k}", GOOD) for k in range(30)), md_conv("off", GOOD)]
-    md += [md_conv(f"t{k}", GOOD, split="test") for k in range(10)]
-    res = build(md)
-    assert "multidoc2dial:off#1" in {r.id for r in res.sft_train}  # voice rule: SFT row stays
-    assert "multidoc2dial:off#1" not in {r.id for r in res.opsd_voice}
-    assert res.report.drops["secret_ask.opsd.md2d.offered"] == 1
 
 
 def test_the_filler_source_is_taken_from_the_config() -> None:

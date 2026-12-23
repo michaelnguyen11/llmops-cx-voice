@@ -1624,39 +1624,26 @@ def build_variants(
             )
             if target is None:
                 continue
-            reason, opsd_reason = _secret_reason(c, target, split)
+            reason = _secret_reason(c, target)
             if reason is not None and split == "eval":
                 rep.secret_ask_kept[f"eval.{c.origin}.{reason}"] += 1  # frozen: counted only
             elif reason is not None:
                 rep.drops[f"secret_ask.{split}.{c.origin}.{reason}"] += 1
                 _unuse_hold(c, target, rep)
                 continue
-            if opsd_reason is not None:
-                rep.drops[f"secret_ask.opsd.{c.origin}.{opsd_reason}"] += 1
-            _emit(c, target, split, persona, out, rep, opsd=opsd_reason is None)
+            _emit(c, target, split, persona, out, rep)
     _share(rep, g.min_grounded_share)
     rep.doc_overlap = _doc_overlap(md2d)
     return out
 
 
-def _secret_reason(c: Candidate, target: str, split: str) -> tuple[str | None, str | None]:
-    """``(row reason, OPSD-only reason)`` for a selected row (spec 2.6, task 1.6b; the voice rule
-    of :func:`cx_voice.data.format.secret_drop_reason`). The row reason: the prompt or the final
-    target shows an agent asking for a secret, or (some sources) naming or accepting one; the
-    row (and its OPSD prompt) leaves the data, never rewritten or replaced. The OPSD-only reason
-    (train):
-    the prompt ends on a volunteered secret the on-policy reply could accept; as in the voice
-    build only the OPSD row goes and the SFT row, whose target declines it, stays. The frozen
-    ``eval`` split is never dropped: its reason is only counted.
-
-    The OPSD-only reason does not occur with hold and small-talk targets: ``offered`` needs a
-    target that declines the secret, so such rows drop whole. It mirrors the voice rule for when
-    selection can."""
+def _secret_reason(c: Candidate, target: str) -> str | None:
+    """Why a selected row leaves the data (spec 2.6, task 1.6b; the voice rule of
+    :func:`cx_voice.data.format.secret_drop_reason`): the target or an earlier agent turn asks for
+    a secret. The row and its OPSD prompt go together, never rewritten or replaced. The frozen
+    ``eval`` split is never dropped: its reason is only counted."""
     msgs = [*c.prompt, Message(role="assistant", content=target)]
-    reason = secret_drop_reason(msgs, c.source, open_end=False)
-    if reason is not None or split != "train":
-        return reason, None
-    return None, secret_drop_reason(c.prompt, c.source, open_end=True)
+    return secret_drop_reason(msgs, c.source, open_end=False)
 
 
 def _unuse_hold(c: Candidate, target: str, rep: VariantReport) -> None:
@@ -1743,17 +1730,13 @@ def _emit(
     persona: str,
     out: VariantsResult,
     rep: VariantReport,
-    *,
-    opsd: bool = True,
 ) -> SFTRow | EvalItem:
     row: SFTRow | EvalItem
     if split == "train":
         row = _sft(c, target)
         out.sft_train.append(row)
         prompt_row = _opsd(c, persona)  # the prompt only: no target
-        if not opsd:
-            pass  # an OPSD-only secret-ask drop (counted by the caller)
-        elif opsd_chars(prompt_row) > MAX_OPSD_CHARS:
+        if opsd_chars(prompt_row) > MAX_OPSD_CHARS:
             rep.drops[f"{c.variant}.opsd_too_long"] += 1
         else:
             out.opsd_voice.append(prompt_row)

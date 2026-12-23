@@ -1359,13 +1359,11 @@ def test_real_config_hashes_do_not_move() -> None:
     got = {
         name: fmt.data_config_hash(load_data_config(ROOT / "configs/data" / name, env=env))
         for name in (
-            "phase-minus-1.yaml",
-            "grounded-pilot.yaml",
-            "grounded-pilot-tw50.yaml",
+            "b2b-support.yaml",
+            "b2b-grounded.yaml",
         )
     }
     assert got == {
-        "phase-minus-1.yaml": "971e9bc17fa8",
-        "grounded-pilot.yaml": "ee3827662253",
-        "grounded-pilot-tw50.yaml": "9ec671d048dc",
+        "b2b-support.yaml": "b0d7c7e71c64",
+        "b2b-grounded.yaml": "7d1a3bb11bd8",
     }
