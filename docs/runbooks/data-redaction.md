@@ -49,9 +49,10 @@ address, log timestamps phone numbers, ticket keys order ids. Sources in `TECHNI
 `technical_spans` instead.
 
 - **Everywhere, code included:** personal emails, logins in URLs (`https://user:pass@host`; the rest
-  of the URL stays), user names in home directories, public IPs, the names in `Name <email>` lines,
-  and links to shared files (Google Drive, Dropbox) or with a token.
-- **Outside code only:** names, `@mentions`, phone numbers with `+` or a label, card numbers after
+  of the URL stays), passwords and tokens with a digit after their label, `Authorization` headers,
+  private keys, `SEN-` licence numbers, user names in home directories, public IPs, the names in
+  `Name <email>` lines, and links to shared files (Google Drive, Dropbox) or with a token.
+- **Outside code only:** names, `@mentions`, phone numbers (with `+`, a label, or the US 3-3-4 shape), card numbers after
   "card", and street addresses.
 - **A name needs evidence besides the model:** a known first name (`ticket_names()`), or its place in
   the text ("Thanks Rusi!", a signature, a name alone on the first or last line). It is then replaced
@@ -60,7 +61,8 @@ address, log timestamps phone numbers, ticket keys order ids. Sources in `TECHNI
   (`support@`), place names, and first names that are mostly something else (`TECHNICAL_NAMES`:
   Ruby, Jan, Hudson), unless a known surname follows.
 - **Known misses:** unusual names in mid-sentence, lowercase names, initials ("JC"), names in code
-  comments, and account names in repository URLs.
+  comments, account names in repository URLs, national phone numbers without a label outside the US
+  shape, and passwords without a digit or a label.
 
 ## Known misses and false positives
 

@@ -7,6 +7,7 @@ Presidio + ``en_core_web_lg`` and are skipped when the model is not installed.
 from __future__ import annotations
 
 import importlib.util
+import time
 from typing import Any
 
 import pytest
@@ -962,6 +963,8 @@ def ticket(text: str, found: dict[str, str] | None = None) -> str:
         "@db = nil\n  @Override\n  public void run() uses @types/node",
         "Clone git@bitbucket.org:x/y.git or write to support@acme.com",
         "See https://github.com/a/b/commit/3b42ad598aa011223344 and https://a.b/browse/CONF-47480",
+        "String password = getPassword1(); token: ${TOKEN1}",
+        "System.Web, PublicKeyToken=b03f5f7f11d50a3a",
         "In /home/ubuntu/app and mongodb://user:password@host1",
         "Thanks Team, the Job Jenkins runs works in Ruby since Jan 12 with 4 GB RAM in New York",
         "Notes:\n\nThe US build fails\n\nDone.",
@@ -993,6 +996,16 @@ def test_technical_text_is_kept(text: str) -> None:
         ("connection from 123.58.167.178:59569", "123.58.167.178"),
         ("https://drive.google.com/open?id=1sQ8qjngVtNAExL0", "1sQ8qjngVtNAExL0"),
         ("Cell: 202-251-7626", "202-251-7626"),
+        ("Office: 202.251.7626", "202.251.7626"),
+        ("(202) 251-7626\nACME", "251-7626"),
+        ("M: 0171 5551234", "5551234"),
+        ("Please call me at 0171 5551234", "5551234"),
+        ("http://54.210.33.4:8081/x", "54.210.33.4"),
+        ("```\ndb.password=hunter22\n```", "hunter22"),
+        ("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+        ("-----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY-----", "MIIEow"),
+        ("Our licence is SEN-1234567", "1234567"),
+        ("Ask Thomas van der Berg", "Berg"),
         ("reach me at +49 30 200088495", "200088495"),
         ("ACME, 3600 Holly Lane, Suite 2", "Holly"),
     ],
@@ -1018,3 +1031,28 @@ def test_technical_name_is_replaced_in_the_whole_thread_but_not_in_code() -> Non
     name = out.turns[0].text.split("\n")[-1]
     assert name != "Rusi"
     assert out.turns[1].text == f"As {name} said, run `Rusi.start()`"
+
+
+def test_technical_persona_survives_the_sweep() -> None:
+    c = conv(
+        ("agent", "Hi, this is Matt from support."),
+        ("customer", "Thanks Matt!"),
+        ("agent", "It is fixed.\n\nRegards,\nMatt"),
+        cid="jira:SERVER-1",
+        source="jira",
+    )
+    report = RedactReport()
+    out = redact_conversation(c, CFG, report=report, seed=1, analyzer=fake_analyzer({}))
+    assert [t.text for t in out.turns] == [
+        "Hi, this is Ozzy from support.",
+        "Thanks Ozzy!",
+        "It is fixed.\n\nRegards,\nOzzy",
+    ]
+    assert report.sweep == {}
+
+
+@pytest.mark.parametrize("piece", ["Word ", "\n ", "-----BEGIN PRIVATE KEY-----", "Thanks Word\n"])
+def test_technical_patterns_are_not_quadratic(piece: str) -> None:
+    start = time.perf_counter()
+    R.technical_spans(piece * (60_000 // len(piece)))
+    assert time.perf_counter() - start < 5

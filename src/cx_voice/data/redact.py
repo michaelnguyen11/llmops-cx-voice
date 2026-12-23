@@ -82,6 +82,7 @@ DOB = "DATE_OF_BIRTH"
 USERNAME = "USERNAME"
 HANDLE = "HANDLE"
 NUMBER = "NUMBER"
+SECRET = "SECRET"
 
 PRESIDIO_ENTITIES = [PERSON, EMAIL, PHONE, CREDIT_CARD, IBAN, IP, LOCATION, URL, SSN]
 
@@ -524,7 +525,7 @@ class Surrogates:
         self._kinds = dict(name_kinds or {})
         self._map: dict[tuple[str, str], str] = {}
         self._persona = {n for p in persona_names for n in (p, p.split()[0])}
-        self.issued: set[str] = set()
+        self.issued: set[str] = {AGENT_PERSONA_NAME}
         """Every surrogate handed out (the sweep must not re-redact these)."""
 
     def is_persona(self, entity: str, value: str) -> bool:
@@ -584,7 +585,9 @@ class Surrogates:
         }
         if entity in fake:
             return fake[entity]()
-        return _shape_id(value, rng)  # ORDER_ID, NUMBER and anything unknown: keep the shape
+        return _shape_id(
+            value, rng
+        )  # ORDER_ID, NUMBER, SECRET and anything unknown: keep the shape
 
     def _person(self, value: str) -> str:
         """Map name tokens one by one: first token a first name, later tokens last names."""
@@ -1190,8 +1193,10 @@ _NOT_A_CALLED_NAME = _words(
 
 _FENCE = re.compile(r"```.*?(?:```|\Z)|`[^`\n]+`", re.S)
 _NAME_TOKEN = re.compile(r"[^\W\d_a-z][^\W\d_]*(?:['\u2019-][^\W\d_]+)*")
-_TEXT_NAME = re.compile(
-    r"(?<![\w./\\@:-])(?P<first>[A-Z][a-z]{2,})(?: (?P<last>[A-Z][\w'-]+))?(?![\w/\\(=-]|[.:]\w)"
+_NAME_END = r"(?![\w/\\(=-]|[.:]\w)"
+_TEXT_NAME = re.compile(  # the surname is looked at, not consumed: "Ask Thomas" still finds Thomas
+    rf"(?<![\w./\\@:-])(?P<first>[A-Z][a-z]{{2,}}){_NAME_END}"
+    rf"(?:(?= (?P<last>[A-Z][\w'-]+){_NAME_END}))?"
 )
 _CAP = r"[^\W\d_a-z][^\W\d_]*[^\W\d_A-Z]"  # "Matt", "KaiJun", "Jörg"
 _CALLED_NAMES = (
@@ -1211,7 +1216,7 @@ _CALLED_NAMES = (
     re.compile(rf"\n[ -]*(?P<id>{_CAP}(?: {_CAP})?)[ .]*\Z"),
 )
 _GIT_AUTHOR = re.compile(
-    r"(?P<id>[A-Z][\w'-]+(?: [A-Z][\w'.-]*)+)(?: [(\[]\w+[)\]])?\"? ?<[\w.+-]+@"
+    r"(?<![\w'-])(?P<id>[A-Z][\w'-]+(?: [A-Z][\w'.-]*){1,5})(?: [(\[]\w+[)\]])?\"? ?<[\w.+-]+@"
 )
 _MENTION = re.compile(
     r"(?<![\w.+@/-])@(?P<user>[A-Za-z][\w-]*(?:\.[A-Za-z]\w*)*)(?P<last> [A-Z][\w'-]+)?"
@@ -1242,17 +1247,36 @@ _GENERIC_USERS = _words(
 )
 """User names, mailboxes and placeholders that identify no person."""
 _IP_IS_VERSION = re.compile(r"(?:\brv:|\bv|\bversion:?\s*|[\w)]/|[-_])$", re.I)
-_PHONE_FORMATTED = re.compile(r"(?<![\w.+(-])\+\d[\d ().-]{7,}\d(?![\w.:])")
+_PHONE_FORMATTED = re.compile(
+    r"(?<![\w.+(-])(?:\+\d[\d ().-]{7,}\d"
+    r"|(?:1[ .-])?(?:\([2-9]\d{2}\) ?|[2-9]\d{2}[ .-])\d{3}[ .-]\d{4})(?![\w:]|[.-]\d)"
+)
 _PHONE_LABELLED = re.compile(
-    r"\b(?:phone|tel|telephone|mobile|cell|fax|whatsapp)\b[^\d\n+(]{0,12}"
+    r"(?:\b(?:phone|tel|telephone|mobile|cell|fax|whatsapp|office|direct|desk|handy|"
+    r"(?:call|reach) (?:me|us)(?: (?:at|on))?)\b|^[^\w\n]*[MPTOFC](?=[:.]))[^\d\n+(]{0,12}"
     r"(?P<id>[+(]?\d[\d ().-]{5,}\d)(?!\w)",
-    re.I,
+    re.I | re.M,
+)
+_IPV4 = re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w]|\.\d)")
+_SECRETS = (
+    re.compile(
+        r"(?:password|passwd|pwd|secret|api[_-]?key|(?<!publickey)token)"
+        r"[\"']?[ \t]*[:=][ \t]*[\"']?"
+        r"(?P<id>(?=[^\s\"',;<>&]*\d)[^\s\"',;<>&(){}\[\]|$*]{4,}+)(?![(){}\[$*])",
+        re.I,
+    ),
+    re.compile(r"Authorization[\"']?\s*[:=]\s*[\"']?(?:Basic|Bearer) +(?P<id>[\w+/=.-]{6,})", re.I),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?P<id>.+?)(?:-----END|\Z)", re.S),
+    re.compile(r"\bSEN-(?P<id>[A-Z]?\d{4,})\b"),  # Atlassian support entitlement number
+)
+_SURNAME_PARTICLES = re.compile(
+    r"(?: (?:van|von|de|der|den|del|della|di|da|dos|du|la|le|bin|ten|ter)){1,3} [A-Z][\w'-]+"
 )
 _CARD_BEFORE = re.compile(r"\bcard\b[^\d\n]{0,20}$", re.I)
 _SHARED_FILE_URL = re.compile(r"//(?:docs|drive)\.google\.com/|//(?:www\.)?dropbox\.com/", re.I)
 _URL_SECRET = re.compile(
     r"[?&;](?:user|username|email|e-mail|mail|token|access_token|session|sid|auth|api_?key|"
-    r"password|sig|signature)=",
+    r"\w*password|sig|signature)=",
     re.I,
 )
 
@@ -1267,6 +1291,7 @@ def _code_ranges(text: str) -> list[tuple[int, int]]:
 
 def _technical_url_has_pii(url: str) -> bool:
     """Issue, commit and documentation links stay; emails, secrets and shared files do not."""
+    url = re.sub(r"(?<=://)[^/]*@", "", url)  # a login is replaced on its own
     return any(rx.search(url) for rx in (_EMAIL_RX, _URL_SECRET, _SHARED_FILE_URL))
 
 
@@ -1360,9 +1385,9 @@ def _personal_email(value: str) -> bool:
 def technical_spans(text: str, ner: Iterable[Span] = ()) -> list[Span]:
     """PII in a software support ticket.
 
-    Everywhere, code included: emails, credentials in URLs, home-directory user names, public IPs
-    and the names in git author lines. Outside code only: names (the lexicon must confirm what NER
-    found), mentions, labelled or ``+`` phone numbers, card numbers and street addresses. Ticket
+    Everywhere, code included: emails, credentials, home-directory user names, public IPs and the
+    names in git author lines. Outside code only: names (the lexicon must confirm what NER
+    found), mentions, phone numbers, card numbers and street addresses. Ticket
     keys, versions, timestamps, plain numbers, private IPs and place names are kept.
     """
     ner = list(ner)
@@ -1378,9 +1403,18 @@ def technical_spans(text: str, ner: Iterable[Span] = ()) -> list[Span]:
     for s in _group_spans(_GIT_AUTHOR, PERSON, text, 0.97):
         if not _NOT_A_CALLED_NAME & set(text[s.start : s.end].casefold().split()):
             spans.append(s)
-    spans += [s for s in ner if s.entity == IP and _public_ip(text, s)]
-    logins = [m.start() for m in _URL_USERINFO.finditer(text)]  # replace the login, not the URL
-    spans += [s for s in _whole_spans(_URL_RX, URL, text, 0.7) if s.start not in logins]
+    found = [s for s in ner if s.entity == IP] + _whole_spans(_IPV4, IP, text, 0.95)
+    spans += [s for s in found if _public_ip(text, s)]
+    for rx in _SECRETS:
+        spans += _group_spans(rx, SECRET, text, 0.96)
+    # a kept URL shields what is inside it, so leave out those with a login or a public address
+    inner = [s.start for s in spans if s.entity in (USERNAME, IP)]
+    spans += [
+        u
+        for u in _whole_spans(_URL_RX, URL, text, 0.7)
+        if _technical_url_has_pii(text[u.start : u.end])
+        or not any(u.start <= i < u.end for i in inner)
+    ]
 
     prose = [n for s in ner if s.entity in _CASED_ENTITIES if (n := _ner_name(text, s))]
     prose += _text_names(text) + _called_names(text) + _mentions(text)
@@ -1392,6 +1426,12 @@ def technical_spans(text: str, ner: Iterable[Span] = ()) -> list[Span]:
         for rx in (_ADDRESS, _ADDRESS_FOREIGN)
         for s in _whole_spans(rx, ADDRESS, text, 0.9)
         if "\n" not in text[s.start : s.end]
+    ]
+    prose = [
+        Span(PERSON, s.start, m.end(), s.score)
+        if s.entity == PERSON and (m := _SURNAME_PARTICLES.match(text, s.end))
+        else s
+        for s in prose
     ]
     code = _code_ranges(text)
     return spans + [s for s in prose if all(s.end <= a or s.start >= b for a, b in code)]
@@ -1426,7 +1466,7 @@ def _literal_part(entity: str, v: str, ci_keys: frozenset[str]) -> str:
     if len(v) < 4:
         return body
     one_word = entity in _CASED_ENTITIES and len(v.split()) == 1
-    if one_word and v != v.lower() and not (entity == PERSON and norm in ticket_names()):
+    if one_word and v != v.lower() and not (entity == PERSON and norm in known_names()):
         # any casing but the all-lowercase one ("BhanuShankar" still matches "Bhanushankar")
         return f"(?!{re.escape(v.lower())}(?!\\w))(?i:{body})"
     return f"(?i:{body})"
