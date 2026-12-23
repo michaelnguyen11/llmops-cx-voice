@@ -104,28 +104,37 @@ _TICKET_ADMIN = re.compile(  # closing, sending elsewhere, duplicates, code revi
     r"\bclos(?:e|ed|ing) (?:off |out )?(?:this|the|your|it)\b"
     r"(?: (?:issue|ticket|bug|report|case|jira|one|out|off|as|for now|since|because|down)\b"
     r"|[.,!]|$)"
+    r"|\bclosing(?: as\b|\.)"
     r"|\bresolv(?:e|ed|ing) (?:this|the|your) (?:ticket|bug|report|case|issue as)\b"
     r"|\bresolv(?:e|ed|ing) (?:this|it) as\b|\b(?:i'll|i will|i am|i'm) resolv(?:e|ing) this\b"
     r"|\b(?:issue|ticket|bug|this) (?:is|has been|was|will be|can be) (?:now )?"
     r"(?:closed|resolved as)\b"
     r"|\bmark(?:ing|ed)? (?:this|it)(?: \w+)? as\b|\bwon'?t ?fix\b"
     r"|\bi'?ll (?:go ahead and )?close\b"
-    r"|\bre-?open(?:ing|ed)?\b(?! (?:the )?(?:connection|file|browser|app|window))"
+    r"|\bre-?open(?:ing|ed)?\b"
+    r"(?! (?:the )?(?:connection|file|browser|app|window)| issues?\W* permission)"
     r"|\b(?:project|tracker|system|jira|forum|place|site) is (?:\w+ )?"
     r"(?:for|intended|meant|reserved|only)\b"
     r"|\b(?:mongodb user|google|discussion) ?groups?\b|\bgroups\.google\b|\bmongodb-user\b"
-    r"|\b(?:community|support|developer|our|user|the) forums?\b|\bstack ?(?:overflow|exchange)\b"
+    r"|\b(?:community|support|developer|our|user|the) forums?\b"
+    r"|\b(?:on|to|at|in|or|try|via|visit|use)\W+(?:the )?stack ?(?:overflow|exchange)\b"
     r"|\bserver ?fault\b|\bmailing list\b|\batlassian answers\b|\banswers\.atl\w+"
     r"|\bcommunity\.\w+\.(?:com|org)\b|\bsupport\.(?:atlassian|mongodb|sonatype|jfrog)\b"
     r"|\b(?:support|sales)@"
     r"|\bsupport (?:ticket|request|case|team|engineer|channel|contract|portal|issue)s?\b"
     r"|\b(?:contact|email|ask) (?:our |the )?(?:\w+ )?support\b"
     r"|\bduplicat(?:e|es|ed|ing) (?:of|by|with|issue|ticket|to)\b|\bdup of\b"
+    r"|\bduplicates \W?[A-Z]+-\d"
     r"|\b(?:a|is|likely|possible|as) (?:a )?(?:dup|dupe|duplicate)\b"
     r"(?! \w*(?:key|id|index|name|value))"
     r"|\b(?:watch|vote)\b[^.\n]{0,40}\b(?:issue|ticket|updates|[A-Z]+-\d+)\b"
     r"|\b(?:our|team'?s) backlog\b|\btriag"
     r"|\bcode ?review\b|\bgerrit|\bclosed (?:by|in|via) [0-9a-f]{7}",
+    re.I,
+)
+_REFERENCE = re.compile(  # a user mention, or a link to one article or answer
+    r"\[~[^\]\n]{0,100}\]|https?://[^\s\]|]{0,200}/(?:questions/\d|a/\d|hc/|entries/|articles?/|topic/|msg/|d/)"
+    r"[^\s\]|]*",
     re.I,
 )
 
@@ -360,7 +369,7 @@ def _stop_reason(
     body = comment["body"]
     if _BOT.search(body):
         return "housekeeping"
-    if _TICKET_ADMIN.search(body):
+    if _TICKET_ADMIN.search(_REFERENCE.sub("", body)):
         return "ticket_admin"
     if last and last["role"] == "agent" and last["author"] != comment["author"]:
         return "staff_to_staff"

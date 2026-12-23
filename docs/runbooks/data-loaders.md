@@ -63,7 +63,9 @@ so are Sonatype's templated repository requests (`OSSRH`).
   comment more than 10 minutes after the previous one. The counts are `jira.cut_<reason>`.
 - **Replies about running the tracker** (`ticket_admin`): closing or reopening, sending the customer
   to a forum or support desk, duplicates, code review. The whole reply goes, so an answer that ends
-  with "this project is for bugs only" is lost too (about 9% of these cuts are longer than 700 characters).
+  with "this project is for bugs only" is lost too. In
+  threads the loader kept before this rule, 13.5% of these cuts are longer than 700 characters (25%
+  for MongoDB). Links to one article or answer are ignored when matching.
 - **Names are in the text.** The source masks authors, not comment bodies. The loader removes
   greeting and sign-off names; redaction must handle the rest (about 10% of threads still contain a
   word that was greeted as a name in that ticket). The extracted `<tracker>.jsonl` files
