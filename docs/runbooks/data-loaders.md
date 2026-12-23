@@ -59,7 +59,13 @@ so are Sonatype's templated repository requests (`OSSRH`).
 - **Only two-way support threads.** Product requests are dropped, and the customer must answer a
   staff reply. A thread is cut at the first comment that breaks the dialogue: another customer, a
   second staff member talking over the first, housekeeping, a reply after 90 days, a comment naming
-  a colleague, or a staff screenshot or long code block. The counts are `jira.cut_<reason>`.
+  a colleague, a staff screenshot or long code block, a reply about running the tracker, or a staff
+  comment more than 10 minutes after the previous one. The counts are `jira.cut_<reason>`.
+- **Replies about running the tracker** (`ticket_admin`): closing or reopening, sending the customer
+  to a forum or support desk, duplicates, code review. The whole reply goes, so an answer that ends
+  with "this project is for bugs only" is lost too. In
+  threads the loader kept before this rule, 13.5% of these cuts are longer than 700 characters (25%
+  for MongoDB). Links to one article or answer are ignored when matching.
 - **Names are in the text.** The source masks authors, not comment bodies. The loader removes
   greeting and sign-off names; redaction must handle the rest (about 10% of threads still contain a
   word that was greeted as a name in that ticket). The extracted `<tracker>.jsonl` files
