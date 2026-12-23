@@ -72,6 +72,7 @@ from cx_voice.data.score import (
     score_conversations,
 )
 from cx_voice.data.stage_cache import StageCache
+from cx_voice.data.target_rules import strip_signatures
 
 log = logging.getLogger(__name__)
 
@@ -657,7 +658,9 @@ def build_dataset(
     stage_done("score", len(to_score), len(scored_convs), score_metrics if scorer else None)
 
     note("format")
-    fmt_rep = FormatReport()
+    # after scoring: the judge store is keyed by the text the judge saw
+    scored_convs, n_signatures = strip_signatures(scored_convs, roles)
+    fmt_rep = FormatReport(signatures_stripped=n_signatures)
     ds = format_dataset(
         scored_convs,
         cfg,
