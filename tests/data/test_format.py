@@ -1171,13 +1171,13 @@ def test_contact_targets_leave_train_only_in_the_target(monkeypatch: pytest.Monk
         ("customer", "My parcel never came."),
         ("agent", "Please give us a call at (555) 555-0161."),
         ("customer", "I called, no answer."),
-        ("agent", "Sorry about that, I have raised a ticket for you now."),
+        ("agent", "Sorry about that, which number did you call?"),
         source="twitter",
     )
     ds = format_dataset([conv], make_cfg(), eval_version=1, persona=PERSONA, strict_mix=False)
     # the target with the number goes; the later row (number only in history) stays
     targets = [r.messages[-1].content for r in ds.sft_train]
-    assert targets == ["Sorry about that, I have raised a ticket for you now."]
+    assert targets == ["Sorry about that, which number did you call?"]
     assert ds.mix["contact_target_dropped"] == {"twitter": 1}
 
 
@@ -1206,7 +1206,7 @@ def _probe_convs() -> list[Conversation]:
         ("customer", "My parcel never came."),
         ("agent", "Sorry about that, could you tell us your order number?"),
         ("customer", "It is 12345."),
-        ("agent", "Thanks, I have raised a ticket for you now."),
+        ("agent", "Thanks, which number did you call?"),
     )
     return [mk("probe", *turns, source="twitter"), mk("other", *turns, source="twitter")]
 

@@ -78,6 +78,7 @@ def test_other_last_lines_stay(text: str) -> None:
         "I've created a ticket in our internal tracker for this.",
         "We opened an issue so you can follow it.",
         "I've added this to our internal issue tracker.",
+        "I have raised this in the issue tracker for that plugin.",
         "I've updated the ticket to describe the fix.",
         "I have changed the summary to reflect this.",
         "I've linked to another report for this case.",

@@ -176,7 +176,7 @@ _TICKET_CLAIMS = re.compile(
     r"reported|put(?: in)?|made|updated|edited|changed|set|renamed|retitled|converted|removed|"
     r"deleted|adjusted|flagged|turned|bumped|lowered|downgraded|resolved) "
     rf"{_NOT_A_TEST}(?:to )?{_WORDS}(?:{_THIS} (?:(?:over|back|across) )?"
-    rf"(?:(?:to|as|with|against|from)|in (?=our|the|your)) {_WORDS})?{_TICKET}"
+    rf"(?:(?:to|as|with|against|from)|in(?= (?:our|the|your)\b)) {_WORDS})?{_TICKET}"
     # "I've moved this": no ticket is named
     rf"|(?:{_I}|{_WE}){_ADVERB}{_MOVED} (?:{_THIS}\b(?! quarter)|you\b)"
     rf"|(?:{_I}|{_WE}){_ADVERB}(?:(?:added|changed) this (?:to our|from)\b|removed you as\b)"
