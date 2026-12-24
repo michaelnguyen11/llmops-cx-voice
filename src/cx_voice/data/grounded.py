@@ -435,7 +435,7 @@ def run_variants(
     """Variants stage (G.4): build and write the grounded files; returns their manifest.
 
     ``filler_convs`` are the plain build's conversations after clean / redact / de-macro / score
-    (only ``filler_source`` ones are read). Targets are the real replies; the only edits are the
+    (the voice sources only). Targets are the real replies; the only edits are the
     link rules (ADR-018 amendment 5, G.5: a matching URL becomes ``{{link:n}}``, a reply with no
     link gets one mined closing line); there are no citation markers (amendment 3).
     Refuses a full build under ``min_grounded_share``

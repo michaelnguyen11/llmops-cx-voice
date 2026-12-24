@@ -35,7 +35,6 @@ def _cfg() -> DataConfig:
             "grounded": {
                 "docs_source": "multidoc2dial",
                 "retriever": {"backend": "multidoc2dial"},
-                "filler_source": "abcd",
             },
         }
     )

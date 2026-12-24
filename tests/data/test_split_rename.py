@@ -35,7 +35,7 @@ ENV = {"HF_ORG": "acme", "CXV_JUDGE_MODEL": "claude-judge"}
 # data_config_hash of the repository configs (env above); the grounded one without its
 # mix.sft.base share.
 B2B_SUPPORT_HASH = "c32779bfcb36"
-B2B_GROUNDED_HASH = "77828284d80c"
+B2B_GROUNDED_HASH = "1a308c708772"
 
 # sha256 of repr([(conv, turn, split initial), ...]) of ordered_pool(targets(), 42), computed
 # with the pre-rename code (the middle split was called "dev", shown as "d").
@@ -111,7 +111,7 @@ def test_repo_config_hashes_are_pinned() -> None:
 def test_grounded_hash_with_the_sft_tool_share() -> None:
     cfg = load_data_config(ROOT / "configs/data/b2b-grounded.yaml", env=ENV)
     assert cfg.mix.sft.base == 0.10
-    assert data_config_hash(cfg) == "e4015665b667" != B2B_GROUNDED_HASH
+    assert data_config_hash(cfg) == "65846a2e42c8" != B2B_GROUNDED_HASH
 
 
 def test_hash_dumps_the_legacy_keys() -> None:

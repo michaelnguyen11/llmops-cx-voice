@@ -1,7 +1,7 @@
 """Variants stage of the grounded build (G.4, ADR-018): grounded, not_covered, small_talk rows.
 
 Runs after ``label`` (G.3). Input: the MultiDoc2Dial conversations with ``meta.retrieval`` (G.2) and
-``meta.grounding_labels`` (G.3), the retrieved chunk store, and the ``filler_source``
+``meta.grounding_labels`` (G.3), the retrieved chunk store, and the voice
 conversations of the plain build after clean / redact / de-macro (/ score): the same in-memory list
 the plain format reads, never a second load. Output: rows for ``grounded/sft/{train,test}.jsonl``,
 ``grounded/opsd/voice.jsonl`` and ``grounded/eval/eval-grounded-vE.jsonl`` plus a manifest.
@@ -1603,8 +1603,6 @@ def build_variants(
     holds: dict[str, list[tuple[str, str]]] = {}
     licenses = {c.conversation_id: c.license for c in filler_convs}
     for conv in sorted(filler_convs, key=lambda c: c.conversation_id):
-        if conv.source != g.filler_source:
-            continue
         found, hs = _filler_candidates(conv, cfg, rep)
         cands += found
         holds.setdefault(split_of(conv, cfg.split), []).extend(hs)

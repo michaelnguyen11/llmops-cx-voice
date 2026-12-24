@@ -57,7 +57,6 @@ def make_cfg(
     raw["grounded"] = {
         "docs_source": "multidoc2dial",
         "retriever": {"backend": "multidoc2dial", "top_k": 3},
-        "filler_source": "abcd",
         **grounded,
     }
     return DataConfig.model_validate(raw)
@@ -1388,22 +1387,3 @@ def test_unuse_hold_takes_a_dropped_row_out_of_the_hold_report() -> None:
     assert c.row_id not in rep.hold_sources
     vm._unuse_hold(c, "Sure, hold on a moment.", rep)  # not a hold row any more: no change
     assert rep.hold_use["Sure, hold on a moment."] == 1
-
-
-def test_the_filler_source_is_taken_from_the_config() -> None:
-    cfg = make_cfg()
-    assert cfg.grounded is not None
-    g = cfg.grounded.model_copy(update={"filler_source": "jira"})
-    cfg = cfg.model_copy(update={"grounded": g})
-    pool = [
-        c.model_copy(
-            update={"source": "jira", "conversation_id": c.conversation_id.replace("abcd", "jira")}
-        )
-        for c in abcd_pool(n_hold=8, n_small=20)
-    ]
-    md = [*(md_conv(f"g{k}", GOOD) for k in range(30)), *free_nc(7)]
-    res = build(md, pool, cfg)
-    origins = {(origin, v) for (_, origin, v), n in res.report.origin_variant.items() if n}
-    assert {("filler", "not_covered"), ("filler", "small_talk")} <= origins
-    domains = {d for _, d, _ in res.report.domain_variant}
-    assert "jira" in domains and "abcd" not in domains

@@ -424,8 +424,6 @@ class GroundedConfig(ConfigModel):
     """A full build refuses (like ``MixError``) when ``grounded rows / eligible docs-corpus agent
     turns`` is below this. Eligible: an agent turn of ``docs_source`` that a customer message
     precedes and that is not small talk (spec 3.4)."""
-    filler_source: str = Field(min_length=1)
-    """A ``voice`` source whose real agent turns give ``small_talk`` and ``not_covered`` targets."""
     resplit: ResplitConfig | None = None
     """``None``: ``data.split`` decides every conversation's split (the default)."""
 
@@ -484,11 +482,6 @@ class DataConfig(ConfigModel):
             )
         if docs != [g.docs_source]:
             raise ValueError(f"only data.grounded.docs_source may have role 'grounded', got {docs}")
-        if roles.get(g.filler_source) != "voice":
-            raise ValueError(
-                f"data.grounded.filler_source '{g.filler_source}' must be a source with "
-                "role 'voice'"
-            )
         return self
 
     @model_serializer(mode="wrap")

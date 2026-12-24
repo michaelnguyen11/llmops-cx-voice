@@ -393,7 +393,6 @@ def _grounded_data(**grounded: Any) -> dict[str, Any]:
     block: dict[str, Any] = {
         "docs_source": "multidoc2dial",
         "retriever": {"backend": "multidoc2dial"},
-        "filler_source": "abcd",
         **grounded,
     }
     return {
@@ -415,11 +414,7 @@ def test_b2b_grounded_config_is_b2b_support_plus_grounded() -> None:
     assert g is not None and plain.grounded is None
     assert data.sources["multidoc2dial"].role == "grounded"
     assert data.sources["multidoc2dial"].license == "Apache-2.0"
-    assert (g.docs_source, g.filler_source, g.retriever.backend) == (
-        "multidoc2dial",
-        "jira",
-        "multidoc2dial",
-    )
+    assert (g.docs_source, g.retriever.backend) == ("multidoc2dial", "multidoc2dial")
     assert g.retriever.top_k == 3 and g.retriever.url is None
     assert g.variants == {"grounded": 0.6, "not_covered": 0.2, "small_talk": 0.2}
     assert (g.distractors.min, g.distractors.max, g.min_grounded_share) == (1, 2, 0.2)
@@ -451,7 +446,7 @@ def test_grounded_defaults() -> None:
     assert "hr-private" in r.deny_tags and "status:Draft" in r.deny_tags
     assert {"sensitivity:", "ownerscope:", "location:", "region:"} <= set(r.deny_tag_prefixes)
     assert "sensitivity:public" in r.allow_tags and r.deny_source_systems == ["crm_catalog"]
-    assert g.filler_source == "abcd" and g.min_grounded_share == 0.2
+    assert g.min_grounded_share == 0.2
 
 
 def test_absent_grounded_block_keeps_the_dump_and_hash() -> None:
@@ -528,7 +523,6 @@ def test_oscar_rag_retriever() -> None:
         ({"distractors": {"min": 3, "max": 2}}, "must be <= max"),
         ({"distractors": {"min": 1, "max": 6}}, "max"),
         ({"distractors": {"min": 0, "max": 2}}, "min"),
-        ({"filler_source": None}, "filler_source"),
         ({"retriever": {"backend": "multidoc2dial", "deny_tags": ["hr-private"]}}, "missing"),
         (
             {"retriever": {"backend": "multidoc2dial", "deny_tag_prefixes": ["sensitivity:"]}},
@@ -542,8 +536,7 @@ def test_oscar_rag_retriever() -> None:
         ({"min_grounded_share": 1.5}, "min_grounded_share"),
         ({"docs_source": "abcd"}, "role 'grounded'"),
         ({"docs_source": "nope"}, "role 'grounded'"),
-        ({"filler_source": "xlam"}, "role 'voice'"),
-        ({"filler_source": "multidoc2dial"}, "role 'voice'"),
+        ({"filler_source": "jira"}, "Extra"),
         ({"extra": 1}, "Extra"),
     ],
 )
@@ -565,13 +558,6 @@ def test_grounded_source_cannot_be_sampled() -> None:
     data = _grounded_data()
     data["sources"]["multidoc2dial"]["sample"] = True
     with pytest.raises(ValidationError, match="only for voice sources"):
-        DataConfig.model_validate(data)
-
-
-def test_grounded_filler_source_is_required() -> None:
-    data = _grounded_data()
-    del data["grounded"]["filler_source"]
-    with pytest.raises(ValidationError, match="filler_source"):
         DataConfig.model_validate(data)
 
 
@@ -642,7 +628,7 @@ def test_b2b_support_config_hashes_and_store_keys_are_pinned() -> None:
     assert data_config_hash(cfg) == "b0d7c7e71c64"
     assert config_hash(cfg) == "7fba229119f6"
     assert _sample_key("a" * 64, cfg) == (
-        "9aa013872fc7f5b5390a6761ee8fb4cd3bf1ee860ff0285303a8dfc6fee26b9f"
+        "c1e5fd6d311efbc1244cb3643429518f28721947b5e1a04580a9733a9ed9010b"
     )
     assert score_run_name(cfg) == "judge-d4828ac42a866e8a"
 

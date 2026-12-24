@@ -30,7 +30,6 @@ def grounded_config(tmp_path: Path) -> Path:
     raw["grounded"] = {
         "docs_source": "multidoc2dial",
         "retriever": {"backend": "multidoc2dial", "top_k": 3},
-        "filler_source": "abcd",
     }
     path = tmp_path / "grounded.yaml"
     path.write_text(yaml.safe_dump({"data": raw}), encoding="utf-8")
