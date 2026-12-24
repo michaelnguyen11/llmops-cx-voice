@@ -45,7 +45,6 @@ def make_cfg(top_k: int = 3) -> DataConfig:
     raw["grounded"] = {
         "docs_source": "multidoc2dial",
         "retriever": {"backend": "multidoc2dial", "top_k": top_k},
-        "filler_source": "abcd",
     }
     return DataConfig.model_validate(raw)
 

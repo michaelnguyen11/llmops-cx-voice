@@ -66,6 +66,13 @@ def test_jira_is_a_source() -> None:
         Conversation.model_validate({**row, "conversation_id": "abcd:42"})  # prefix != source
 
 
+def test_written_is_a_source() -> None:
+    """Text written for the project and approved by the owner: labelled as such, never as human."""
+    assert (
+        SFTRow.model_validate(_sft(id="written:greeting-1", source="written")).source == "written"
+    )
+
+
 @pytest.mark.parametrize(
     "patch",
     [

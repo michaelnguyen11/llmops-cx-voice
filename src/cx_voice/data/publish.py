@@ -384,7 +384,7 @@ def render_card(
     of the card without a banner); no other effect.
     """
     m = result.manifest
-    filler = cfg.grounded.filler_source if cfg.grounded is not None else ""
+    filler = next((name for name, s in cfg.sources.items() if s.role == "voice"), "")
     g_eval = grounded.eval if grounded is not None else None
     prov = g_eval is not None and g_eval.provisional
     g_status = ""

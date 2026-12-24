@@ -34,11 +34,21 @@ from pydantic import (
 )
 
 Source = Literal[
-    "abcd", "twitter", "ubuntu", "xlam", "bitext", "multidoc2dial", "jira", "feedback", "cx"
+    "abcd",
+    "twitter",
+    "ubuntu",
+    "xlam",
+    "bitext",
+    "multidoc2dial",
+    "jira",
+    "written",
+    "feedback",
+    "cx",
 ]
 """Data sources (spec 2.1). ``cx`` is real CX data, added after Phase -1. ``multidoc2dial`` is the
 grounded (docs + dialogues) pilot corpus (ADR-018). ``jira`` is public issue-tracker threads
-between customers and software-vendor staff (Public Jira Dataset)."""
+between customers and software-vendor staff (Public Jira Dataset). ``written`` is text written for
+this project and approved by the owner, not real conversations; it has no loader."""
 
 TurnRole = Literal["customer", "agent", "tool"]
 MessageRole = Literal["system", "user", "assistant", "tool", "tool_call"]
