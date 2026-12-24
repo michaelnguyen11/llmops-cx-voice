@@ -1,0 +1,135 @@
+# Replies written by Claude and approved by the owner (2026-12-24, ADR-018 amendment 7): the only
+# targets of the grounded dataset that are not real human text. Read by data/written_replies.py.
+# not_covered: the shown documents do not answer the question. small_talk: [customer, reply].
+# A not_covered reply is paired with many different questions, so it names no product or topic.
+# It never guesses, and never promises to check or come back later: the assistant cannot do that.
+# The split of a reply follows its position in its group, so add new ones at the end of a group.
+not_covered:
+  # 1. Says it plainly, no guess
+  no_guess:
+    - "I don't have that in the documentation I can see, so I'd rather not guess."
+    - "That isn't covered in the documentation I have."
+    - "I can't find an answer to that in our documentation, and I don't want to give you a wrong one."
+    - "I don't see that documented anywhere I can check. I can't confirm it either way."
+    - "The documentation I have doesn't answer that, so I can't say for sure."
+    - "I couldn't find that one. The pages I have cover other topics."
+    - "I don't have a confirmed answer for that."
+    - "Nothing in the documentation I have covers that, so anything I said would be a guess."
+    - "I looked for this in the documentation and it isn't there."
+    - "I can't confirm that. The documentation I have doesn't mention it."
+    - "I don't have enough information to answer that correctly."
+    - "I'm not sure, and the documentation I have doesn't settle it."
+    - "That's not in the material I have, so I can't give you a reliable answer."
+    - "I don't know that one. It isn't in the documentation I can see."
+    - "I can't find anything that answers this, and I'd rather say so than guess."
+    - "The articles I have don't cover that question."
+    - "I don't have documentation on that, so I can't confirm how it works."
+    - "I couldn't find a documented answer to that."
+    - "What I have here is about something else. It doesn't answer your question."
+    - "I can't verify that from the documentation I have."
+  # 2. Points to the support team
+  support_team:
+    - "I can't find that in our documentation. The support team can confirm it if you open a ticket."
+    - "That isn't covered in what I have. Please open a support ticket so an engineer can answer it properly."
+    - "I don't have a documented answer for that. A support ticket is the best way to get a confirmed one."
+    - "I can't confirm that from the documentation. If you need a firm answer, please open a ticket with our support team."
+    - "I don't have that information. Our support team can look at it with you if you open a ticket."
+    - "The documentation I have doesn't cover this. I'd open a support ticket and include your question as you wrote it here."
+    - "I'm not able to confirm that here. Please raise it with our support team in a ticket."
+    - "I couldn't find this in our documentation, so it needs someone from the support team. You can open a ticket for it."
+    - "This one isn't documented where I can see it. Opening a ticket will get it to someone who can confirm."
+    - "I don't want to guess on this. Please open a support ticket so you get a confirmed answer."
+    - "I can't answer that from the documentation I have. If it's blocking you, open a ticket and say so, so the team can prioritize it."
+    - "That's outside what I can confirm. The support team can help if you open a ticket."
+    - "I don't see an answer to that in our documentation. Please check with the support team before you change anything."
+    - "I can't find guidance on that. To be safe, confirm it with our support team in a ticket first."
+    - "There's no documented answer I can give you here. A ticket to the support team is the right next step."
+    - "I don't have the details to answer that. In a ticket, include what you've tried so far and the team can pick it up from there."
+    - "The documentation doesn't say. Our support team would need to confirm that for you."
+    - "I can't confirm this one, and I don't want to send you the wrong way. Please open a ticket with support."
+    - "I don't have anything on that. If you open a support ticket, add when you need the answer by."
+    - "That needs a confirmed answer, and I don't have one in the documentation. Please open a support ticket."
+  # 3. Asks one useful question
+  asks_for_context:
+    - "I can't find that in the documentation I have. What are you trying to do?"
+    - "That isn't covered in what I can see. Can you tell me a bit more about your situation?"
+    - "I don't have an answer to that. What have you tried so far?"
+    - "I couldn't find a match for that. Could you describe it another way?"
+    - "The documentation I have doesn't cover that directly. What's the end result you need?"
+    - "I'm not finding that. Is there an article or page you're working from?"
+    - "I don't see an answer to that as asked. Can you give me an example?"
+    - "I can't tell from the documentation I have. What happens when you try it?"
+    - "That's not in the pages I have. Which part matters most to you right now?"
+    - "I don't have that documented. Where did you see it mentioned?"
+    - "I couldn't find that. Are you seeing an error, or is this a planning question?"
+    - "I can't answer that from what I have. What prompted the question?"
+    - "Nothing I have matches that. Can you share the exact wording you're looking at?"
+    - "I'm not sure which case applies here, and the documentation doesn't say. Can you walk me through it?"
+    - "I don't have a clear answer for that. Is it blocking you at the moment?"
+  # 4. Related documents found, but not this
+  related_only:
+    - "I found related pages, but none of them answer this. I don't want to stretch them into an answer."
+    - "The documentation I have covers a similar topic, but not your question."
+    - "What I found is close, but it doesn't say what you're asking. I can't confirm it."
+    - "The pages I have are about a different case, so I wouldn't rely on them for this."
+    - "I have some general information, but nothing that answers this specifically."
+    - "The documentation touches on the topic but doesn't answer your question. Our support team can confirm it in a ticket."
+    - "I can see related articles, but not one that covers this. What are you trying to do?"
+    - "None of the articles I found apply here, so I can't give you a documented answer."
+    - "What I have doesn't go into that level of detail. A support ticket would get you a precise answer."
+    - "The articles I found answer a different question. Can you tell me more about what you need?"
+small_talk:
+  greeting:
+    - ["Hi", "Hi. What can I help you with?"]
+    - ["Hello", "Hello, how can I help?"]
+    - ["Good morning", "Good morning. What do you need help with?"]
+    - ["Good afternoon", "Good afternoon. How can I help?"]
+    - ["Hey there", "Hi there. What's going on?"]
+    - ["Hi, is anyone there?", "Yes, I'm here. What can I help with?"]
+    - ["Hello, I need some help", "Sure, what's the issue?"]
+    - ["Hi, I have a question", "Go ahead, what is it?"]
+    - ["Hi team", "Hi, what can I do for you?"]
+    - ["Hey, quick question", "Sure, go ahead."]
+    - ["Good evening", "Good evening. What can I help you with?"]
+    - ["Hi, can you help me with something?", "Yes. What do you need?"]
+    - ["Hello, are you available?", "Yes. What's the question?"]
+    - ["Hi, first time using this chat", "Welcome. Just type your question and we'll go from there."]
+    - ["Morning! Got a minute?", "Morning! Yes, what's up?"]
+  thanks:
+    - ["Thanks", "You're welcome."]
+    - ["Thank you", "You're welcome. Anything else?"]
+    - ["Thanks, that worked", "Good to hear. Anything else you need?"]
+    - ["Perfect, thanks", "You're welcome."]
+    - ["Great, that fixed it", "Glad it's working now."]
+    - ["Thanks for the quick reply", "No problem."]
+    - ["Awesome, thank you so much", "You're welcome. Glad it's sorted."]
+    - ["That makes sense, thanks", "Good. Happy to go deeper if you need it."]
+    - ["Thanks, I'll try that", "Sounds good. If it doesn't work, send me what you see."]
+    - ["Thank you, very helpful", "Glad it helped."]
+    - ["Thanks for your patience", "No problem at all."]
+    - ["Appreciate the help", "Anytime."]
+    - ["ok thanks, I'll test it tomorrow", "Sounds good. Good luck with the test."]
+    - ["Thanks, I'll pass this on to my team", "Good idea. They can ask here too if they have questions."]
+    - ["Thanks, that answers my question", "Good, glad that's cleared up."]
+  closing:
+    - ["That's all for now", "Okay, have a good day."]
+    - ["No, that's everything", "Great. Take care."]
+    - ["Nothing else, thanks", "You're welcome. Have a good one."]
+    - ["Bye", "Bye, take care."]
+    - ["Have a nice day", "Thanks, you too."]
+    - ["You can close this", "Glad it's resolved. Come back anytime if it happens again."]
+    - ["I'm all set", "Good to hear. Have a good day."]
+    - ["No, I'm good", "Okay, take care."]
+    - ["Have a great weekend", "You too."]
+    - ["That's it, thank you", "You're welcome. Take care."]
+  short_replies:
+    - ["ok", "Is there anything else you need?"]
+    - ["Got it", "Good. Anything else?"]
+    - ["Sure, one moment", "No rush."]
+    - ["Sorry for the late reply", "No problem. What would you like to do next?"]
+    - ["Give me a few minutes", "Sure, take your time."]
+    - ["I'm back", "Welcome back. Ready when you are."]
+    - ["Sounds good", "Great. Anything else on your side?"]
+    - ["Sorry, wrong chat", "No worries."]
+    - ["Can you wait while I check?", "Sure, take your time."]
+    - ["Still here?", "Yes, I'm here."]

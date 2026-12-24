@@ -124,7 +124,7 @@ def fake_variants(
     """The fixture corpus is too small for ``min_grounded_share`` and has no eval items: swap
     the variants stage for ``write_variants`` over a synthetic result (the freeze wiring)."""
 
-    def run(cfg: Any, out_dir: Path, grounded: Any, filler: Any, **kw: Any) -> dict[str, Any]:
+    def run(cfg: Any, out_dir: Path, grounded: Any, **kw: Any) -> dict[str, Any]:
         if seen is not None:
             seen.append({"scored": kw["scored"], "partial": kw["partial"], "pilot": kw["pilot"]})
         return write_variants(

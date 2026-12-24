@@ -7,11 +7,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_variants import GOOD, abcd_pool, build, free_nc, make_cfg, md_conv
+from test_variants import GOOD, build, free_nc, make_cfg, md_conv
 
 from cx_voice.common.rag_prompt import template_info
 from cx_voice.data import eval_freeze as fz
-from cx_voice.data.format import FrozenEvalError, split_of
+from cx_voice.data.format import FrozenEvalError
 from cx_voice.data.resplit import EVAL
 from cx_voice.data.variants import VariantsResult, write_variants
 
@@ -20,9 +20,8 @@ EVAL_FILE = Path("grounded/eval/eval-grounded-v1.jsonl")
 
 def make_result(extra: int = 0) -> VariantsResult:
     c = make_cfg(eval_=0.999)
-    abcd = [x for x in abcd_pool(8, 20) if split_of(x, c.split) == EVAL]
     md = [md_conv(f"g{k}", GOOD, split=EVAL) for k in range(12 + extra)] + free_nc(3, split=EVAL)
-    return build(md, abcd, c)
+    return build(md, c)
 
 
 def ctx(
@@ -256,9 +255,9 @@ def test_grounded_manifest_records_the_neutral_hash_and_rows_are_neutral(tmp_pat
         student_system_sha256,
     )
 
-    # train-split rows incl. abcd ones (abcd has a brand entry, yet grounded rows stay neutral)
-    res = build([md_conv(f"t{k}", GOOD) for k in range(6)], abcd_pool(6, 6), make_cfg())
-    assert res.sft_train and any(r.source == "abcd" for r in res.sft_train)
+    # train-split rows, written ones included, use the neutral prompt
+    res = build([md_conv(f"t{k}", GOOD) for k in range(6)], make_cfg())
+    assert res.sft_train and any(r.variant == "small_talk" for r in res.sft_train)
     man = write(res, tmp_path / "a", ctx(tmp_path))
     assert man["student_system_sha256"] == neutral_system_sha256()
     assert man["student_system_sha256"] != student_system_sha256()
