@@ -5,8 +5,9 @@ the text the judge saw.
 
 * :func:`strip_signature`: staff sign their comments ("Thanks,\\n\\nMichael"). The name is a
   redaction surrogate, and the assistant would learn to sign as a person.
-* :func:`claims_change`: staff report their own work ("I've pushed a fix"). The assistant cannot
-  change code, documentation or a customer's data, so the claim would be false.
+* :func:`claims_change`: staff report their own work ("I've pushed a fix", "I've opened SERVER-1
+  for this"). The assistant cannot change code, documentation, a customer's data or a ticket, so
+  the claim would be false.
 """
 
 from __future__ import annotations
@@ -113,16 +114,12 @@ _ADVERB = (
     r"(?:(?:just|also|now|already|recently|actually|since|manually|gone ahead and|"
     r"went ahead and) )*"
 )
-_NOT_PRODUCT = (  # the customer's code, a test, or the ticket itself
-    r" my\b| your (?:code|quer|program|test|example|sample)"
-    r"| (?:(?:the|this|that|an?)(?: [\w']+)? )?"
-    r"(?:ticket|issue|bug|summary|title|subject|description|comment)\b"
-    r"| (?-i:[A-Z]{2,}-\d)|" + _REST + r"\b(?:my test|test program|bugs to fix)\b"
+_NOT_PRODUCT = (  # the customer's code or a test
+    r" my\b| your (?:code|quer|program|test|example|sample)|"
+    + _REST
+    + r"\b(?:my test|test program)\b"
 )
-_ON_TICKET = (
-    r"(?!" + _REST + r"\b(?:attachments?|tickets?|issue|comments?|image|screenshot|zip|watcher|"
-    r"link|locally)\b)"
-)
+_NOT_LOCAL = r"(?!" + _REST + r"\blocally\b)"
 _REPO = r"(?:the|your) (?:[\w']+ )?(?:repo(?:sitory)?(?:'s)?|account|parameter|state)\b"
 _PRODUCT = (
     r"(?:fix(?:es)?|hotfix|patch|workaround|commit|pull request|pr|changes?|modifications?|"
@@ -142,9 +139,9 @@ _CLAIMS = re.compile(
     r"(?:pull request|pr|fix|patch)\b"
     # a customer's data or a service: "I've deleted the repository", "we've reset your account"
     rf"|(?:{_I}|{_WE}){_ADVERB}(?:deleted|reset|cleared|rebuilt|re-?enabled|deactivated|"
-    rf"cleaned (?:it|them|this) up)\b{_ON_TICKET}"
+    rf"cleaned (?:it|them|this) up)\b{_NOT_LOCAL}"
     rf"|(?:{_I}|{_WE}){_ADVERB}(?:changed|updated|set) {_REPO}"
-    rf"|\bi(?:'ve| have) {_ADVERB}removed\b{_ON_TICKET}"
+    rf"|\bi(?:'ve| have) {_ADVERB}removed\b{_NOT_LOCAL}"
     # "we fixed this in 3.4" is a fact about a release and stays; work done just now is a claim
     rf"|{_WE}{_ADVERB}(?:pushed|committed|deployed|rolled out|put (?:out|in) a)\b"
     rf"|{_WE}(?:just|now) (?:fixed|merged|added|changed|updated(?! to))\b"
@@ -154,12 +151,53 @@ _CLAIMS = re.compile(
     r"(?! \w+ (?:is|are|was|were|will|can)\b)",
     re.I,
 )
+
+_KEY = r"(?-i:[A-Z][A-Z0-9]{1,15}-\d+)"
+_TICKET = (
+    r"(?:(?:tickets?|issues?|bugs?(?! ?fix)|reports?|requests?|enhancement|improvement|suggestion|"
+    r"story|backlog|jira|title|summary|subject|description|priority|severity|component|"
+    r"fix ?versions?|\"?affects|status|assignee|security level|links?|attachments?)\b"
+    rf"|\S{{0,80}}{_KEY}|\[?https?://\S*(?:jira|issues|browse)\S*)"
+)
+_WORDS = (  # up to 4 words before the ticket, none of which starts another phrase
+    r"(?:(?!(?:for|with|in|to|of|on|at|by|from|and|so|but|if|where|when|that|my|test)\b)"
+    r"[\w'\"/&-]+ ){0,4}?"
+)
+_THIS = r"(?:this|it|that|these|those|them)"
+_NOT_A_TEST = (  # "I created an issue in a test project": steps to reproduce
+    r"(?!" + _REST + r"\b(?:locally|test (?:repo|project|instance|case))\b)"
+)
+_MOVED = (
+    r"(?:closed|moved|re-?opened|(?:re-?)?assigned|marked|transferred|forwarded|linked|scheduled)"
+)
+_TICKET_CLAIMS = re.compile(
+    # "I've opened SERVER-1", "I've updated the summary", "I've added this to our backlog"
+    rf"(?:{_I}|{_WE}){_ADVERB}(?:{_MOVED}|opened|created|filed|raised|logged|submitted|added|"
+    r"reported|put(?: in)?|made|updated|edited|changed|set|renamed|retitled|converted|removed|"
+    r"deleted|adjusted|flagged|turned|bumped|lowered|downgraded|resolved) "
+    rf"{_NOT_A_TEST}(?:to )?{_WORDS}(?:{_THIS} (?:(?:over|back|across) )?"
+    rf"(?:(?:to|as|with|against|from)|in (?=our|the|your)) {_WORDS})?{_TICKET}"
+    # "I've moved this": no ticket is named
+    rf"|(?:{_I}|{_WE}){_ADVERB}{_MOVED} (?:{_THIS}\b(?! quarter)|you\b)"
+    rf"|(?:{_I}|{_WE}){_ADVERB}(?:(?:added|changed) this (?:to our|from)\b|removed you as\b)"
+    # "I'm closing this", "I'm changing the priority"
+    rf"|\b(?:i'm|i am|we're|we are) {_ADVERB}(?:(?:closing|moving|marking|(?:re)?assigning|"
+    r"re-?opening|linking|resolving)\b(?! to\b)|(?:opening|creating|filing|raising|converting|"
+    rf"changing|updating|adding|renaming|setting|making) {_WORDS}(?:{_THIS} (?:to|as) {_WORDS})?"
+    rf"{_TICKET})"
+    # "Closing per user request", "Filed DOCS-1": the same without a subject
+    r"|\A(?:clos(?:ing|ed)|mov(?:ing|ed)|mark(?:ing|ed)|re-?open(?:ing|ed))"
+    r"(?= (?:as|per|since|for|due|on|but|this|it)\b|[.,]|\Z)"
+    rf"|\A(?:moved to\b|(?:filed|opened|linked|created) {_WORDS}{_TICKET})",
+    re.I,
+)
 _FENCE = re.compile(r"```.*?(?:```|\Z)|^>.*?$", re.S | re.M)
 
 
 def claims_change(text: str) -> bool:
-    """True when the reply says that its author changed code, documentation or stored data.
+    """True when the reply says that its author changed code, documentation, data or a ticket.
 
-    Code blocks and quoted lines are ignored. Opened tickets ("I've filed SERVER-1") do not count.
+    Code blocks and quoted lines are ignored. A plan ("I'll open a ticket") is not a claim.
     """
-    return _CLAIMS.search(_FENCE.sub("", text).replace("\u2019", "'").strip()) is not None
+    said = _FENCE.sub("", text).replace("\u2019", "'").strip()
+    return _CLAIMS.search(said) is not None or _TICKET_CLAIMS.search(said) is not None
