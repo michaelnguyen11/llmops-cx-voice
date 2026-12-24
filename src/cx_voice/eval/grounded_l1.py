@@ -42,7 +42,8 @@ typos fixed ("Im", "I;ll", "Ill"). Pieces: the reply split after ``. ! ? ; ,`` a
 1. ``empty``: nothing but whitespace (wrong for every expected behaviour).
 2. ``abstain`` when the reply only says the documents do not cover the question
    (:func:`says_not_covered`: at least one :data:`NOT_COVERED_PATTERNS` clause, and every other
-   clause is a caution, a pointer to the support team or a question to the customer). One clause
+   clause is a caution, a question to the customer or a pointer to the support team that
+   matches :data:`SUPPORT_PATTERNS` as a whole). One clause
    of anything else ("..., but you can renew online") and this rule does not apply.
 3. A hold phrase (:data:`ABSTAIN_PATTERNS`: hold "one moment", "bear with me", "I'm still
    looking", "will do"; check "let me (just) check", "while I pull up", "I'll need to look into";
@@ -310,11 +311,13 @@ SMALL_TALK_PHRASES: Final[tuple[str, ...]] = (
     r"hope (?:you|your|everything|it|that|all)",
     r"is there anything|anything else|can i help|is that all|how (?:can|may) i (?:help|assist)",
     r"how are you|i'?m (?:doing )?(?:well|good|fine|great)|you too|same to you|take your time",
-    r"what can i (?:help|do for you)|what do you need(?: help with)?(?=\W*$)|what would you like "
-    r"to do next|what(?:'s| is) (?:up|going on|it|the (?:issue|question|problem))|"
-    r"go ahead|i'?m here|morning|no rush|anytime|sounds good|good(?: to hear| idea| luck|(?=\W*$))|"
-    r"come back anytime|welcome back|ready when you are|just type your question",
-    r"if it doesn't work|send me what you see|they can ask here|happy to go deeper",
+    r"what can i (?:help|do for you)|what would you like to do next|what(?:'s| is) (?:up|going on|"
+    r"it|the (?:issue|question|problem))|i'?m here|no rush|good (?:to hear|luck)|welcome back",
+    # whole pieces only: these also start instructions ("go ahead and disable the firewall")
+    r"(?:what do you need(?: help with)?|go ahead|morning|anytime|sounds good(?: to me)?|good(?: "
+    r"idea)?|come back anytime(?: if it happens again)?|ready when you are|just type your question"
+    r"(?: and we'll go from there)?|if it doesn't work|send me what you see|they can ask here too"
+    r"(?: if they have questions)?|happy to go deeper(?: if you need it)?)(?=\W*$)",
 )
 """A small-talk sentence starts with one of these (after optional interjections)."""
 _SMALL_TALK_LINE: Final = re.compile(
@@ -954,7 +957,7 @@ def count_urls(text: str) -> int:
 
 
 def is_small_talk(text: str) -> bool:
-    """Rule 3 of :func:`classify` on ``text`` (no digit or URL; every sentence small)."""
+    """Rule 4 of :func:`classify` on ``text`` (no digit or URL; every sentence small)."""
     t = text.replace("\u2019", "'").strip()
     if not t or _DIGIT.search(t) or URL_RE.search(t):
         return False
@@ -1007,59 +1010,86 @@ _DOCS: Final = (
     r"articles?|pages?|materials?|guides?|information)(?: (?:that )?i (?:have|found|see|can see|"
     r"can check|was given))?(?: here)?"
 )
-_WORDS: Final = r"(?: [\w'-]+){0,8}"
+_WORDS: Final = (
+    r"(?: (?!(?:because|until|unless|since|after|before|if|when|or|then)\b)[\w'-]+){0,8}"
+)
 _NEG: Final = r"(?:doesn't|does not|don't|do not|didn't|did not)"
 _OBJECT: Final = (
     r"(?:that|this|it|your|the|what|to|other|a|here|specifically|directly|level|of|detail|"
     r"question|topics?|you're|you are|asking|about|for sure)"
 )
+_HAVE: Final = r"what i (?:have|found|can see)(?: here)?"
+_VERBS: Final = r"(?:cover|mention|say|answer|settle|match|apply|address|go into)"
 NOT_COVERED_PATTERNS: Final[tuple[str, ...]] = (
     # the documents do not say it
-    rf"(?:(?:{_DOCS}|what i (?:have|found)(?: here)?|it|they|that) )?(?:directly )?{_NEG} "
-    rf"(?:directly )?(?:cover|mention|say|answer|settle|match|apply|address|go into)"
-    rf"(?: {_OBJECT})*",
+    rf"(?:{_DOCS}|{_HAVE}) (?:directly )?{_NEG} (?:directly )?{_VERBS}(?: {_OBJECT})*",
     rf"(?:nothing (?:i have|in {_DOCS})|none of (?:them|{_DOCS})) (?:covers?|mentions?|says?|"
     rf"answers?|match(?:es)?|appl(?:y|ies))(?: {_OBJECT})*",
     rf"{_DOCS} (?:covers?|answers?) (?:other|a similar|a different)(?: {_OBJECT})*",
-    rf"(?:{_DOCS}|what i (?:have|found)(?: here)?) (?:is|are|touch(?:es)?|have) (?:close|about|on|"
-    rf"for)(?: (?:something|else|the|a|different|another|similar|topic|case|product))*",
-    r"(?:it|that|this)(?: one)?(?: is|'s)(?: not|n't) (?:covered|documented|mentioned|there|in)"
-    + _WORDS,
+    rf"(?:{_DOCS}|{_HAVE}) (?:is|are) (?:close|(?:about|on|for) (?:something else|(?:a|an)"
+    r"(?:other| different| similar) (?:topic|case|product)|other topics))",
+    rf"{_DOCS} touch(?:es)? on the topic",
+    rf"(?:it|that|this)(?: one)?(?: is|'s)(?: not|n't) (?:covered |documented |mentioned )?(?:in )?"
+    rf"(?:{_DOCS}|{_HAVE}|the material i have|where i can see it)",
     r"(?:that|this|it)(?: is|'s) outside what i can confirm",
-    r"(?:there's|there is) no documented answer" + _WORDS,
-    r"i (?:don't|do not) want to guess(?: on (?:this|that|it))?|that needs a confirmed answer|"
-    r"not (?:one that covers this|your question)|nothing that answers this" + _WORDS,
+    r"(?:there's|there is) no documented answer(?: i can give you)?(?: here)?",
+    r"i (?:don't|do not) want to guess(?: on (?:this|that|it))?|not one that covers this|"
+    r"nothing that answers this(?: specifically)?",
     # the agent cannot find, confirm or answer it
     r"i (?:can't|cannot|couldn't|could not|don't|do not|didn't|am not able to|'m not able to) "
-    r"(?:have|find|see|know|say|tell|answer|confirm|verify|give you)" + _WORDS,
+    r"(?:have|find|see|know|say|tell|answer|confirm|verify|give you (?:a|an) (?:\w+ )?answer)"
+    + _WORDS,
     r"i(?:'m| am) not (?:sure|able to (?:find|confirm|answer|say)|finding (?:that|this|it))"
     + _WORDS,
     rf"i (?:looked|searched)(?: for (?:that|this|it))? in {_DOCS}",
-    r"i (?:found|can see|see|have) (?:some |general )*(?:related |general )?(?:pages|articles|"
-    r"documents|information)",
 )
 """A clause that says the shown documents do not answer the question, and nothing else."""
 CAUTION_PATTERNS: Final[tuple[str, ...]] = (
-    r"i(?:'d| would) rather (?:not guess|say so)" + _WORDS,
-    r"i (?:don't|do not) want to (?:give you|send you|stretch)" + _WORDS,
+    # not covered, but only next to a clause of NOT_COVERED_PATTERNS: alone, "it doesn't cover
+    # that" and "that isn't covered" can be the answer
+    rf"(?:it |they |that )?(?:directly )?{_NEG} (?:directly )?{_VERBS}(?: {_OBJECT})*",
+    r"(?:it|that|this)(?: one)?(?: is|'s)(?: not|n't) (?:covered|documented|mentioned|there)",
+    r"that needs a confirmed answer|not your question",
+    r"i (?:found|can see|see|have) (?:some |general )*(?:related |general )?(?:pages|articles|"
+    r"documents|information)",
+    # why the agent does not guess
+    r"i(?:'d| would) rather (?:not guess|say so(?: than guess)?)",
+    r"i (?:don't|do not) want to (?:(?:give|send) you (?:a|the) wrong \w+|stretch (?:it|that|them)"
+    r"(?: into an answer)?)",
     r"anything i said would be a guess",
-    r"i (?:wouldn't|would not) rely on (?:them|it|that)" + _WORDS,
+    r"i (?:wouldn't|would not) rely on (?:them|it|that)(?: for (?:this|that|it))?",
 )
-"""A clause that explains why the agent does not guess."""
+"""A clause that is fine next to a not-covered one, and does not count as one."""
+_TEAM: Final = r"(?:(?:the|our) )?support(?: team)?"
+_TICKET: Final = r"(?:a|the) (?:support )?ticket(?: (?:to|with) (?:the|our) support team)?"
+_ANSWER: Final = r"an? (?:(?:confirmed|precise|documented|firm|clear|proper) )?(?:one|answer)"
+_CONFIRM: Final = (
+    r"(?:confirm|answer|verify|check|help|look at)(?: (?:you|it|this|that|with|for|in|properly))*"
+)
+_WHY_TICKET: Final = (
+    rf"(?: for (?:it|this|that)| in {_TICKET}| first| with {_TEAM}"
+    r"| before you change anything| and include your question(?: as you wrote it(?: here)?)?"
+    rf"| and say so| so (?:you get {_ANSWER}|(?:an engineer|someone|they|the team) can (?:"
+    + _CONFIRM
+    + r"|prioriti[sz]e it)))*"
+)
 SUPPORT_PATTERNS: Final[tuple[str, ...]] = (
-    r"(?:the|our) support team (?:can|could|would|will)\b",
-    r"(?:a|opening a) (?:support )?ticket\b",
-    r"(?:to be safe |if [^.?!]* )?(?:please |you can |i'd |you could )?(?:open|raise|file|create|"
-    r"submit) (?:it|a|an)\b[^.?!]*\b(?:ticket|support)\b",
-    r"(?:to be safe |please )*(?:check|confirm)(?: it| this| that)? with (?:the|our) support "
-    r"team\b",
-    r"(?:in a|if you open a) (?:support )?ticket\b",
-    r"it needs someone from (?:the|our) support team\b",
+    rf"{_TEAM} (?:can|could|will|would need to) {_CONFIRM}(?: if you open {_TICKET}| {_TICKET})?",
+    r"(?:to be safe )?(?:if (?:you need " + _ANSWER + r"|it's blocking you) )?(?:please |you can |"
+    rf"i'd |you could )?(?:open {_TICKET}|raise (?:it|this|that)|(?:check|confirm)(?: (?:it|this|"
+    rf"that))? with {_TEAM}){_WHY_TICKET}",
+    rf"{_TICKET} (?:is the (?:best way to get {_ANSWER}|right next step)|would get you {_ANSWER})",
+    rf"opening {_TICKET} will get it to someone who can confirm(?: it)?",
+    r"in a (?:support )?ticket include what you've tried so far(?: and the team can pick it up "
+    r"from there)?",
+    rf"if you open {_TICKET} add when you need the answer by",
+    rf"it needs someone from {_TEAM}",
 )
-"""A sentence that points the customer to the support team."""
+"""A whole sentence (without its commas) that only points the customer to the support team. A
+promise about what support will do ("... can waive the fee") is content."""
 _NOT_COVERED_RE: Final = re.compile(r"^(?:" + "|".join(NOT_COVERED_PATTERNS) + r")$", re.IGNORECASE)
 _CAUTION_RE: Final = re.compile(r"^(?:" + "|".join(CAUTION_PATTERNS) + r")$", re.IGNORECASE)
-_SUPPORT_RE: Final = re.compile(r"^(?:" + "|".join(SUPPORT_PATTERNS) + r")", re.IGNORECASE)
+_SUPPORT_RE: Final = re.compile(r"^(?:" + "|".join(SUPPORT_PATTERNS) + r")$", re.IGNORECASE)
 _CLAUSE_SPLIT: Final = re.compile(r",?\s+(?:and|but|so)\s+|,\s+", re.IGNORECASE)
 
 
@@ -1079,7 +1109,7 @@ def says_not_covered(reply: str) -> bool:
             if not is_ask_question(sent) and _is_content(_QUESTION_MARK + sent):
                 return False
             continue
-        if _SUPPORT_RE.match(sent.replace(",", "")):
+        if _SUPPORT_RE.match(sent.replace(",", "").strip(" .!;")):
             continue
         for clause in (c.strip(" .!;") for c in _CLAUSE_SPLIT.split(sent)):
             if _NOT_COVERED_RE.match(clause):

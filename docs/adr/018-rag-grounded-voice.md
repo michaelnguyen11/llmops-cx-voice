@@ -316,20 +316,21 @@ Dataset card (owner decision 9, 2026-12-11). Under "Files", a second table "Grou
 
 1. `grounded` targets stay real human text. Decision 1 now reads: targets are real human agent text or an owner-approved written reply, and the row says which (`source` or `license`, and `reply_sources` in the manifest).
 2. A `not_covered` reply says it plainly, or points to the support team, or asks one useful question. It never guesses and never promises to check or come back.
-3. Each reply or exchange belongs to one split and is used at most 10 times, so no written train target is also a test or eval reference.
-4. The planner asks for at most as many `not_covered` rows as the replies can fill.
-5. Every `not_covered` row is a MultiDoc2Dial question, so the 70% rule is gone, and so are the filler-native rows and their retrieval.
-6. New replies need the owner's approval.
+3. A reply that says related pages were found is used only next to a chunk of the conversation's own domain. Rows that show one are picked before rows that show only other domains.
+4. Each reply or exchange belongs to one split and is used at most 10 times, so no written train target is also a test or eval reference.
+5. The planner asks for at most as many `not_covered` rows as the replies can fill.
+6. Every `not_covered` row is a MultiDoc2Dial question, so the 70% rule is gone, and so are the filler-native rows and their retrieval.
+7. New replies need the owner's approval.
 
 **Consequences.**
 
 - `not_covered` and `small_talk` stay far below their 20% weights on purpose: more rows from so few sentences would teach the sentences, not the behaviour.
 - The eval has at most 60 `abstain` items, so its intervals are wide.
-- The behaviour classifier reads a plain "not covered" reply as `abstain`; before, it read 46 of the 65 as answers. On 42,793 distinct real replies the change moves 19. The L2 rubric's `abstain` definition no longer asks for "you will check"; its sha256 changes, so earlier L2 verdicts are not comparable.
+- The behaviour classifier reads a plain "not covered" reply as `abstain`; before, it read 22 of the 65 as `answer` and 24 as `hedged_answer`. On 42,793 distinct real replies the change moves 19. The L2 rubric's `abstain` definition no longer asks for "you will check"; its sha256 changes, so earlier L2 verdicts are not comparable.
 - `data.grounded.filler_source` is removed.
 - The documents are still government pages, not product documentation.
 
-Local build of main and of this change (2026-12-24, stored verdicts only, not published; MLflow runs `f9fae3aa35184cd1bad16d0199ea0bab` and `cd25f64e2b124b27a92428de11d5fe5b`), written rows:
+Local build of main and of this change (2026-12-24, stored verdicts only, not published; MLflow runs `f9fae3aa35184cd1bad16d0199ea0bab` and `0f44423527274b89a2d28465ec6e9080`), written rows:
 
 | Split | Build | grounded | not_covered | small_talk |
 |---|---|---|---|---|
@@ -338,4 +339,4 @@ Local build of main and of this change (2026-12-24, stored verdicts only, not pu
 | test | main | 668 | 9 | 2 |
 | test | written replies | 823 | 68 | 53 |
 
-The plain (voice, base and tool) files are the same in both.
+The plain (voice, base and tool) files are the same in both. Of the 519 `not_covered` train rows, 335 show a chunk of the conversation's own domain; the other 184 show only other domains, because the retriever or the labels left nothing else.

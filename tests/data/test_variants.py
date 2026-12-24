@@ -423,7 +423,10 @@ def test_rows_that_cannot_say_related_pages_were_found_choose_their_reply_first(
         for k in range(1)
     ]
     alone = md_conv("alone", {"s1": "supports"}, all_supported=False)  # no chunk of its own left
-    for order in ([alone, *free], [*free, alone]):
+    # chunks of another domain only, returned by the retriever: not fillers, but not related either
+    other = md_conv("alone", {"s1": "supports", "v1": "irrelevant"}, all_supported=False)
+    va = md_conv("va", None, domain="va", retrieved=["v1"])  # makes v1 a chunk of that domain
+    for order in ([alone, *free], [*free, alone], [va, other, *free], [va, *free, other]):
         res = build(
             [*order, *(md_conv(f"g{k}", GOOD) for k in range(12))],
             written=replace(WRITTEN, not_covered=(plain, related)),

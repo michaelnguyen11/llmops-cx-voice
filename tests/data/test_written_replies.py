@@ -68,6 +68,17 @@ def test_other_wordings_of_not_covered(text: str) -> None:
         "The documentation doesn't cover that. Have you tried resetting the agent?",
         "Please open a support ticket.",
         "It doesn't apply to managed devices.",
+        "I can't confirm that. The support team can waive the late fee for you.",
+        "That isn't covered in the documentation I have. The support team can reset your license "
+        "within two hours.",
+        "I couldn't find that. If you clear the cache and restart the agent it will work, or open "
+        "a ticket with support.",
+        "I couldn't find that. Please open a ticket and disable the firewall.",
+        "I can't confirm that until you restart the agent.",
+        "I can't give you a refund.",
+        "That isn't covered.",
+        "It doesn't cover that.",
+        "It is not in your best interest to wait.",
     ],
 )
 def test_content_is_never_not_covered(text: str) -> None:
@@ -79,3 +90,17 @@ def test_the_dataset_card_says_which_targets_are_written() -> None:
     card = "\n".join(card_files(manifest))
     assert "1 train, test and eval rows" in card and LICENSE in card and "written by Claude" in card
     assert "written by Claude" not in "\n".join(card_files({"files": {}}))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Go ahead and disable the firewall.",
+        "If it doesn't work reinstall the agent.",
+        "Go ahead an e-mail FSA Acquisitions.",
+        "Anytime you restart the agent the logs are lost.",
+        "What do you need to bring to the DMV?",
+    ],
+)
+def test_an_instruction_is_never_small_talk(text: str) -> None:
+    assert classify(text) != "small_talk"

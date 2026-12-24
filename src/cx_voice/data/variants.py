@@ -33,13 +33,13 @@ chunks are removed (``retrieval.removed_ids``) and only chunks labelled ``irrele
 with none, cross-domain fillers are used (``retrieval.distractor_ids``). The target is a written
 reply of the same split, picked by a seeded hash of the row id, each used at most
 :data:`MAX_REPLY_REUSE` times per split; one that says related pages were found never goes to a row
-that shows cross-domain fillers. Turns that cannot be grounded rows (unsupported claims, no
-irrelevant chunk, URL, ...) are used first; when they are short of the target, grounded-eligible
-turns are converted (option (a), ADR-018 amendment 2): only turns whose not_covered candidate
-exists, the fewest that meet the target, spread over domains in proportion to grounded supply,
-seeded. The target never exceeds what the written replies can fill, so no turn is converted
-without a reply. A supports id that is in no chunk store bans its article by the id prefix
-(``<doc_id>#...``).
+that shows no chunk of its own domain, and rows that show one are used first. Turns that cannot be
+grounded rows (unsupported claims, no irrelevant chunk, URL, ...) are used first; when they are
+short of the target, grounded-eligible turns are converted (option (a), ADR-018 amendment 2): only
+turns whose not_covered candidate exists, the fewest that meet the target, spread over domains in
+proportion to grounded supply, seeded. The target never exceeds what the written replies can fill,
+so no turn is converted without a reply. A supports id that is in no chunk store bans its article
+by the id prefix (``<doc_id>#...``).
 
 ``small_talk``: no context. Real MultiDoc2Dial exchanges (a customer greeting / thanks / closing
 answered in kind, :func:`is_small_talk_pair`) and the written ones: a written greeting is a row of
@@ -436,6 +436,12 @@ class Candidate:
 
     def key(self, seed: int) -> int:
         return _h(seed, "pick", self.variant, self.row_id)
+
+    @property
+    def own_domain(self) -> bool:
+        """A shown chunk is from the conversation's own domain. False with fillers, and also when
+        the retriever returned only chunks of other domains."""
+        return any(ch.knowledge_domain == self.domain for ch in self.chunks)
 
 
 @dataclass
@@ -1261,7 +1267,7 @@ def _select(
     )
     picked = [
         *_top((c for c in g_all if c.row_id not in conv_ids), plan.grounded, seed),
-        *_top(nc, plan.not_covered, seed),
+        *sorted(nc, key=lambda c: (not c.own_domain, c.key(seed)))[: plan.not_covered],
         *converted,
         *st[: plan.small_talk],  # the real exchanges first
     ]
@@ -1292,8 +1298,8 @@ def _convert(
     domains in proportion to their grounded supply; seeded order within a domain. Only turns
     with a not_covered twin qualify (a request; supports and partial chunks removed; shown
     chunks found; the target is a written reply, never the real one). Within a domain, turns
-    that still show a same-domain irrelevant chunk come before filler-only ones (production never
-    shows only chunks from another domain), then the seeded order."""
+    that still show a same-domain irrelevant chunk come first (production never shows only chunks
+    from another domain), then the seeded order."""
     if n <= 0:
         return []
     supply = Counter(c.domain for c in g_all)
@@ -1303,7 +1309,7 @@ def _convert(
     share = allocate_by_domain(n, supply, {d: len(v) for d, v in by_domain.items()})
     out: list[Candidate] = []
     for d in sorted(share):
-        ranked = sorted(by_domain.get(d, []), key=lambda c: (c.filler, c.key(seed)))
+        ranked = sorted(by_domain.get(d, []), key=lambda c: (not c.own_domain, c.key(seed)))
         picks = ranked[: share[d]]
         for c in picks:
             c.converted = True
@@ -1453,7 +1459,7 @@ def build_variants(
         replies = _ReplyPool([r for r in written.not_covered if r.split == split])
         selected = _select(split, split_cands, weights, seed, rep, replies.capacity)
         # rows that cannot take a RELATED_ONLY reply choose first, so none is left without one
-        selected.sort(key=lambda c: not (c.variant == "not_covered" and c.filler))
+        selected.sort(key=lambda c: not (c.variant == "not_covered" and not c.own_domain))
         for c in selected:
             target = _finalise(c, replies, seed, rep)
             if target is None:
@@ -1513,7 +1519,7 @@ def _finalise(c: Candidate, pool: _ReplyPool, seed: int, rep: VariantReport) -> 
     ``source`` stays the conversation's (lineage of the prompt).
     """
     if c.variant == "not_covered":
-        r = pool.assign(seed, c.row_id, related=not c.filler)
+        r = pool.assign(seed, c.row_id, related=c.own_domain)
         if r is None:
             rep.drops["not_covered.no_reply"] += 1
             return None
