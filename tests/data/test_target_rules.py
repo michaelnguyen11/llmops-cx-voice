@@ -6,7 +6,12 @@ import pytest
 
 from cx_voice.common.schemas import Conversation, Turn
 from cx_voice.data.format import FormatReport, opsd_voice_rows, sft_rows, voice_eval_items
-from cx_voice.data.target_rules import claims_change, strip_signature, strip_signatures
+from cx_voice.data.target_rules import (
+    claims_change,
+    promises_action,
+    strip_signature,
+    strip_signatures,
+)
 
 
 @pytest.mark.parametrize(
@@ -87,6 +92,8 @@ def test_other_last_lines_stay(text: str) -> None:
         "I've deleted your attachment so these logs are not public.",
         "I've removed the link to JRA-24169 to avoid confusion.",
         "I'm closing this as a duplicate.",
+        "I'm transferring this ticket to our security project.",
+        "I'm leaving this open, it is a bug.",
         "I'm changing the priority of this issue.",
         "Closing per user request.",
         "I'm passing this ticket along to the appropriate team.",
@@ -147,6 +154,64 @@ def test_not_change_claims(text: str) -> None:
     assert not claims_change(text)
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "I'll open a ticket for this.",
+        "I'll go ahead and file this bug for the developers.",
+        "We will update this issue with more details.",
+        "I'm going to lower the priority of this issue.",
+        "I'll be assigning this ticket to the appropriate team.",
+        "I will pass this on to that team.",
+        "I'm going to close this now, please comment if it returns.",
+        "I'll link that ticket to this one.",
+        "I'll leave this ticket open until we hear back from you.",
+        "We're investigating and will update this ticket when we know more.",
+        "I'll investigate further and open an issue with JRuby.",
+        "I'm going to leave this open, as we may fix it later.",
+        "I will ask our documentation team to update the page.",
+        "I'll route this to the appropriate team.",
+        "I was able to reproduce the error and will hand it over to the sharding team.",
+        "OK, let me talk to the team about this.",
+        "If you wish I can make this issue private.",
+        "I'd be happy to open a DOCS ticket on your behalf.",
+        "I can provide a way to share it securely.",
+        "I've emailed you a link you can use to securely upload the file.",
+        "I've created a secure upload portal (https://x.example/upload_forms/1.html).",
+        "Please upload it here (https://10gen-httpsupload.s3.example.com/upload_forms/1.html).",
+        "Can you upload the logs to the secure portal as well?",
+        "If needed, I can provide a private upload location.",
+        "Please send the archive to our Secure Uploader.",
+    ],
+)
+def test_promised_actions(text: str) -> None:
+    assert promises_action(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Could you open a ticket for this?",
+        "This is tracked in SERVER-17455, please watch it.",
+        "We will fix this in the next release.",
+        "I'll look into this issue and let you know.",
+        "Let me know if that does not resolve the issue.",
+        "We can open the file in a text editor.",
+        "Set the released version in Jira so that we can close issues fixed against it.",
+        "We will give priority to replicating this batch.",
+        "The plugin runs and will update the issue status by itself.",
+        "I'll create a test case with your settings.",
+        "Please attach the logs to your reply.",
+        "Customers see this request in the customer portal.",
+        "The MongoDB community portal is the best place for questions.",
+        "See https://support.example.com/hc/360000228868-Artifact-uploads-fail for the steps.",
+        "Store the file in a secure location.",
+    ],
+)
+def test_not_promised_actions(text: str) -> None:
+    assert not promises_action(text)
+
+
 def _conv(source: str = "jira") -> Conversation:
     return Conversation(
         conversation_id=f"{source}:X-1",
@@ -182,5 +247,14 @@ def test_a_change_claim_is_history_but_never_a_target() -> None:
     assert row.id == "jira:X-1#3"
     assert "pushed a fix" in (row.messages[-3].content or "")
     assert rep.skipped["change_claim_target"] == 1
+    assert rep.skipped["action_promise_target"] == 0
     assert [i.id for i in voice_eval_items(_conv(), FormatReport())] == ["jira:X-1#3"]
     assert [r.id for r in opsd_voice_rows(_conv(), "persona", FormatReport())] == ["jira:X-1#2"]
+
+
+def test_a_promised_action_is_never_a_target() -> None:
+    conv = _conv()
+    turns = [*conv.turns[:3], Turn(role="agent", text="I'll open a ticket for this problem.")]
+    rep = FormatReport()
+    assert sft_rows(conv.model_copy(update={"turns": turns}), rep) == []
+    assert rep.skipped["action_promise_target"] == 1

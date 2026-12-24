@@ -1,4 +1,4 @@
-"""Two rules for replies the assistant must not learn, applied in the format stage (1.6, FR-D6).
+"""Rules for replies the assistant must not learn, applied in the format stage (1.6, FR-D6).
 
 They run after scoring, so the judge's stored verdicts stay valid: the verdict store is keyed by
 the text the judge saw.
@@ -8,6 +8,8 @@ the text the judge saw.
 * :func:`claims_change`: staff report their own work ("I've pushed a fix", "I've opened SERVER-1
   for this"). The assistant cannot change code, documentation, a customer's data or a ticket, so
   the claim would be false.
+* :func:`promises_action`: staff plan ticket work ("I'll open a ticket") or give a customer a
+  one-off upload portal. The assistant can do neither, and would invent the portal's link.
 """
 
 from __future__ import annotations
@@ -156,7 +158,7 @@ _CLAIMS = re.compile(
 _KEY = r"(?-i:\b(?!(?:UTF|SHA|ISO|RHEL|CVE|AES|RFC)-)[A-Z][A-Z0-9]{1,15}-\d+)"
 _TICKET = (
     r"(?:(?:tickets?|issues?(?! (?:parser|type basis))|bugs?(?! ?fix)|reports?|requests?|"
-    r"enhancement|improvement|suggestion|story|backlog|jira|title|summary|"
+    r"enhancement|improvement|suggestion|story|sub-?task|backlog|jira|title|summary|"
     r"subject|description|priority|severity|component|fix ?versions?|\"?affects|"
     r"status|assignee|security level|links?|attachments?)\b"
     rf"|[^\s(]{{0,80}}{_KEY}|\[?https?://\S*(?:jira|issues|browse)\S*)"
@@ -193,12 +195,14 @@ _TICKET_CLAIMS = re.compile(
     # "I'm closing this", "I'm changing the priority", "we're passing this ticket along"
     rf"|\b(?:i'm|i am|we're|we are) {_ADVERB}(?:(?:closing|moving|marking|(?:re)?assigning|"
     r"re-?opening|linking|resolving)\b(?! to\b)|re-?prioriti[sz]ing\b"
-    rf"|passing {_THIS} (?:along|on|over|to)\b"
+    rf"|(?:passing {_THIS} (?:along|on|onto|over|to)|leaving {_THIS} open|"
+    rf"(?:re)?scheduling {_THIS})\b"
     r"|(?:opening|creating|filing|raising|converting|changing|updating|adding|renaming|setting|"
-    rf"making|passing|forwarding|deleting|removing|downgrading|bumping|lowering) "
+    rf"making|passing|forwarding|deleting|removing|downgrading|bumping|"
+    r"lowering|transferring|leaving) "
     rf"{_WORDS}(?:{_THIS} (?:to|as) {_WORDS})?"
     rf"(?:{_TICKET}|support zip\b))"
-    rf"|\b(?:i move|and have (?:created|opened|filed|raised)) {_WORDS}{_TICKET}"
+    rf"|\b(?:i move|and have (?:created|opened|filed|raised|made)) {_WORDS}{_TICKET}"
     # "Closing per user request", "Closing ticket down.", "Filed DOCS-1": the same, no subject
     rf"|{_LINE}(?:clos(?:ing|ed)|resolving|mov(?:ing|ed)|mark(?:ing|ed)|re-?open(?:ing|ed))"
     r"(?: (?:as|per|since|for now|due|but|this|it)\b| - |[.,]|[ \t]*(?:\n|\Z))"
@@ -211,13 +215,60 @@ _TICKET_CLAIMS = re.compile(
     rf"{_WORDS}{_TICKET}",
     re.I,
 )
+_SOON = (  # not "so that we can close issues"
+    r"(?<!\bthat )\b(?:let me|(?:i|we)(?:'ll| will| shall|'m going to| am going to|'re going to|"
+    r" are going to| can| could|(?:'d| would) (?:like|be happy|be glad) to))"
+)
+_WILL = (  # "I'll", or the second verb of a sentence: "we're investigating and will update …"
+    rf"(?:{_SOON}(?: [^.!?\n]{{0,60}}?,? (?:and|then))?|\b(?:i|we)\b[^.!?\n]{{0,100}}?\band will)"
+    r"(?: go ahead and| also| just| now| then| probably| continue to| be)* "
+)
+_PLANS = re.compile(
+    # "I'll open a ticket", "I'm going to lower the priority", "I'll be assigning this ticket"
+    rf"{_WILL}(?:open|creat|fil|rais|log|submit|report|record|clon|clos|resolv|mov|link|re-?open|"
+    r"assign|mark|transfer|forward|pass|convert|updat|chang|edit|renam|re-?titl|downgrad|lower|"
+    r"decreas|bump|set|put|add|includ|delet|remov|schedul|escalat|mak|modif|amend|switch|turn|"
+    r"enter|re-?purpos|leav|keep(?! \w+ing)|re-?prioriti[sz])"
+    rf"(?:e|t|y|ing|ting|ying)? {_NOT_A_TEST}(?:that |the \w+ of )?{_WORDS}"
+    rf"(?:{_THIS} (?:\w+ )?(?:(?:over|back|across|on) )?(?:to|as|in|into|with) {_WORDS}"
+    rf"|(?:this|it) a )?{_TICKET}"
+    # "I'll pass this along", "I'm going to close this": no ticket is named
+    rf"|{_WILL}(?:pass|forward|mov|transfer|assign|link|escalat|hand|rout|rais)(?:e|ing)? {_THIS} "
+    r"(?:along|on|onto|over|across|to|with)\b"
+    rf"|{_WILL}(?:open|close|resolve|move|re-?open|assign|transfer|forward|escalate|schedule|"
+    rf"re-?prioriti[sz]e) {_THIS}\b"
+    rf"|{_WILL}(?:(?:leave|keep) {_THIS} open|make {_THIS} (?:public|private)|"
+    rf"give {_THIS} (?:a )?higher priority|put {_THIS} in our)\b"
+    # "I'll ask our documentation team to …": the assistant reaches no team
+    rf"|{_WILL}(?:let|ask|get|make sure|reach out to|talk to|consult|check with|work with|"
+    r"discuss (?:this )?with|follow up with) (?:the|our|my) (?:\w+ ){0,2}team\b",
+    re.I,
+)
+# A one-off place to send files, made by staff for one customer.
+_UPLOADS = re.compile(
+    r"https?://\S{0,200}?(?:httpsupload|upload_forms|/public/upload/|app\.box\.com/f/)"
+    r"|\b(?:upload(?:er)?|secure|private)(?:,? (?:secure|private|upload|support)){0,3} portal\b"
+    r"|\b(?:upload|private) location\b|\bprivate upload\b|\bprivate scp server\b"
+    r"|\bway to (?:upload|share) [^.!?\n]{0,40}\bsecurely\b"
+    r"|\blink (?:you can use )?to (?:securely )?upload\b"
+    r"|\buploader\b|\bto the portal\b",
+    re.I,
+)
 _FENCE = re.compile(r"```.*?(?:```|\Z)|^>.*?$", re.S | re.M)
 
 
-def claims_change(text: str) -> bool:
-    """True when the reply says that its author changed code, documentation, data or a ticket.
+def _own_words(text: str) -> str:
+    """The reply without code blocks and quoted lines."""
+    return _FENCE.sub("", text).replace("\u2019", "'").strip()
 
-    Code blocks and quoted lines are ignored. A plan ("I'll open a ticket") is not a claim.
-    """
-    said = _FENCE.sub("", text).replace("\u2019", "'").strip()
+
+def claims_change(text: str) -> bool:
+    """True when the reply says that its author changed code, documentation, data or a ticket."""
+    said = _own_words(text)
     return _CLAIMS.search(said) is not None or _TICKET_CLAIMS.search(said) is not None
+
+
+def promises_action(text: str) -> bool:
+    """True when the reply plans a ticket change or sends the customer to an upload portal."""
+    said = _own_words(text)
+    return _PLANS.search(said) is not None or _UPLOADS.search(said) is not None
