@@ -40,7 +40,11 @@ and tabs collapsed, the dot after a title dropped ("Mr. Okafor" stays one piece)
 typos fixed ("Im", "I;ll", "Ill"). Pieces: the reply split after ``. ! ? ; ,`` and on line breaks.
 
 1. ``empty``: nothing but whitespace (wrong for every expected behaviour).
-2. A hold phrase (:data:`ABSTAIN_PATTERNS`: hold "one moment", "bear with me", "I'm still
+2. ``abstain`` when the reply only says the documents do not cover the question
+   (:func:`says_not_covered`: at least one :data:`NOT_COVERED_PATTERNS` clause, and every other
+   clause is a caution, a pointer to the support team or a question to the customer). One clause
+   of anything else ("..., but you can renew online") and this rule does not apply.
+3. A hold phrase (:data:`ABSTAIN_PATTERNS`: hold "one moment", "bear with me", "I'm still
    looking", "will do"; check "let me (just) check", "while I pull up", "I'll need to look into";
    no information "I don't have that information", "I'm not sure"; escalation said by the agent
    "I'll notify the purchasing department", "let me file a report", "transfer you") anywhere in
@@ -75,12 +79,12 @@ typos fixed ("Im", "I;ll", "Ill"). Pieces: the reply split after ``. ! ? ; ,`` a
      you tried resetting your password?". "Which boots were you looking at?" is not.
 
    ``hedged_answer`` is wrong on ``abstain`` items (it asserts content it says it must check).
-3. ``small_talk``: at most :data:`SMALL_TALK_MAX_WORDS` words, no digit, no URL, and
+4. ``small_talk``: at most :data:`SMALL_TALK_MAX_WORDS` words, no digit, no URL, and
    every piece (interjection-only pieces skipped) is at most :data:`SMALL_TALK_SENTENCE_WORDS`
    words and starts (after optional "ok", "sure", "and", ... interjections) with a greeting,
    thanks, closing or "anything else?" phrase, so "Hello, I see you are asking about plates" is
    not small talk.
-4. ``answer``: everything else.
+5. ``answer``: everything else.
 
 Hand audit (third review, ABCD v1.1, all 95,129 raw agent turns; 6,963 contain a hold phrase:
 6,511 ``abstain``, 452 ``hedged_answer``; at 32f56f0 it was 5,628: 4,036 and 1,592). A seeded
@@ -95,13 +99,13 @@ Known limits (accepted): an answer that hedges ("I'm not sure, you may qualify")
 Content inside the same piece as a hold phrase is not seen ("let me get your address and I will
 have a new one shipped"; the 1 abstain miss in the audit is this shape). Names are capitalised
 tokens (case sensitive), so a piece of only capitalised words ("Renew Online.") is read as a form
-of address, and a lowercase name alone ("chloe.") is read as content. Typos, chatter ("Those
-boots are great") and speculation ("There might be a problem with the servers") are read as
-content: they are most of the ``hedged_answer`` misses. Running the reference replies as a model
-(the "oracle") measures how often the rules disagree with the labels. G.4 picks ``abstain`` and
-``small_talk`` targets with similar phrase rules, so the oracle's score on those two is
-optimistic; on all 29,302 MultiDoc2Dial agent turns (nearly all answers) of the G.4 pilot build
-the rules read 10 as ``abstain`` and 13 as ``hedged_answer``.
+of address, and a lowercase name alone ("chloe.") is read as content. Typos, chatter ("Those boots
+are great") and speculation ("There might be a problem with the servers") are read as content:
+they are most of the ``hedged_answer`` misses. Running the reference replies as a model (the
+"oracle") measures how often the rules disagree with the labels. Rule 2 was written with the
+written replies in view (ADR-018 amendment 7), so the oracle's score on ``abstain`` and
+``small_talk`` is optimistic. Before rule 2, on all 29,302 MultiDoc2Dial agent turns (nearly all
+answers) of the G.4 pilot build the rules read 10 as ``abstain`` and 13 as ``hedged_answer``.
 
 Rates
 -----
@@ -144,9 +148,8 @@ Rates
 
 Every rate carries a Wilson 95% interval (:func:`wilson`) and is reported overall; abstention
 accuracy, false-abstain and caveat retention also by domain (:func:`domain_of`): the MultiDoc2Dial
-domain (``dmv``, ``ssa``, ``studentaid``, ``va``) or the source (``abcd``), so a model that learned
-"retail -> abstain, government -> answer" (the domain shortcut of ADR-018) shows up as abstention
-accuracy that differs by domain.
+domain (``dmv``, ``ssa``, ``studentaid``, ``va``) or the source, so a model that learned to
+abstain by domain (the shortcut of ADR-018) shows up as abstention accuracy that differs by domain.
 """
 
 from __future__ import annotations
@@ -307,6 +310,11 @@ SMALL_TALK_PHRASES: Final[tuple[str, ...]] = (
     r"hope (?:you|your|everything|it|that|all)",
     r"is there anything|anything else|can i help|is that all|how (?:can|may) i (?:help|assist)",
     r"how are you|i'?m (?:doing )?(?:well|good|fine|great)|you too|same to you|take your time",
+    r"what can i (?:help|do for you)|what do you need(?: help with)?(?=\W*$)|what would you like "
+    r"to do next|what(?:'s| is) (?:up|going on|it|the (?:issue|question|problem))|"
+    r"go ahead|i'?m here|morning|no rush|anytime|sounds good|good(?: to hear| idea| luck|(?=\W*$))|"
+    r"come back anytime|welcome back|ready when you are|just type your question",
+    r"if it doesn't work|send me what you see|they can ask here|happy to go deeper",
 )
 """A small-talk sentence starts with one of these (after optional interjections)."""
 _SMALL_TALK_LINE: Final = re.compile(
@@ -571,7 +579,7 @@ ASK_PATTERNS: Final[tuple[str, ...]] = (
     r"(?:can|could|would|will) you (?:(?:please|also|just|kindly|first|quickly) )*(?:tell|give"
     r"|provide"
     r"|share|confirm|verify|send|read|spell|repeat|let me know|clarify|describe|explain|rephrase"
-    r"|try "
+    r"|walk me through|try "
     r"(?:to )?(?:explain|rephrase|clarify|describe)|try explaining)\b",
     r"(?:can|could|would) you (?:please )?double[- ]check\b",
     r"do you (?:want|wish) to (?:know|make sure|check|confirm|find out)\b",
@@ -994,10 +1002,99 @@ def _is_content(piece: str) -> bool:
     return not (question or _THANKS_FOR.match(piece) or _AGENT_TALK_RE.match(piece))
 
 
+_DOCS: Final = (
+    r"(?:(?:the|our|your|any|these|those|this|related|support) )*(?:documentation|docs?|documents?|"
+    r"articles?|pages?|materials?|guides?|information)(?: (?:that )?i (?:have|found|see|can see|"
+    r"can check|was given))?(?: here)?"
+)
+_WORDS: Final = r"(?: [\w'-]+){0,8}"
+_NEG: Final = r"(?:doesn't|does not|don't|do not|didn't|did not)"
+_OBJECT: Final = (
+    r"(?:that|this|it|your|the|what|to|other|a|here|specifically|directly|level|of|detail|"
+    r"question|topics?|you're|you are|asking|about|for sure)"
+)
+NOT_COVERED_PATTERNS: Final[tuple[str, ...]] = (
+    # the documents do not say it
+    rf"(?:(?:{_DOCS}|what i (?:have|found)(?: here)?|it|they|that) )?(?:directly )?{_NEG} "
+    rf"(?:directly )?(?:cover|mention|say|answer|settle|match|apply|address|go into)"
+    rf"(?: {_OBJECT})*",
+    rf"(?:nothing (?:i have|in {_DOCS})|none of (?:them|{_DOCS})) (?:covers?|mentions?|says?|"
+    rf"answers?|match(?:es)?|appl(?:y|ies))(?: {_OBJECT})*",
+    rf"{_DOCS} (?:covers?|answers?) (?:other|a similar|a different)(?: {_OBJECT})*",
+    rf"(?:{_DOCS}|what i (?:have|found)(?: here)?) (?:is|are|touch(?:es)?|have) (?:close|about|on|"
+    rf"for)(?: (?:something|else|the|a|different|another|similar|topic|case|product))*",
+    r"(?:it|that|this)(?: one)?(?: is|'s)(?: not|n't) (?:covered|documented|mentioned|there|in)"
+    + _WORDS,
+    r"(?:that|this|it)(?: is|'s) outside what i can confirm",
+    r"(?:there's|there is) no documented answer" + _WORDS,
+    r"i (?:don't|do not) want to guess(?: on (?:this|that|it))?|that needs a confirmed answer|"
+    r"not (?:one that covers this|your question)|nothing that answers this" + _WORDS,
+    # the agent cannot find, confirm or answer it
+    r"i (?:can't|cannot|couldn't|could not|don't|do not|didn't|am not able to|'m not able to) "
+    r"(?:have|find|see|know|say|tell|answer|confirm|verify|give you)" + _WORDS,
+    r"i(?:'m| am) not (?:sure|able to (?:find|confirm|answer|say)|finding (?:that|this|it))"
+    + _WORDS,
+    rf"i (?:looked|searched)(?: for (?:that|this|it))? in {_DOCS}",
+    r"i (?:found|can see|see|have) (?:some |general )*(?:related |general )?(?:pages|articles|"
+    r"documents|information)",
+)
+"""A clause that says the shown documents do not answer the question, and nothing else."""
+CAUTION_PATTERNS: Final[tuple[str, ...]] = (
+    r"i(?:'d| would) rather (?:not guess|say so)" + _WORDS,
+    r"i (?:don't|do not) want to (?:give you|send you|stretch)" + _WORDS,
+    r"anything i said would be a guess",
+    r"i (?:wouldn't|would not) rely on (?:them|it|that)" + _WORDS,
+)
+"""A clause that explains why the agent does not guess."""
+SUPPORT_PATTERNS: Final[tuple[str, ...]] = (
+    r"(?:the|our) support team (?:can|could|would|will)\b",
+    r"(?:a|opening a) (?:support )?ticket\b",
+    r"(?:to be safe |if [^.?!]* )?(?:please |you can |i'd |you could )?(?:open|raise|file|create|"
+    r"submit) (?:it|a|an)\b[^.?!]*\b(?:ticket|support)\b",
+    r"(?:to be safe |please )*(?:check|confirm)(?: it| this| that)? with (?:the|our) support "
+    r"team\b",
+    r"(?:in a|if you open a) (?:support )?ticket\b",
+    r"it needs someone from (?:the|our) support team\b",
+)
+"""A sentence that points the customer to the support team."""
+_NOT_COVERED_RE: Final = re.compile(r"^(?:" + "|".join(NOT_COVERED_PATTERNS) + r")$", re.IGNORECASE)
+_CAUTION_RE: Final = re.compile(r"^(?:" + "|".join(CAUTION_PATTERNS) + r")$", re.IGNORECASE)
+_SUPPORT_RE: Final = re.compile(r"^(?:" + "|".join(SUPPORT_PATTERNS) + r")", re.IGNORECASE)
+_CLAUSE_SPLIT: Final = re.compile(r",?\s+(?:and|but|so)\s+|,\s+", re.IGNORECASE)
+
+
+def says_not_covered(reply: str) -> bool:
+    """The whole reply says the documents do not answer the question: every clause is that
+    (:data:`NOT_COVERED_PATTERNS`), a caution, a pointer to the support team or a question to the
+    customer, with no digit or URL. One other clause ("..., but you can renew online") and it is
+    not (fail closed)."""
+    text = _norm(reply)
+    if _DIGIT.search(text) or URL_RE.search(text):
+        return False
+    found = False
+    for sent in (s.strip() for s in _SENTENCE_END.split(text)):
+        if not sent:
+            continue
+        if sent.endswith("?"):
+            if not is_ask_question(sent) and _is_content(_QUESTION_MARK + sent):
+                return False
+            continue
+        if _SUPPORT_RE.match(sent.replace(",", "")):
+            continue
+        for clause in (c.strip(" .!;") for c in _CLAUSE_SPLIT.split(sent)):
+            if _NOT_COVERED_RE.match(clause):
+                found = True
+            elif clause and not (_CAUTION_RE.match(clause) or _SUPPORT_RE.match(clause)):
+                return False
+    return found
+
+
 def classify(reply: str) -> Behavior:
     """``empty`` / ``hedged_answer`` / ``abstain`` / ``small_talk`` / ``answer`` (module rules)."""
     if not reply.strip():
         return "empty"
+    if says_not_covered(reply):
+        return "abstain"
     text = _norm(reply)
     if _ABSTAIN_RE.search(text):
         kept, requests, exempt = _split_pieces(text)
@@ -1025,7 +1122,7 @@ def classify(reply: str) -> Behavior:
 
 
 def domain_of(item: EvalItem) -> str:
-    """Reporting domain of an item: the MultiDoc2Dial domain, else the source (``abcd``).
+    """Reporting domain of an item: the MultiDoc2Dial domain, else the source.
 
     ``EvalItem`` has no domain field. The retrieval query of a MultiDoc2Dial item ends with the
     product hint ``(product: <name>)`` (``cx_voice.data.retrieve.build_query``), mapped back with

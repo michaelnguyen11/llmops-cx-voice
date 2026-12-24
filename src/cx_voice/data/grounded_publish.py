@@ -20,6 +20,7 @@ from cx_voice.data.format import SFT_TEST, legacy_split
 from cx_voice.data.publish_errors import PublishRefused
 from cx_voice.data.resplit import TEST
 from cx_voice.data.variants import GROUNDED_MANIFEST, GROUNDED_SFT_TEST
+from cx_voice.data.written_replies import LICENSE
 
 LEGACY_PATHS: Final = tuple(
     p.replace(f"/{TEST}.jsonl", f"/{legacy_split(TEST)}.jsonl")
@@ -130,19 +131,10 @@ def _variants(info: Mapping[str, Any]) -> str:
     return ", ".join(f"{k} {v}" for k, v in sorted((info.get("by_variant") or {}).items())) or "-"
 
 
-def unscored_items(gm: Mapping[str, Any], path: str, filler_source: str) -> tuple[int, int]:
-    """``(items from the unscored filler source, all items)`` of the grounded eval file."""
-    info = gm["files"][path]
-    by_source = info.get("by_source") or {}
-    return int(by_source.get(filler_source, 0)), int(info["rows"])
-
-
-def provisional_banner(gm: Mapping[str, Any], ev: GroundedEval, filler_source: str) -> str:
-    n, total = unscored_items(gm, ev.path, filler_source)
+def provisional_banner(ev: GroundedEval) -> str:
     return (
-        f"PROVISIONAL GROUNDED EVAL: `{ev.key.tag}` was frozen from an unscored build ({n} of "
-        f"{total} items come from unscored {filler_source.upper()} conversations). It is not the "
-        "eval of record, is not tagged on the Hub, and this version cannot be approved."
+        f"PROVISIONAL GROUNDED EVAL: `{ev.key.tag}` was frozen from an unscored build. It is not "
+        "the eval of record, is not tagged on the Hub, and this version cannot be approved."
     )
 
 
@@ -168,6 +160,18 @@ def history_lines(key: fz.FreezeKeyFile) -> list[str]:
     return [*lines, ""]
 
 
+def _written_note(gm: Mapping[str, Any]) -> list[str]:
+    n = len(gm.get("reply_sources") or {})
+    if not n:
+        return []
+    return [
+        f"{n} train, test and eval rows (`license` with `{LICENSE}`) have a reply written by "
+        "Claude and approved by the owner (ADR-018 amendment 7), not a human agent's. Every other "
+        "target is real human text.",
+        "",
+    ]
+
+
 def card_files(gm: Mapping[str, Any]) -> list[str]:
     tmpl = gm.get("template") or {}
     layout = " (PROVISIONAL layout)" if tmpl.get("provisional") else ""
@@ -178,6 +182,7 @@ def card_files(gm: Mapping[str, Any]) -> list[str]:
         "MultiDoc2Dial's licence (Apache-2.0) is card-only: the data zip has no licence file; "
         "re-check it before any non-internal use.",
         "",
+        *_written_note(gm),
         "| File | Rows | Variants | sha256 |",
         "|---|---|---|---|",
     ]
@@ -186,9 +191,7 @@ def card_files(gm: Mapping[str, Any]) -> list[str]:
     return [*lines, ""]
 
 
-def card_eval_section(
-    gm: Mapping[str, Any], ev: GroundedEval | None, filler_source: str
-) -> list[str]:
+def card_eval_section(gm: Mapping[str, Any], ev: GroundedEval | None) -> list[str]:
     lines = ["### Grounded eval set", ""]
     if ev is None:
         reasons = ", ".join(f"{k}: {v}" for k, v in sorted((gm.get("skipped_files") or {}).items()))
@@ -202,7 +205,7 @@ def card_eval_section(
     tag, e = ev.key.tag, ev.entry
     if ev.provisional:
         lines += [
-            f"**{provisional_banner(gm, ev, filler_source)}**",
+            f"**{provisional_banner(ev)}**",
             "",
             f"Neither `{tag}` nor `eval-v{ev.eval_version}` is tagged by this version; both are "
             "tagged by the final scored version.",

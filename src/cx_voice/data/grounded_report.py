@@ -2,7 +2,7 @@
 
 Reads ``grounded/manifest.json`` and the grounded JSONL files written by the variants stage
 (:mod:`cx_voice.data.variants`) and writes a Markdown report: variant counts, drops by reason,
-domain x variant, not_covered origin and filler shares, chunk counts per variant, hold-text reuse,
+domain x variant, filler shares, chunk counts per variant, written-reply reuse,
 ``min_grounded_share``, rendered examples per variant (the student view exactly as trained: the
 last user message with its documents block, then the target) and the open items, including the
 train/serve gap of the PROVISIONAL prompt layout.
@@ -68,7 +68,7 @@ def _fence(text: str) -> list[str]:
     return [f"{fence}text", text, fence]
 
 
-def _example(row: SFTRow | EvalItem, hold_sources: Mapping[str, str]) -> list[str]:
+def _example(row: SFTRow | EvalItem, reply_sources: Mapping[str, str]) -> list[str]:
     variant: str | None
     if isinstance(row, SFTRow):
         variant, prompt, target = row.variant, row.messages[:-1], row.messages[-1].content
@@ -86,9 +86,9 @@ def _example(row: SFTRow | EvalItem, hold_sources: Mapping[str, str]) -> list[st
             f"; k {rec.top_k}; distractor ids {len(rec.distractor_ids or [])}; "
             f"removed ids {len(rec.removed_ids or [])}"
         )
-    hold = hold_sources.get(row.id)
-    if hold:
-        extra += f"; target = filler hold turn `{hold}`; license `{row.license}`"
+    reply = reply_sources.get(row.id)
+    if reply:
+        extra += f"; target = written reply `{reply}`; license `{row.license}`"
     head = (
         f"**`{row.id}`** ({variant}; {len(row.rag_context or [])} chunks; "
         f"{turns - 1} earlier turns not shown{extra})"
@@ -130,12 +130,13 @@ def render_report(
     c = m["constants"]
     out: list[str] = [f"# {title}", ""]
     out += [
-        "Rows built by the variants stage (ADR-018, spec 2.2-2.4, 2.7). Every target is the real "
-        "human agent text, unchanged byte for byte, except that a grounded target gets one "
+        "Rows built by the variants stage (ADR-018, spec 2.2-2.4, 2.7). A grounded target is "
+        "the real human agent text, unchanged byte for byte, except that it gets one "
         "appended mined closing line with `{{link:n}}` for its main supporting chunk; Claude "
-        "only labelled chunks (G.3). Targets carry no citation markers. A URL in the real reply "
-        "is mapped to `{{link:n}}` when it matches a shown supporting chunk, otherwise the row is "
-        "dropped (ADR-018 amendment 5, G.5).",
+        "only labelled its chunks (G.3). `not_covered` and most `small_talk` targets are replies "
+        "written by Claude and approved by the owner (amendment 7). Targets carry no citation "
+        "markers. A URL in the real reply is mapped to `{{link:n}}` when it matches a shown "
+        "supporting chunk, otherwise the row is dropped (ADR-018 amendment 5, G.5).",
         "",
     ]
     if t.get("provisional"):
@@ -152,9 +153,8 @@ def render_report(
         [
             ["template", f"`{t['id']}` sha256 `{t['sha256']}`, provisional {t['provisional']}"],
             ["retriever top_k (k per row)", m["top_k"]],
-            ["not_covered MultiDoc2Dial min share (module constant)", c["nc_md2d_min_share"]],
-            ["max uses of one hold text per split (module constant)", c["max_hold_reuse"]],
-            ["identical small-talk exchanges kept per split", c.get("max_small_talk_dup", "")],
+            ["max uses of one written reply per split (module constant)", c["max_reply_reuse"]],
+            ["identical real small-talk exchanges kept per split", c.get("max_small_talk_dup", "")],
             ["filler min chars / max target chars / max docs chars", _limits(c)],
             [
                 "max OPSD row chars (teacher_prompt + other message contents; OPSD only)",
@@ -189,11 +189,10 @@ def render_report(
     if m.get("skipped_files"):
         out += ["", f"Not written (full build, empty): {m['skipped_files']}."]
     out += _planned_section(m)
-    out += _supply_section(m)
     out += _domain_section(m)
     out += _drops_section(m)
     out += _mix_section(m)
-    out += _hold_section(m)
+    out += _replies_section(m)
     out += _links_section(m)
     out += _share_section(m)
     out += ["", "## Examples", ""]
@@ -210,7 +209,7 @@ def render_report(
         if not picks:
             out += ["No rows.", ""]
         for r in picks:
-            out += [*_example(r, m.get("hold_sources", {})), ""]
+            out += [*_example(r, m.get("reply_sources", {})), ""]
     out += _gap_section(m)
     out += _open_items(m)
     return "\n".join(out).rstrip() + "\n"
@@ -224,9 +223,7 @@ def _domain_section(m: Mapping[str, Any]) -> list[str]:
     out = ["", "## Domain x variant", ""]
     out += [
         "Domain = MultiDoc2Dial domain of the conversation (`dmv`, `ssa`, `studentaid`, `va`) "
-        "or the filler source. Filler-native `not_covered` rows show MultiDoc2Dial chunks "
-        "retrieved for a filler message: **assumed irrelevant** (government docs vs another "
-        "source's question), not labelled.",
+        "or `written` (a written greeting on its own).",
         "",
     ]
     dv: dict[str, dict[str, int]] = {}
@@ -254,8 +251,7 @@ def _drops_section(m: Mapping[str, Any]) -> list[str]:
         "all (`no_label`: the label stage did not cover the turn; `label_failed`: sent but no "
         "usable verdict; `history_not_user`: another agent turn comes right before). "
         "`grounded.*` / `not_covered.*`: why a labelled turn is no candidate of that variant "
-        "(one turn can count in both). `filler.*`: filler hold / small-talk turns that are no "
-        "target under the plain rules (macro, short, hard flag, unscored, low score). "
+        "(one turn can count in both). "
         "`*.ratio_trim`: surplus not_covered / small-talk candidates over their target "
         "(grounded is trimmed only by option (a) conversion); `small_talk.duplicate`: "
         "identical exchanges over the cap; "
@@ -282,12 +278,12 @@ def _planned_section(m: Mapping[str, Any]) -> list[str]:
     out += [
         "ADR-018 amendments 1 and 2: `grounded.variants` are targets relative to grounded "
         "rows: target(v) = round(w_v / w_grounded x grounded rows); small talk gets "
-        "min(target, available). not_covered is at least 70% MultiDoc2Dial; when the "
-        "MultiDoc2Dial turns that cannot be grounded are too few, grounded-eligible turns are "
+        "min(target, available), not_covered at most what the written replies can fill; when the "
+        "turns that cannot be grounded are too few, grounded-eligible turns are "
         "converted (option (a), owner decision 2026-12-10: supports and partial chunks removed, "
-        "filler hold target), the fewest that meet the target; grounded is trimmed only by them "
-        "(`converted`: minus on grounded, plus on not_covered). `planned` = selected by the mix; "
-        "`realised` = rows written (after hold-text and filler retrieval drops).",
+        "a written reply as the target), the fewest that meet the target; grounded is trimmed "
+        "only by them (`converted`: minus on grounded, plus on not_covered). `planned` = "
+        "selected by the mix; `realised` = rows written (after reply and secret-ask drops).",
         "",
     ]
     rows = []
@@ -350,47 +346,11 @@ def _planned_section(m: Mapping[str, Any]) -> list[str]:
     return out
 
 
-def _supply_section(m: Mapping[str, Any]) -> list[str]:
-    sup = m.get("small_talk_supply") or {}
-    out = ["", "## Small-talk supply", ""]
-    out += [
-        "Small-talk candidates (customer greeting / thanks / closing answered by an agent "
-        "greeting / thanks / closing), all MultiDoc2Dial and filler conversations (no labels "
-        "needed), by duplicate cap (identical exchanges kept per split), with and without the "
-        "filler agent turns that de-macro flags as macros. Macro-flagged greetings and thanks are "
-        "allowed as small-talk targets only (ADR-018 amendment 1). Chosen cap: "
-        f"**{sup.get('chosen_cap', m['constants'].get('max_small_talk_dup'))}**.",
-        "",
-    ]
-    by = sup.get("by_split") or {}
-    caps = sorted(
-        {int(k[3:]) for per in by.values() for k in per if k.startswith("cap") and k[3:].isdigit()}
-    )
-    head = ["split", "raw", "raw, no macro"]
-    for k in caps:
-        head += [f"cap {k}", f"cap {k}, no macro"]
-    body = []
-    for split, per in sorted(by.items()):
-        row = [split, per.get("raw", 0), per.get("raw_no_macro", 0)]
-        for k in caps:
-            row += [per.get(f"cap{k}", 0), per.get(f"cap{k}_no_macro", 0)]
-        body.append(row)
-    out += _table(head, body)
-    mc = sup.get("macro_candidates") or {}
-    out += [
-        "",
-        "Filler small-talk candidates whose target is macro-flagged (lost to "
-        f"`filler.macro_target` before amendment 1), by split and origin: {mc or 'none'}.",
-    ]
-    return out
-
-
 def _mix_section(m: Mapping[str, Any]) -> list[str]:
     ov = m["origin_variant"]
     md_nc = _sum_split({s: per.get("md2d", {}) for s, per in ov.items()}, "not_covered")
-    fill_nc = _sum_split({s: per.get("filler", {}) for s, per in ov.items()}, "not_covered")
     md_st = _sum_split({s: per.get("md2d", {}) for s, per in ov.items()}, "small_talk")
-    fill_st = _sum_split({s: per.get("filler", {}) for s, per in ov.items()}, "small_talk")
+    wr_st = _sum_split({s: per.get("written", {}) for s, per in ov.items()}, "small_talk")
     g = _sum_split(m["rows"], "grounded")
     fill = m["fillers"]
     out = ["", "## Domain-shortcut checks", ""]
@@ -398,21 +358,13 @@ def _mix_section(m: Mapping[str, Any]) -> list[str]:
         ["check", "value"],
         [
             [
-                "not_covered from MultiDoc2Dial (supports + partial removed)",
-                f"{md_nc} ({_pct(md_nc, md_nc + fill_nc)})",
-            ],
-            [
-                "not_covered filler-native (assumed-irrelevant MultiDoc2Dial chunks)",
-                f"{fill_nc} ({_pct(fill_nc, md_nc + fill_nc)})",
-            ],
-            [
-                "MultiDoc2Dial not_covered with in-domain chunks (labelled irrelevant, from an "
+                "not_covered with in-domain chunks (labelled irrelevant, from an "
                 "article other than every gold / supports / partial one)",
                 f"{md_nc - fill.get('not_covered', 0)} "
                 f"({_pct(md_nc - fill.get('not_covered', 0), md_nc)})",
             ],
             [
-                "MultiDoc2Dial not_covered with cross-domain fillers (no such in-domain chunk)",
+                "not_covered with cross-domain fillers (no such in-domain chunk)",
                 f"{fill.get('not_covered', 0)} ({_pct(fill.get('not_covered', 0), md_nc)})",
             ],
             [
@@ -428,7 +380,7 @@ def _mix_section(m: Mapping[str, Any]) -> list[str]:
                 "grounded rows whose supports chunk is a gold section the retriever did NOT return",
                 f"{m['gold_injected']} ({_pct(m['gold_injected'], g)})",
             ],
-            ["small_talk from MultiDoc2Dial / filler", f"{md_st} / {fill_st}"],
+            ["small_talk real / written", f"{md_st} / {wr_st}"],
             [
                 "shown chunks containing a bracketed number (MultiDoc2Dial span-id artifact)",
                 m.get("chunks_with_bracket_numbers", "n/a"),
@@ -445,25 +397,23 @@ def _mix_section(m: Mapping[str, Any]) -> list[str]:
     return out
 
 
-def _hold_section(m: Mapping[str, Any]) -> list[str]:
-    h = m["hold"]
-    out = ["", "## Hold-text reuse (MultiDoc2Dial not_covered targets)", ""]
+def _replies_section(m: Mapping[str, Any]) -> list[str]:
+    w = m["written_replies"]
+    out = ["", "## Written replies", ""]
     out += [
-        "Pool: real filler agent turns of the same split with hold / check / escalate phrasing, "
-        "3-20 words, no question, digits, URL, retail / account nouns or names, and a "
-        "target under the plain rules (not a macro, not hard-flagged, scored >= min_score when "
-        "scored). Pick: seeded hash of the row id into the sorted distinct texts, next text "
-        f"when one is used {m['constants']['max_hold_reuse']} times.",
+        "Every not_covered target and the written small-talk exchanges come from "
+        f"`resources/written_replies.yaml` (sha256 `{w['sha256'][:16]}...`, owner-approved, "
+        "ADR-018 amendment 7). Pick: seeded hash of the row id into the replies of the split, "
+        f"each used at most {m['constants']['max_reply_reuse']} times per split.",
         "",
-        f"Distinct texts in the pool by split: {h['pool_by_split']}. Rows: {h['rows']}; distinct "
-        f"texts used: {h['distinct_used']}.",
+        f"Replies by split: {w['pool_by_split']}. Rows: {w['rows']}; distinct replies used: "
+        f"{w['distinct_used']}.",
         "",
     ]
     out += _table(
-        ["uses of one text", "texts"], sorted(h["reuse_histogram"].items(), key=lambda t: int(t[0]))
+        ["uses of one reply", "replies"],
+        sorted(w["reuse_histogram"].items(), key=lambda t: int(t[0])),
     )
-    out += ["", "Most used:", ""]
-    out += _table(["text", "uses"], [[f"`{t!r}`", n] for t, n in h["top"]])
     return out
 
 
@@ -591,8 +541,8 @@ def _open_items(m: Mapping[str, Any]) -> list[str]:
         "or not-linkable placeholder fails `bad_link`.",
         "- **Lineage of MultiDoc2Dial not_covered rows** (owner decision): `source` stays "
         "`multidoc2dial` (the prompt), `license` is the SPDX expression of both licences "
-        "(the target is a filler hold turn); its turn id is in `grounded/manifest.json` "
-        "`hold_sources` and in the examples above.",
+        "(the target is a written reply); its id is in `grounded/manifest.json` "
+        "`reply_sources` and in the examples above.",
         "",
     ]
 

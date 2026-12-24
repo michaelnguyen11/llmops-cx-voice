@@ -3,7 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-09
 - **Serves:** tasks G.1–G.11; FR-D1, FR-D6, FR-D9 (rows and lineage), FR-E1 (L1 link and raw-URL checks), FR-T3 (approval)
-- **Amended:** 2026-12-09 (1), 2026-12-10 (2), 2026-12-10 (3: links, no citations; supersedes decisions 2 and the `[n]` parts of 1 and 4), 2026-12-10 (4: re-split), 2026-12-10 (5: `{{link:n}}` placeholders; supersedes amendment 3's verbatim-URL rule), 2026-12-11 (6: grounded publish and eval freeze rules; supersedes the grounded tag in amendment 4's naming note)
+- **Amended:** 2026-12-09 (1), 2026-12-10 (2), 2026-12-10 (3: links, no citations; supersedes decisions 2 and the `[n]` parts of 1 and 4), 2026-12-10 (4: re-split), 2026-12-10 (5: `{{link:n}}` placeholders; supersedes amendment 3's verbatim-URL rule), 2026-12-11 (6: grounded publish and eval freeze rules; supersedes the grounded tag in amendment 4's naming note), 2026-12-24 (7: written replies for `not_covered` and `small_talk`; supersedes "always real human agent text" in decision 1, the ABCD targets of decision 5, the 70% rule of amendment 1 and the hold targets of amendment 2)
 
 ## Context
 
@@ -307,3 +307,35 @@ Dataset card (owner decision 9, 2026-12-11). Under "Files", a second table "Grou
 - Provisional (published with `--allow-provisional`): a banner at the top of the card, like PARTIAL: "**PROVISIONAL GROUNDED EVAL: `eval-grounded-vE` was frozen from an unscored build (N of M items come from unscored ABCD conversations). It is not the eval of record, is not tagged on the Hub, and this version cannot be approved.**", and the same text in the section, followed by: "Neither `eval-grounded-vE` nor `eval-vE` is tagged by this version; both are tagged by the final scored version." The plain eval line under "Files" says the same for `eval/eval-vE.jsonl` (decision 13).
 - History: a table "Freeze history for (template, `E`)" listing every entry of that one key (never other keys, even with identical bytes), oldest first: sha256 prefix, scored / provisional, frozen at, MLflow run, superseded by; the current entry is marked, so after a same-content replacement the provisional and the final row with the same sha256 are told apart. It is read from the index at publish time, so a version published after a replacement shows the provisional entry it replaced.
 - The `Status:` line adds `grounded eval: final | PROVISIONAL`.
+
+## Amendment 7 (2026-12-24): written replies for `not_covered` and `small_talk` (owner decision)
+
+**Context.** ABCD supplied these targets and was removed on 2026-12-23 because retail chat does not fit B2B technical support. Jira replaced it for one day and did not work: a full build of main found 24 usable "hold" texts and 10 small-talk rows for train. Most of the texts were promises the assistant cannot keep ("We'll look into this and get back to you"), and some were not holds at all ("This has been fixed by checking if the bytes really resolve to a supported image type."). Each was used up to 10 times against unrelated questions. The planner also converted 3,785 grounded-eligible turns to `not_covered` and then dropped every one, because it did not know how many texts existed.
+
+**Decision.** The owner approved 65 `not_covered` replies and 50 `small_talk` exchanges written by Claude (`resources/written_replies.yaml`). They are the only source of these targets, next to the few real MultiDoc2Dial greetings.
+
+1. `grounded` targets stay real human text. Decision 1 now reads: targets are real human agent text or an owner-approved written reply, and the row says which (`source` or `license`, and `reply_sources` in the manifest).
+2. A `not_covered` reply says it plainly, or points to the support team, or asks one useful question. It never guesses and never promises to check or come back.
+3. Each reply or exchange belongs to one split and is used at most 10 times, so no written train target is also a test or eval reference.
+4. The planner asks for at most as many `not_covered` rows as the replies can fill.
+5. Every `not_covered` row is a MultiDoc2Dial question, so the 70% rule is gone, and so are the filler-native rows and their retrieval.
+6. New replies need the owner's approval.
+
+**Consequences.**
+
+- `not_covered` and `small_talk` stay far below their 20% weights on purpose: more rows from so few sentences would teach the sentences, not the behaviour.
+- The eval has at most 60 `abstain` items, so its intervals are wide.
+- The behaviour classifier reads a plain "not covered" reply as `abstain`; before, it read 46 of the 65 as answers. On 42,793 distinct real replies the change moves 19. The L2 rubric's `abstain` definition no longer asks for "you will check"; its sha256 changes, so earlier L2 verdicts are not comparable.
+- `data.grounded.filler_source` is removed.
+- The documents are still government pages, not product documentation.
+
+Local build of main and of this change (2026-12-24, stored verdicts only, not published; MLflow runs `f9fae3aa35184cd1bad16d0199ea0bab` and `cd25f64e2b124b27a92428de11d5fe5b`), written rows:
+
+| Split | Build | grounded | not_covered | small_talk |
+|---|---|---|---|---|
+| train | main | 12,180 | 228 | 10 |
+| train | written replies | 15,573 | 519 | 285 |
+| test | main | 668 | 9 | 2 |
+| test | written replies | 823 | 68 | 53 |
+
+The plain (voice, base and tool) files are the same in both.

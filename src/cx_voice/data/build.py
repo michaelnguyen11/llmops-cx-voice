@@ -712,13 +712,10 @@ def build_dataset(
                 on_items=None if on_items is None else partial(on_items, "label"),
             )
             grounded = replace(grounded, convs=labelled, label=lrep)
-            # G.4: variants need labels; fillers are the plain build's own conversations
-            filler = [c for c in scored_convs if cfg.sources[c.source].role == "voice"]
             grounded_manifest = run_variants(
                 cfg,
                 out_dir,
                 grounded,
-                filler,
                 persona=load_persona(persona_path),
                 persona_meta=ds.persona,
                 eval_version=eval_version,

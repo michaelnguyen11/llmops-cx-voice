@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from test_label import CHUNKS, SCORE, FakeJudge
 from test_label import conv as label_conv
-from test_variants import GOOD, abcd_pool, build, free_nc, make_cfg, md_conv
+from test_variants import GOOD, build, free_nc, make_cfg, md_conv
 
 from cx_voice.common.config import ConfigModel, DataConfig, ResplitConfig
 from cx_voice.common.schemas import Conversation, Turn
@@ -188,24 +188,22 @@ def test_label_split_metrics_of_a_resplit_corpus() -> None:
 def test_answer_in_context_and_conversion_apply_per_split() -> None:
     """Moved conversations are ordinary test / eval conversations for the variants stage."""
     c = make_cfg(eval_=0.999)
-    abcd = [x for x in abcd_pool(8, 20) if split_of(x, c.split) == EVAL]
     md = [md_conv(f"g{k}", GOOD, split=EVAL) for k in range(12)] + free_nc(3, split=EVAL)
-    res = build(md, abcd, c)
+    res = build(md, c)
     assert res.eval_items and not res.sft_train
     assert {i.expected_behavior for i in res.eval_items} >= {"answer", "abstain"}
 
 
 def test_eval_file_is_frozen(tmp_path: Path) -> None:
     c = make_cfg(eval_=0.999)
-    abcd = [x for x in abcd_pool(8, 20) if split_of(x, c.split) == EVAL]
     md = [md_conv(f"g{k}", GOOD, split=EVAL) for k in range(12)] + free_nc(3, split=EVAL)
-    res = build(md, abcd, c)
+    res = build(md, c)
     write_variants(res, tmp_path, 1, pilot=False)
     path = tmp_path / "grounded" / "eval" / "eval-grounded-v1.jsonl"
     first = path.read_bytes()
-    write_variants(build(md, abcd, c), tmp_path, 1, pilot=False)  # identical rebuild
+    write_variants(build(md, c), tmp_path, 1, pilot=False)  # identical rebuild
     assert path.read_bytes() == first
-    changed = build([*md, md_conv("extra", GOOD, split=EVAL)], abcd, c)
+    changed = build([*md, md_conv("extra", GOOD, split=EVAL)], c)
     with pytest.raises(FrozenEvalError):
         write_variants(changed, tmp_path, 1, pilot=False)
     assert path.read_bytes() == first
@@ -263,9 +261,8 @@ def test_freeze_ignores_retrieval_called_at(tmp_path: Path) -> None:
     from cx_voice.data.variants import freeze_digest
 
     c = make_cfg(eval_=0.999)
-    abcd = [x for x in abcd_pool(8, 20) if split_of(x, c.split) == EVAL]
     md = [md_conv(f"g{k}", GOOD, split=EVAL) for k in range(12)] + free_nc(3, split=EVAL)
-    res = build(md, abcd, c)
+    res = build(md, c)
     write_variants(res, tmp_path, 1, pilot=False)
     path = tmp_path / "grounded" / "eval" / "eval-grounded-v1.jsonl"
     first = path.read_bytes()
@@ -291,9 +288,8 @@ def test_freeze_ignores_retrieval_called_at(tmp_path: Path) -> None:
 
 def _eval_build(tmp_path: Path) -> tuple[Any, Path]:
     c = make_cfg(eval_=0.999)
-    abcd = [x for x in abcd_pool(8, 20) if split_of(x, c.split) == EVAL]
     md = [md_conv(f"g{k}", GOOD, split=EVAL) for k in range(12)] + free_nc(3, split=EVAL)
-    res = build(md, abcd, c)
+    res = build(md, c)
     write_variants(res, tmp_path, 1, pilot=False)
     return res, tmp_path / "grounded" / "eval" / "eval-grounded-v1.jsonl"
 

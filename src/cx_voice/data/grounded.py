@@ -419,13 +419,11 @@ def run_variants(
     cfg: DataConfig,
     out_dir: Path,
     grounded: GroundedResult,
-    filler_convs: Sequence[Conversation],
     *,
     persona: str,
     eval_version: int,
     pilot: bool,
     persona_meta: Mapping[str, str] | None = None,
-    retriever: Retriever | None = None,
     note: Callable[[str], None] | None = None,
     scored: bool | None = None,
     check_frozen: bool = True,
@@ -434,8 +432,7 @@ def run_variants(
 ) -> dict[str, Any]:
     """Variants stage (G.4): build and write the grounded files; returns their manifest.
 
-    ``filler_convs`` are the plain build's conversations after clean / redact / de-macro / score
-    (the voice sources only). Targets are the real replies; the only edits are the
+    Grounded targets are the real replies; the only edits are the
     link rules (ADR-018 amendment 5, G.5: a matching URL becomes ``{{link:n}}``, a reply with no
     link gets one mined closing line); there are no citation markers (amendment 3).
     Refuses a full build under ``min_grounded_share``
@@ -454,11 +451,9 @@ def run_variants(
     splits = grounded.label.splits if grounded.label is not None else [label_mod.TRAIN_SPLIT]
     res = variants_mod.build_variants(
         grounded.convs,
-        filler_convs,
         chunks,
         cfg,
         persona=persona,
-        retriever=retriever or _default_retriever(cfg),
         sent=sent,
         label_splits=splits,
     )

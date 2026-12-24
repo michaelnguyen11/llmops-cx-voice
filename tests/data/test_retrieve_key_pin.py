@@ -35,9 +35,9 @@ FILES = {
     "cx_voice.data.splits": "a455ba9c82fcc352ea6d65fe75d7f6c9fc2a0015d01c12e832996eefc5686614",
     "cx_voice.common.schemas": "c9427a82ade1e7823dd514b60b68b334bfd544d277c52870a9d7792740ff910e",
     "cx_voice.data.stage_cache": "c867b0f951f791ba76bc0c51104351add6613d52155e802d1acdf3a90d099cdb",
-    "cx_voice.data.grounded": "b68e72515cc1e6f3f61180e58b190574d131af65c21bc9e5abc7c65d13840937",
+    "cx_voice.data.grounded": "bb1f72bb7d9c83a8f211f124259514065793181e9e5229d2285d746010c2320e",
 }
-KEY = "3943113af024a851612e186bfee8933281b998230726c5776ce41d8fad649563"
+KEY = "5f76fc074bcef311bb15721c457c07b8591127d8df30140f613143e26f4a6b95"
 
 
 def test_retrieve_code_hashes_are_pinned() -> None:

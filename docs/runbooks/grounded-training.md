@@ -159,7 +159,7 @@ max 2,266 (teacher view 2,357).
   `max_length`.
 - OPSD `max_length: 4096` (unchanged from the plain config; owner decision). Measured need is
   1,630 + 128 = 1,758, and the earlier ABCD-native `not_covered` rows (MultiDoc2Dial chunks on ABCD
-  histories, max 860) were estimated up to ~2k; filler-native rows from Jira are not measured. With G.4's docs cap (being lowered) the theoretical bound is
+  histories, max 860) were estimated up to ~2k. With G.4's docs cap (being lowered) the theoretical bound is
   ~3.1k, so 3072 had no margin left.
 - SFT `max_length: 3072`. An SFT row over it is skipped, not fatal; the longest measured row is
   1,541. Batches pad to their longest row, so either value is a ceiling, not a per-step cost.
@@ -193,7 +193,8 @@ grounded SFT run; plain SFT on v1 peaked at 42.2 GiB with group_by_length (longe
 
 ## Expected rows
 
-Historical estimates from the G.4 pilot with ABCD filler; not measured with Jira filler.
+Historical estimates from the G.4 pilot with ABCD filler. Now written replies fill `not_covered` and
+most `small_talk`, each at most 10 times per split (ADR-018 amendment 7, with measured counts).
 
 - **Grounded, as G.4 stands: ~3.6k train rows.** `plan_counts` takes the largest N that fills
   60/20/20, and `small_talk` binds: the train split has 715 small-talk pairs (G.4 report: 57 kept +
@@ -210,7 +211,7 @@ Historical estimates from the G.4 pilot with ABCD filler; not measured with Jira
 
 MultiDoc2Dial repeats a section under several `doc_id`s (`...#1_0#8`, `...#2_0#8`). The variants
 stage drops a shown chunk whose casefolded, whitespace-collapsed text matches one already chosen
-(`variants.dedup_labels`, fillers, filler-native retrieval). It runs at row assembly, after labelling:
+(`variants.dedup_labels`, fillers). It runs at row assembly, after labelling:
 the label stage's prompts and cache keys do not change, so no label is re-requested. Check
 `chunk_filters.dup_text.*` in `grounded/manifest.json`. Full-train mix: rows per variant unchanged
 (14,107 / 4,699 / 3,113), rows showing duplicate text 1,294 + 497 -> 0, one-support grounded rows
@@ -232,8 +233,7 @@ documents also appear in train (ADR-018 amendment 4, accepted).
 --label-splits train,test,eval --label-cache-only` runs load, clean, redact, de-macro, sample, format,
 retrieve, label (store only), variants and write, and logs one MLflow run. What can call `claude`:
 
-- **score** (v1 scoring, `claude_cli`): skipped with `--no-score`. Without scores the filler
-  conversations are not filtered by `min_score`, and the plain files are unscored (not published:
+- **score** (v1 scoring, `claude_cli`): skipped with `--no-score`. Without scores the plain files are unscored (not published:
   `--no-publish`).
 - **label**: `--label-cache-only` builds a `CacheOnlyJudge` over `$CXV_RUNS_DIR/label/judge-<digest>`;
   it starts no process (not even `claude auth status`) and raises `LabelCacheMiss` on any turn

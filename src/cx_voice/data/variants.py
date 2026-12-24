@@ -1,15 +1,16 @@
 """Variants stage of the grounded build (G.4, ADR-018): grounded, not_covered, small_talk rows.
 
 Runs after ``label`` (G.3). Input: the MultiDoc2Dial conversations with ``meta.retrieval`` (G.2) and
-``meta.grounding_labels`` (G.3), the retrieved chunk store, and the voice
-conversations of the plain build after clean / redact / de-macro (/ score): the same in-memory list
-the plain format reads, never a second load. Output: rows for ``grounded/sft/{train,test}.jsonl``,
-``grounded/opsd/voice.jsonl`` and ``grounded/eval/eval-grounded-vE.jsonl`` plus a manifest.
+``meta.grounding_labels`` (G.3) and the retrieved chunk store. Output: rows for
+``grounded/sft/{train,test}.jsonl``, ``grounded/opsd/voice.jsonl`` and
+``grounded/eval/eval-grounded-vE.jsonl`` plus a manifest.
 
-Targets are real human agent text. Claude only labelled the chunks (G.3); nothing here writes
-text. The only edits are the link rules of ADR-018 amendment 5 (G.5,
-:mod:`cx_voice.data.link_targets`): a URL that matches a shown chunk becomes ``{{link:n}}``, and a
-reply with no link gets one mined closing line when its main supporting chunk is linkable.
+``grounded`` targets are real human agent text; Claude only labelled their chunks (G.3). The only
+edits are the link rules of ADR-018 amendment 5 (G.5, :mod:`cx_voice.data.link_targets`): a URL
+that matches a shown chunk becomes ``{{link:n}}``, and a reply with no link gets one mined closing
+line when its main supporting chunk is linkable. ``not_covered`` targets and most ``small_talk``
+exchanges are written replies the owner approved (:mod:`cx_voice.data.written_replies`, ADR-018
+amendment 7).
 
 Variants (spec 2.2, 2.7; owner rules)
 -------------------------------------
@@ -26,29 +27,25 @@ a URL the link rules cannot place (``url_not_in_context``, ``url_not_supporting`
 in a MultiDoc2Dial reply is ``url_not_in_context`` and every kept row links through the closing
 line.
 
-``not_covered``, two origins:
+``not_covered``: a labelled MultiDoc2Dial turn whose real reply has factual claims and at least one
+``supports`` chunk (the question is answerable from the docs). Its ``supports`` AND ``partial``
+chunks are removed (``retrieval.removed_ids``) and only chunks labelled ``irrelevant`` are kept;
+with none, cross-domain fillers are used (``retrieval.distractor_ids``). The target is a written
+reply of the same split, picked by a seeded hash of the row id, each used at most
+:data:`MAX_REPLY_REUSE` times per split; one that says related pages were found never goes to a row
+that shows cross-domain fillers. Turns that cannot be grounded rows (unsupported claims, no
+irrelevant chunk, URL, ...) are used first; when they are short of the target, grounded-eligible
+turns are converted (option (a), ADR-018 amendment 2): only turns whose not_covered candidate
+exists, the fewest that meet the target, spread over domains in proportion to grounded supply,
+seeded. The target never exceeds what the written replies can fill, so no turn is converted
+without a reply. A supports id that is in no chunk store bans its article by the id prefix
+(``<doc_id>#...``).
 
-- MultiDoc2Dial (at least :data:`NC_MD2D_MIN_SHARE` of the variant): a labelled turn whose real
-  reply has factual claims and at least one ``supports`` chunk (the question is answerable from the
-  docs). Its ``supports`` AND ``partial`` chunks are removed (``retrieval.removed_ids``) and only
-  chunks labelled ``irrelevant`` are kept; with none, cross-domain fillers are used
-  (``retrieval.distractor_ids``). The target is a real, generic filler hold turn from the same split
-  (:func:`is_generic_hold`), picked by a seeded hash of the row id, each text used at most
-  :data:`MAX_HOLD_REUSE` times per split. Turns that cannot be grounded rows (unsupported
-  claims, no irrelevant chunk, URL, ...) are used first; when they are short of the target,
-  grounded-eligible turns are converted (option (a), ADR-018 amendment 2): only turns whose
-  not_covered candidate exists (same rules; the real reply is never the target), the fewest
-  that meet the target, spread over domains in proportion to grounded supply, seeded.
-  A supports id that is in no chunk store bans its article by the id prefix
-  (``<doc_id>#...``).
-- Filler-native (the rest): a filler conversation at a real generic hold turn after a customer
-  question or request (:func:`is_request`), with the chunks the grounded retriever returns for
-  the filler customer message (MultiDoc2Dial government docs for a question of another source:
-  irrelevant by construction, *assumed*, not labelled). Its ``called_at`` is the retrieve
-  stage's last call time, not the wall clock, so a rebuild is byte-identical.
-
-``small_talk`` (both corpora): a customer greeting / thanks / closing answered by an agent
-greeting / thanks / closing / "anything else?" (:func:`is_small_talk_pair`); no context.
+``small_talk``: no context. Real MultiDoc2Dial exchanges (a customer greeting / thanks / closing
+answered in kind, :func:`is_small_talk_pair`) and the written ones: a written greeting is a row of
+its own (source ``written``), any other written exchange follows a finished MultiDoc2Dial
+conversation of the same split (source ``multidoc2dial``, turn id = the reply's place after its
+last turn), at most :data:`MAX_REPLY_REUSE` times per split and once per conversation.
 
 Cross-domain fillers: chunks retrieved for conversations of the same split in a different
 MultiDoc2Dial domain (content of at least :data:`FILLER_MIN_CHARS` characters), picked by a seeded
@@ -59,9 +56,7 @@ Mix and refusal (ADR-018 amendment 1, spec 3.4)
 Per split, ``grounded.variants`` are targets relative to grounded (:func:`plan_counts`): every
 grounded candidate becomes a row unless converted to not_covered (option (a): grounded is
 trimmed only by converted turns, never because small talk is scarce), and each other variant
-gets ``min(round(w_v / w_grounded * n_grounded), available)``; the not_covered rows stay at
-least :data:`NC_MD2D_MIN_SHARE` MultiDoc2Dial (filler rows fill at most the rest). Surplus
-candidates are dropped as
+gets ``min(round(w_v / w_grounded * n_grounded), available)``. Surplus candidates are dropped as
 ``ratio_trim``; the manifest shows available, target, planned and realised counts and shares
 side by side, so a shortfall is visible.
 
@@ -79,9 +74,7 @@ eval items (``expected_behavior`` answer / abstain / small_talk). Turns of a spl
 label stage did not cover are skipped (``no_label``). A non-pilot build never writes (or
 freezes) an empty grounded eval file: it is skipped, warned about and counted.
 
-Small talk may use de-macro-flagged agent turns as targets (ADR-018 amendment 1): greetings and
-thanks are real agent text and template-like by nature; :data:`MAX_SMALL_TALK_DUP` caps
-identical exchanges. Every other variant still skips macro targets.
+:data:`MAX_SMALL_TALK_DUP` caps identical real small-talk exchanges.
 
 Host code: no swift, vllm, trl or anthropic imports.
 """
@@ -114,6 +107,7 @@ from cx_voice.common.schemas import (
     RetrievalRecord,
     SFTRow,
     Source,
+    Turn,
     Variant,
     jsonl_dict,
 )
@@ -122,9 +116,6 @@ from cx_voice.data.format import (
     FrozenEvalError,
     MixError,
     Split,
-    _hard_flag_turns,
-    _macro_turns,
-    _skip_reason,
     history_messages,
     secret_drop_reason,
     split_of,
@@ -135,25 +126,31 @@ from cx_voice.data.link_targets import (
     build_link_target,
     load_phrases,
 )
-from cx_voice.data.retrieve import Retriever, build_query, last_customer_message
+from cx_voice.data.retrieve import last_customer_message
+from cx_voice.data.written_replies import (
+    GREETING,
+    LICENSE,
+    RELATED_ONLY,
+    Reply,
+    WrittenReplies,
+    load_written_replies,
+)
 from cx_voice.train.privileged import build_teacher_prompt
 
 # --- knobs (module constants: GroundedConfig is a contract and has no field for them) ----------
 
-NC_MD2D_MIN_SHARE: Final = 0.7
-"""Minimum share of MultiDoc2Dial rows among ``not_covered`` rows (domain-shortcut guard)."""
 BRACKET_MARKER_RE: Final = re.compile(r"\[\d+\]", re.ASCII)
 """A bracketed number such as ``[25]``. MultiDoc2Dial replies and sections carry span-id artifacts
 of this form (``"... card .s [25] Your new card ..."``). A reply with one is not a grounded target
 (``grounded.bracket_marker``): the model must not learn to write citation-like markers (ADR-018
 amendment 3: no ``[n]``)."""
-MAX_HOLD_REUSE: Final = 10
-"""Max uses of one filler hold text as a MultiDoc2Dial ``not_covered`` target, per split."""
+MAX_REPLY_REUSE: Final = 10
+"""Max uses of one written reply per split, so a few sentences never dominate the data."""
 FILLER_MIN_CHARS: Final = 80
 """Cross-domain filler chunks shorter than this are not used (title-only sections)."""
 ANSWER_IN_CONTEXT_MIN = 0.5
 """A turn is not converted when earlier agent turns cover at least this share of the real reply's
-content words (the conversation already answered; a hold target would contradict it)."""
+content words (the conversation already answered; "not covered" would contradict it)."""
 _STOP = frozenset(
     {
         "the",
@@ -200,16 +197,11 @@ MAX_OPSD_CHARS: Final = 12000
 written (``<variant>.opsd_too_long``; its SFT row stays): about 3k tokens at 4 characters per
 token, under the OPSD ``max_length`` 4096 (G.6). ms-swift skips over-long SFT rows, but an
 over-long OPSD teacher view stops the run (reported by the G.6 review)."""
-HOLD_MIN_WORDS: Final = 3
-HOLD_MAX_WORDS: Final = 20
-HOLD_MAX_CHARS: Final = 160
 SMALL_TALK_MAX_WORDS: Final = 20
 SMALL_TALK_CUSTOMER_MAX_WORDS: Final = 15
 SMALL_TALK_SENTENCE_WORDS: Final = 9
 MAX_SMALL_TALK_DUP: Final = 3
-"""Identical small-talk exchanges (e.g. MultiDoc2Dial's many "hi" / "hi") kept per split."""
-SMALL_TALK_SUPPLY_CAPS: Final = (3, 10, 25)
-"""Duplicate caps the manifest reports small-talk supply for (to choose the cap above)."""
+"""Identical real small-talk exchanges (MultiDoc2Dial's many "hi" / "hi") kept per split."""
 MD2D: Final = "multidoc2dial"
 
 GROUNDED_SFT_TRAIN: Final = "grounded/sft/train.jsonl"
@@ -237,13 +229,6 @@ class GroundedShareError(MixError):
 
 # --- text filters ----------------------------------------------------------------------------
 
-_HOLD_RE = re.compile(
-    r"\b(one moment|a moment|one sec(ond)?|a sec(ond)?|a minute|hold on|bear with me|"
-    r"please wait|wait a|let me (check|look|see|find|research|double check)|"
-    r"i('ll| will) (check|look|find out|research|need to (check|look)|have to (check|look))|"
-    r"i('m| am) (checking|looking)|checking|looking into|look into|escalat\w*)\b",
-    re.IGNORECASE,
-)
 _RETAIL_RE = re.compile(
     r"\b(acme\w*|order\w*|account\w*|refund\w*|return\w*|exchange\w*|ship\w*|deliver\w*|"
     r"purchas\w*|item\w*|product\w*|price\w*|pricing|promo\w*|code\w*|coupon\w*|discount\w*|"
@@ -266,7 +251,7 @@ _CAPS_OK: Final = frozenset(
     in on at be
     """.split()  # noqa: SIM905
 )
-"""Capitalised words a hold or small-talk turn may contain; any other one (a name) fails."""
+"""Capitalised words a small-talk turn may contain; any other one (a name) fails."""
 _ST_AGENT_LINE = re.compile(
     r"^\W*(hi|hello|hey|good (morning|afternoon|evening|day)|thanks?|thank you|you'?re welcome|"
     r"welcome|no problem|no worries|my pleasure|glad|happy to help|enjoy|take care|bye|"
@@ -304,28 +289,6 @@ def _all_small(text: str, pattern: re.Pattern[str]) -> bool:
     sents = _sentences(text)
     return bool(sents) and all(
         pattern.match(s) and len(s.split()) <= SMALL_TALK_SENTENCE_WORDS for s in sents
-    )
-
-
-def is_generic_hold(text: str) -> bool:
-    """A real, generic hold / check / escalate turn usable after any question.
-
-    Hold phrasing (:data:`_HOLD_RE`); :data:`HOLD_MIN_WORDS`..:data:`HOLD_MAX_WORDS` words and at
-    most :data:`HOLD_MAX_CHARS` characters; no question (it would ask for order or account data),
-    no digits or prices, no URL (a hold is reused with any chunks, so it can carry no chunk's url),
-    no retail / product / account nouns, no names.
-    """
-    t = text.strip()
-    n = len(t.split())
-    return (
-        bool(_HOLD_RE.search(t))
-        and HOLD_MIN_WORDS <= n <= HOLD_MAX_WORDS
-        and len(t) <= HOLD_MAX_CHARS
-        and "?" not in t
-        and not _DIGIT_RE.search(t)
-        and not URL_RE.search(t)
-        and not _RETAIL_RE.search(t)
-        and _names_ok(t)
     )
 
 
@@ -416,9 +379,11 @@ def _rng(seed: int, *parts: object) -> random.Random:
 
 
 def _domain(conv: Conversation) -> str:
-    if conv.source != MD2D:
-        return conv.source
     return str((conv.meta or {}).get("domain") or conv.intent or "unknown")
+
+
+def _split_of(conv: Conversation, cfg: DataConfig) -> Split:
+    return cast(Split, (conv.meta or {}).get("assigned_split") or split_of(conv, cfg.split))
 
 
 def _prompt(conv: Conversation, i: int) -> list[Message] | None:
@@ -440,7 +405,7 @@ class Candidate:
 
     variant: Variant
     origin: str
-    """``md2d`` or ``filler``: where the conversation comes from."""
+    """``md2d``, or ``written`` for a written small-talk exchange."""
     split: Split
     domain: str
     row_id: str
@@ -460,16 +425,12 @@ class Candidate:
     """A supports chunk is a gold section the retriever did not return."""
     grounded_eligible: bool = False
     """A MultiDoc2Dial not_covered candidate that could also be a grounded row."""
-    hold_id: str | None = None
-    """``<filler conversation id>#<turn>`` of the hold target (MultiDoc2Dial not_covered)."""
-    macro: bool = False
-    """The target is a de-macro-flagged agent turn (allowed for small talk only)."""
+    reply_id: str | None = None
+    """Id of the written reply that is the target."""
     converted: bool = False
     """A grounded-eligible turn converted to not_covered (option (a))."""
     answer_in_context: bool = False
     """Earlier agent turns already cover the real reply (never converted)."""
-    conv: Conversation | None = None
-    turn: int = -1
     link: LinkTarget | None = None
     """How the grounded target was built from the real reply (link rules, G.5)."""
 
@@ -484,7 +445,7 @@ class VariantReport:
     rows: Counter[tuple[str, str]] = field(default_factory=Counter)
     """``(split, variant)`` -> rows."""
     domain_variant: Counter[tuple[str, str, str]] = field(default_factory=Counter)
-    """``(split, domain, variant)`` -> rows (domain: an MD2D domain or the filler source name)."""
+    """``(split, domain, variant)`` -> rows (domain: an MD2D domain or ``written``)."""
     origin_variant: Counter[tuple[str, str, str]] = field(default_factory=Counter)
     """``(split, origin, variant)`` -> rows."""
     pools: Counter[tuple[str, str]] = field(default_factory=Counter)
@@ -496,11 +457,13 @@ class VariantReport:
     gold_injected: int = 0
     chunk_counts: Counter[tuple[str, int]] = field(default_factory=Counter)
     """``(variant, len(rag_context))`` -> rows."""
-    hold_use: Counter[str] = field(default_factory=Counter)
-    """Hold text -> MultiDoc2Dial not_covered rows using it (all splits)."""
-    hold_pool: Counter[str] = field(default_factory=Counter)
-    """Split -> distinct generic hold texts available."""
-    hold_sources: dict[str, str] = field(default_factory=dict)
+    reply_use: Counter[str] = field(default_factory=Counter)
+    """Written reply id -> rows using it."""
+    reply_pool: Counter[tuple[str, str]] = field(default_factory=Counter)
+    """``(split, variant)`` -> written replies available."""
+    reply_sources: dict[str, str] = field(default_factory=dict)
+    """Row id -> written reply id."""
+    replies_sha256: str = ""
     secret_ask_kept: Counter[str] = field(default_factory=Counter)
     """``eval.<origin>.<reason>`` -> frozen eval items that would be secret-ask drops in train
     or test (kept: the eval split is frozen; task 1.6b)."""
@@ -515,14 +478,10 @@ class VariantReport:
     targets: Counter[tuple[str, str]] = field(default_factory=Counter)
     """``(split, variant)`` -> ``round(w_v / w_grounded * n_grounded)``."""
     planned: Counter[tuple[str, str]] = field(default_factory=Counter)
-    """``(split, variant)`` -> rows the mix selected (before hold / retrieval / secret-ask
+    """``(split, variant)`` -> rows the mix selected (before reply / secret-ask
     drops; ``drops["secret_ask.*"]`` counts the last)."""
     chunk_filters: Counter[str] = field(default_factory=Counter)
     """Chunks taken out of a row that is still built (not drops): turns and chunks."""
-    small_talk_supply: dict[str, dict[str, int]] = field(default_factory=dict)
-    """Split -> ``{"cap<k>", "cap<k>_no_macro", "raw", "raw_no_macro"}`` small-talk candidates."""
-    macro_small_talk: Counter[tuple[str, str]] = field(default_factory=Counter)
-    """``(split, origin)`` -> small-talk candidates whose target is a de-macro-flagged turn."""
     converted: Counter[tuple[str, str]] = field(default_factory=Counter)
     """``(split, domain)`` -> grounded-eligible turns converted to not_covered (option (a))."""
     converted_rows: Counter[tuple[str, str]] = field(default_factory=Counter)
@@ -594,13 +553,12 @@ class VariantReport:
                 out.setdefault(a, {}).setdefault(b, {})[v] = n
             return out
 
-        reuse = Counter(self.hold_use.values())
+        reuse = Counter(self.reply_use.values())
         return {
             "template": template_info(),
             "top_k": self.top_k,
             "constants": {
-                "nc_md2d_min_share": NC_MD2D_MIN_SHARE,
-                "max_hold_reuse": MAX_HOLD_REUSE,
+                "max_reply_reuse": MAX_REPLY_REUSE,
                 "max_small_talk_dup": MAX_SMALL_TALK_DUP,
                 "filler_min_chars": FILLER_MIN_CHARS,
                 "max_target_chars": MAX_TARGET_CHARS,
@@ -618,14 +576,14 @@ class VariantReport:
                 v: {str(k): n for (vv, k), n in sorted(self.chunk_counts.items()) if vv == v}
                 for v in sorted({v for v, _ in self.chunk_counts})
             },
-            "hold": {
-                "pool_by_split": dict(sorted(self.hold_pool.items())),
-                "distinct_used": len(self.hold_use),
-                "rows": sum(self.hold_use.values()),
+            "written_replies": {
+                "sha256": self.replies_sha256,
+                "pool_by_split": nest2(self.reply_pool),
+                "distinct_used": len(self.reply_use),
+                "rows": sum(self.reply_use.values()),
                 "reuse_histogram": {str(k): n for k, n in sorted(reuse.items())},
-                "top": [[t, n] for t, n in self.hold_use.most_common(15)],
             },
-            "hold_sources": dict(sorted(self.hold_sources.items())),
+            "reply_sources": dict(sorted(self.reply_sources.items())),
             "secret_ask_kept": dict(sorted(self.secret_ask_kept.items())),
             "mix": self.mix(),
             "converted": {
@@ -638,11 +596,6 @@ class VariantReport:
                 "filler_only": self.filler_only(),
             },
             "chunk_filters": dict(sorted(self.chunk_filters.items())),
-            "small_talk_supply": {
-                "chosen_cap": MAX_SMALL_TALK_DUP,
-                "by_split": dict(sorted(self.small_talk_supply.items())),
-                "macro_candidates": nest2(self.macro_small_talk),
-            },
             "grounded_share": {
                 "measure": "supply",
                 "label_splits": self.label_splits,
@@ -705,8 +658,9 @@ class VariantReport:
         }
 
     def filler_only(self) -> dict[str, Any]:
-        """Rows (all splits) whose shown chunks are cross-domain fillers only, converted vs grounded
-        (a converted row with more fillers than grounded teaches "no chunk of my domain: hold")."""
+        """Rows whose shown chunks are cross-domain fillers only, converted vs grounded.
+        More fillers in converted rows than in grounded ones teach "no chunk of my domain: not
+        covered"."""
         n_conv = sum(self.converted_rows.values())
         n_gr = sum(n for (_, v), n in self.rows.items() if v == "grounded")
         f_gr = self.fillers.get("grounded", 0)
@@ -897,8 +851,7 @@ def _md2d_candidates(
     phrases = phrases if phrases is not None else default_link_phrases()
     seed = cfg.split.seed
     dmin, dmax = cfg.grounded.distractors.min, cfg.grounded.distractors.max
-    meta = conv.meta or {}
-    split = cast(Split, meta.get("assigned_split") or split_of(conv, cfg.split))
+    split = _split_of(conv, cfg)
     domain = _domain(conv)
     out: list[Candidate] = []
     for i, turn in enumerate(conv.turns):
@@ -1058,7 +1011,7 @@ def _cand(
 ) -> Candidate:
     return Candidate(
         variant=variant,
-        origin="md2d" if conv.source == MD2D else "filler",
+        origin="md2d",
         split=split,
         domain=_domain(conv),
         row_id=f"{conv.conversation_id}#{i}",
@@ -1066,8 +1019,6 @@ def _cand(
         license=conv.license,
         prompt=prompt,
         target=target,
-        conv=conv,
-        turn=i,
     )
 
 
@@ -1116,64 +1067,49 @@ def _grounded_reason(reply: str, labels: Mapping[str, Any], supports: Sequence[s
     return None
 
 
-# --- filler candidates -----------------------------------------------------------------------
+# --- written small talk --------------------------------------------------------------------
 
 
-def _filler_candidates(
-    conv: Conversation, cfg: DataConfig, rep: VariantReport
-) -> tuple[list[Candidate], list[tuple[str, str]]]:
-    """Small-talk and hold candidates of one filler conversation, and its hold texts (with ids).
-
-    A de-macro-flagged turn may be a small-talk target (only empty or hard-flagged ones are
-    skipped; the scorer never scores macro turns, so no score gate applies); it is never a hold.
-    """
-    split = split_of(conv, cfg.split)
-    macros = _macro_turns(conv)
+def _written_small_talk(
+    md2d: Sequence[Conversation], replies: Sequence[Reply], cfg: DataConfig
+) -> list[Candidate]:
+    """The written small-talk exchanges as candidates (module docstring)."""
+    seed = cfg.split.seed
+    finished: dict[str, list[Conversation]] = {}
+    for conv in md2d:
+        last = conv.turns[-1]
+        if last.role == "agent" and last.text.strip() and "?" not in last.text:
+            finished.setdefault(_split_of(conv, cfg), []).append(conv)
     out: list[Candidate] = []
-    holds: list[tuple[str, str]] = []
-    for i, turn in enumerate(conv.turns):
-        if turn.role != "agent":
-            continue
-        text = turn.text.strip()
-        prompt = _prompt(conv, i)
-        shown = prompt[-1].content if prompt else None  # the user message the row shows
-        small = is_small_talk_pair(shown, text)
-        hold = is_generic_hold(text)
-        if not (small or hold):
-            continue
-        macro = small and i in macros
-        if macro:
-            hold = False  # a macro is never a hold target
-            reason = (
-                "empty_target"
-                if not text
-                else "hard_flag_target"
-                if i in _hard_flag_turns(conv)
-                else None
-            )
-        else:
-            reason = _skip_reason(conv, i, cfg.score.min_score, allow_short=small)
-        if reason is not None:
-            rep.drops[f"filler.{reason}"] += 1
-            continue
-        if hold:
-            holds.append((text, f"{conv.conversation_id}#{i}"))
-        variant: Variant = "small_talk" if small else "not_covered"
-        if prompt is None or shown is None:
-            # mostly a reply to an action result, which is not a reply to a customer message
-            rep.drops[f"{variant}.filler_prompt_not_on_customer"] += 1
-            continue
-        if variant == "not_covered" and is_small_talk_customer(shown):
-            continue  # a hold after "thanks" is not an answer to an uncovered question
-        if variant == "not_covered" and not is_request(shown):
-            rep.drops["not_covered.filler_not_a_request"] += 1
-            continue
-        c = _cand(variant, conv, i, split, prompt, text)
-        c.macro = macro
-        if macro:
-            rep.macro_small_talk[(split, "filler")] += 1
-        out.append(c)
-    return out, holds
+    for split in ("train", "test", "eval"):
+        convs = sorted(finished.get(split, []), key=lambda c: _h(seed, "talk", c.conversation_id))
+        free = iter(convs)
+        own = [r for r in replies if r.split == split]
+        for r in own:
+            if r.group == GREETING:
+                out.append(_written_cand(r, None))
+        later = [r for r in own if r.group != GREETING]
+        out += [
+            _written_cand(r, conv) for r, conv in zip(later * MAX_REPLY_REUSE, free, strict=False)
+        ]
+    return out
+
+
+def _written_cand(r: Reply, conv: Conversation | None) -> Candidate:
+    """A written exchange on its own, or after the finished conversation ``conv``."""
+    said = Turn(role="customer", text=r.customer or "")
+    return Candidate(
+        variant="small_talk",
+        origin="written",
+        split=r.split,
+        domain=_domain(conv) if conv else "written",
+        row_id=f"{conv.conversation_id}#{len(conv.turns) + 1}" if conv else r.id,
+        source=conv.source if conv else "written",
+        license=f"{conv.license} AND {LICENSE}" if conv else LICENSE,
+        prompt=history_messages([*(conv.turns if conv else []), said]),
+        target=r.text,
+        reply_id=r.id,
+    )
 
 
 # --- mix -------------------------------------------------------------------------------------
@@ -1183,14 +1119,13 @@ def _filler_candidates(
 class Plan:
     grounded: int
     """Grounded rows: the grounded candidates minus :attr:`converted`."""
-    nc_md2d: int
-    """MultiDoc2Dial not_covered rows from turns that are not grounded-eligible."""
-    nc_filler: int
+    not_covered: int
+    """not_covered rows from turns that are not grounded-eligible."""
     small_talk: int
     target_not_covered: int
     target_small_talk: int
     converted: int = 0
-    """Grounded-eligible MultiDoc2Dial turns converted to not_covered (option (a))."""
+    """Grounded-eligible turns converted to not_covered (option (a))."""
 
 
 def _round_half_up(x: float) -> int:
@@ -1200,21 +1135,20 @@ def _round_half_up(x: float) -> int:
 def plan_counts(
     *,
     grounded: int,
-    nc_md2d: int,
-    nc_filler: int,
+    not_covered: int,
     small_talk: int,
     weights: Mapping[str, float],
-    md2d_share: float = NC_MD2D_MIN_SHARE,
+    replies: int,
     movable: int = 0,
 ) -> Plan:
-    """Rows per variant: weights are targets relative to grounded (ADR-018 amendments 1, 2).
+    """Rows per variant: weights are targets relative to grounded (ADR-018 amendments 1, 2, 7).
 
     ``target(v) = round(w_v / w_grounded * grounded rows)``; small talk gets
-    ``min(target, available)``. not_covered is at least ``md2d_share`` MultiDoc2Dial: filler rows
-    fill at most the rest. When the MultiDoc2Dial not_covered turns (``nc_md2d``) are short of
-    that, up to ``movable`` grounded-eligible turns are converted (option (a), owner decision
-    2026-12-10): the smallest number ``k`` that meets the target, with the targets recomputed
-    on ``grounded - k`` rows. Grounded is trimmed only by converted turns.
+    ``min(target, available)``, not_covered at most ``replies`` rows (what the written replies can
+    fill). When the ``not_covered`` turns that cannot be grounded are short of that, up to
+    ``movable`` grounded-eligible turns are converted (option (a), owner decision 2026-12-10): the
+    smallest number ``k`` that meets the target, with the targets recomputed on ``grounded - k``
+    rows. Grounded is trimmed only by converted turns.
     """
     wg = float(weights.get("grounded", 0.0))
     if wg <= 0:
@@ -1223,19 +1157,12 @@ def plan_counts(
     movable = max(0, min(movable, grounded))
     k = 0
     for k in range(movable + 1):
-        t_nc = _round_half_up(wn / wg * (grounded - k))
-        room = t_nc - math.ceil(md2d_share * t_nc - 1e-9)
-        md_need = t_nc - min(nc_filler, room)
-        if nc_md2d + k >= md_need:
+        if not_covered + k >= min(_round_half_up(wn / wg * (grounded - k)), replies):
             break
     g = grounded - k
     t_nc, t_st = _round_half_up(wn / wg * g), _round_half_up(ws / wg * g)
-    free = min(nc_md2d, t_nc)
-    md = free + k
-    fill = min(nc_filler, max(0, t_nc - md))
-    while fill > 0 and md < math.ceil(md2d_share * (md + fill) - 1e-9):
-        fill -= 1
-    return Plan(g, free, fill, min(t_st, small_talk), t_nc, t_st, k)
+    free = min(not_covered, max(0, min(t_nc, replies) - k))
+    return Plan(g, free, min(t_st, small_talk), t_nc, t_st, k)
 
 
 def allocate_by_domain(
@@ -1279,17 +1206,6 @@ def _cap_duplicates(
     return out
 
 
-def small_talk_supply(st: Sequence[Candidate], seed: int) -> dict[str, int]:
-    """Small-talk candidates of one split at each cap of :data:`SMALL_TALK_SUPPLY_CAPS`, with
-    and without the de-macro-flagged targets (``raw``: no cap)."""
-    plain = [c for c in st if not c.macro]
-    out = {"raw": len(st), "raw_no_macro": len(plain)}
-    for cap in SMALL_TALK_SUPPLY_CAPS:
-        out[f"cap{cap}"] = len(_cap_duplicates(st, seed, cap))
-        out[f"cap{cap}_no_macro"] = len(_cap_duplicates(plain, seed, cap))
-    return out
-
-
 def _top(cands: Iterable[Candidate], n: int, seed: int) -> list[Candidate]:
     return sorted(cands, key=lambda c: c.key(seed))[:n]
 
@@ -1300,36 +1216,30 @@ def _select(
     weights: Mapping[str, float],
     seed: int,
     rep: VariantReport,
+    replies: int,
 ) -> list[Candidate]:
-    """One split: apply :func:`plan_counts`; every turn ends up in at most one variant."""
+    """One split: apply :func:`plan_counts`; every turn ends up in at most one variant.
+    ``replies``: how many not_covered rows the written replies can fill."""
     g_all = [c for c in cands if c.variant == "grounded"]
     # a grounded-eligible turn stays grounded unless converted (its not_covered twin: the same
-    # question with supports and partial chunks removed and a filler hold target)
-    all_twins = [
-        c
-        for c in cands
-        if c.variant == "not_covered" and c.origin == "md2d" and c.grounded_eligible
-    ]
+    # question with supports and partial chunks removed and a written reply)
+    all_twins = [c for c in cands if c.variant == "not_covered" and c.grounded_eligible]
     twins = {c.row_id: c for c in all_twins if not c.answer_in_context}
     if len(twins) < len(all_twins):
         rep.answer_in_context[split] += len(all_twins) - len(twins)
-    nc_md = [
-        c
-        for c in cands
-        if c.variant == "not_covered" and c.origin == "md2d" and not c.grounded_eligible
-    ]
-    nc_fill = [c for c in cands if c.variant == "not_covered" and c.origin == "filler"]
+    nc = [c for c in cands if c.variant == "not_covered" and not c.grounded_eligible]
     st_raw = [c for c in cands if c.variant == "small_talk"]
-    rep.small_talk_supply[split] = small_talk_supply(st_raw, seed)
-    st = _cap_duplicates(st_raw, seed)
+    real = _cap_duplicates([c for c in st_raw if c.origin == "md2d"], seed)
+    written = sorted((c for c in st_raw if c.origin == "written"), key=lambda c: c.key(seed))
+    st = [*real, *written]
     if len(st) < len(st_raw):
         rep.drops["small_talk.duplicate"] += len(st_raw) - len(st)
     plan = plan_counts(
         grounded=len(g_all),
-        nc_md2d=len(nc_md),
-        nc_filler=len(nc_fill),
+        not_covered=len(nc),
         small_talk=len(st),
         weights=weights,
+        replies=replies,
         movable=len(twins),
     )
     rep.convertible[split] = len(twins)
@@ -1338,7 +1248,7 @@ def _select(
     rep.available.update(
         {
             (split, "grounded"): len(g_all),
-            (split, "not_covered"): len(nc_md) + len(nc_fill),
+            (split, "not_covered"): len(nc),
             (split, "small_talk"): len(st),
         }
     )
@@ -1349,15 +1259,11 @@ def _select(
             (split, "small_talk"): plan.target_small_talk,
         }
     )
-    # small talk: the scarce MultiDoc2Dial turns first (domain mix), then filler
-    st_md = sorted((c for c in st if c.origin == "md2d"), key=lambda c: c.key(seed))
-    st_fill = sorted((c for c in st if c.origin == "filler"), key=lambda c: c.key(seed))
     picked = [
         *_top((c for c in g_all if c.row_id not in conv_ids), plan.grounded, seed),
-        *_top(nc_md, plan.nc_md2d, seed),
+        *_top(nc, plan.not_covered, seed),
         *converted,
-        *_top(nc_fill, plan.nc_filler, seed),
-        *(st_md + st_fill)[: plan.small_talk],
+        *st[: plan.small_talk],  # the real exchanges first
     ]
     rep.planned.update(Counter((split, c.variant) for c in picked))
     picked_ids = {c.row_id for c in picked}
@@ -1385,7 +1291,7 @@ def _convert(
     """``n`` grounded-eligible turns to convert to not_covered (option (a)), spread over the
     domains in proportion to their grounded supply; seeded order within a domain. Only turns
     with a not_covered twin qualify (a request; supports and partial chunks removed; shown
-    chunks found; the target is a filler hold text, never the real reply). Within a domain, turns
+    chunks found; the target is a written reply, never the real one). Within a domain, turns
     that still show a same-domain irrelevant chunk come before filler-only ones (production never
     shows only chunks from another domain), then the seeded order."""
     if n <= 0:
@@ -1406,86 +1312,28 @@ def _convert(
     return out
 
 
-# --- holds and retrieval for the selected rows -------------------------------------------
+# --- written replies for the selected not_covered rows -----------------------------------------
 
 
 @dataclass
-class _HoldPool:
-    texts: list[tuple[str, str]]
-    """``(text, filler row id)``, distinct texts, sorted."""
+class _ReplyPool:
+    replies: list[Reply]
     used: Counter[str] = field(default_factory=Counter)
 
-    def assign(self, seed: int, row_id: str) -> tuple[str, str] | None:
-        if not self.texts:
-            return None
-        start = _h(seed, "hold", row_id) % len(self.texts)
-        for k in range(len(self.texts)):
-            text, src = self.texts[(start + k) % len(self.texts)]
-            if self.used[text] < MAX_HOLD_REUSE:
-                self.used[text] += 1
-                return text, src
+    @property
+    def capacity(self) -> int:
+        return MAX_REPLY_REUSE * len(self.replies)
+
+    def assign(self, seed: int, row_id: str, *, related: bool) -> Reply | None:
+        """The row's reply (seeded, next free one); ``related``: the row shows chunks of its own
+        domain, so a :data:`~cx_voice.data.written_replies.RELATED_ONLY` reply is true."""
+        start = _h(seed, "reply", row_id)
+        for k in range(len(self.replies)):
+            r = self.replies[(start + k) % len(self.replies)]
+            if self.used[r.id] < MAX_REPLY_REUSE and (related or r.group != RELATED_ONLY):
+                self.used[r.id] += 1
+                return r
         return None
-
-
-def _hold_pools(holds: Mapping[str, list[tuple[str, str]]]) -> dict[str, _HoldPool]:
-    out: dict[str, _HoldPool] = {}
-    for split, items in holds.items():
-        first: dict[str, str] = {}
-        for text, src in sorted(items, key=lambda t: (t[0], t[1])):
-            first.setdefault(text, src)
-        out[split] = _HoldPool(sorted(first.items()))
-    return out
-
-
-def _retrieve_filler(
-    c: Candidate,
-    retriever: Retriever,
-    top_k: int,
-    called_at: str | None,
-    filters: Counter[str] | None = None,
-) -> bool:
-    """Chunks of the grounded retriever for a filler customer message (assumed irrelevant).
-
-    ``called_at`` is the retrieve stage's last call time (:func:`retrieved_at`), not the wall
-    clock: the same index and query give the same chunks, so a rebuild is byte-identical.
-    """
-    assert c.conv is not None
-    if called_at is None:
-        return False
-    query = build_query(c.conv, c.turn)
-    if query is None:
-        return False
-    before = Counter(retriever.drops)
-    found = retriever.search(query, top_k=top_k)
-    dropped = dict(Counter(retriever.drops) - before)
-    shown: list[RagChunk] = []
-    dups = 0
-    for x in found:
-        if any(x.id == y.id for y in shown):
-            continue
-        if any(norm_text(x.content) == norm_text(y.content) for y in shown):
-            dups += 1
-            continue
-        shown.append(x)
-    if dups and filters is not None:
-        filters["dup_text.chunks"] += dups
-        filters["dup_text.turns"] += 1
-    if not shown or _docs_chars(shown) > MAX_DOCS_CHARS:
-        return False
-    c.chunks = shown
-    c.record = RetrievalRecord(
-        backend=retriever.backend,
-        index_name=retriever.index_name,
-        index_version=retriever.index_version,
-        query=query,
-        top_k=top_k,
-        called_at=called_at,
-        access_mode=retriever.access_mode,
-        filled_fields=list(retriever.filled_fields),
-        retrieved_ids=[x.id for x in found],
-        dropped=dropped or None,
-    )
-    return True
 
 
 # --- rows ------------------------------------------------------------------------------------
@@ -1555,28 +1403,16 @@ def _doc_overlap(convs: Sequence[Conversation]) -> dict[str, Any]:
     return out
 
 
-def retrieved_at(convs: Sequence[Conversation]) -> str | None:
-    """The retrieve stage's timestamp: the latest ``called_at`` of its records (``None``: none)."""
-    stamps = [
-        str(r["record"]["called_at"])
-        for conv in convs
-        for r in ((conv.meta or {}).get("retrieval") or {}).values()
-        if (r.get("record") or {}).get("called_at")
-    ]
-    return max(stamps) if stamps else None
-
-
 def build_variants(
     md2d_convs: Sequence[Conversation],
-    filler_convs: Sequence[Conversation],
     chunks: Mapping[str, RagChunk],
     cfg: DataConfig,
     *,
     persona: str,
-    retriever: Retriever,
     sent: set[tuple[str, int]] | None = None,
     label_splits: Sequence[str] = ("train",),
     link_phrases: Sequence[str] | None = None,
+    written: WrittenReplies | None = None,
 ) -> VariantsResult:
     """Build every grounded row (module docstring). ``sent``: turns the label stage sent to the
     judge, so a missing label is ``label_failed`` rather than ``no_label``. ``label_splits``:
@@ -1595,19 +1431,17 @@ def build_variants(
     phrases = tuple(link_phrases) if link_phrases is not None else default_link_phrases()
     rep.link_phrases, rep.link_phrases_sha256 = list(phrases), link_phrases_sha256(phrases)
     md2d = sorted(md2d_convs, key=lambda c: c.conversation_id)
-    stamp = retrieved_at(md2d)
     fillers = _Fillers.build(md2d, chunks)
     cands: list[Candidate] = []
     for conv in md2d:
         cands += _md2d_candidates(conv, cfg, chunks, fillers, rep, sent, phrases)
-    holds: dict[str, list[tuple[str, str]]] = {}
-    licenses = {c.conversation_id: c.license for c in filler_convs}
-    for conv in sorted(filler_convs, key=lambda c: c.conversation_id):
-        found, hs = _filler_candidates(conv, cfg, rep)
-        cands += found
-        holds.setdefault(split_of(conv, cfg.split), []).extend(hs)
-    pools = _hold_pools(holds)
-    rep.hold_pool = Counter({s: len(p.texts) for s, p in pools.items()})
+    written = written or load_written_replies()
+    rep.replies_sha256 = written.sha256
+    rep.reply_pool = Counter(
+        (r.split, r.id.split(":")[1].split("/")[0])
+        for r in (*written.not_covered, *written.small_talk)
+    )
+    cands += _written_small_talk(md2d, written.small_talk, cfg)
     weights: dict[str, float] = {str(k): float(v) for k, v in g.variants.items()}
 
     out = VariantsResult([], [], [], [], rep)
@@ -1616,10 +1450,12 @@ def build_variants(
         for c in split_cands:
             pool = "grounded_eligible_nc" if c.grounded_eligible else f"{c.origin}.{c.variant}"
             rep.pools[(split, pool)] += 1
-        for c in _select(split, split_cands, weights, seed, rep):
-            target = _finalise(
-                c, pools.get(split), seed, retriever, g.retriever.top_k, stamp, rep, licenses
-            )
+        replies = _ReplyPool([r for r in written.not_covered if r.split == split])
+        selected = _select(split, split_cands, weights, seed, rep, replies.capacity)
+        # rows that cannot take a RELATED_ONLY reply choose first, so none is left without one
+        selected.sort(key=lambda c: not (c.variant == "not_covered" and c.filler))
+        for c in selected:
+            target = _finalise(c, replies, seed, rep)
             if target is None:
                 continue
             reason = _secret_reason(c, target)
@@ -1627,7 +1463,7 @@ def build_variants(
                 rep.secret_ask_kept[f"eval.{c.origin}.{reason}"] += 1  # frozen: counted only
             elif reason is not None:
                 rep.drops[f"secret_ask.{split}.{c.origin}.{reason}"] += 1
-                _unuse_hold(c, target, rep)
+                _unuse_reply(c, rep)
                 continue
             _emit(c, target, split, persona, out, rep)
     _share(rep, g.min_grounded_share)
@@ -1644,14 +1480,12 @@ def _secret_reason(c: Candidate, target: str) -> str | None:
     return secret_drop_reason(msgs, c.source, open_end=False)
 
 
-def _unuse_hold(c: Candidate, target: str, rep: VariantReport) -> None:
-    """Take a secret-dropped row out of the hold report (the pool keeps its draw, so the other
-    rows' holds do not move)."""
-    if rep.hold_sources.pop(c.row_id, None) is None:
-        return
-    rep.hold_use[target] -= 1
-    if rep.hold_use[target] <= 0:
-        del rep.hold_use[target]
+def _unuse_reply(c: Candidate, rep: VariantReport) -> None:
+    """Take a secret-dropped row out of the reply counts (the pool keeps its draw, so the other
+    rows' replies do not move)."""
+    reply = rep.reply_sources.pop(c.row_id, None)
+    if reply is not None:
+        rep.reply_use -= Counter([reply])
 
 
 def _share(rep: VariantReport, min_share: float) -> None:
@@ -1672,38 +1506,22 @@ def _share(rep: VariantReport, min_share: float) -> None:
     rep.share_ok = rep.share >= min_share
 
 
-def _finalise(
-    c: Candidate,
-    pool: _HoldPool | None,
-    seed: int,
-    retriever: Retriever,
-    top_k: int,
-    called_at: str | None,
-    rep: VariantReport,
-    hold_licenses: Mapping[str, str],
-) -> str | None:
-    """The target of a selected candidate (hold text / filler retrieval resolved), or None.
+def _finalise(c: Candidate, pool: _ReplyPool, seed: int, rep: VariantReport) -> str | None:
+    """The target of a selected candidate (a written reply for not_covered), or None.
 
-    A MultiDoc2Dial not_covered row whose target is filler text gets the SPDX expression of both
-    licences (for example ``Apache-2.0 AND CC-BY-4.0``); ``source`` stays the conversation's
-    (lineage of the prompt).
+    A MultiDoc2Dial row with a written target gets the SPDX expression of both licences;
+    ``source`` stays the conversation's (lineage of the prompt).
     """
-    if c.variant == "not_covered" and c.origin == "md2d":
-        got = pool.assign(seed, c.row_id) if pool else None
-        if got is None:
-            rep.drops["not_covered.no_hold_text"] += 1
+    if c.variant == "not_covered":
+        r = pool.assign(seed, c.row_id, related=not c.filler)
+        if r is None:
+            rep.drops["not_covered.no_reply"] += 1
             return None
-        c.target, c.hold_id = got
-        rep.hold_use[got[0]] += 1
-        rep.hold_sources[c.row_id] = got[1]
-        hold_license = hold_licenses.get(got[1].rsplit("#", 1)[0], "unknown")
-        if hold_license != c.license:
-            c.license = f"{c.license} AND {hold_license}"
-    elif c.variant == "not_covered" and not _retrieve_filler(
-        c, retriever, top_k, called_at, rep.chunk_filters
-    ):
-        rep.drops["not_covered.filler_no_retrieval"] += 1
-        return None
+        c.target, c.reply_id = r.text, r.id
+        c.license = f"{c.license} AND {LICENSE}"
+    if c.reply_id is not None:
+        rep.reply_use[c.reply_id] += 1
+        rep.reply_sources[c.row_id] = c.reply_id
     return c.target
 
 
@@ -1947,9 +1765,8 @@ def write_variants(
     ``persona``: version and sha256 of the teacher persona in the grounded ``teacher_prompt``
     rows (task 3.6), recorded as ``persona`` when given.
 
-    ``scored``: whether the filler conversations went through v1 scoring (``min_score``);
-    recorded as ``scored`` in the manifest (``None``: not known). An unscored build's filler
-    ``small_talk`` / ``not_covered`` rows and eval items are not filtered by ``min_score``.
+    ``scored``: whether the build went through v1 scoring; recorded as ``scored`` in the manifest
+    (``None``: not known). No grounded row depends on a score; the freeze rules use it.
     ``partial``: a PARTIAL build (stored-only, turns unscored): unscored, never freezes.
 
     The grounded eval file is frozen like the plain one: an existing file of this version with
@@ -2047,8 +1864,7 @@ __all__ = [
     "GROUNDED_OPSD_VOICE",
     "GROUNDED_SFT_TEST",
     "GROUNDED_SFT_TRAIN",
-    "MAX_HOLD_REUSE",
-    "NC_MD2D_MIN_SHARE",
+    "MAX_REPLY_REUSE",
     "MAX_DOCS_CHARS",
     "MAX_OPSD_CHARS",
     "opsd_chars",
@@ -2058,14 +1874,11 @@ __all__ = [
     "VariantReport",
     "VariantsResult",
     "build_variants",
-    "retrieved_at",
-    "small_talk_supply",
     "manifest_metrics",
     "write_variants",
     "freeze_digest",
     "grounded_eval_path",
     "BRACKET_MARKER_RE",
-    "is_generic_hold",
     "is_request",
     "is_small_talk_pair",
     "plan_counts",

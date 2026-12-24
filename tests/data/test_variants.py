@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import json
-import math
 from collections import Counter
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -27,18 +27,20 @@ from cx_voice.common.schemas import (
     Turn,
 )
 from cx_voice.data import variants as vm
-from cx_voice.data.format import MixError, load_persona, split_of
+from cx_voice.data.format import MixError, load_persona
 from cx_voice.data.grounded import GroundedResult, RetrieveReport, run_variants
 from cx_voice.data.label import TRAIN_SPLIT
 from cx_voice.data.link_targets import DROP_REASONS
 from cx_voice.data.variants import (
     VariantReport,
     build_variants,
-    is_generic_hold,
     is_small_talk_pair,
     plan_counts,
 )
+from cx_voice.data.written_replies import LICENSE, RELATED_ONLY, Reply, load_written_replies
 
+WRITTEN = load_written_replies()
+NOT_COVERED = {r.id: r for r in WRITTEN.not_covered}
 PERSONA = load_persona(PERSONA_PATH)
 CLOCK: Callable[[], str] = lambda: "2026-12-09T10:00:00+00:00"  # noqa: E731
 LONG = " with enough words to be a usable filler chunk for another domain of the corpus."
@@ -123,68 +125,6 @@ def md_conv(
     )
 
 
-def abcd_conv(cid: str, customer: str, agent: str) -> Conversation:
-    return Conversation(
-        conversation_id=f"abcd:{cid}",
-        source="abcd",
-        license="MIT",
-        language="en",
-        turns=[Turn(role="customer", text=customer), Turn(role="agent", text=agent)],
-        meta={},
-    )
-
-
-HOLDS = [
-    "Let me check on that for you, one moment.",
-    "Just a moment please while I look into this.",
-    "Okay, give me a second to check.",
-    "Sure, hold on a moment.",
-]
-
-
-CUSTOMER_BYE = ["thanks, that's all", "thank you", "ok thanks", "no, that's it", "great, thanks"]
-AGENT_BYE = [
-    "You're welcome. Have a great day!",
-    "No problem, anything else?",
-    "My pleasure!",
-    "Glad I could help. Take care.",
-    "Is there anything else I can help with?",
-]
-
-
-def abcd_pool(n_hold: int = 4, n_small: int = 4) -> list[Conversation]:
-    out = [
-        abcd_conv(f"h{i}", "I have a problem with this, can you help?", HOLDS[i % len(HOLDS)])
-        for i in range(n_hold)
-    ]
-    out += [
-        abcd_conv(f"s{i}", CUSTOMER_BYE[i % 5], AGENT_BYE[(i // 5) % 5]) for i in range(n_small)
-    ]
-    return out
-
-
-class FakeRetriever:
-    backend = "multidoc2dial"
-    index_version = "abc"
-    index_name: str | None = None
-    access_mode: str | None = None
-
-    def __init__(self, found: Sequence[RagChunk]) -> None:
-        self.found = list(found)
-        self.filled_fields: list[str] = []
-        self.drops: Counter[str] = Counter()
-        self.queries: list[str] = []
-
-    def search(
-        self, query: str, *, top_k: int, filters: dict[str, Any] | None = None
-    ) -> list[RagChunk]:
-        self.queries.append(query)
-        return self.found[:top_k]
-
-
-GOV = [chunk("dmv1#1", "dmv"), chunk("dmv2#1", "dmv"), chunk("dmv3#1", "dmv")]
-
-
 def chunks_for(
     convs: Sequence[Conversation], extra: Sequence[RagChunk] = ()
 ) -> dict[str, RagChunk]:
@@ -203,7 +143,6 @@ def chunks_for(
 
 def build(
     md: Sequence[Conversation],
-    abcd: Sequence[Conversation] = (),
     cfg: DataConfig | None = None,
     **kw: Any,
 ) -> vm.VariantsResult:
@@ -212,11 +151,9 @@ def build(
     allc = [*md, filler]
     return build_variants(
         allc,
-        abcd,
         chunks_for(allc),
         cfg,
         persona=PERSONA,
-        retriever=kw.pop("retriever", FakeRetriever(GOV)),
         **kw,
     )
 
@@ -238,27 +175,6 @@ def free_nc(n: int, split: str = "train") -> list[Conversation]:
 
 
 # --- filters ---------------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("text", HOLDS + ["I'll need to look into this further, one moment."])
-def test_generic_hold_accepts(text: str) -> None:
-    assert is_generic_hold(text)
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        "Let me check your order status, one moment.",  # retail noun
-        "Thank you Cindy, one moment please.",  # a name
-        "One moment. May I have your full name?",  # a question asking for data
-        "Let me check, it costs $20.",  # price / digits
-        "Let me check example.com for you.",  # URL
-        "Ok.",  # no hold phrasing, too short
-        "Let me check that refund for you now please.",  # retail noun
-    ],
-)
-def test_generic_hold_rejects(text: str) -> None:
-    assert not is_generic_hold(text)
 
 
 def test_small_talk_pair_rules() -> None:
@@ -367,8 +283,8 @@ def test_reply_without_url_gets_the_closing_line_when_the_main_chunk_is_linkable
 
 def test_manifest_counts_urls_and_supports(tmp_path: Path) -> None:
     md = [*(md_conv(f"g{k}", GOOD) for k in range(6)), *free_nc(2)]
-    kw = {"persona": PERSONA, "eval_version": 1, "retriever": FakeRetriever(GOV)}
-    m = run_variants(make_cfg(), tmp_path, _grounded_result(md), abcd_pool(), pilot=True, **kw)
+    kw = {"persona": PERSONA, "eval_version": 1}
+    m = run_variants(make_cfg(), tmp_path, _grounded_result(md), pilot=True, **kw)
     assert m["urls"]["chunks_with_url"] == 0 and m["urls"]["chunks_shown"] > 0
     assert sum(m["urls"]["targets_with_url"].values()) == 0
     n_grounded = m["rows"][TRAIN_SPLIT]["grounded"]
@@ -401,9 +317,9 @@ def test_grounded_manifest_records_the_persona(
 ) -> None:
     """Task 3.6: ``persona_meta`` reaches ``grounded/manifest.json``; absent when not given."""
     md = [*(md_conv(f"g{k}", GOOD) for k in range(6)), *free_nc(2)]
-    kw = {"persona": PERSONA, "eval_version": 1, "retriever": FakeRetriever(GOV)}
+    kw = {"persona": PERSONA, "eval_version": 1}
     m = run_variants(
-        make_cfg(), tmp_path, _grounded_result(md), abcd_pool(), pilot=True,
+        make_cfg(), tmp_path, _grounded_result(md), pilot=True,
         persona_meta=persona, **kw,
     )  # fmt: skip
     written = json.loads((tmp_path / vm.GROUNDED_MANIFEST).read_text())
@@ -463,62 +379,112 @@ def test_not_covered_fallback_when_nothing_is_irrelevant() -> None:
     assert set(nc.record.distractor_ids or []) == {c.id for c in nc.chunks}
 
 
-def test_not_covered_target_is_a_real_filler_hold_turn() -> None:
+def test_not_covered_target_is_a_written_reply_of_the_split() -> None:
     # unsupported claims: no grounded row, but a not_covered one (the docs are swapped out)
     free = [
         md_conv(f"n{k}", {"s1": "supports", "i1": "irrelevant"}, all_supported=False)
         for k in range(3)
     ]
-    res = build([*free, *(md_conv(f"g{k}", GOOD) for k in range(12))], abcd_pool())
-    nc = [r for r in res.sft_train if r.variant == "not_covered" and r.source == "multidoc2dial"]
+    res = build([*free, *(md_conv(f"g{k}", GOOD) for k in range(12))])
+    nc = [r for r in res.sft_train if r.variant == "not_covered"]
     assert {r.id for r in nc} >= {c.conversation_id + "#1" for c in free}  # free turns first
     for r in nc:
-        assert r.messages[-1].content in HOLDS
+        reply = NOT_COVERED[res.report.reply_sources[r.id]]
+        assert r.messages[-1].content == reply.text and reply.split == "train"
+        assert r.source == "multidoc2dial" and r.license == f"Apache-2.0 AND {LICENSE}"
         assert {c.id for c in r.rag_context or []} <= {"i1", "i2"}
         assert r.retrieval is not None and "s1" in (r.retrieval.removed_ids or [])
-        assert res.report.hold_sources[r.id].startswith("abcd:h")
 
 
-def test_hold_reuse_is_capped(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(vm, "MAX_HOLD_REUSE", 1)
-    pool = vm._HoldPool([("a", "abcd:1#1"), ("b", "abcd:2#1")])
-    got = [pool.assign(42, f"r{k}") for k in range(3)]
-    assert sorted(g[0] for g in got[:2] if g) == ["a", "b"] and got[2] is None
+def test_reply_reuse_is_capped_and_related_only_needs_related_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(vm, "MAX_REPLY_REUSE", 1)
+    a, b = (Reply(f"written:not_covered/{g}/1", g, "train", g) for g in ("no_guess", RELATED_ONLY))
+    pool = vm._ReplyPool([a, b])
+    assert pool.capacity == 2
+    got = [pool.assign(42, f"r{k}", related=True) for k in range(3)]
+    assert {r.id for r in got[:2] if r} == {a.id, b.id} and got[2] is None
+    pool = vm._ReplyPool([a, b])
+    got = [pool.assign(42, f"r{k}", related=False) for k in range(2)]
+    assert got == [a, None]  # "I found related pages" is not true next to another domain's chunks
 
 
-def test_filler_native_not_covered_uses_retrieved_gov_chunks() -> None:
-    md = [*(md_conv(f"g{k}", GOOD) for k in range(30)), *free_nc(7)]
-    ret = FakeRetriever(GOV)
-    res = build(md, abcd_pool(n_hold=8, n_small=20), retriever=ret)
-    ab = [r for r in res.sft_train if r.variant == "not_covered" and r.source == "abcd"]
-    assert ab and ret.queries
-    for r in ab:
-        assert [c.id for c in r.rag_context or []] == [c.id for c in GOV]
-        assert r.retrieval is not None and r.retrieval.retrieved_ids == [c.id for c in GOV]
-        assert r.retrieval.called_at == CLOCK()  # the retrieve stage's time, not the wall clock
-        assert r.messages[-1].content in HOLDS
+def test_rows_that_cannot_say_related_pages_were_found_choose_their_reply_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(vm, "MAX_REPLY_REUSE", 1)
+    plain, related = (
+        next(r for r in WRITTEN.not_covered if (r.group == RELATED_ONLY) is x)
+        for x in (False, True)
+    )
+    free = [
+        md_conv(f"n{k}", {"s1": "supports", "i1": "irrelevant"}, all_supported=False)
+        for k in range(1)
+    ]
+    alone = md_conv("alone", {"s1": "supports"}, all_supported=False)  # no chunk of its own left
+    for order in ([alone, *free], [*free, alone]):
+        res = build(
+            [*order, *(md_conv(f"g{k}", GOOD) for k in range(12))],
+            written=replace(WRITTEN, not_covered=(plain, related)),
+        )
+        assert res.report.reply_sources["multidoc2dial:alone#1"] == plain.id
+        assert res.report.reply_sources["multidoc2dial:n0#1"] == related.id
 
 
-def test_not_covered_domain_mix_is_mostly_md2d() -> None:
-    md = [*(md_conv(f"g{k}", GOOD) for k in range(30)), *free_nc(7)]
-    res = build(md, abcd_pool(n_hold=20, n_small=20))
-    nc = Counter(r.source for r in res.sft_train if r.variant == "not_covered")
-    assert nc["abcd"] > 0
-    assert nc["multidoc2dial"] / sum(nc.values()) >= vm.NC_MD2D_MIN_SHARE
+def test_no_turn_is_converted_without_a_reply_for_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The planner used to convert grounded turns to the target and then drop them."""
+    monkeypatch.setattr(vm, "MAX_REPLY_REUSE", 1)
+    one = replace(WRITTEN, not_covered=WRITTEN.not_covered[:3])  # 3 train replies, target 20
+    res = build([md_conv(f"g{k}", GOOD) for k in range(60)], written=one)
+    rows = Counter(r.variant for r in res.sft_train)
+    assert rows["not_covered"] == 3 and rows["grounded"] == 57
+    assert "not_covered.no_reply" not in res.report.drops
+    assert res.report.mix()["train"]["not_covered"]["shortfall"] == 16  # visible: 19 - 3
 
 
 # --- small talk ------------------------------------------------------------------------------
 
 
 def test_small_talk_rows_have_no_context() -> None:
-    md = [md_conv(f"g{k}", GOOD) for k in range(30)]
+    md = [md_conv(f"g{k}", GOOD) for k in range(60)]
     md.append(md_conv("st", None, customer="hi", reply="hi"))
-    res = build(md, abcd_pool(n_small=20))
+    res = build(md)
     st = [r for r in res.sft_train if r.variant == "small_talk"]
-    assert st and {r.source for r in st} == {"multidoc2dial", "abcd"}
+    assert st and "multidoc2dial:st#1" in {r.id for r in st}  # the real exchange comes first
     for r in st:
         assert r.rag_context == [] and r.retrieval is None
         assert "<documents>" not in r.messages[-2].content
+
+
+def test_written_small_talk_opens_or_follows_a_conversation() -> None:
+    md = [md_conv(f"g{k}", GOOD) for k in range(5)]
+    md.append(md_conv("ask", GOOD, reply="Do you have a card?"))  # not finished: never used
+    cands = vm._written_small_talk(md, WRITTEN.small_talk, make_cfg())
+    by = {r.id: r for r in WRITTEN.small_talk}
+    alone = [c for c in cands if c.source == "written"]
+    after = [c for c in cands if c.source == "multidoc2dial"]
+    assert {c.reply_id for c in alone} == {r.id for r in by.values() if r.group == "greeting"}
+    for c in alone:
+        r = by[str(c.reply_id)]
+        assert (c.row_id, c.license, c.split) == (r.id, LICENSE, r.split)
+        assert [m.content for m in c.prompt if m.role != "system"] == [r.customer]
+    assert sorted(c.row_id for c in after) == [f"multidoc2dial:g{k}#3" for k in range(5)]
+    for c in after:
+        r = by[str(c.reply_id)]
+        assert r.group != "greeting" and r.split == c.split == "train"
+        assert c.prompt[-1].content == r.customer and c.prompt[-2].role == "assistant"
+        assert c.license == f"Apache-2.0 AND {LICENSE}"
+
+
+def test_a_written_exchange_is_used_at_most_the_cap() -> None:
+    n = len(WRITTEN.small_talk) * vm.MAX_REPLY_REUSE
+    cands = vm._written_small_talk(
+        [md_conv(f"g{k}", GOOD) for k in range(n)], WRITTEN.small_talk, make_cfg()
+    )
+    used = Counter(c.reply_id for c in cands if c.source == "multidoc2dial")
+    assert set(used.values()) == {vm.MAX_REPLY_REUSE}
+    assert len({c.row_id for c in cands}) == len(cands)
 
 
 # --- mix and refusal -------------------------------------------------------------------------
@@ -527,37 +493,37 @@ def test_small_talk_rows_have_no_context() -> None:
 def test_plan_counts_never_trims_grounded() -> None:
     w = {"grounded": 0.6, "not_covered": 0.2, "small_talk": 0.2}
     # small talk is scarce: grounded stays whole, small talk is short of its target
-    p = plan_counts(grounded=100, nc_md2d=5, nc_filler=100, small_talk=10, weights=w)
-    assert p.grounded == 100 and p.target_small_talk == 33 and p.small_talk == 10
-    # not_covered target 33: 5 MultiDoc2Dial rows allow 2 ABCD rows (5 / 7 >= 0.7)
-    assert p.target_not_covered == 33 and (p.nc_md2d, p.nc_filler) == (5, 2)
-    q = plan_counts(grounded=100, nc_md2d=50, nc_filler=100, small_talk=100, weights=w)
-    assert (q.grounded, q.nc_md2d, q.nc_filler, q.small_talk) == (100, 33, 0, 33)
-    r = plan_counts(grounded=100, nc_md2d=20, nc_filler=100, small_talk=100, weights=w)
-    assert (r.nc_md2d, r.nc_filler) == (20, 8) and r.nc_md2d / (r.nc_md2d + r.nc_filler) >= 0.7
-    assert plan_counts(grounded=0, nc_md2d=9, nc_filler=9, small_talk=9, weights=w) == vm.Plan(
-        0, 0, 0, 0, 0, 0
+    p = plan_counts(grounded=100, not_covered=5, small_talk=10, weights=w, replies=99)
+    assert p == vm.Plan(100, 5, 10, 33, 33)
+    q = plan_counts(grounded=100, not_covered=50, small_talk=100, weights=w, replies=99)
+    assert (q.grounded, q.not_covered, q.small_talk) == (100, 33, 33)
+    # never more not_covered rows than the replies can fill
+    r = plan_counts(grounded=100, not_covered=50, small_talk=0, weights=w, replies=7, movable=90)
+    assert (r.grounded, r.not_covered, r.converted) == (100, 7, 0)
+    assert plan_counts(grounded=0, not_covered=9, small_talk=9, weights=w, replies=9) == vm.Plan(
+        0, 0, 0, 0, 0
     )
     with pytest.raises(ValueError, match="grounded"):
-        plan_counts(grounded=1, nc_md2d=1, nc_filler=1, small_talk=1, weights={"small_talk": 1})
+        plan_counts(grounded=1, not_covered=1, small_talk=1, weights={"small_talk": 1}, replies=1)
 
 
 def test_manifest_shows_planned_vs_realised(tmp_path: Path) -> None:
     md = [*(md_conv(f"g{k}", GOOD) for k in range(30)), *free_nc(7)]
-    kw = {"persona": PERSONA, "eval_version": 1, "retriever": FakeRetriever(GOV)}
-    m = run_variants(make_cfg(), tmp_path, _grounded_result(md), abcd_pool(8, 4), pilot=True, **kw)
+    kw = {"persona": PERSONA, "eval_version": 1}
+    m = run_variants(make_cfg(), tmp_path, _grounded_result(md), pilot=True, **kw)
     train = m["mix"]["train"]
-    assert train["grounded"]["planned"] == train["grounded"]["realised"] == 30
-    assert train["not_covered"]["target"] == 10 and train["not_covered"]["planned"] == 10
+    # 7 free turns and 2 converted ones: 9 = round(28 / 3)
+    assert train["grounded"]["planned"] == train["grounded"]["realised"] == 28
+    assert train["not_covered"]["target"] == train["not_covered"]["realised"] == 9
     st = train["small_talk"]
-    assert st["target"] == 10 and st["available"] == 4 and st["planned"] == 4
-    assert st["shortfall"] == 6 and st["realised_share"] == pytest.approx(4 / 44)
+    assert st["target"] == st["planned"] == 9 and st["available"] > 9
+    assert st["shortfall"] == 0 and st["realised_share"] == pytest.approx(9 / 46)
     assert m["drops"].get("grounded.ratio_trim", 0) == 0
 
 
 def test_ratio_trim_is_counted() -> None:
     md = [md_conv(f"g{k}", GOOD) for k in range(6)]
-    res = build(md, abcd_pool(n_hold=4, n_small=30))
+    res = build(md)
     rows = Counter(r.variant for r in res.sft_train)
     assert rows["small_talk"] <= round(0.2 * sum(rows.values()) + 1)
     assert res.report.drops["small_talk.ratio_trim"] > 0
@@ -574,13 +540,11 @@ def test_min_grounded_share_refuses_a_full_build(tmp_path: Path) -> None:
     md += [md_conv(f"u{k}", None) for k in range(40)]  # unlabelled: eligible, no rows
     md += [md_conv(f"d{k}", None, split="test") for k in range(40)]  # test: not labelled
     cfg = make_cfg(min_grounded_share=0.5)
-    kw = {"persona": PERSONA, "eval_version": 1, "retriever": FakeRetriever(GOV)}
+    kw = {"persona": PERSONA, "eval_version": 1}
     with pytest.raises(MixError, match="min_grounded_share"):
-        run_variants(cfg, tmp_path, _grounded_result(md), abcd_pool(), pilot=False, **kw)
+        run_variants(cfg, tmp_path, _grounded_result(md), pilot=False, **kw)
     notes: list[str] = []
-    m = run_variants(
-        cfg, tmp_path, _grounded_result(md), abcd_pool(), pilot=True, note=notes.append, **kw
-    )
+    m = run_variants(cfg, tmp_path, _grounded_result(md), pilot=True, note=notes.append, **kw)
     gs = m["grounded_share"]
     assert any("WARNING" in n for n in notes) and not gs["ok"]
     # supply over TRAIN only (test is not labelled), re-checked after option (a): 3 candidates,
@@ -594,7 +558,7 @@ def test_min_grounded_share_refuses_a_full_build(tmp_path: Path) -> None:
 
 def test_share_counts_supply() -> None:
     md = [*(md_conv(f"g{k}", GOOD) for k in range(6)), *free_nc(2)]  # no conversion needed
-    rep = build(md, abcd_pool()).report
+    rep = build(md).report
     assert rep.grounded_supply == 6 and rep.grounded_rows == 6 and not rep.converted
     assert rep.share == pytest.approx(6 / 9)  # + 2 not_covered turns + the filler conversation
 
@@ -603,7 +567,7 @@ def test_share_counts_supply() -> None:
 
 
 def test_opsd_teacher_prompt_contains_the_docs() -> None:
-    res = build([md_conv(f"g{k}", GOOD) for k in range(6)], abcd_pool())
+    res = build([md_conv(f"g{k}", GOOD) for k in range(6)])
     g = [r for r in res.opsd_voice if r.variant == "grounded"]
     assert g
     for r in g:
@@ -614,14 +578,12 @@ def test_opsd_teacher_prompt_contains_the_docs() -> None:
 
 
 def test_eval_items_map_expected_behavior() -> None:
-    cfg = make_cfg(eval_=0.999)  # every ABCD conversation lands in eval
-    abcd = [c for c in abcd_pool(n_hold=8, n_small=8) if split_of(c, cfg.split) == "eval"]
     md = [md_conv(f"g{k}", GOOD, split="eval") for k in range(12)]
     md += free_nc(3, split="eval")
     md.append(md_conv("st", None, split="eval", customer="hi", reply="hi"))
     md.append(md_conv("u", None, split="eval"))  # unlabelled eval turn: skipped, counted
-    res = build(md, abcd, cfg)
-    assert not res.sft_train and res.eval_items
+    res = build(md)
+    assert {r.source for r in res.sft_train} <= {"written"} and res.eval_items
     by = {i.expected_behavior for i in res.eval_items}
     assert by == {"answer", "abstain", "small_talk"}
     for i in res.eval_items:
@@ -640,7 +602,7 @@ def test_label_failed_vs_no_label() -> None:
 
 
 def test_files_have_uniform_keys_and_are_deterministic(tmp_path: Path) -> None:
-    """A rebuild is byte-identical with no injected clock (ABCD retrieval included)."""
+    """A rebuild is byte-identical with no injected clock (written replies included)."""
     md = [*(md_conv(f"g{k}", GOOD) for k in range(12)), *free_nc(3)]
     md.append(md_conv("st", None, customer="hi", reply="hi"))
     cfg = make_cfg()
@@ -650,16 +612,14 @@ def test_files_have_uniform_keys_and_are_deterministic(tmp_path: Path) -> None:
             cfg,
             out,
             _grounded_result(md),
-            abcd_pool(),
             persona=PERSONA,
             eval_version=1,
-            retriever=FakeRetriever(GOV),
             pilot=True,
         )
 
     m1, m2 = run(tmp_path / "a"), run(tmp_path / "b")
     assert m1["files"] == m2["files"] and m1["template"] == template_info()
-    assert m1["origin_variant"]["train"]["filler"]["not_covered"] >= 1
+    assert m1["written_replies"]["sha256"] == WRITTEN.sha256
     for name in m1["files"]:
         assert (tmp_path / "a" / name).read_bytes() == (tmp_path / "b" / name).read_bytes()
     assert (tmp_path / "a" / vm.GROUNDED_MANIFEST).read_bytes() == (
@@ -691,11 +651,9 @@ def test_chunk_text_with_brackets_is_accepted() -> None:
     chunks.update(chunks_for([filler]))
     res = build_variants(
         [conv, filler],
-        [],
         chunks,
         make_cfg(),
         persona=PERSONA,
-        retriever=FakeRetriever(GOV),
     )
     cands = vm._md2d_candidates(
         conv, make_cfg(), chunks, vm._Fillers.build([conv, filler], chunks), VariantReport(), None
@@ -710,8 +668,8 @@ def test_report_renders_every_section(tmp_path: Path) -> None:
 
     md = [*(md_conv(f"g{k}", GOOD) for k in range(30)), *free_nc(7)]
     md.append(md_conv("st", None, customer="hi", reply="hi"))
-    kw = {"persona": PERSONA, "eval_version": 1, "retriever": FakeRetriever(GOV)}
-    run_variants(make_cfg(), tmp_path, _grounded_result(md), abcd_pool(8, 20), pilot=True, **kw)
+    kw = {"persona": PERSONA, "eval_version": 1}
+    run_variants(make_cfg(), tmp_path, _grounded_result(md), pilot=True, **kw)
     text = write_report(tmp_path, tmp_path / "r.md", notes=["sample"]).read_text()
     for head in (
         "PROVISIONAL",
@@ -719,10 +677,9 @@ def test_report_renders_every_section(tmp_path: Path) -> None:
         "## Domain x variant",
         "## Drops by reason",
         "## Domain-shortcut checks",
-        "## Hold-text reuse",
+        "## Written replies",
         "## min_grounded_share",
         "## Planned vs realised",
-        "## Small-talk supply",
         "Converted grounded-eligible turns (option (a))",
         "### grounded",
         "### not_covered",
@@ -733,7 +690,7 @@ def test_report_renders_every_section(tmp_path: Path) -> None:
     ):
         assert head in text
     assert "<documents>" in text
-    assert "target = filler hold turn `abcd:h" in text and "Apache-2.0 AND MIT" in text
+    assert "target = written reply `written:not_covered/" in text and LICENSE in text
 
 
 # --- owner decisions on PR #39 ---------------------------------------------------------------
@@ -787,24 +744,10 @@ def test_not_covered_needs_a_request() -> None:
     assert nc is None and rep.drops["not_covered.nc_not_a_request"] == 1
 
 
-def test_not_covered_md2d_rows_carry_both_licences() -> None:
-    md = [*(md_conv(f"g{k}", GOOD) for k in range(30)), *free_nc(7)]
-    res = build(md, abcd_pool(n_hold=8, n_small=20))
-    by = {(r.variant, r.source, r.license) for r in res.sft_train}
-    assert ("not_covered", "multidoc2dial", "Apache-2.0 AND MIT") in by
-    assert ("grounded", "multidoc2dial", "Apache-2.0") in by
-    assert ("not_covered", "abcd", "MIT") in by
-    assert all(
-        r.license == "Apache-2.0 AND MIT"
-        for r in res.sft_train
-        if r.variant == "not_covered" and r.source == "multidoc2dial"
-    )
-
-
 def test_only_turns_with_a_not_covered_twin_are_converted() -> None:
     md = [md_conv(f"g{k}", GOOD, customer="Yes, everything is updated.") for k in range(20)]
     md += [md_conv(f"q{k}", GOOD) for k in range(3)]
-    res = build(md, abcd_pool(n_hold=8, n_small=20))  # used to raise KeyError
+    res = build(md)  # used to raise KeyError
     rows = Counter((r.variant, r.source) for r in res.sft_train)
     # a non-request customer turn has no not_covered twin: only the 3 "q" turns can convert
     nc = [r for r in res.sft_train if r.variant == "not_covered" and r.source == "multidoc2dial"]
@@ -814,48 +757,6 @@ def test_only_turns_with_a_not_covered_twin_are_converted() -> None:
 
 
 # --- architect review fixes (B1, B2, S1-S3, nits) ---------------------------------------------
-
-
-def test_macro_greetings_are_small_talk_targets_only() -> None:
-    conv = abcd_conv("m1", "thank you", "You're welcome. Have a great day!")
-    hold = abcd_conv("m2", "Can you help me with this?", HOLDS[0])
-    conv, hold = (c.model_copy(update={"meta": {"macro_turns": [1]}}) for c in (conv, hold))
-    rep = VariantReport()
-    st, holds = vm._filler_candidates(conv, make_cfg(), rep)
-    assert [c.variant for c in st] == ["small_talk"] and st[0].macro and not holds
-    nc, holds2 = vm._filler_candidates(hold, make_cfg(), rep)
-    assert not nc and not holds2 and rep.drops["filler.macro_target"] == 1
-    assert sum(rep.macro_small_talk.values()) == 1
-
-
-def test_small_talk_supply_table() -> None:
-    st = [
-        vm._cand("small_talk", abcd_conv(f"x{k}", "thanks", "My pleasure!"), 1, "train", [], "t")
-        for k in range(30)
-    ]
-    for c in st:
-        c.prompt = [vm.Message(role="user", content="thanks")]
-    st[0].macro = True
-    sup = vm.small_talk_supply(st, 42)
-    assert sup["raw"] == 30 and sup["raw_no_macro"] == 29
-    assert (sup["cap3"], sup["cap10"], sup["cap25"]) == (3, 10, 25)
-
-
-def test_filler_not_covered_needs_a_request() -> None:
-    rep = VariantReport()
-    conv = abcd_conv("r", "Yes, everything is updated.", HOLDS[0])
-    cands, holds = vm._filler_candidates(conv, make_cfg(), rep)
-    assert not cands and holds  # still a hold text for MultiDoc2Dial rows
-    assert rep.drops["not_covered.filler_not_a_request"] == 1
-
-
-def test_filler_hold_after_an_action_result_is_counted_not_used() -> None:
-    rep = VariantReport()
-    conv = abcd_conv("t", "Can you check my order?", HOLDS[0])
-    conv.turns.insert(1, Turn(role="tool", text="Order found."))
-    cands, holds = vm._filler_candidates(conv, make_cfg(), rep)
-    assert not cands and holds
-    assert rep.drops["not_covered.filler_prompt_not_on_customer"] == 1
 
 
 def test_missing_supports_chunk_drops_the_grounded_row_and_bans_its_article() -> None:
@@ -879,10 +780,8 @@ def test_full_build_skips_an_empty_eval_file(tmp_path: Path) -> None:
         make_cfg(),
         tmp_path,
         _grounded_result(md),
-        abcd_pool(),
         persona=PERSONA,
         eval_version=1,
-        retriever=FakeRetriever(GOV),
         pilot=False,
         note=notes.append,
     )
@@ -891,26 +790,6 @@ def test_full_build_skips_an_empty_eval_file(tmp_path: Path) -> None:
     assert m["skipped_files"] == {name: vm.SKIP_EMPTY_EVAL}
     assert any("not written or frozen" in n for n in notes)
     assert vm.manifest_metrics(m)["variants.skipped_files"] == 1.0
-
-
-def test_hold_pool_texts_never_cross_splits() -> None:
-    cfg = make_cfg(test=0.3, eval_=0.3)
-    convs = [
-        abcd_conv(f"h{k}", "Can you help?", f"Let me check that, one moment {'.' * k}")
-        for k in range(40)
-    ]
-    holds: dict[str, list[tuple[str, str]]] = {}
-    for c in convs:
-        _, hs = vm._filler_candidates(c, cfg, VariantReport())
-        holds.setdefault(split_of(c, cfg.split), []).extend(hs)
-    pools = vm._hold_pools(holds)
-    assert len(pools) == 3
-    by_id = {c.conversation_id: split_of(c, cfg.split) for c in convs}
-    texts = {s: {t for t, _ in p.texts} for s, p in pools.items()}
-    for split, pool in pools.items():
-        assert all(by_id[src.rsplit("#", 1)[0]] == split for _, src in pool.texts)
-        for other, t in texts.items():
-            assert other == split or not (t & texts[split])
 
 
 def test_label_splits_are_checked() -> None:
@@ -940,11 +819,11 @@ def test_label_splits_are_checked() -> None:
 
 def test_opsd_rows_over_the_length_guard_are_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
     md = [md_conv(f"g{k}", GOOD) for k in range(6)]
-    full = build(md, abcd_pool())
+    full = build(md)
     longest = max(vm.opsd_chars(r) for r in full.opsd_voice if r.variant == "grounded")
     assert longest <= vm.MAX_OPSD_CHARS
     monkeypatch.setattr(vm, "MAX_OPSD_CHARS", longest - 1)
-    res = build(md, abcd_pool())
+    res = build(md)
     assert res.report.drops["grounded.opsd_too_long"] >= 1
     assert len(res.opsd_voice) < len(full.opsd_voice)
     assert len(res.sft_train) == len(full.sft_train)  # SFT rows are not guarded
@@ -957,19 +836,15 @@ def test_opsd_rows_over_the_length_guard_are_dropped(monkeypatch: pytest.MonkeyP
 
 def test_plan_counts_converts_to_meet_the_not_covered_target() -> None:
     w = {"grounded": 0.6, "not_covered": 0.2, "small_talk": 0.2}
-    p = plan_counts(grounded=100, nc_md2d=5, nc_filler=100, small_talk=100, weights=w, movable=90)
-    nc = p.nc_md2d + p.converted + p.nc_filler
-    assert p.grounded == 100 - p.converted and nc == p.target_not_covered
-    assert p.target_not_covered == round((100 - p.converted) / 3)
-    assert (p.nc_md2d + p.converted) / nc >= vm.NC_MD2D_MIN_SHARE
-    assert p.nc_filler <= nc - math.ceil(0.7 * nc)  # ABCD fills at most its 30%
+    kw: dict[str, Any] = {"grounded": 100, "small_talk": 100, "weights": w, "replies": 99}
+    p = plan_counts(not_covered=5, movable=90, **kw)
+    assert p.grounded == 100 - p.converted
+    assert p.not_covered + p.converted == p.target_not_covered == round((100 - p.converted) / 3)
     # the smallest conversion: one fewer would miss the target
-    q = plan_counts(
-        grounded=100, nc_md2d=5, nc_filler=100, small_talk=100, weights=w, movable=p.converted - 1
-    )
-    assert q.nc_md2d + q.converted + q.nc_filler < q.target_not_covered
-    # enough free MultiDoc2Dial turns: nothing converted
-    r = plan_counts(grounded=100, nc_md2d=40, nc_filler=0, small_talk=0, weights=w, movable=90)
+    q = plan_counts(not_covered=5, movable=p.converted - 1, **kw)
+    assert q.not_covered + q.converted < q.target_not_covered
+    # enough free turns: nothing converted
+    r = plan_counts(not_covered=40, movable=90, **kw)
     assert r.converted == 0 and r.grounded == 100
 
 
@@ -991,21 +866,19 @@ def _option_a_pool() -> list[Conversation]:
 
 
 def test_converted_rows_meet_the_target_without_supporting_chunks() -> None:
-    res = build(_option_a_pool(), abcd_pool(n_hold=8, n_small=40))
+    res = build(_option_a_pool())
     rep = res.report
     rows = Counter(r.variant for r in res.sft_train)
     conv = sum(rep.converted.values())
     assert conv > 0 and rows["grounded"] == 60 - conv  # trimmed only by conversion
     assert rows["not_covered"] == rep.targets[("train", "not_covered")]
-    src = Counter(r.source for r in res.sft_train if r.variant == "not_covered")
-    assert src["multidoc2dial"] / sum(src.values()) >= vm.NC_MD2D_MIN_SHARE and src["abcd"] > 0
-    md_nc = [r for r in res.sft_train if r.variant == "not_covered" and r.source != "abcd"]
+    md_nc = [r for r in res.sft_train if r.variant == "not_covered"]
     assert len(md_nc) == conv
     for r in md_nc:
         ids = {c.id for c in r.rag_context or []}
         assert not ids & {"s1", "p1"}  # no supporting or partial chunk is shown
         assert r.retrieval is not None and {"s1", "p1"} <= set(r.retrieval.removed_ids or [])
-        assert r.messages[-1].content in HOLDS  # an ABCD hold turn, never the real answer
+        assert res.report.reply_sources[r.id] in NOT_COVERED  # never the real answer
     # spread over domains in proportion to grounded supply (40 ssa : 20 dmv)
     by = dict(rep.converted)
     assert by[("train", "ssa")] - 2 * by[("train", "dmv")] in (-1, 0, 1, 2)
@@ -1019,10 +892,8 @@ def test_converted_rows_meet_the_target_without_supporting_chunks() -> None:
 
 def test_conversion_is_seeded_and_deterministic() -> None:
     def picks(seed: int) -> list[str]:
-        res = build(_option_a_pool(), abcd_pool(n_hold=8, n_small=40), cfg=make_cfg(seed=seed))
-        return sorted(
-            r.id for r in res.sft_train if r.variant == "not_covered" and r.source != "abcd"
-        )
+        res = build(_option_a_pool(), cfg=make_cfg(seed=seed))
+        return sorted(r.id for r in res.sft_train if r.variant == "not_covered")
 
     assert picks(1) == picks(1) and picks(1) != picks(2)
 
@@ -1045,11 +916,11 @@ def test_conversion_prefers_turns_with_a_same_domain_chunk() -> None:
     md = [md_conv(f"s{k}", GOOD, domain="ssa") for k in range(20)]
     md += [md_conv(f"f{k}", NO_IRR, domain="ssa") for k in range(20)]
     md += [md_conv(f"d{k}", GOOD, domain="dmv") for k in range(20)]
-    res = build(md, abcd_pool(n_hold=8, n_small=40))
+    res = build(md)
     rep = res.report
     conv = sum(rep.converted.values())
     assert 0 < conv < 40
-    ids = {r.id for r in res.sft_train if r.variant == "not_covered" and r.source != "abcd"}
+    ids = {r.id for r in res.sft_train if r.variant == "not_covered"}
     assert len(ids) == conv
     assert not any(i.startswith("multidoc2dial:f") for i in ids)  # enough non-filler turns
     fo = rep.as_dict()["converted"]["filler_only"]
@@ -1059,7 +930,7 @@ def test_conversion_prefers_turns_with_a_same_domain_chunk() -> None:
 
 def test_filler_only_turns_convert_when_nothing_else_is_left() -> None:
     md = [md_conv(f"f{k}", NO_IRR, domain="ssa") for k in range(20)]
-    res = build(md, abcd_pool(n_hold=8, n_small=40))
+    res = build(md)
     fo = res.report.as_dict()["converted"]["filler_only"]
     assert fo["converted_rows"] > 0 and fo["converted_share"] == 1.0
 
@@ -1068,8 +939,8 @@ def test_answer_in_context_turns_are_not_converted() -> None:
     said = "You can apply online within ten days"
     md = [_with_history(md_conv(f"h{k}", GOOD, domain="ssa"), said) for k in range(20)]
     md += [md_conv(f"s{k}", GOOD, domain="ssa") for k in range(20)]
-    res = build(md, abcd_pool(n_hold=8, n_small=40))
-    ids = {r.id for r in res.sft_train if r.variant == "not_covered" and r.source != "abcd"}
+    res = build(md)
+    ids = {r.id for r in res.sft_train if r.variant == "not_covered"}
     assert ids and not any(i.startswith("multidoc2dial:h") for i in ids)
     m = res.report.as_dict()
     assert m["converted"]["answer_in_context_excluded"] == {"train": 20}
@@ -1179,29 +1050,6 @@ def test_dedup_leaves_label_stage_input_alone() -> None:
     assert json.dumps(conv.meta, sort_keys=True) == before
 
 
-def test_filler_native_retrieval_drops_same_text() -> None:
-    c = vm.Candidate(
-        variant="not_covered",
-        origin="filler",
-        split="train",
-        domain="abcd",
-        row_id="abcd:x#1",
-        source="abcd",
-        license="MIT",
-        prompt=[],
-        target="hold",
-        conv=abcd_conv("x", "I have a problem, can you help?", "One moment."),
-        turn=1,
-    )
-    retr = FakeRetriever(
-        [chunk("g1#1", "dmv", SAME), chunk("g2#1", "dmv", SAME), chunk("g3#1", "dmv")]
-    )
-    filters: Counter[str] = Counter()
-    assert vm._retrieve_filler(c, retr, 5, CLOCK(), filters)
-    assert [x.id for x in c.chunks] == ["g1#1", "g3#1"]
-    assert filters["dup_text.chunks"] == 1
-
-
 # --- follow-ups of the dup_text review [G.9] --------------------------------------------------
 
 
@@ -1218,26 +1066,6 @@ def test_fillers_pick_keeps_drawing_until_n_distinct_texts() -> None:
         assert len(got) == 3 and len({vm.norm_text(chunks[c].content) for c in got}) == 3
     a = f.pick("train", "ssa", 3, random.Random(1), set())
     assert a == f.pick("train", "ssa", 3, random.Random(1), set())  # deterministic
-
-
-def test_filler_retrieval_counts_dup_text_turns() -> None:
-    c = vm.Candidate(
-        variant="not_covered",
-        origin="filler",
-        split="train",
-        domain="abcd",
-        row_id="abcd:y#1",
-        source="abcd",
-        license="MIT",
-        prompt=[],
-        target="hold",
-        conv=abcd_conv("y", "I have a problem, can you help?", "One moment."),
-        turn=1,
-    )
-    retr = FakeRetriever([chunk("g1#1", "dmv", SAME), chunk("g2#1", "dmv", SAME), chunk("g3#1")])
-    filters: Counter[str] = Counter()
-    assert vm._retrieve_filler(c, retr, 5, CLOCK(), filters)
-    assert filters["dup_text.chunks"] == 1 and filters["dup_text.turns"] == 1
 
 
 def test_not_covered_filler_never_repeats_a_supports_text() -> None:
@@ -1349,41 +1177,26 @@ def test_build_keeps_frozen_eval_items_and_counts_their_asks() -> None:
     plain, asking = run("You can apply online within ten days."), run("Please give me your SSN.")
     ids = [r.id for r in asking.eval_items]
     assert ids and ids == [r.id for r in plain.eval_items]  # same items: eval is never dropped
-    assert asking.report.secret_ask_kept["eval.md2d.target"] == len(ids)
+    answers = [r for r in asking.eval_items if r.expected_behavior == "answer"]
+    assert asking.report.secret_ask_kept["eval.md2d.target"] == len(answers) > 0
     assert not any(k.startswith("secret_ask.eval") for k in asking.report.drops)
 
 
-def test_build_drops_abcd_rows_whose_history_asks() -> None:
-    asking = [
-        Conversation(
-            conversation_id=f"abcd:pin{i}",
-            source="abcd",
-            license="MIT",
-            language="en",
-            turns=[
-                Turn(role="customer", text="I can't log in."),
-                Turn(role="agent", text="Sure. What is your PIN?"),
-                Turn(role="customer", text=CUSTOMER_BYE[i % 5]),
-                Turn(role="agent", text=AGENT_BYE[i % 5]),
-            ],
-            meta={},
-        )
-        for i in range(20)
-    ]
-    md = [*(md_conv(f"g{k}", GOOD) for k in range(30)), *free_nc(7)]
-    res = build(md, [*abcd_pool(8, 20), *asking])
+def test_build_drops_written_rows_whose_history_asks() -> None:
+    asks = "Sure. What is your PIN?"
+    md = [_with_history(md_conv(f"pin{k}", GOOD), asks) for k in range(20)]
+    res = build([*(md_conv(f"g{k}", GOOD) for k in range(90)), *md])
     rows = [*res.sft_train, *res.sft_test, *res.opsd_voice]
-    assert not any(r.id.startswith("abcd:pin") for r in rows)
-    assert sum(v for k, v in res.report.drops.items() if k.endswith("filler.history")) > 0
+    assert not any(r.id.startswith("multidoc2dial:pin") for r in rows)
+    assert res.report.drops["secret_ask.train.written.history"] > 0
+    assert not any("pin" in row_id for row_id in res.report.reply_sources)
 
 
-def test_unuse_hold_takes_a_dropped_row_out_of_the_hold_report() -> None:
+def test_unuse_reply_takes_a_dropped_row_out_of_the_reply_counts() -> None:
     rep = VariantReport()
     c = _grounded_cand()
-    rep.hold_use["Sure, hold on a moment."] = 2
-    rep.hold_sources[c.row_id] = "abcd:h3#1"
-    vm._unuse_hold(c, "Sure, hold on a moment.", rep)
-    assert rep.hold_use["Sure, hold on a moment."] == 1
-    assert c.row_id not in rep.hold_sources
-    vm._unuse_hold(c, "Sure, hold on a moment.", rep)  # not a hold row any more: no change
-    assert rep.hold_use["Sure, hold on a moment."] == 1
+    rep.reply_use["written:x/y/1"] = 2
+    rep.reply_sources[c.row_id] = "written:x/y/1"
+    for _ in range(2):  # the second call: not a written row any more, no change
+        vm._unuse_reply(c, rep)
+        assert rep.reply_use["written:x/y/1"] == 1 and not rep.reply_sources

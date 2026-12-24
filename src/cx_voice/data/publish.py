@@ -384,7 +384,6 @@ def render_card(
     of the card without a banner); no other effect.
     """
     m = result.manifest
-    filler = next((name for name, s in cfg.sources.items() if s.role == "voice"), "")
     g_eval = grounded.eval if grounded is not None else None
     prov = g_eval is not None and g_eval.provisional
     g_status = ""
@@ -399,7 +398,7 @@ def render_card(
     commit = f"`{git_commit}`" + (" (dirty tree)" if git_dirty else "")
     banners = [partial_banner(result)] if result.partial else []
     if grounded is not None and g_eval is not None and prov:
-        banners.append(gp.provisional_banner(grounded.manifest, g_eval, filler))
+        banners.append(gp.provisional_banner(g_eval))
     banner = gp.banner_and_notes(banners, card_notes)
     lines = [
         "---",
@@ -474,7 +473,7 @@ def render_card(
     if grounded is not None:
         lines += [
             *gp.card_files(grounded.manifest),
-            *gp.card_eval_section(grounded.manifest, g_eval, filler),
+            *gp.card_eval_section(grounded.manifest, g_eval),
         ]
     return "\n".join(lines)
 
