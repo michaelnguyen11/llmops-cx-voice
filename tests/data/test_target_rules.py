@@ -1,0 +1,141 @@
+"""Signatures and change claims (1.6, ``data/target_rules.py``)."""
+
+from __future__ import annotations
+
+import pytest
+
+from cx_voice.common.schemas import Conversation, Turn
+from cx_voice.data.format import FormatReport, opsd_voice_rows, sft_rows, voice_eval_items
+from cx_voice.data.target_rules import claims_change, strip_signature, strip_signatures
+
+
+@pytest.mark.parametrize(
+    ("text", "clean"),
+    [
+        ("Which version is it?\n\nMichael", "Which version is it?"),
+        ("Please upgrade.\n\nThanks,\n\nMichael", "Please upgrade.\n\nThanks."),
+        ("Please upgrade.\n\nThanks & Regards,\nAlexis Blair", "Please upgrade."),
+        ("Please upgrade.\n\nAll the best,\n\nKenneth", "Please upgrade."),
+        ("Try this.\n\nHope this helps,\nLaura.", "Try this.\n\nHope this helps."),
+        ("Does it work?\n\n\\- Vanessa", "Does it work?"),
+        (
+            "Any news?\n\nRichard Moore\nConfluence BugMaster\nAtlassian",
+            "Any news?",
+        ),
+        (
+            "It works.\n\nCheers,\nLaura\n\n[1] http://x.example",
+            "It works.\n\n[1] http://x.example",
+        ),
+        ("It works.\n\nThanks,\nAdam\n\nPS: see 2.", "It works.\n\nThanks.\n\nPS: see 2."),
+    ],
+)
+def test_signature_is_removed(text: str, clean: str) -> None:
+    assert strip_signature(text) == clean
+    assert strip_signature(clean) == clean
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Michael",  # nothing else in the reply
+        "Try this.\n\nHope this helps.",
+        "Try this.\n\nThanks in advance",
+        "Please send:\n- server\n- mongos",
+        "Which driver?\n- Java\n- Christian",
+        "Did that help?\nMichael\nHi,\nplease try 3.4.",  # a greeting
+        "Which of these do you use?\n\n* Michael",  # a list item
+        "Run\n\n```\nshutdown\n```\n\nThen restart Nexus.",
+        "I would ask support.\nAtlassian",  # a company alone is not a signature
+        "Thanks for confirming, Michael.",  # inside a sentence: a greeting, not a signature
+    ],
+)
+def test_other_last_lines_stay(text: str) -> None:
+    assert strip_signature(text) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Thanks. I've just pushed a fix for this.",
+        "I\u2019ve fixed it in master.",
+        "Good point, I have updated the documentation.",
+        "I've opened a pull request to fix it.",
+        "I've updated the code to resolve this issue.",
+        "We've rolled out a fix for this.",
+        "Fixed, thanks.",
+        "I have deleted the repository. You can give it another try.",
+        "I've manually reset your repo state.",
+        "I have reset your password and sent you an email.",
+        "I've rebuilt the repo metadata, it should work now.",
+        "I've removed the old invitations, so you can try again.",
+        "I manually changed your repository's state.",
+        "We've set the repo back to available.",
+        "added debugging - can you re-test tomorrow",
+    ],
+)
+def test_change_claims(text: str) -> None:
+    assert claims_change(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "We fixed this in 3.4, please upgrade.",
+        "This is fixed in 3.4.",
+        "Hi, we just released Compass 1.18-beta.",
+        "Updated drivers are available on the download page.",
+        "I've deleted your attachment so these logs are not public.",
+        "I've removed the link to JRA-24169 to avoid confusion.",
+        "Once I removed the user from the group, the page disappeared.",
+        "Fixed in Confluence 5.4.2, requires a reindex.",
+        "I've filed SERVER-17455 to track this.",
+        "I've added DOCS-13573 to get the documentation changed.",
+        "I've changed your code to the following:",
+        "I've updated the ticket to describe the fix.",
+        "I added the following line of code to my test program.",
+        "Have you fixed the config? You could push the change.",
+        "> I've fixed the config\n\nDid that help?",
+        "Run this:\n```\n# I fixed the path\n./run.sh\n```",
+    ],
+)
+def test_not_change_claims(text: str) -> None:
+    assert not claims_change(text)
+
+
+def _conv(source: str = "jira") -> Conversation:
+    return Conversation(
+        conversation_id=f"{source}:X-1",
+        source=source,
+        license="CC-BY-4.0",
+        language="en",
+        turns=[
+            Turn(role="customer", text="The import fails.\n\nMichael"),
+            Turn(role="agent", text="Thanks, I've pushed a fix for the import.\n\nLaura"),
+            Turn(role="customer", text="It still fails on version 3.4."),
+            Turn(role="agent", text="Please attach the import log.\n\nLaura"),
+        ],
+    )
+
+
+def test_signatures_leave_agent_turns_of_voice_sources_only() -> None:
+    conv, other = _conv(), _conv("bitext")
+    out, n = strip_signatures([conv, other], {"jira": "voice", "bitext": "negative"})
+    assert n == 2
+    assert [t.text for t in out[0].turns] == [
+        "The import fails.\n\nMichael",
+        "Thanks, I've pushed a fix for the import.",
+        "It still fails on version 3.4.",
+        "Please attach the import log.",
+    ]
+    assert out[1] == other
+    assert conv == _conv()  # the scored input is not modified
+
+
+def test_a_change_claim_is_history_but_never_a_target() -> None:
+    rep = FormatReport()
+    (row,) = sft_rows(_conv(), rep)
+    assert row.id == "jira:X-1#3"
+    assert "pushed a fix" in (row.messages[-3].content or "")
+    assert rep.skipped["change_claim_target"] == 1
+    assert [i.id for i in voice_eval_items(_conv(), FormatReport())] == ["jira:X-1#3"]
+    assert [r.id for r in opsd_voice_rows(_conv(), "persona", FormatReport())] == ["jira:X-1#2"]

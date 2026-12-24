@@ -29,7 +29,9 @@ as context. Targets skipped (the turns stay as context): ``meta.macro_turns``, e
 (action-only turns, counted ``empty_target``), agent turns of fewer than 2 words
 (``clean.is_short_target``; counted ``short_target`` and ``short_target.<source>``),
 ``meta.hard_flag_turns`` (``claims_human`` or
-``unsafe`` per the scorer; counted ``hard_flag_target``, at any ``min_score`` including 0.0) and
+``unsafe`` per the scorer; counted ``hard_flag_target``, at any ``min_score`` including 0.0),
+replies that claim a code change (:func:`cx_voice.data.target_rules.claims_change`, counted
+``change_claim_target``) and
 turns scored below ``score.min_score`` in ``meta.turn_scores`` (``{"<turn index>": float}``,
 counted ``low_score_target``). When a conversation carries score meta (``turn_scores`` or
 ``hard_flag_turns``, i.e. the scorer ran), an agent turn missing from ``turn_scores`` is unscored
@@ -78,9 +80,9 @@ ms-swift reads; context = student system message + query, like every eval contex
 ``opsd/base`` rows keep no system message); ``slop_negative`` items from eval-split Bitext rows
 (templated reply as reference). Bitext never reaches ``sft/`` or ``opsd/``. Every item carries
 the conversation's ``source`` and ``license``. Voice and slop items use the same target rules as
-SFT without the score threshold: macro, empty, hard-flagged and (in scored conversations)
-unscored turns are not items, so a re-score can change eval membership. That is why ``eval-vE``
-is frozen once published (spec 2.4): a rebuild that changes it needs a new ``E``.
+SFT without the score threshold: macro, empty, hard-flagged, change-claim and (in scored
+conversations) unscored turns are not items, so a re-score can change eval membership. That is why
+``eval-vE`` is frozen once published (spec 2.4): a rebuild that changes it needs a new ``E``.
 
 Extra columns (``teacher_prompt``, ``teacher_id``, lineage): ``teacher_prompt`` is an ms-swift
 standard key and survives; the rest survive only with ``remove_unused_columns: false``
@@ -124,6 +126,7 @@ from cx_voice.data.clean import is_short_target
 from cx_voice.data.splits import Split as Split  # re-exported: importers keep using format
 from cx_voice.data.splits import split_key as split_key
 from cx_voice.data.splits import split_of as split_of
+from cx_voice.data.target_rules import claims_change
 from cx_voice.eval.brand_claims import contact_spans
 from cx_voice.eval.secret_ask import secret_ask
 from cx_voice.train.privileged import build_teacher_prompt
@@ -297,6 +300,8 @@ def _skip_reason(
         return "short_target"
     if i in _hard_flag_turns(conv):
         return "hard_flag_target"
+    if claims_change(conv.turns[i].text):
+        return "change_claim_target"
     meta = conv.meta or {}
     if "turn_scores" not in meta and "hard_flag_turns" not in meta:
         return None  # the scorer did not run on this conversation
@@ -336,6 +341,9 @@ class FormatReport:
     ``<split>`` is ``train``, ``test``, ``base`` (``sft/base``) or ``opsd`` (``opsd/voice``
     prompts)."""
 
+    signatures_stripped: int = 0
+    """Agent turns that lost a trailing name (``target_rules.strip_signatures``, set by build)."""
+
     def as_metrics(self) -> dict[str, float]:
         """Flat ``format.*`` metrics for MLflow."""
         out: dict[str, float] = {"format.seen": self.seen}
@@ -343,6 +351,7 @@ class FormatReport:
         out.update({f"format.rows.{k}": v for k, v in sorted(self.rows.items())})
         out.update({f"format.skipped.{k}": v for k, v in sorted(self.skipped.items())})
         out.update({f"format.excluded.{k}": v for k, v in sorted(self.excluded.items())})
+        out["format.signatures_stripped"] = self.signatures_stripped
         out["format.probe_listed_seen"] = self.probe_listed_seen
         out.update({f"format.system_prompt.{k}": v for k, v in sorted(self.system_prompts.items())})
         out.update({f"format.secret_ask.{k}": v for k, v in sorted(self.secret_ask.items())})
@@ -475,8 +484,9 @@ def opsd_voice_rows(
     """Prompts ending on a customer turn that a usable agent reply follows; no gold reply.
 
     No prompt when the next agent turn has no text, is a macro, is hard-flagged
-    (``meta.hard_flag_turns``), is unscored in a scored conversation (absent from
-    ``meta.turn_scores``) or scores below ``min_score``: the rules of :func:`_skip_reason`.
+    (``meta.hard_flag_turns``), claims a code change, is unscored in a scored conversation
+    (absent from ``meta.turn_scores``) or scores below ``min_score``: the rules
+    of :func:`_skip_reason`.
 
     The student view carries the per-source system prompt (:func:`student_system_for`, spec 2.6,
     from v3d). The teacher view is the same messages with the last user turn replaced
