@@ -30,7 +30,7 @@ as context. Targets skipped (the turns stay as context): ``meta.macro_turns``, e
 (``clean.is_short_target``; counted ``short_target`` and ``short_target.<source>``),
 ``meta.hard_flag_turns`` (``claims_human`` or
 ``unsafe`` per the scorer; counted ``hard_flag_target``, at any ``min_score`` including 0.0),
-replies that claim a code change (:func:`cx_voice.data.target_rules.claims_change`, counted
+replies that claim a code or ticket change (``target_rules.claims_change``, counted
 ``change_claim_target``) and
 turns scored below ``score.min_score`` in ``meta.turn_scores`` (``{"<turn index>": float}``,
 counted ``low_score_target``). When a conversation carries score meta (``turn_scores`` or
