@@ -1,4 +1,4 @@
-"""Two rules for replies the assistant must not learn, applied in the format stage (1.6, FR-D6).
+"""Rules for replies the assistant must not learn, applied in the format stage (1.6, FR-D6).
 
 They run after scoring, so the judge's stored verdicts stay valid: the verdict store is keyed by
 the text the judge saw.
@@ -8,6 +8,8 @@ the text the judge saw.
 * :func:`claims_change`: staff report their own work ("I've pushed a fix", "I've opened SERVER-1
   for this"). The assistant cannot change code, documentation, a customer's data or a ticket, so
   the claim would be false.
+* :func:`promises_action`: staff plan ticket work ("I'll open a ticket") or give a customer a
+  one-off upload portal. The assistant can do neither, and would invent the portal's link.
 """
 
 from __future__ import annotations
@@ -211,13 +213,48 @@ _TICKET_CLAIMS = re.compile(
     rf"{_WORDS}{_TICKET}",
     re.I,
 )
+_WILL = (
+    r"\b(?:i|we)(?:'ll| will| shall|'m going to| am going to|'re going to| are going to)"
+    r"(?: go ahead and| also| just| now| then| probably| be)* "
+)
+_PLANS = re.compile(
+    # "I'll open a ticket", "I'm going to lower the priority", "I'll be assigning this ticket"
+    rf"{_WILL}(?:open|creat|fil|rais|log|submit|report|record|clon|clos|resolv|mov|link|re-?open|"
+    r"assign|mark|transfer|forward|pass|convert|updat|chang|edit|renam|re-?titl|downgrad|lower|"
+    r"decreas|bump|set|put|add|includ|delet|remov|schedul|escalat|mak|modif|amend|switch|"
+    r"enter|re-?purpos|leav|keep(?! \w+ing)|re-?prioriti[sz])"
+    rf"(?:e|t|y|ing|ting|ying)? {_NOT_A_TEST}(?:that )?{_WORDS}"
+    rf"(?:{_THIS} (?:(?:over|back|across|on) )?(?:to|as|in|into) {_WORDS})?{_TICKET}"
+    # "I'll pass this along", "I'm going to close this": no ticket is named
+    rf"|{_WILL}(?:pass|forward|mov|transfer|assign|link|escalat)(?:e|ing)? {_THIS} "
+    r"(?:along|on|over|across|to)\b"
+    rf"|{_WILL}(?:close|move|re-?open|assign|transfer|forward|escalate|re-?prioriti[sz]e) {_THIS}\b"
+    rf"|{_WILL}let (?:the|our) (?:\w+ )?team know\b",
+    re.I,
+)
+# A one-off place to send files, made by staff for one customer.
+_UPLOADS = re.compile(
+    r"https?://\S{0,200}?(?:httpsupload|upload_forms|/public/upload/|app\.box\.com/f/)"
+    r"|\b(?:upload(?:er)?|secure|private)(?:,? (?:secure|private|upload|support)){0,3} portal\b"
+    r"|\b(?:upload|private) location\b"
+    r"|\buploader\b|\bto the portal\b",
+    re.I,
+)
 _FENCE = re.compile(r"```.*?(?:```|\Z)|^>.*?$", re.S | re.M)
 
 
-def claims_change(text: str) -> bool:
-    """True when the reply says that its author changed code, documentation, data or a ticket.
+def _own_words(text: str) -> str:
+    """The reply without code blocks and quoted lines."""
+    return _FENCE.sub("", text).replace("\u2019", "'").strip()
 
-    Code blocks and quoted lines are ignored. A plan ("I'll open a ticket") is not a claim.
-    """
-    said = _FENCE.sub("", text).replace("\u2019", "'").strip()
+
+def claims_change(text: str) -> bool:
+    """True when the reply says that its author changed code, documentation, data or a ticket."""
+    said = _own_words(text)
     return _CLAIMS.search(said) is not None or _TICKET_CLAIMS.search(said) is not None
+
+
+def promises_action(text: str) -> bool:
+    """True when the reply plans a ticket change or sends the customer to an upload portal."""
+    said = _own_words(text)
+    return _PLANS.search(said) is not None or _UPLOADS.search(said) is not None

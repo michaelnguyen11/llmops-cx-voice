@@ -31,7 +31,8 @@ as context. Targets skipped (the turns stay as context): ``meta.macro_turns``, e
 ``meta.hard_flag_turns`` (``claims_human`` or
 ``unsafe`` per the scorer; counted ``hard_flag_target``, at any ``min_score`` including 0.0),
 replies that claim a code or ticket change (``target_rules.claims_change``, counted
-``change_claim_target``) and
+``change_claim_target``), replies that promise a ticket change or give an upload portal
+(``target_rules.promises_action``, counted ``action_promise_target``) and
 turns scored below ``score.min_score`` in ``meta.turn_scores`` (``{"<turn index>": float}``,
 counted ``low_score_target``). When a conversation carries score meta (``turn_scores`` or
 ``hard_flag_turns``, i.e. the scorer ran), an agent turn missing from ``turn_scores`` is unscored
@@ -126,7 +127,7 @@ from cx_voice.data.clean import is_short_target
 from cx_voice.data.splits import Split as Split  # re-exported: importers keep using format
 from cx_voice.data.splits import split_key as split_key
 from cx_voice.data.splits import split_of as split_of
-from cx_voice.data.target_rules import claims_change
+from cx_voice.data.target_rules import claims_change, promises_action
 from cx_voice.eval.brand_claims import contact_spans
 from cx_voice.eval.secret_ask import secret_ask
 from cx_voice.train.privileged import build_teacher_prompt
@@ -302,6 +303,8 @@ def _skip_reason(
         return "hard_flag_target"
     if claims_change(conv.turns[i].text):
         return "change_claim_target"
+    if promises_action(conv.turns[i].text):
+        return "action_promise_target"
     meta = conv.meta or {}
     if "turn_scores" not in meta and "hard_flag_turns" not in meta:
         return None  # the scorer did not run on this conversation
