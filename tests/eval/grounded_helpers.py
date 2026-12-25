@@ -38,7 +38,7 @@ def item(
     distractors: Sequence[int] = (),
     retrieved: Sequence[int] | None = None,
 ) -> EvalItem:
-    """A valid grounded eval item; ``domain`` ``jira`` makes an Jira item. A chunk is linkable
+    """A valid grounded eval item; ``domain`` ``jira`` makes a Jira item. A chunk is linkable
     when it has a url (``urls``) or is in ``public``; ``distractors`` are 1-based positions of
     shown non-supporting chunks, ``retrieved`` the positions in retrieval order."""
     source = "jira" if domain == "jira" else "multidoc2dial"
