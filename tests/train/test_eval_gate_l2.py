@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
+import uuid
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -175,14 +176,17 @@ class Factory:
 class Sink:
     def __init__(self, fail: bool = False) -> None:
         self.n, self.fail = 0, fail
+        self.server: set[str] = set()
 
-    def emit(self, name: str, **kw: object) -> None:
+    def emit(self, name: str, **kw: object) -> str:
         if self.fail:
             raise RuntimeError("trace export failed")
         self.n += 1
+        self.server.add(tid := uuid.uuid4().hex)
+        return tid
 
     def on_server(self, trace_ids: dict[str, str]) -> set[str]:
-        return set(trace_ids)
+        return {cid for cid, tid in trace_ids.items() if tid in self.server}
 
 
 def backend_of(sink: Sink) -> Any:
@@ -444,6 +448,27 @@ def test_traces_the_server_lacks_keep_the_gate_incomplete(
     factory = Factory()
     code, res = run(deps, opts(eval_file, max_calls=200), factory)
     assert code != 1 and len(factory.calls) == 1, res  # only the lost one is judged again
+
+
+def test_traces_a_failed_look_up_missed_are_found_by_the_next_run(
+    deps: RunDeps, runs: dict[str, str], eval_file: Path
+) -> None:
+    """The look-ups of the first run find 5 traces; the next run may make one call and needs
+    none: the server vouches for the rest."""
+
+    class FirstPage(Sink):
+        def on_server(self, trace_ids: dict[str, str]) -> set[str]:
+            return set(sorted(trace_ids)[:5])
+
+    run(deps, opts(eval_file, wait=False, max_calls=200))
+    finish(deps)
+    sink = FirstPage()
+    code, res = run(deps, opts(eval_file, max_calls=200), sink=sink)
+    assert code == 1 and res["status"] == "incomplete", res
+    healthy, factory = Sink(), Factory()
+    healthy.server = sink.server
+    code, res = run(deps, opts(eval_file, max_calls=1), factory, healthy)
+    assert code == 0 and res["complete"] is True and factory.calls == [], res
 
 
 def test_untraced_calls_keep_the_gate_incomplete(

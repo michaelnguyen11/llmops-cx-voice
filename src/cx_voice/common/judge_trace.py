@@ -111,7 +111,8 @@ class MlflowTraceSink:
         (``mlflow/tracking/client.py`` ``MlflowClient.search_traces``: ``run_id`` with
         ``locations``, next page in ``.token``). A trace counts when it is finished and its span
         holds the ``custom_id``. Missing traces are looked up again after each of
-        :data:`LOOKUP_DELAYS_S`. Never raises: what a server error hides is not found.
+        :data:`LOOKUP_DELAYS_S`. Never raises: what a server error hides is not found, and the
+        pages read before the error still count.
         """
         import mlflow
 
@@ -122,16 +123,16 @@ class MlflowTraceSink:
             time.sleep(delay)
             try:
                 mlflow.flush_trace_async_logging()
-                found |= self._lookup(trace_ids)
+                self._lookup(trace_ids, found)
             except Exception as exc:
                 log.warning("trace lookup failed (%s)", type(exc).__name__)
         return found
 
-    def _lookup(self, trace_ids: Mapping[str, str]) -> set[str]:
+    def _lookup(self, trace_ids: Mapping[str, str], found: set[str]) -> None:
+        """Add to ``found`` page by page: a failed request keeps the pages before it."""
         from mlflow.entities.trace_state import TraceState
 
         by_trace = {tid: cid for cid, tid in trace_ids.items()}
-        found: set[str] = set()
         token: str | None = None
         while True:
             page = self._client.search_traces(
@@ -148,7 +149,7 @@ class MlflowTraceSink:
                     found.add(cid)
             token = page.token
             if not token:
-                return found
+                return
 
 
 def sampled(custom_id: str, fraction: float) -> bool:

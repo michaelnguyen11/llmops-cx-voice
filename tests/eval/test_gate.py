@@ -234,7 +234,9 @@ def _cal_doc(**over: Any) -> dict[str, Any]:
             "kind": "ai",
             "sources": dict(zip(("a1", "a2"), AI_SOURCES.split(","), strict=True)),
             "meaning": calibrate.AI_MEANING,
+            "pairwise_rows": 108,
             "excluded_rows": 3,
+            "excluded_by_reason": {"original_excluded": 1, "wrong_model": 2},
         },
         **over,
     }
@@ -1070,7 +1072,10 @@ def test_calibration_evidence_and_summary(world: World) -> None:
     report = world.tracker.load_json_artifact(out["gate_run_id"], "gate/report.json")
     summary = gate.render_summary(report)
     assert "cp_calibrated=False" in summary and "0.55" in summary
-    assert "excluded from the labels (repeats included): 3." in summary
+    assert (
+        "excluded from the labels: 3 of 111 rows, repeats included "
+        "(original_excluded 1, wrong_model 2)." in summary
+    )
     # AI labels are named as such wherever the gate reports them
     assert AI_SOURCES in summary and "not agreement with people" in summary
     assert "uman alpha" not in summary

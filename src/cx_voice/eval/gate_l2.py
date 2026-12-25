@@ -41,7 +41,7 @@ One call ledger with a hard ceiling per judged side and judge (``eval-gate/calls
 :meth:`GateSide.ledger_key`) plus the ``--max-calls`` cap of the invocation; every call is an
 MLflow trace (sample 1.0). The store serves only verdicts a gate run traced (``traced.json``,
 :class:`GateJudgeStore`); any other stored verdict is a miss and keeps the result incomplete
-until a later run judges and traces it again.
+until a later run finds its trace on the server, or judges and traces it again.
 
 **Judge**: ``l2.judge`` of ``configs/gates/thresholds.yaml``, run by ``select_l2.make_judge``. A
 Claude usage limit stops the run with ``paused_usage_limit`` (exit 1): finished verdicts are kept,
@@ -61,8 +61,8 @@ import random
 import re
 import statistics
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Literal, Protocol, cast
@@ -136,6 +136,7 @@ STOCK_FOOL_WARN: Final = 0.15
 above this is reported as a judge or rendering warning."""
 EXEMPLARS: Final = 10
 TRACED_FILE: Final = "traced.json"
+PENDING_FILE: Final = "pending-traces.json"
 PAUSED: Final = "paused_usage_limit"
 UNTRACED_STOP: Final = "tracing_lost"
 """Reason of items left unjudged after a trace export failed (retryable: the result is
@@ -267,7 +268,11 @@ class GateJudgeStore(JudgeStore):
     keeps ``written`` (``{custom_id: fingerprint of the verdict written}``), and an id counts as
     traced in this run (``confirmed``, the sink's set) or is saved to ``traced.json`` only with
     that fingerprint. A trace of a retryable failure (never stored) therefore never vouches for
-    an older row with the same id."""
+    an older row with the same id.
+
+    ``pending-traces.json`` (``{custom_id: {fingerprint, trace_id, run_id}}``) names the traces
+    sent but not yet found on the server. It proves nothing and :meth:`get` never reads it:
+    :meth:`recover_traces` looks them up at the start of the next run."""
 
     def __init__(
         self, root: Path, spec: JudgeSpec, backend: str, *, read_only: bool = False
@@ -275,13 +280,28 @@ class GateJudgeStore(JudgeStore):
         super().__init__(root, spec, read_only=read_only)
         self.spec = spec
         self.backend = backend
-        self.traced: dict[str, str] = self._read_traced()
+        self.traced: dict[str, str] = self._read_map(TRACED_FILE)
         self.confirmed: set[str] = set()
         self.written: dict[str, str] = {}
 
-    def _read_traced(self) -> dict[str, str]:
-        path = self.root / TRACED_FILE
+    def _read_map(self, name: str) -> dict[str, Any]:
+        path = self.root / name
         return dict(json.loads(path.read_text())) if path.is_file() else {}
+
+    def _write_map(self, name: str, data: Mapping[str, Any]) -> None:
+        tmp = self.root / (name + ".tmp")
+        tmp.write_text(json.dumps(data, sort_keys=True) + "\n")
+        tmp.replace(self.root / name)
+
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        """Exclusive lock for both trace files."""
+        with (self.root / (TRACED_FILE + ".lock")).open("a") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
 
     def _fingerprint(self, custom_id: str) -> str | None:
         row = self._stored.get(custom_id)
@@ -290,21 +310,59 @@ class GateJudgeStore(JudgeStore):
     def save_traced(self, ids: Iterable[str]) -> None:
         """Record ``ids`` (traces found on the server) with the fingerprint of the verdict this
         instance wrote for each; any other id is skipped. Merged with the file under its lock."""
-        new = {cid: self.written[cid] for cid in ids if cid in self.written}
+        self._record({cid: self.written[cid] for cid in ids if cid in self.written})
+
+    def _record(self, new: Mapping[str, str]) -> None:
+        """Add ``{custom_id: fingerprint}`` to ``traced.json`` and end their pending entries. A
+        read-only store keeps them in memory, for this run only."""
         if self.read_only or not new:
             self.traced |= new
             return
-        path = self.root / TRACED_FILE
-        with (self.root / (TRACED_FILE + ".lock")).open("a") as fh:
-            fcntl.flock(fh, fcntl.LOCK_EX)
-            try:
-                merged = self._read_traced() | new
-                tmp = self.root / (TRACED_FILE + ".tmp")
-                tmp.write_text(json.dumps(merged, sort_keys=True) + "\n")
-                tmp.replace(path)
-            finally:
-                fcntl.flock(fh, fcntl.LOCK_UN)
+        with self._locked():
+            merged = self._read_map(TRACED_FILE) | dict(new)
+            self._write_map(TRACED_FILE, merged)
+            pending = self._read_map(PENDING_FILE)
+            left = {c: p for c, p in pending.items() if new.get(c) != p["fingerprint"]}
+            if left != pending:
+                self._write_map(PENDING_FILE, left)
         self.traced = merged
+
+    def save_pending(self, sink: RecordingSink) -> None:
+        """Keep the trace id of every verdict this instance wrote and ``sink`` sent. Called before
+        :meth:`RecordingSink.confirm`, so a look-up that fails or is killed loses no id."""
+        new = {
+            cid: {"fingerprint": self.written[cid], "trace_id": tid, "run_id": sink.run_id}
+            for cid, tid in sink.trace_ids.items()
+            if cid in self.written
+        }
+        if new:
+            with self._locked():
+                self._write_map(PENDING_FILE, self._read_map(PENDING_FILE) | new)
+
+    def recover_traces(self, items: Iterable[JudgeItem], backend: TraceBackend, log: Log) -> None:
+        """Look up on the server the pending traces of ``items`` whose verdict is stored but not
+        traced, and record those found. An entry counts only if the server has the finished trace
+        of that ``custom_id`` in the run that sent it (``MlflowTraceSink.on_server``) and the
+        stored row is still the one the trace was sent for. The rest is judged again."""
+        pending = self._read_map(PENDING_FILE)
+        runs: dict[str, dict[str, str]] = {}
+        for it in items:
+            p = pending.get(it.custom_id)
+            if (
+                p is not None
+                and p["fingerprint"] == self._fingerprint(it.custom_id)
+                and self.stored_untraced(it)
+            ):
+                runs.setdefault(p["run_id"], {})[it.custom_id] = p["trace_id"]
+        found: set[str] = set()
+        for run_id, trace_ids in runs.items():
+            with backend(run_id) as raw:
+                sink: Any = raw
+                found |= sink.on_server(trace_ids) & trace_ids.keys()
+        if runs:
+            asked = sum(len(ids) for ids in runs.values())
+            log(f"{self.root.name}: {len(found)} of {asked} pending traces found")
+        self._record({cid: pending[cid]["fingerprint"] for cid in found})
 
     @staticmethod
     def _parse_verdict(raw: bytes) -> tuple[str, tuple[str, Verdict]]:
@@ -353,22 +411,24 @@ def verdict_fingerprint(item_sha: str, v: Verdict) -> str:
 class RecordingSink:
     """Passes traces through and knows, per ``custom_id``, the last trace emitted for it.
 
-    ``ids`` holds what the sink took; :meth:`confirm` cuts it to the traces the server has. Use
-    one per store: two labellers can share a ``custom_id``."""
+    ``ids`` holds what the sink took; :meth:`confirm` cuts it to the traces the server has.
+    ``run_id`` is the MLflow run the traces belong to. Use one per store: two labellers can share
+    a ``custom_id``."""
 
-    def __init__(self, inner: Any) -> None:
+    def __init__(self, inner: Any, run_id: str) -> None:
         self.inner = inner
+        self.run_id = run_id
         self.ids: set[str] = set()
-        self._trace_ids: dict[str, str] = {}
+        self.trace_ids: dict[str, str] = {}
 
     def emit(self, name: str, **kw: Any) -> None:
         cid = (kw.get("inputs") or {}).get("custom_id")
         if cid:  # an older trace of this id does not vouch for the call being emitted
             self.ids.discard(str(cid))
-            self._trace_ids.pop(str(cid), None)
+            self.trace_ids.pop(str(cid), None)
         trace_id = self.inner.emit(name, **kw)
         if cid:
-            self._trace_ids[str(cid)] = str(trace_id)
+            self.trace_ids[str(cid)] = str(trace_id)
             self.ids.add(str(cid))
 
     def confirm(self) -> int:
@@ -376,7 +436,7 @@ class RecordingSink:
         has (``MlflowTraceSink.on_server``); returns how many were lost."""
         before = len(self.ids)
         if before:
-            self.ids &= self.inner.on_server(self._trace_ids)
+            self.ids &= self.inner.on_server(self.trace_ids)
         return before - len(self.ids)
 
 
@@ -1670,6 +1730,9 @@ def _run(
             "previous_eval_runs": [*prior.get("previous_eval_runs", []), old],
             **({"judge": prior["judge"]} if prior.get("judge") else {}),
         }
+    traces = backend or real_backend(deps)
+    if opts.judge:  # before any count of new calls
+        _recover_traces(runs_dir, judge, sample, [s for s in sides if s.present], traces, log)
     eval_run = prior.get("mlflow_run_id")
     if not eval_run and opts.judge and have_model:
         # a side already at its ledger ceiling (say after a ledger stop): refuse before any
@@ -1721,6 +1784,8 @@ def _run(
             "estimate": est,
         }
     assert opts.max_calls is not None
+    if job_sides:
+        _recover_traces(runs_dir, judge, sample, job_sides, traces, log)
     hl_spec, cp_spec, hl_store, cp_store = _stores(runs_dir, judge)
     assert hl_store is not None and cp_store is not None
     meta = _judge_meta(judge, hl_spec, cp_spec)
@@ -1776,8 +1841,8 @@ def _run(
     hl_todo = [it for it in hl_all if hl_store.get(it) is None]
     cp_todo = [it for it in cp_all if cp_store.get(it) is None]
     try:
-        with (backend or real_backend(deps))(eval_run) as raw_sink:
-            sink = RecordingSink(raw_sink)
+        with traces(eval_run) as raw_sink:
+            sink = RecordingSink(raw_sink, eval_run)
             scores, usage, observers, remaining = _judge_sides(
                 sample, cand, base, hl_scorer, cp_scorer, hl_spec, cp_spec, led,
                 ceiling + opts.extra_calls,
@@ -1913,6 +1978,22 @@ def _overrun_refusal(
     }
 
 
+def _recover_traces(
+    runs_dir: Path,
+    judge: JudgeConfig,
+    sample: Sample,
+    sides: Sequence[GateSide],
+    backend: TraceBackend,
+    log: Log,
+) -> None:
+    """:meth:`GateJudgeStore.recover_traces` of both stores for the items of ``sides``."""
+    specs = (select_l2.build_spec(judge), build_cp_spec(judge.model))
+    for spec, items in zip(specs, _all_items(sample, sides), strict=True):
+        path = store_dir(runs_dir, spec)
+        if (path / PENDING_FILE).is_file():
+            GateJudgeStore(path, spec, judge.backend).recover_traces(items, backend, log)
+
+
 def _judge_sides(
     sample: Sample,
     cand: GateSide,
@@ -2000,6 +2081,8 @@ def _judge_sides(
             scores[name] = SideScores(hl_res, cp_res)
             usage["per_side"][name] = side_usage
     finally:
+        for store in (hl_store, cp_store):
+            store.save_pending(sink)
         lost = sink.confirm()
         for store, todo in ((hl_store, hl_todo), (cp_store, cp_todo)):
             store.save_traced(it.custom_id for it in todo if it.custom_id in sink.ids)

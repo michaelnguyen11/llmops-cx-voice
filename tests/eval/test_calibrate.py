@@ -6,6 +6,7 @@ import json
 import random
 import re
 import socket
+import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -219,12 +220,15 @@ class Sink:
     def __init__(self) -> None:
         self.n = 0
         self.runs: list[str] = []
+        self.server: set[str] = set()
 
-    def emit(self, name: str, **kw: object) -> None:
+    def emit(self, name: str, **kw: object) -> str:
         self.n += 1
+        self.server.add(tid := uuid.uuid4().hex)
+        return tid
 
     def on_server(self, trace_ids: dict[str, str]) -> set[str]:
-        return set(trace_ids)
+        return {cid for cid, tid in trace_ids.items() if tid in self.server}
 
 
 def backend_of(sink: Sink) -> Any:
@@ -744,10 +748,10 @@ class Lossy(Sink):
         super().__init__()
         self.good = good
 
-    def emit(self, name: str, **kw: object) -> None:
+    def emit(self, name: str, **kw: object) -> str:
         if self.n >= self.good:
             raise RuntimeError("export failed")
-        super().emit(name, **kw)
+        return super().emit(name, **kw)
 
 
 def refused_by_gate(tracker: Tracker, out: dict[str, Any]) -> bool:
@@ -846,6 +850,60 @@ def test_a_trace_counts_only_when_the_server_has_it(
     assert refused_by_gate(tracker, out)
     code, out = go(0)
     assert code == 1 and out["pass"] is False and refused_by_gate(tracker, out), out
+
+
+def test_traces_hidden_by_a_failing_page_are_found_by_the_next_run(
+    settings: Settings, tracker: Tracker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The review's case, with the real sink: page 2 of the look-up always fails, so half of the
+    traces are not proven; a later run on a healthy server needs no call."""
+    import mlflow
+
+    monkeypatch.setattr(judge_trace, "LOOKUP_DELAYS_S", (0.0, 0.0))
+    broken = True
+
+    @contextmanager
+    def backend(run_id: str) -> Iterator[Any]:
+        previous = mlflow.get_tracking_uri()
+        mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
+        sink = judge_trace.MlflowTraceSink(tracker.experiment_id(), run_id)
+        real = sink._client.search_traces
+
+        def search(**kw: Any) -> Any:
+            if broken and kw["page_token"]:
+                raise ConnectionError("down")
+            return real(**kw)
+
+        monkeypatch.setattr(sink._client, "search_traces", search)
+        try:
+            yield sink
+        finally:
+            mlflow.set_tracking_uri(previous)
+
+    labels = perfect(100, tmp_path, None)
+
+    def go(factory: Any, calls: int) -> tuple[int, dict[str, Any]]:
+        return cal.run_calibrate(
+            settings, cal.CalibrateOptions(labels, allow_judge_calls=calls), lambda _m: None,
+            repo=REPO, tracker=tracker, scorer_factory=factory,
+            trace_backend=backend, resamples=20,
+        )  # fmt: skip
+
+    def no_call(_s: JudgeSpec, _store: JudgeStore) -> Any:
+        return RaisingScorer()
+
+    code, out = go(lambda _s, store: CliScorer(store, perfect_answers=True), 300)
+    assert code == 1 and out["n_untraced"] == 100, out  # page 1 counts
+    code, out = go(no_call, 0)  # still failing: a saved id proves nothing
+    assert code == 1 and out["pass"] is False and out["n_untraced"] == 100, out
+    broken = False
+    code, out = go(no_call, 0)
+    assert code == 0 and out["pass"] is True and out["n_untraced"] == 0, out
+    # a run that may write records them; then the pending file is empty
+    code, out = go(no_call, 1)
+    root = cal.store_dir(settings.cxv_runs_dir, spec())
+    assert code == 0 and json.loads((root / gate_l2.PENDING_FILE).read_text()) == {}
+    assert len(json.loads((root / gate_l2.TRACED_FILE).read_text())) == 200
 
 
 class _Counting:

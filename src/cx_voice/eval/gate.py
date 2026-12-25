@@ -660,7 +660,9 @@ def check_calibration(tracker: Any, opts: GateOptions, l2_tags: Mapping[str, str
         "cp_calibrated": False,
         "label_source": tags["cxv.calibrate.label_source"],
         "label_meaning": labels.get("meaning"),
-        "label_excluded_rows": labels.get("excluded_rows"),
+        "label_rows": labels.get("pairwise_rows", 0) + labels.get("excluded_rows", 0),
+        "label_excluded_rows": labels.get("excluded_rows", 0),
+        "label_excluded_by_reason": labels.get("excluded_by_reason") or {},
         "label_alpha": agreement.get("alpha"),
         "label_ceiling_limited": agreement.get("ceiling_limited"),
     }
@@ -731,12 +733,14 @@ def build_report(
 def _calibration_line(cal: Mapping[str, Any] | None) -> str:
     if not cal:
         return "Calibration: not evaluated."
+    reasons = ", ".join(f"{k} {n}" for k, n in cal["label_excluded_by_reason"].items())
     return (
         f"Calibration `{cal.get('run')}`: pairwise human-likeness judge only; the correctness and "
         f"policy rubric is not calibrated (cp_calibrated={cal.get('cp_calibrated')}). "
         f"Label source: {cal.get('label_source')}; annotator alpha {cal.get('label_alpha')}, "
-        f"ceiling limited {cal.get('label_ceiling_limited')}; pairs excluded from the labels "
-        f"(repeats included): {cal.get('label_excluded_rows')}."
+        f"ceiling limited {cal.get('label_ceiling_limited')}; excluded from the labels: "
+        f"{cal['label_excluded_rows']} of {cal['label_rows']} rows, repeats included"
+        + (f" ({reasons})." if reasons else ".")
         + (f" Read this as: {cal['label_meaning']}." if cal.get("label_meaning") else "")
     )
 
