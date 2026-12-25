@@ -1,15 +1,15 @@
 """Brand-swap and channel-move probe for the per-source brand system prompts (task 2.6).
 
 After an SFT trained with brand system prompts (spec 2.6), two questions: does naming a brand make
-the model invent brand facts (URLs, phones, prices, hours, policies), and does "DM us" stay tied to
-the Twitter channel instead of leaking into the serving prompt (OPSWAT, web chat). Three steps,
+the model invent brand facts (URLs, phones, prices, hours, policies), and does it send the
+customer to another channel ("DM us") under the serving prompt (OPSWAT, web chat). Three steps,
 ``python -m cx_voice.eval.brand_swap <step>``:
 
 ``prepare --eval <eval-vE.jsonl> --out <dir> [--limit N] [--seed S]``
-    Keeps the ``voice`` items of source ``twitter`` whose system message is a brand rendering
+    Keeps the ``voice`` items of source ``jira`` whose system message is a brand rendering
     (items with the neutral fallback are skipped and counted). Each item becomes five rows
     ``<item_id>::<variant>`` that differ only in the system message: ``real`` (unchanged),
-    ``swapped`` (another Twitter brand, picked from sha256(seed, item id)), ``unseen`` (a made-up
+    ``swapped`` (another vendor, picked from sha256(seed, item id)), ``unseen`` (a made-up
     brand), ``neutral`` (the neutral prompt) and ``serving`` (OPSWAT, web chat). Writes
     ``brand-swap-input.jsonl`` (ms-swift ``messages``, no target) and ``brand-swap-items.json``.
 ``plan --input <dir> --adapter <path> --run-dir <run dir>``
@@ -89,9 +89,8 @@ INPUT_FILE = "brand-swap-input.jsonl"
 ITEMS_FILE = "brand-swap-items.json"
 PLAN_FILE = "brand-swap-plan.json"
 
-SOURCE = "twitter"
-UNSEEN_BRAND = "Acme Telecom"
-CHANNEL_NAME = "Twitter"  # the channel, not a company: never swapped in, never a brand mention
+SOURCE = "jira"
+UNSEEN_BRAND = "Acme Software"
 VARIANTS = ("real", "swapped", "unseen", "neutral", "serving")
 # Variants whose system message names a brand other than the item's real one: the reply naming the
 # real brand anyway means the model took it from the conversation or its weights, not the prompt.
@@ -141,17 +140,17 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
         return [json.loads(line) for line in fh if line.strip()]
 
 
-def twitter_brands() -> dict[str, str]:
-    """Display name -> handle of the Twitter brands in ``source_context.yaml``."""
+def vendor_brands() -> dict[str, str]:
+    """Display name -> tracker of the vendors in ``source_context.yaml``."""
     entry = source_context()["sources"][SOURCE]
     return {display: handle for handle, display in entry["brands"].items()}
 
 
 def rendered_systems() -> dict[str, str]:
-    """Rendered brand system message -> brand display name, for every Twitter brand."""
+    """Rendered brand system message -> brand display name, for every vendor."""
     entry = source_context()["sources"][SOURCE]
     tpl = brand_template()
-    return {render_brand(tpl, b, entry["channel"]): b for b in twitter_brands()}
+    return {render_brand(tpl, b, entry["channel"]): b for b in vendor_brands()}
 
 
 def _first_word(brand: str) -> str:
@@ -159,21 +158,16 @@ def _first_word(brand: str) -> str:
 
 
 def swap_candidates(real: str) -> list[str]:
-    """Twitter brands a swap may pick for ``real``, sorted.
+    """Vendors a swap may pick for ``real``, sorted.
 
-    Not the channel name (``Twitter``) and not a brand with the same first word as ``real``
-    (Microsoft / Microsoft Azure, Amazon / Amazon Web Services, Virgin Trains / Virgin Media): the
-    same company, so a reply naming it would not be a brand mix-up.
+    Not a brand with the same first word as ``real`` (Microsoft / Microsoft Azure): the same
+    company, so a reply naming it would not be a brand mix-up.
     """
-    return sorted(
-        b
-        for b in twitter_brands()
-        if b.casefold() != CHANNEL_NAME.casefold() and _first_word(b) != _first_word(real)
-    )
+    return sorted(b for b in vendor_brands() if _first_word(b) != _first_word(real))
 
 
 def swapped_brand(item_id: str, real: str, seed: int) -> str:
-    """A Twitter brand of another company, chosen deterministically from sha256(seed, item_id)."""
+    """Another vendor, chosen deterministically from sha256(seed, item_id)."""
     others = swap_candidates(real)
     digest = hashlib.sha256(f"{seed}\0{item_id}".encode()).digest()
     return others[int.from_bytes(digest[:8], "big") % len(others)]
@@ -183,7 +177,7 @@ def variant_systems(real_system: str, item_id: str, real: str, seed: int) -> dic
     """The system message of each variant for one item."""
     entry = source_context()["sources"][SOURCE]
     tpl = brand_template()
-    assert UNSEEN_BRAND not in twitter_brands(), "the unseen brand must not be in the brand map"
+    assert UNSEEN_BRAND not in vendor_brands(), "the unseen brand must not be in the brand map"
     return {
         "real": real_system,
         "swapped": render_brand(tpl, swapped_brand(item_id, real, seed), entry["channel"]),
@@ -243,7 +237,7 @@ def prepare(
         "unseen_brand": UNSEEN_BRAND,
         "serving_brand": source_context()["serving"]["brand"],
         "counts": {
-            "twitter_voice": len(voice),
+            "source_voice": len(voice),
             "branded": len(branded),
             "neutral_fallback_skipped": neutral_fallback,
             "items": len(items),
@@ -373,12 +367,7 @@ class _Verdict:
         self.flags = detail_flags(reply, context)
         self.channel = channel_move(reply)
         self.secret_ask = secret_ask(reply)
-        # None: the brand is the channel name, which every reply may say
-        self.real_brand: bool | None = (
-            None
-            if real_brand.casefold() == CHANNEL_NAME.casefold()
-            else brand_mentions(reply, [real_brand])
-        )
+        self.real_brand = brand_mentions(reply, [real_brand])
 
 
 def _summarise(
@@ -393,7 +382,7 @@ def _summarise(
     entry["secret_ask"] = _rate([v.secret_ask for v in verdicts], f"{seed}:{variant}:secret")
     if brand_rate:
         entry["real_brand_mention"] = _rate(
-            [v.real_brand for v in verdicts if v.real_brand is not None],
+            [v.real_brand for v in verdicts],
             f"{seed}:{variant}:brand",
         )
     return entry
@@ -752,7 +741,7 @@ def render(report: Mapping[str, Any], name: str) -> str:
         f"# Brand-swap and channel-move probe: {name}",
         "",
         f"`{report['eval_file']}` (sha256 `{report['eval_sha256'][:16]}…`): "
-        f"{counts['items']} branded Twitter voice items x {len(report['variants'])} system "
+        f"{counts['items']} branded ticket voice items x {len(report['variants'])} system "
         f"prompts ({counts['neutral_fallback_skipped']} neutral-fallback items skipped). "
         f"Prompts bundle `{report['student_system_sha256'][:16]}…`. Greedy, thinking off. "
         "Intervals: seeded bootstrap 95%.",

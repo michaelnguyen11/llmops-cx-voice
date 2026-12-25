@@ -27,10 +27,11 @@ from cx_voice.common.prompts import (
     student_system_for,
     student_system_sha256,
 )
+from cx_voice.data.loaders.jira import PROJECTS
 
 BRAND = "You are a customer support agent for {brand}, chatting with a customer on {channel}."
-# The bundle hash. Moved from 75d8b9f2... when SW_Help was corrected to South Western Railway.
-BUNDLE_SHA = "15b5f29d49d8c788d7d643a57e1bfe44fd3a0fa0a6ff3f9b722695871ddd9a97"
+# The bundle hash. Moved from 15b5f29d... when the retail sources gave way to the Jira vendors.
+BUNDLE_SHA = "419b4785b1570ee256875dc7aeca74b7ee8118d4ab5fe361a8d3f62ecbdcba43"
 # The legacy hash of the neutral text alone (models trained before 2.6).
 NEUTRAL_SHA = "e8e8ea4132f25e02d64446874f79ecdf7f395b5682d2c4dc33276f421f17b1d9"
 
@@ -150,11 +151,9 @@ def test_bundle_hash_is_pinned_and_distinct_from_the_neutral_hash() -> None:
 @pytest.mark.parametrize(
     ("source", "meta", "expected"),
     [
-        ("abcd", None, "an online clothing retailer on web chat"),
-        ("ubuntu", {}, "the Ubuntu community on the Ubuntu IRC help channel"),
-        ("twitter", {"company": "AmazonHelp"}, "Amazon on Twitter"),
-        ("twitter", {"company": "amazonhelp"}, "Amazon on Twitter"),
-        ("twitter", {"company": "sizehelpteam"}, "size? on Twitter"),
+        ("jira", {"tracker": "MongoDB"}, "MongoDB on a support ticket"),
+        ("jira", {"tracker": "Jira"}, "Atlassian on a support ticket"),
+        ("jira", {"tracker": "sonatype"}, "Sonatype on a support ticket"),
     ],
 )
 def test_student_system_for_brand_sources(
@@ -169,12 +168,12 @@ def test_student_system_for_brand_sources(
 @pytest.mark.parametrize(
     "source,meta",
     [
-        ("twitter", {"company": "NotAHandle"}),
-        ("twitter", {"company": ""}),
-        ("twitter", {"company": None}),
-        ("twitter", {}),
-        ("twitter", None),
-        ("multidoc2dial", {"company": "AmazonHelp"}),
+        ("jira", {"tracker": "NotATracker"}),
+        ("jira", {"tracker": ""}),
+        ("jira", {"tracker": None}),
+        ("jira", {}),
+        ("jira", None),
+        ("multidoc2dial", {"tracker": "MongoDB"}),
         ("xlam", None),
         ("bitext", None),
     ],
@@ -195,8 +194,8 @@ def test_render_refuses_unknown_or_missing_placeholders() -> None:
 
 def test_source_context_yaml_is_valid() -> None:
     ctx = source_context()
-    brands = ctx["sources"]["twitter"]["brands"]
-    assert len(brands) == 108
+    brands = ctx["sources"]["jira"]["brands"]
+    assert set(ctx["sources"]) == {"jira"} and set(brands) == set(PROJECTS)  # every tracker we load
     assert all(isinstance(k, str) and isinstance(v, str) and v.strip() for k, v in brands.items())
     assert len({k.casefold() for k in brands}) == len(brands)  # case-insensitive lookup is safe
     assert SOURCE_CONTEXT_PATH.parent == REPO / "resources"
@@ -267,12 +266,6 @@ def test_comment_match_stops_at_first_close(tmp_path: Path) -> None:
     f = tmp_path / "p.md"
     f.write_text("<!-- a --> keep me\n<!-- b -->\nHello\n", encoding="utf-8")
     assert load_prompt(f) == "keep me\nHello"
-
-
-def test_sw_help_is_south_western_railway() -> None:
-    # SW_Help is the rail operator (1,318 of 1,869 conversations mention trains), not the airline;
-    # this fix moved the bundle hash.
-    assert source_context()["sources"]["twitter"]["brands"]["SW_Help"] == "South Western Railway"
 
 
 @pytest.mark.parametrize(

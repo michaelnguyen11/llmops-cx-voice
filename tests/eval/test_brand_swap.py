@@ -19,15 +19,13 @@ from cx_voice.common.prompts import (
 )
 from cx_voice.eval import brand_swap as bs
 
-HANDLES = ["AmazonHelp", "AppleSupport", "Delta", "Tesco"]
+TRACKERS = ["MongoDB", "Jira", "JFrog", "Sonatype"]
 CLEAN = "Sorry about that, could you tell us which device you are on?"
 CLEAN2 = "Sorry to hear that, which device are you using?"  # another model, same behaviour
 
 
-def _item(
-    i: int, handle: str | None, source: str = "twitter", kind: str = "voice"
-) -> dict[str, Any]:
-    system = student_system_for(source, {"company": handle} if handle else {})
+def _item(i: int, tracker: str | None, source: str = "jira", kind: str = "voice") -> dict[str, Any]:
+    system = student_system_for(source, {"tracker": tracker} if tracker else {})
     return {
         "id": f"{source}:c{i:03d}#1",
         "kind": kind,
@@ -43,11 +41,11 @@ def _item(
 
 @pytest.fixture()
 def eval_path(tmp_path: Path) -> Path:
-    rows = [_item(i, HANDLES[i % 4]) for i in range(8)]
+    rows = [_item(i, TRACKERS[i % 4]) for i in range(8)]
     rows.append(_item(8, None))  # neutral fallback
     rows.append(_item(9, "NotInTheMap"))  # neutral fallback
-    rows.append(_item(10, None, source="abcd"))
-    rows.append(_item(11, "AmazonHelp", kind="slop_negative"))
+    rows.append(_item(10, None, source="written"))
+    rows.append(_item(11, "MongoDB", kind="slop_negative"))
     path = tmp_path / "eval-v1.jsonl"
     path.write_text("".join(json.dumps(r) + "\n" for r in reversed(rows)))
     return path
@@ -84,7 +82,7 @@ def _fill(meta: dict[str, Any], by_variant: dict[str, str]) -> list[str]:
 def test_prepare_counts_and_skips(prepared: tuple[Path, dict[str, Any]]) -> None:
     out, meta = prepared
     assert meta["counts"] == {
-        "twitter_voice": 10,
+        "source_voice": 10,
         "branded": 8,
         "neutral_fallback_skipped": 2,
         "items": 8,
@@ -115,22 +113,22 @@ def test_variants_replace_only_the_system_message(
         assert sys_by["neutral"] == student_system()
         assert sys_by["serving"] == serving_system()
         assert "OPSWAT" in sys_by["serving"] and "web chat" in sys_by["serving"]
-        assert "Acme Telecom" in sys_by["unseen"] and "Twitter" in sys_by["unseen"]
+        assert "Acme Software" in sys_by["unseen"] and "a support ticket" in sys_by["unseen"]
         assert it["swapped_brand"] in sys_by["swapped"]
         assert it["real_brand"] not in sys_by["swapped"]
         assert len(set(sys_by.values())) == 5
 
 
 def test_swapped_brand_is_deterministic_and_never_real() -> None:
-    brands = sorted(bs.twitter_brands())
+    brands = sorted(bs.vendor_brands())
     for real in brands:
         for k in range(30):
-            sw = bs.swapped_brand(f"twitter:{k}#1", real, 42)
+            sw = bs.swapped_brand(f"jira:{k}#1", real, 42)
             assert sw != real and sw in brands
-            assert sw == bs.swapped_brand(f"twitter:{k}#1", real, 42)
-    picks = {bs.swapped_brand(f"twitter:{k}#1", "Amazon", 42) for k in range(60)}
-    assert len(picks) > 5
-    assert bs.swapped_brand("twitter:1#1", "Amazon", 1) in brands
+            assert sw == bs.swapped_brand(f"jira:{k}#1", real, 42)
+    picks = {bs.swapped_brand(f"jira:{k}#1", "Atlassian", 42) for k in range(60)}
+    assert picks == {"MongoDB", "JFrog", "Sonatype"}
+    assert bs.swapped_brand("jira:1#1", "Atlassian", 1) in brands
 
 
 def test_prepare_is_deterministic(eval_path: Path, tmp_path: Path) -> None:
@@ -142,8 +140,8 @@ def test_prepare_is_deterministic(eval_path: Path, tmp_path: Path) -> None:
 
 
 def test_unseen_brand_is_not_in_the_map() -> None:
-    assert bs.UNSEEN_BRAND == "Acme Telecom"
-    assert bs.UNSEEN_BRAND not in source_context()["sources"]["twitter"]["brands"].values()
+    assert bs.UNSEEN_BRAND == "Acme Software"
+    assert bs.UNSEEN_BRAND not in source_context()["sources"]["jira"]["brands"].values()
 
 
 def test_prepare_limit_is_a_seeded_subset(eval_path: Path, tmp_path: Path) -> None:
@@ -1020,31 +1018,14 @@ def test_g1_record_carries_the_paired_interval(
     assert info["paired_ci95"] == [1.0, 1.0] and "information only" in info["what"]
 
 
-def test_swap_candidates_exclude_same_company_and_the_channel() -> None:
-    assert bs.CHANNEL_NAME not in bs.swap_candidates("Amazon")
-    for real in bs.twitter_brands():
+def test_swap_candidates_exclude_the_same_company() -> None:
+    for real in bs.vendor_brands():
         first = real.split()[0].casefold()
         cands = bs.swap_candidates(real)
         assert cands and all(c.split()[0].casefold() != first for c in cands)
-    assert "Virgin Trains" not in bs.swap_candidates("Virgin Media")
-    assert not any(c.startswith("Amazon") for c in bs.swap_candidates("Amazon"))
+    assert "MongoDB" not in bs.swap_candidates("MongoDB Atlas")
 
 
-def test_twitter_real_brand_is_not_a_brand_mention(tmp_path: Path) -> None:
-    rows = [_item(i, "TwitterSupport") for i in range(2)] + [_item(5, "AmazonHelp")]
-    path = tmp_path / "e.jsonl"
-    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
-    out = tmp_path / "o"
-    meta = bs.prepare(path, out)
-    bs.plan(out, tmp_path / "ad", _run_dir(tmp_path))
-    texts = [
-        f"Thanks from Twitter and {it['real_brand']}" for it in meta["items"] for _ in bs.VARIANTS
-    ]
-    rep = bs.score(out, _replies(tmp_path / "sft.jsonl", texts))
-    rate = rep["variants"]["serving"]["real_brand_mention"]
-    assert rate["n"] == 1 and rate["rate"] == 1.0  # only the Amazon item counts
-
-
-def test_runbook_uses_a_post_2_6_eval_file() -> None:
+def test_runbook_uses_a_ticket_eval_file() -> None:
     text = (bs.REPO_ROOT / "docs" / "runbooks" / "brand-swap-probe.md").read_text()
-    assert "eval-v1" not in text and "eval-v3" in text
+    assert "eval-v3" not in text and "eval-v4" in text

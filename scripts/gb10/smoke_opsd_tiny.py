@@ -85,30 +85,30 @@ KL_STEP0_MAX = 1e-4  # policy == reference at step 0: the probe KL must be ~0
 
 # Voice rows shaped like v3d ``opsd/voice`` rows (cx_voice/data/format.py ``opsd_voice_rows``):
 # the per-source system prompt (``student_system_for``), the history up to a customer turn
-# (twitter keeps earlier agent turns), and ``teacher_prompt`` = the real persona + the last
+# (earlier agent turns stay), and ``teacher_prompt`` = the real persona + the last
 # customer turn, no exemplars. (source, meta, turns as (role, text), the last one the user's.)
 ROWS: list[tuple[str, dict[str, str] | None, list[tuple[str, str]]]] = [
     (
-        "twitter",
-        {"company": "AmazonHelp"},
+        "jira",
+        {"tracker": "MongoDB"},
         [
-            ("user", "@AmazonHelp my order hasn't arrived, it said Tuesday"),
-            ("assistant", "Sorry to hear that! Can you DM us the order number?"),
-            ("user", "Sent it. Still nothing on the tracking page."),
+            ("user", "mongod exits with code 14 after the upgrade to 4.2"),
+            ("assistant", "Could you share the last lines of the mongod log?"),
+            ("user", "It says WiredTiger.wt: Permission denied"),
         ],
     ),
-    ("abcd", None, [("user", "I was charged twice for one pair of jeans.")]),
+    ("jira", {"tracker": "Jira"}, [("user", "Reindexing stops at 40% on Jira 8.5.")]),
     (
-        "ubuntu",
-        None,
+        "jira",
+        {"tracker": "JFrog"},
         [
-            ("user", "wifi stopped working after the upgrade"),
-            ("assistant", "which chipset? lspci | grep -i net"),
-            ("user", "Intel AX200, driver iwlwifi"),
+            ("user", "docker push to Artifactory returns 413"),
+            ("assistant", "Is there a reverse proxy in front of it?"),
+            ("user", "Yes, nginx with the default config"),
         ],
     ),
-    ("abcd", None, [("user", "Can I change the shipping address on my order?")]),
-    ("twitter", {"company": "SpotifyCares"}, [("user", "@SpotifyCares app logs me out daily")]),
+    ("jira", {"tracker": "Sonatype"}, [("user", "How do I move the Nexus blob store?")]),
+    ("jira", {"tracker": "Jira"}, [("user", "LDAP users cannot log in to Confluence")]),
 ]
 
 

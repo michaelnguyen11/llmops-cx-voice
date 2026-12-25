@@ -219,14 +219,13 @@ def test_unknown_context_source_warns_once_per_name(
     assert len(msgs) == 2 and "'twiter'" in msgs[1]
 
 
-def test_shipped_context_extras_are_only_the_removed_sources() -> None:
-    """The context keeps the removed sources for published rows; any other extra is a typo."""
+def test_shipped_context_names_only_sources_of_the_configs() -> None:
     from cx_voice.common.config import load_data_config
 
     root = Path(__file__).resolve().parents[2]
     for name in ("b2b-support", "b2b-grounded"):
         cfg = load_data_config(root / f"configs/data/{name}.yaml", env=ENV)
-        assert build_mod.unknown_context_sources(cfg) == ["abcd", "twitter", "ubuntu"], name
+        assert build_mod.unknown_context_sources(cfg) == [], name
 
 
 def test_build_records_unknown_sources_and_leaves_rows_alone(

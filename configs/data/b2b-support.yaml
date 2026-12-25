@@ -24,6 +24,7 @@ data:
     judge: {backend: claude_cli, model: "${CXV_JUDGE_MODEL}", batch_size: 5}
     min_score: 0.6      # fixed; not lowered to grow the set
   mix:
+    sft: {base: 0.1}   # xlam tool rows; an SFT without them lost tool calling (pilot A)
     opd_prompts: {voice: 0.7, base: 0.3}
   split:
     by: conversation

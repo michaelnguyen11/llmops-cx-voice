@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from cx_voice.common.config import DataConfig, SplitConfig, load_data_config
+from cx_voice.common.config import DataConfig, SourceConfig, SplitConfig, load_data_config
 from cx_voice.common.prompts import student_system, student_system_for, student_system_sha256
 from cx_voice.common.schemas import Conversation, EvalItem, Message, OPSDRow, SFTRow, Turn
 from cx_voice.data import clean as clean_mod
@@ -91,15 +91,10 @@ def run(
     return ds, rep
 
 
-BRAND_SYSTEM = {
-    "abcd": "You are a customer support agent for an online clothing retailer, chatting with a "
-    "customer on web chat.",
-    "ubuntu": "You are a customer support agent for the Ubuntu community, chatting with a "
-    "customer on the Ubuntu IRC help channel.",
-}
-
-
 FORMER_NEUTRAL = "You are a customer support agent chatting with a customer."
+MONGODB_PROMPT = (
+    "You are a customer support agent for MongoDB, chatting with a customer on a support ticket."
+)
 
 
 def _targets(rows: list[SFTRow]) -> list[str]:
@@ -186,9 +181,7 @@ def test_sft_rows_shape() -> None:
     rows = ds.sft_train + ds.sft_test
     assert rows
     for r in rows:
-        # plain SFT rows carry the per-source brand prompt (spec 2.6); fixture twitter rows have
-        # no meta.company, so they fall back to the neutral prompt
-        want = BRAND_SYSTEM.get(r.source, student_system())
+        want = student_system()  # the fixture sources have no brand entry (spec 2.6)
         assert r.messages[0].role == "system" and r.messages[0].content == want, r.id
         assert r.messages[1].role == "user"
         assert r.messages[-1].role == "assistant" and r.messages[-1].content.strip()
@@ -534,10 +527,7 @@ def test_eval_items_carry_source_license_and_tools() -> None:
 def test_every_eval_context_starts_with_the_student_system_message() -> None:
     ds, _ = run()
     for i in ds.eval_items:
-        # voice items: per-source prompt; tool and slop_negative items stay neutral (spec 2.6)
-        want = (
-            BRAND_SYSTEM.get(i.source, student_system()) if i.kind == "voice" else student_system()
-        )
+        want = student_system()  # the fixture sources have no brand entry (spec 2.6)
         assert (i.context[0].role, i.context[0].content) == ("system", want), i.id
     tool = next(i for i in ds.eval_items if i.kind == "tool")
     assert [m.role for m in tool.context] == ["system", "user"]
@@ -884,49 +874,56 @@ def test_sft_mix_error_names_a_zero_formula() -> None:
 # --- per-source brand prompt (spec 2.6) --------------------------------------------------------
 
 
-def _twitter(cid: str, **meta: Any) -> Conversation:
+def _jira(cid: str, **meta: Any) -> Conversation:
     return mk(
         cid,
         ("customer", "my order is late"),
         ("agent", "Sorry about that, checking now."),
-        source="twitter",
+        source="jira",
         meta=meta,
     )
 
 
-def test_twitter_prompt_follows_the_company_handle() -> None:
-    known = fmt.sft_rows(_twitter("k", company="AmazonHelp"), FormatReport())
-    unknown = fmt.sft_rows(_twitter("u", company="NoSuchHandle"), FormatReport())
-    empty = fmt.sft_rows(_twitter("e", company=""), FormatReport())
-    absent = fmt.sft_rows(_twitter("a"), FormatReport())
-    assert known[0].messages[0].content == (
-        "You are a customer support agent for Amazon, chatting with a customer on Twitter."
-    )
+def test_jira_prompt_follows_the_tracker() -> None:
+    known = fmt.sft_rows(_jira("k", tracker="MongoDB"), FormatReport())
+    unknown = fmt.sft_rows(_jira("u", tracker="NoSuchTracker"), FormatReport())
+    empty = fmt.sft_rows(_jira("e", tracker=""), FormatReport())
+    absent = fmt.sft_rows(_jira("a"), FormatReport())
+    assert known[0].messages[0].content == (MONGODB_PROMPT)
     for rows in (unknown, empty, absent):
         assert rows[0].messages[0].content == FORMER_NEUTRAL
 
 
 def test_report_counts_rows_by_system_prompt() -> None:
     rep = FormatReport()
-    fmt.sft_rows(_twitter("k", company="AmazonHelp"), rep)
-    fmt.sft_rows(_twitter("u", company="NoSuchHandle"), rep)
-    fmt.voice_eval_items(_twitter("k2", company="AmazonHelp"), rep)
+    fmt.sft_rows(_jira("k", tracker="MongoDB"), rep)
+    fmt.sft_rows(_jira("u", tracker="NoSuchTracker"), rep)
+    fmt.voice_eval_items(_jira("k2", tracker="MongoDB"), rep)
     assert rep.system_prompts == {
-        "sft.twitter.brand": 1,
-        "sft.twitter.neutral": 1,
-        "eval.twitter.brand": 1,
+        "sft.jira.brand": 1,
+        "sft.jira.neutral": 1,
+        "eval.jira.brand": 1,
     }
-    assert rep.as_metrics()["format.system_prompt.sft.twitter.neutral"] == 1
+    assert rep.as_metrics()["format.system_prompt.sft.jira.neutral"] == 1
 
 
 def test_sft_voice_eval_and_opsd_rows_carry_the_brand_text_slop_stays_neutral() -> None:
-    ds, rep = run()
-    assert {r.messages[0].content for r in ds.sft_train + ds.sft_test if r.source == "abcd"} == {
-        BRAND_SYSTEM["abcd"]
-    }
-    assert {r.messages[0].content for r in ds.opsd_voice if r.source == "abcd"} == {
-        BRAND_SYSTEM["abcd"]
-    }
+    jira = [
+        mk(
+            f"j{n}",
+            ("customer", f"case {n}: the driver times out"),
+            ("agent", f"Which driver version is host {n} running?"),
+            source="jira",
+            meta={"tracker": "MongoDB"},
+        )
+        for n in range(60)
+    ]
+    cfg = make_cfg()
+    cfg.sources["jira"] = SourceConfig(role="voice", url="https://example.com/jira")
+    ds, rep = run(load_convs() + jira, cfg)
+    brand = student_system_for("jira", {"tracker": "MongoDB"})
+    for rows in (ds.sft_train + ds.sft_test, ds.opsd_voice):
+        assert {r.messages[0].content for r in rows if r.source == "jira"} == {brand}
     want: Counter[str] = Counter()
     for r in ds.opsd_voice:
         kind = "neutral" if r.messages[0].content == FORMER_NEUTRAL else "brand"
@@ -934,25 +931,20 @@ def test_sft_voice_eval_and_opsd_rows_carry_the_brand_text_slop_stays_neutral() 
     assert want and {k: v for k, v in rep.system_prompts.items() if k.startswith("opsd.")} == want
     slop = [i for i in ds.eval_items if i.kind == "slop_negative"]
     assert slop and {i.context[0].content for i in slop} <= {FORMER_NEUTRAL}
-    assert rep.system_prompts["sft.abcd.brand"] > 0 and rep.system_prompts["eval.abcd.brand"] > 0
+    assert rep.system_prompts["sft.jira.brand"] > 0 and rep.system_prompts["eval.jira.brand"] > 0
     assert "sft.xlam.neutral" not in rep.system_prompts  # tool rows are built elsewhere
-
-
-def test_student_system_for_matches_the_rows() -> None:
-    assert student_system_for("abcd", None) == BRAND_SYSTEM["abcd"]
 
 
 # --- OPSD prompts and neutral rows (spec 2.6) ----------------------------------------------------
 
 
 def test_opsd_voice_rows_get_the_brand_prompt() -> None:
-    tw = _twitter("t", company="AmazonHelp")
+    tw = _jira("t", tracker="MongoDB")
     rows = fmt.opsd_voice_rows(tw, PERSONA, FormatReport())
-    brand = "You are a customer support agent for Amazon, chatting with a customer on Twitter."
-    assert rows[0].messages[0] == Message(role="system", content=brand)
+    assert rows[0].messages[0] == Message(role="system", content=MONGODB_PROMPT)
     # teacher view = same messages, last user replaced: it keeps the brand system message
     assert rows[0].teacher_prompt is not None and PERSONA in rows[0].teacher_prompt
-    assert brand not in rows[0].teacher_prompt
+    assert MONGODB_PROMPT not in rows[0].teacher_prompt
 
 
 def test_grounded_and_tool_rows_stay_neutral_after_opsd_change() -> None:
@@ -1408,6 +1400,6 @@ def test_real_config_hashes_do_not_move() -> None:
         )
     }
     assert got == {
-        "b2b-support.yaml": "b0d7c7e71c64",
+        "b2b-support.yaml": "f41e0f2a0cfd",
         "b2b-grounded.yaml": "27fe59812dac",
     }
