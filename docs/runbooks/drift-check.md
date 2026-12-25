@@ -24,7 +24,7 @@ uv run python -m cx_voice.eval.drift plan --input $W --sft-adapter <sft adapter 
 `plan` only prints one `cxv queue submit --image swift -- swift infer ...` per model (`base` with `--base`,
 then `sft`, then `opsd-<N>` for every `checkpoint-<N>`): greedy, `max_new_tokens 512`, thinking off, vLLM, the
 run's base model and revision from its `resolved.yaml`. vLLM gets `--vllm_gpu_memory_utilization 0.5` (the default 0.9 is too much on unified memory),
-`max_model_len` 8192, `max_lora_rank` = the run's `lora_rank` (vLLM's default 16 is below our 64), and
+`max_model_len` 65536 (the longest held-out Jira prompt is about 44k tokens), `max_lora_rank` = the run's `lora_rank` (vLLM's default 16 is below our 64), and
 `--vllm_limit_mm_per_prompt '{"image": 0, "video": 0}'` so the vision tower is neither built nor
 profiled (as in the OPSD configs; `gb10-notes.md`). `plan` refuses a checkpoint step found twice (a
 resumed run) and writes `drift-plan.json`: each name's adapter path and the run's `resolved.yaml`
