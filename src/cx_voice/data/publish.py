@@ -214,6 +214,11 @@ def _scoring_lines(result: BuildResult) -> list[str]:
         f"{_via(result.score_backend)}, rubric "
         f"`resources/scorer_rubric.md`). Targets below `{result.min_score}` and turns flagged "
         "`claims_human` or `unsafe` are not used as training targets. `scored=true`.",
+        "",
+        "Every reply that is a training target, a test target or a voice eval reference also "
+        "passed two rounds of yes/no questions by the same judge "
+        "(`resources/reply_review_rubric.md`, `resources/reply_review_strict_rubric.md`). These "
+        "are AI answers; no person has checked every reply.",
     ]
 
 
@@ -945,11 +950,10 @@ class Approved:
     already: bool
 
 
-def _hub_scored(hub: HubClient, repo: str, version: str) -> bool:
-    import json
-
-    manifest = json.loads(hub.read_file(repo, "dataset", MANIFEST, version))
-    return bool((manifest.get("build") or {}).get("scored", False))
+def _hub_reviewed(hub: HubClient, repo: str, version: str) -> bool:
+    """Whether the replies of ``version`` were scored and passed the strict review."""
+    build = json.loads(hub.read_file(repo, "dataset", MANIFEST, version)).get("build") or {}
+    return bool(build.get("scored")) and bool(build.get("review"))
 
 
 def _hub_partial(hub: HubClient, repo: str, version: str) -> tuple[bool, bool]:
@@ -974,9 +978,8 @@ def approve(
     is PARTIAL (MLflow tag ``cxv.partial`` or manifest ``build.partial``; no override), when the
     Hub manifest cannot be read or lists no eval file, when its manifest has ``build.grounded``
     without a final grounded eval (provisional, none, unreadable; no override, decision 14), and,
-    unless
-    ``allow_unscored``, when the build has no scores. Missing or unreadable score info counts as
-    unscored (fail closed).
+    unless ``allow_unscored``, when the build has no scores or no strict review. Missing or
+    unreadable information counts as unscored (fail closed).
     """
     if not _VERSION.fullmatch(version):
         raise PublishRefused(f"'{version}' is not a dataset version (expected vN)")
@@ -1014,12 +1017,13 @@ def approve(
         ) from None
     run_scored = run_tags.get("scored") == "true"
     try:
-        scored = run_scored and _hub_scored(hub, repo, version)
+        scored = run_scored and _hub_reviewed(hub, repo, version)
     except Exception:  # unreadable manifest: fail closed
         scored = False
     if not scored and not allow_unscored:
         raise PublishRefused(
-            f"{version} was built without scores (scored=false); approval needs --allow-unscored"
+            f"{version} was built without scores or without the strict review; approval needs "
+            "--allow-unscored"
         )
     approved_tag = f"{version}-approved"
     already = approved_tag in tags

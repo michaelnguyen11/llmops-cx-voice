@@ -20,7 +20,9 @@ Needs the `data` extra (`make setup-data`, i.e. `uv sync --extra dev --extra dat
 
 ## Stages
 
-load, clean, redact, de-macro, score, format/split, write, publish. The loaders' drop counters are
+load, clean, redact, de-macro, score, format/split, write, publish. In a scored build, format also
+runs the strict review of every final reply (spec 3.4; about 0.27 calls per reply, answers kept in
+`$CXV_RUNS_DIR/review/`, so a rebuild asks only about new or changed replies). The loaders' drop counters are
 reset at the start of every build. Per-stage counts (in, out, by source) and every drop reason
 (`load.*`, `clean.*`, `demacro.*`, `format.skipped.*`, `format.excluded.*`) go to
 `manifest.json` (`build` section) and to the MLflow run (metrics `stage.<name>.out`, `clean.*`,

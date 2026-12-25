@@ -1174,13 +1174,17 @@ _PHONE_LABELLED = re.compile(
 _IPV4 = re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w]|\.\d)")
 _SECRETS = (
     re.compile(
-        r"(?:password|passwd|pwd|secret(?:[_-]?access)?(?:[_-]?key)?|api[_-]?key"
+        r"(?:password|passwd|pwd|secret(?:[_-]?access)?(?:[_-]?key)?|api[_-]?key|\b_auth"
         r"|(?<![a-z])(?:[a-z]+[_-])?token)"
         r"(?:[\"']?[ \t]*(?:=>|[:=])[ \t]*|(?<=--password) +)[\"']?"
         r"(?P<id>(?=[^\s\"',;<>&]*\d)[^\s\"',;<>&(){}\[\]|$*]{4,}+)(?![(){}\[$*])",
         re.I,
     ),
     re.compile(r"Authorization[\"']?\s*[:=]\s*[\"']?(?:Basic|Bearer) +(?P<id>[\w+/=.-]{6,})", re.I),
+    re.compile(  # curl -u name:password
+        r"\s(?:-u|--user)[ =]*[\"']?[A-Za-z][\w.@-]*:(?P<id>(?=[^\s\"']*\d)[^\s\"'*<>${}]{4,})"
+    ),
+    re.compile(r"\b(?P<id>eyJ[\w-]{10,}\.eyJ[\w-]{10,}(?:\.[\w-]+)?)"),  # a JSON web token
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?P<id>.+?)(?:-----END|\Z)", re.S),
     re.compile(r"\bSEN-(?P<id>[A-Z]?\d{4,})\b"),  # Atlassian support entitlement number
 )
