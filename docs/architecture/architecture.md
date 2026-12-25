@@ -91,7 +91,7 @@ flowchart TB
 | `common` | Typed configs (data, gates, serve), record schemas, Hub and MLflow clients, lineage | pydantic, huggingface_hub, mlflow |
 | `data` | Loaders, cleaning, Presidio redaction, de-macro, scoring, ms-swift formatting, splits, publish | datasets, presidio |
 | `train` | `cxv train run`: approved-data check, inject run keys into a swift YAML, MLflow parent run, queue submit; `privileged.py` builds `teacher_prompt` | (calls ms-swift in the image) |
-| `eval` | L1 checks, L2 pairwise judge, calibration, gate decision | anthropic client, mlflow |
+| `eval` | L1 checks, L2 pairwise judge, calibration, gate decision | `claude -p`, mlflow |
 | `publish` | `cxv publish` (swift export + Hub tag + model card), `cxv serve` (aliases + serve restart) | huggingface_hub, mlflow |
 | `ops` | One-GPU FIFO queue, memory watchdog, `docker run` launcher | psutil, systemd (user) |
 | `uat` | Blind review and draft editing; feedback as MLflow traces | FastAPI, openai client, mlflow |
@@ -255,7 +255,7 @@ Security: private HF repos. Tokens (`HF_TOKEN`, MLflow, `ANTHROPIC_API_KEY`) liv
 | [013](../adr/013-ms-swift-native-repo.md) | ms-swift-native repo: keep data, gates, lineage, ops, UAT only | Accepted |
 | [014](../adr/014-agent-self-name.md) | Agent self-introductions map to the persona name, not a human name | Proposed |
 | [015](../adr/015-eval-provenance-student-prompt.md) | Eval item provenance and one shared student system prompt | Accepted |
-| [016](../adr/016-claude-cli-judge.md) | Claude Code CLI as a judge backend for the data scorer | Proposed |
+| [016](../adr/016-claude-cli-judge.md) | Claude Code CLI as the judge backend of the data scorer and the L2 gate | Proposed |
 | [017](../adr/017-scoring-budget-sample.md) | Scoring budget: whole voice sources first, sampled sources by weight, whole conversations | Accepted |
 | [018](../adr/018-rag-grounded-voice.md) | RAG-grounded voice training (provisional prompt layout) | Accepted |
 | [019](../adr/019-batched-judging.md) | Batched judging for the claude_cli scorer | Accepted |

@@ -42,8 +42,10 @@ ENV = {"HF_ORG": "acme", "CXV_JUDGE_MODEL": "claude-judge"}
 # GateThresholds gained the required ``brand_swap`` section, so the fixture gained it too. The
 # hash function is unchanged (RAW_GOLDEN_HASH). The G2 contract PR (owner decision 2026-12-18,
 # "Filter fixes DM asks") moved it from 955999deead8: brand_swap.g2_serving_channel_move_max became
-# g2_filtered_serving_channel_move_max plus g2_raw_vs_champion_ci_upper_max.
-GOLDEN_HASH = "3b9faea8aeeb"
+# g2_filtered_serving_channel_move_max plus g2_raw_vs_champion_ci_upper_max. The task 4.4 contract
+# PR (owner decision 2026-12-25, gates judge on claude_cli only) moved it from 3b9faea8aeeb: the
+# fixture's l2.judge changed backend.
+GOLDEN_HASH = "9ae8b013bbfb"
 RAW_GOLDEN_HASH = "5589b775d85f"
 
 
@@ -62,8 +64,8 @@ def test_repo_configs_load() -> None:
     assert data.score.judge.model == "claude-judge"
     assert set(data.sources) == {"jira", "xlam", "bitext"}
     gates = load_gates(ROOT / "configs/gates/thresholds.yaml", env=ENV)
-    assert gates.l2.judge.backend == "anthropic"  # L2 (M4) stays on the API
-    assert data.score.judge.backend == "claude_cli"  # the data scorer defaults to the CLI
+    # both judge on the Claude subscription, no API key (ADR-016)
+    assert gates.l2.judge.backend == data.score.judge.backend == "claude_cli"
     # no scoring budget: every eligible Jira reply is scored
     assert data.score.max_turns is None and data.score.min_score == 0.6
     assert not any(s.sample for s in data.sources.values())
@@ -84,10 +86,18 @@ def test_judge_base_url_iff_openai_compatible() -> None:
         JudgeConfig(backend="anthropic", model="m", base_url="http://h/v1")
 
 
-def test_gates_reject_claude_cli_judge() -> None:
+def test_gates_accept_only_a_claude_cli_judge() -> None:
     g = _gates()
-    g["l2"]["judge"] = {"backend": "claude_cli", "model": "m"}
-    with pytest.raises(ValidationError, match="data scorer only"):
+    assert GateThresholds.model_validate(g).l2.judge.backend == "claude_cli"
+    for judge in (
+        {"backend": "anthropic", "model": "m"},
+        {"backend": "openai_compatible", "model": "m", "base_url": "http://h:1/v1"},
+    ):
+        g["l2"]["judge"] = judge
+        with pytest.raises(ValidationError, match="never an API key"):
+            GateThresholds.model_validate(g)
+    g["l2"]["judge"] = {"backend": "claude_cli", "model": "m", "batch_size": 2}
+    with pytest.raises(ValidationError, match="one call per verdict"):
         GateThresholds.model_validate(g)
 
 

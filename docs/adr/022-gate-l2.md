@@ -1,8 +1,8 @@
 # ADR-022: Gate L2 judge: candidate and baseline each vs gold, paired difference
 
-- **Status:** Proposed (2026-12-22). Owner sign-off pending on Q1, Q4, Q5 and Q6 (below). Each of these is a recorded, overridable option of `cxv eval l2`, and the default is set out here.
+- **Status:** Proposed (2026-12-22); amended 2026-12-25 (judge on `claude_cli`, ADR-016 Amendment 1). Owner sign-off pending on Q1, Q4, Q5 and Q6 (below). Each of these is a recorded, overridable option of `cxv eval l2`, and the default is set out here.
 - **Date:** 2026-12-22
-- **Serves:** task 4.2 (FR-E2; spec §1 `cxv eval l2` and §5 "Gate L2"). The calibration precondition, that `cxv gate run` refuses without a passing calibration run for the same judge digests, belongs to task 4.4 (and 4.3 for calibration) and is not part of this ADR. Builds on ADR-016 (the claude_cli judge, which gates never use).
+- **Serves:** task 4.2 (FR-E2; spec §1 `cxv eval l2` and §5 "Gate L2"). The calibration precondition, that `cxv gate run` refuses without a passing calibration run for the same judge digests, belongs to task 4.4 (and 4.3 for calibration) and is not part of this ADR. Builds on ADR-016 (the `claude_cli` judge).
 
 ## Context
 
@@ -12,7 +12,7 @@ Gate L2 must decide whether a candidate model is no worse than its baseline (the
 - correctness;
 - policy compliance.
 
-The judge is an LLM (`l2.judge` in `configs/gates/thresholds.yaml`, `anthropic`). The existing keys are:
+The judge is an LLM (`l2.judge` in `configs/gates/thresholds.yaml`, `claude_cli`). The existing keys are:
 
 - `l2.human_likeness_ci`, a confidence level;
 - `l2.correctness_drop_max` and `l2.policy_drop_max`;
@@ -83,7 +83,7 @@ The outcomes:
 ### Store isolation (R-A4.6)
 
 - Gate verdicts live only under `$CXV_RUNS_DIR/eval-gate/judge-<digest>/` (`GateJudgeStore`). They never live under `eval-select/` or in the data scoring stores.
-- **Only traced gate-backend verdicts are served** (positive read guard, orchestrator ruling 2026-12-22). `traced.json` in the store records `{custom_id: fingerprint}` for verdicts the gate run itself wrote (the fingerprint of the exact verdict written) and whose trace the sink accepted, merged under a file lock. A traced retryable failure (never stored) never vouches for an older row with the same id. Stored rows from a non-gate backend are counted in `usage.totals.skipped_foreign_backend` and logged as a warning. A stored verdict is a hit only if it is recorded there with the same fingerprint and its backend is `anthropic` or `openai_compatible`. Everything else is a miss, judged again and counted against the ledger ceiling. That includes a `claude_cli` or backend-less row, a verdict whose trace export failed, a row rewritten after it was traced, and verdicts `cxv eval calibrate` writes into the gate store through a plain `JudgeStore`. Writing a `claude_cli` verdict is refused.
+- **Only traced verdicts of the `l2.judge` backend are served** (positive read guard, orchestrator ruling 2026-12-22). `traced.json` in the store records `{custom_id: fingerprint}` for verdicts the gate run itself wrote (the fingerprint of the exact verdict written) and whose trace the sink accepted, merged under a file lock. A traced retryable failure (never stored) never vouches for an older row with the same id. Stored rows from another backend are counted in `usage.totals.skipped_foreign_backend` and logged as a warning. A stored verdict is a hit only if it is recorded there with the same fingerprint and its backend is that of `l2.judge`. Everything else is a miss, judged again and counted against the ledger ceiling. That includes a row of another backend or of none, a verdict whose trace export failed, a row rewritten after it was traced, and verdicts `cxv eval calibrate` writes into the gate store through a plain `JudgeStore`. Writing a verdict of another backend is refused.
 - This replaces an earlier negative list (`untraced.json`), which could not cover writers that never record one. No real gate verdicts exist yet, so no migration is needed.
 - The judge settings are pinned per gate run.
 - Every call is an MLflow trace (sample 1.0).
@@ -91,14 +91,15 @@ The outcomes:
 
 ### Budget and call ledger (R-A4.5)
 
-- **`--max-calls` is required for any judge call.** The exact count of new calls is checked against it before any call is made.
+- **`--max-calls` is required for any judge call.** The exact count of new calls, plus one for a retry of the last item, is checked against it before any call is made.
 - **Ledger.** `$CXV_RUNS_DIR/eval-gate/calls.json` is held under flock. Each judged side and judge is capped at `ceil(1.1 x 3 x N)` real calls across runs. The key is `gate-l2 <identity> vs gold@sample-<sha12> judge-<hash12>`, where `hash12` is 12 hex of `sha256(hl spec digest + cp spec digest)`:
   - a rubric or judge model change starts a fresh allowance;
   - the same judge keeps its count across runs.
 - **The ceiling is never raised automatically** (orchestrator ruling 2026-12-22: the owner controls Claude spend). Before any call, each side's calls made plus its new calls (untraced verdicts included) are checked against its ceiling. A shortfall refuses with exit 3 and gives the exact `extra_calls_needed` and the flag (`--extra-calls K`). When a side is already at its ceiling, the check runs before any MLflow run is created.
 - **`--extra-calls N`** raises each judged side's ceiling by N for that invocation only. N is at most one side ceiling (else exit 3). It never raises `--max-calls`. It is recorded as MLflow param `extra_calls`, tag `cxv.l2.extra_calls` and `usage.totals.extra_calls`.
 - **A side passing its ceiling mid-run anyway** (judge retries the pre-count cannot see) ends the MLflow eval run FAILED (`cxv.l2.status=ledger_ceiling`, `cxv.failure`), with exit 3. Only a `--max-calls` stop is retryable as is.
-- **The flock is held while a batch is polled.** Another gate run exits 1 in the meantime.
+- **The flock is held while a side is judged.** Another gate run exits 1 in the meantime.
+- **A Claude usage limit pauses the run** (exit 1, `paused_usage_limit`, `pass` null). Finished verdicts are kept and the same command resumes the same eval run.
 
 ### Report (R-A4.8)
 
@@ -117,7 +118,7 @@ The report is the `cx-voice/gate-l2/v1` contract read by `cxv gate run` (task 4.
 
 - **The baseline is paid for once per eval file and judge.** Its replies and verdicts are reused by every later candidate on the same sample.
 - **A pass means "no demonstrated regression", not equality.** The power section of the report says how large a drop the sample can detect.
-- **Recovering a lost batch's traces costs real calls.** Past the side ceiling they need an explicit `--extra-calls` grant.
+- **Recovering lost traces costs real calls.** Past the side ceiling they need an explicit `--extra-calls` grant.
 - **A process killed between storing a verdict and recording its trace** leaves a verdict that is never reused but costs ledger calls to judge again (a known limit, in the runbook).
 - **Calibrate verdicts in the gate store are never reused by the gate.** Moving calibrate to its own store path is a follow-up.
 - **Changing the rubric or the judge model starts new verdicts and a new ledger allowance.** Task 4.4 refuses a gate whose judge digests have no passing calibration.

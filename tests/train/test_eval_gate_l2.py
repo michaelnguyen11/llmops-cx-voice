@@ -1,7 +1,7 @@
 """``cxv eval l2`` (task 4.2) end to end with fakes: queue on disk, sqlite MLflow, a fake judge.
 
-No network: the default (Anthropic) scorer factory is never reached in these tests, and
-``make_client`` is patched to fail if it were. Lives next to the train tests for their fixtures.
+No network and no ``claude``: ``select_l2.make_judge`` is patched to fail if a test reaches it.
+Lives next to the train tests for their fixtures.
 """
 
 from __future__ import annotations
@@ -20,9 +20,10 @@ from train_fakes import SECRET, complete_job
 
 from cx_voice.common.config import L2Thresholds
 from cx_voice.common.judge import JudgeItem, JudgeSpec, JudgeStore, Verdict
+from cx_voice.common.judge_cli import JudgeAuthError, JudgeLimitReached
 from cx_voice.common.judge_trace import JudgeObserver
 from cx_voice.common.tracking import Tracker
-from cx_voice.eval import gate_l2
+from cx_voice.eval import gate_l2, select_l2
 from cx_voice.eval.select_l2 import PairwiseVerdict
 from cx_voice.ops.queue import JobQueue
 from cx_voice.train.run import RunDeps
@@ -39,9 +40,9 @@ REPORT_KEYS = {
 @pytest.fixture(autouse=True)
 def _no_network(monkeypatch: pytest.MonkeyPatch) -> None:
     def boom(*a: object, **k: object) -> None:
-        raise AssertionError("a test reached the real judge client")
+        raise AssertionError("a test reached the real judge")
 
-    monkeypatch.setattr(gate_l2, "make_client", boom)
+    monkeypatch.setattr(select_l2, "make_judge", boom)
 
 
 def voice(source: str, conv: int) -> dict[str, Any]:
@@ -112,11 +113,13 @@ def finish(deps: RunDeps, status: str = "done") -> None:
         result.write_text("".join(json.dumps(r) + "\n" for r in rows))
 
 
-class FakeApi:
-    """Anthropic-like judge: one observer record per real call, verdicts kept in the store.
+class FakeCli:
+    """Claude CLI-like judge: one observer record per real call, verdicts kept in the store.
 
     Pairwise: a reply with ``CAND`` reads as human, every other model reply loses to the gold.
     Scores: correctness 4, policy 5 (``cp`` overrides)."""
+
+    backend = "claude_cli"
 
     def __init__(
         self,
@@ -147,7 +150,7 @@ class FakeApi:
                 v = got or Verdict(
                     it.custom_id, {"correctness": 4, "policy": 5, "violations": [], "reason": "r"}
                 )
-                v = dataclasses.replace(v, custom_id=it.custom_id)
+            v = dataclasses.replace(v, custom_id=it.custom_id, backend=self.backend)
             if not v.retryable:
                 self.store.put(it.content_sha, v)
             if self.observer is not None:
@@ -162,11 +165,11 @@ class Factory:
         self.made = 0
         self.cp = cp
 
-    def __call__(self, spec: JudgeSpec, store: JudgeStore, batch: bool) -> FakeApi:
+    def __call__(self, spec: JudgeSpec, store: JudgeStore) -> FakeCli:
         self.made += 1
         assert isinstance(store, gate_l2.GateJudgeStore)
         assert store.root.parent.name == "eval-gate"
-        return FakeApi(spec, store, self.calls, self.cp)
+        return FakeCli(spec, store, self.calls, self.cp)
 
 
 class Sink:
@@ -189,7 +192,7 @@ def backend_of(sink: Sink) -> Any:
 
 def thresholds(**kw: Any) -> L2Thresholds:
     base = {
-        "judge": {"backend": "anthropic", "model": "claude-opus-5-5"},
+        "judge": {"backend": "claude_cli", "model": "claude-opus-5-5"},
         "human_likeness_ci": 0.95,
         "correctness_drop_max": 0.0,
         "policy_drop_max": 0.0,
@@ -256,7 +259,8 @@ def test_dry_run_samples_and_estimates_only(
     code, out = run(deps, opts(eval_file, dry_run=True), factory)
     assert code == 0 and out["status"] == "dry_run"
     assert out["sample"]["n_sampled"] == N and out["sample"]["strata"] == {"abcd": 8, "twitter": 4}
-    assert out["estimate"]["usd"] is not None and out["estimate"]["ceiling_per_side"] == 40
+    assert out["estimate"]["max_calls_needed"] == 3 * N * 2 + 1
+    assert out["estimate"]["ceiling_per_side"] == 40
     assert factory.made == 0 and jobs(deps) == [] and eval_runs(tracker) == []
 
 
@@ -293,7 +297,7 @@ def test_gate_end_to_end_contract(
     factory, sink = Factory(), Sink()
     code, res = run(deps, opts(eval_file, max_calls=200), factory, sink)
     assert code == 0 and res["status"] == "passed" and res["pass"] is True, res
-    assert len(factory.calls) == 2 * (2 * N + N) and set(factory.calls) == {"batch"}
+    assert len(factory.calls) == 2 * (2 * N + N)
     assert sink.n == len(factory.calls)  # every call traced
     rid = res["mlflow_run_id"]
     r = tracker.client.get_run(rid)
@@ -301,7 +305,9 @@ def test_gate_end_to_end_contract(
     assert tags["cxv.kind"] == "eval" and tags["cxv.eval"] == "l2"
     assert tags["cxv.train.run_id"] == CAND and tags["mlflow.parentRunId"] == runs[CAND]
     assert tags["cxv.l2.complete"] == "true" and tags["cxv.l2.pass"] == "true"
-    assert tags["cxv.judge.backend"] == "anthropic" and tags["cxv.judge.model"] == "claude-opus-5-5"
+    assert (
+        tags["cxv.judge.backend"] == "claude_cli" and tags["cxv.judge.model"] == "claude-opus-5-5"
+    )
     assert len(tags["cxv.judge.hl_system_sha256"]) == 64
     assert tags["cxv.judge.cp_system_sha256"] == gate_l2.cp_system_sha256()
     assert tags["cxv.eval_sha256"] == gate_l2.load_eval(eval_file)[1]
@@ -384,16 +390,16 @@ def test_stock_report_then_gate_vs_base_reuses_the_stock_half(
     assert any("stock model" in w for w in report["warnings"])
 
 
-def test_claude_cli_verdict_in_the_gate_store_is_never_a_hit(
+def test_a_verdict_of_another_backend_in_the_gate_store_is_never_a_hit(
     deps: RunDeps, runs: dict[str, str], eval_file: Path
 ) -> None:
-    """Traced but rewritten as claude_cli: every item is a miss, so re-judging all of them
+    """Traced but rewritten as anthropic: every item is a miss, so re-judging all of them
     would pass the ledger ceilings: refused before any call."""
     run(deps, opts(eval_file, wait=False, max_calls=200))
     finish(deps)
     assert run(deps, opts(eval_file, max_calls=200))[0] == 0
     for store in (deps.settings.cxv_runs_dir / "eval-gate").glob("judge-*/verdicts.jsonl"):
-        store.write_text(store.read_text().replace('"anthropic"', '"claude_cli"'))
+        store.write_text(store.read_text().replace('"claude_cli"', '"anthropic"'))
     factory = Factory()
     code, out = run(deps, opts(eval_file, max_calls=200, drop_rule_vs_stock=False), factory)
     assert code == 3 and factory.calls == [] and out["extra_calls_needed"] > 0, out
@@ -407,7 +413,7 @@ def test_max_calls_below_the_need_is_refused_before_any_call(
     finish(deps)
     factory = Factory()
     code, out = run(deps, opts(eval_file, max_calls=5), factory)
-    assert code == 3 and "72 new judge calls needed > --max-calls 5" in out["error"]
+    assert code == 3 and "72 new judge calls need --max-calls 73" in out["error"]
     assert factory.calls == [] and out["estimate"]["known"] is True
 
 
@@ -429,7 +435,7 @@ def test_untraced_calls_keep_the_gate_incomplete(
     led = gate_l2.ledger(deps.settings.cxv_runs_dir)
     ceiling = gate_l2.side_ceiling(N)
     made = max(e["calls"] for e in json.loads(led.path.read_text()).values())
-    need = made + 3 * N - ceiling  # every candidate item again (its batch was never traced)
+    need = made + 3 * N + 1 - ceiling  # every candidate item again, and room for one retry
     assert 0 < need <= ceiling
     factory = Factory()
     code, out = run(deps, opts(eval_file, max_calls=200), factory)
@@ -449,7 +455,7 @@ def test_untraced_calls_keep_the_gate_incomplete(
     assert code == 0 and res["complete"] is True and res["pass"] is True, res
     assert len(factory.calls) == 2 * 3 * N and sink.n == len(factory.calls)
     cand_key = next(k for k in json.loads(led.path.read_text()) if CAND in k)
-    assert led.made(cand_key) == ceiling + need
+    assert led.made(cand_key) == ceiling + need - 1  # no retry was used
     for d in root.glob("judge-*"):  # every stored verdict is now recorded as traced
         ids = {json.loads(line)["id"] for line in (d / "verdicts.jsonl").read_text().splitlines()}
         assert ids == set(json.loads((d / "traced.json").read_text()))
@@ -486,6 +492,40 @@ def test_judge_failures_below_min_pairs_fail_the_gate(
 
     code, res = run(deps, opts(eval_file, max_calls=200), Factory(cp=refuse))
     assert code == 2 and res["pass"] is False and res["reasons"] == ["insufficient_pairs"]
+
+
+@pytest.mark.parametrize("error", ["limit", "auth"])
+def test_a_usage_limit_pauses_and_the_same_command_resumes(
+    deps: RunDeps, runs: dict[str, str], eval_file: Path, tracker: Tracker, error: str
+) -> None:
+    """Never a pass: the finished, traced verdicts are kept and the rest is judged by a re-run."""
+    run(deps, opts(eval_file, wait=False, max_calls=200))
+    finish(deps)
+
+    def stop(reply: str) -> Verdict | None:
+        if "reply 3." not in reply:
+            return None
+        if error == "auth":
+            raise JudgeAuthError("claude is not logged in")
+        raise JudgeLimitReached("usage limit", reset="3pm")
+
+    first, sink = Factory(cp=stop), Sink()
+    code, res = run(deps, opts(eval_file, max_calls=200), first, sink)
+    if error == "auth":
+        assert code == 3 and "logged in" in res["error"], res
+        eval_run = eval_runs(tracker)[0].info.run_id
+    else:
+        assert code == 1 and res["status"] == "paused_usage_limit" and res["reset"] == "3pm", res
+        assert res["pass"] is None and "re-run" in res["hint"]
+        eval_run = res["mlflow_run_id"]
+        assert tracker.get_run_tags(eval_run)["cxv.l2.status"] == "paused_usage_limit"
+    tags = tracker.get_run_tags(eval_run)
+    assert tags.get("cxv.l2.complete") != "true" and tags.get("cxv.l2.pass") != "true"
+    assert 0 < sink.n < 6 * N
+    second = Factory()
+    code, res = run(deps, opts(eval_file, max_calls=200), second)
+    assert code == 0 and res["pass"] is True and res["mlflow_run_id"] == eval_run, res
+    assert sink.n + len(second.calls) == 6 * N  # nothing finished was asked twice
 
 
 def test_no_judge_generates_replies_only_without_max_calls(
@@ -552,7 +592,7 @@ def test_ledger_key_carries_the_judge_digest(
         store.unlink()
     factory = Factory()
     code, out = run(deps, opts(eval_file, max_calls=200, drop_rule_vs_stock=False), factory)
-    need = 3 * N + ceiling + 3 * N - ceiling  # made (3N + ceiling) + new (3N) - ceiling
+    need = 3 * N + ceiling + 3 * N + 1 - ceiling  # made (3N + ceiling) + new (3N, 1 retry)
     assert code == 3 and out["extra_calls_needed"] == need and factory.calls == [], out
     assert need > ceiling and "owner decision" in out["error"]
     # checked before a new MLflow run (the changed rules start one): only the side at its ceiling
@@ -560,7 +600,7 @@ def test_ledger_key_carries_the_judge_digest(
     # another judge model: its own key, a fresh allowance; the old key keeps its count
     for state in root.glob("sample-*/l2-*.json"):
         state.unlink()  # the judge settings are pinned per gate run
-    other = thresholds(judge={"backend": "anthropic", "model": "claude-other"})
+    other = thresholds(judge={"backend": "claude_cli", "model": "claude-other"})
     factory = Factory()
     code, res = run(deps, opts(eval_file, max_calls=200), factory, l2=other)
     assert code == 0 and res["pass"] is True and len(factory.calls) == 2 * 3 * N, res
@@ -614,9 +654,10 @@ def test_a_ledger_overrun_mid_run_fails_the_eval_run(
     before = len(tracker.client.search_runs([exp]))
     code, again = run(deps, opts(eval_file, max_calls=200), factory)
     assert code == 3 and again["mlflow_run_id"] is None and factory.calls == [], again
-    assert again["extra_calls_needed"] == 3 * N and again["flag"] == f"--extra-calls {3 * N}"
+    assert again["extra_calls_needed"] == 3 * N + 1
+    assert again["flag"] == f"--extra-calls {3 * N + 1}"
     assert len(tracker.client.search_runs([exp])) == before
-    code, res = run(deps, opts(eval_file, max_calls=200, extra_calls=3 * N), factory)
+    code, res = run(deps, opts(eval_file, max_calls=200, extra_calls=3 * N + 1), factory)
     assert code == 0 and res["pass"] is True and len(factory.calls) == 2 * 3 * N, res
 
 
@@ -635,7 +676,7 @@ def test_verdicts_without_a_gate_trace_are_rejudged_then_reused(
     assert code == 0 and out["estimate"]["new_calls"] == 2 * 3 * N, out["estimate"]
     for state in root.glob("sample-*/l2-*.json"):
         state.unlink()  # a new gate run on the same stores
-    need = 3 * N + 3 * N - gate_l2.side_ceiling(N)
+    need = 3 * N + 3 * N + 1 - gate_l2.side_ceiling(N)
     code, out = run(deps, opts(eval_file, max_calls=200))
     assert code == 3 and out["extra_calls_needed"] == need, out
     factory = Factory()

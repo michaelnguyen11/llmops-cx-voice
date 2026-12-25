@@ -63,6 +63,8 @@ class FakeScorer:
 class CliLikeScorer(FakeScorer):
     """Reports its own real calls (``call_stats``), e.g. two per item when retried."""
 
+    backend = "claude_cli"
+
     def __init__(self, rule: Rule, per_item: int = 1, *, fail_ready: bool = False):
         super().__init__(rule)
         self.per_item, self.fail_ready, self._stats = per_item, fail_ready, Stats()
@@ -233,7 +235,7 @@ def test_retryable_failure_blocks_eligibility() -> None:
 
 
 def test_cap_refuses_before_any_call_and_ledger_persists(tmp_path: Path) -> None:
-    spec = l2.build_spec(JudgeConfig(backend="anthropic", model="m"))
+    spec = l2.build_spec(JudgeConfig(backend="claude_cli", model="m"))
     store = JudgeStore(l2.store_dir(tmp_path, spec), spec)
     ledger = l2.CallLedger(tmp_path)
     scorer = FakeScorer(lambda a, b: "TIE", store)
@@ -263,7 +265,7 @@ def test_cap_refuses_before_any_call_and_ledger_persists(tmp_path: Path) -> None
 def test_ledger_spans_judge_settings(tmp_path: Path) -> None:
     ledger = l2.CallLedger(tmp_path)
     for model in ("m1", "m2"):
-        spec = l2.build_spec(JudgeConfig(backend="anthropic", model=model))
+        spec = l2.build_spec(JudgeConfig(backend="claude_cli", model=model))
         store = JudgeStore(l2.store_dir(tmp_path, spec), spec)
         if model == "m1":
             _run(_pairs(5), FakeScorer(lambda a, b: "TIE", store), ledger, ceiling=10)
@@ -284,10 +286,7 @@ def test_partial_cap_leaves_items_unjudged(tmp_path: Path) -> None:
     assert rep["n_scored"] == 2 and rep["usage"]["calls_total"] == 10
 
 
-def test_cli_worst_case_reservation_and_real_count(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(l2, "ClaudeCliJudge", CliLikeScorer)
+def test_cli_worst_case_reservation_and_real_count(tmp_path: Path) -> None:
     ledger = l2.CallLedger(tmp_path)
     scorer = CliLikeScorer(_cand_wins, per_item=1)
     _run(_pairs(3), scorer, ledger, ceiling=10)  # 6 items x worst 2 = 12 > 10: two chunks
@@ -300,10 +299,7 @@ def test_cli_worst_case_reservation_and_real_count(
     assert ledger.made("e") <= 13 and j.stopped_at_ceiling > 0
 
 
-def test_failed_login_gives_back_the_reservation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(l2, "ClaudeCliJudge", CliLikeScorer)
+def test_failed_login_gives_back_the_reservation(tmp_path: Path) -> None:
     ledger = l2.CallLedger(tmp_path)
     with pytest.raises(JudgeError, match="logged in"):
         _run(_pairs(3), CliLikeScorer(_cand_wins, fail_ready=True), ledger)
@@ -361,13 +357,10 @@ def test_metrics_and_spec_guards() -> None:
     assert m["l2.win_rate"] == 0.5 and "l2.win_rate_ci_lo" in m and m["l2.wins"] == 1.0
     assert m["l2.selection_eligible"] == 1.0 and m["l2.tie.identical"] == 0.0
     with pytest.raises(l2.JudgeError, match="real judge model"):
-        l2.build_spec(JudgeConfig(backend="anthropic", model="none"))
+        l2.build_spec(JudgeConfig(backend="claude_cli", model="none"))
 
 
-def test_full_set_fits_ceiling_without_retries(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(l2, "ClaudeCliJudge", CliLikeScorer)
+def test_full_set_fits_ceiling_without_retries(tmp_path: Path) -> None:
     j = _judge(_pairs(300), CliLikeScorer(_cand_wins), l2.CallLedger(tmp_path))
     assert j.items == l2.ITEM_BUDGET == 600 and j.items_judged == 600
     assert j.calls == 600 and j.stopped_at_ceiling == 0

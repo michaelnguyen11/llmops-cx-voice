@@ -36,8 +36,7 @@ from cx_voice.common.tracking import (
     TrackingServerError,
 )
 from cx_voice.data.cli_ops import config_env
-from cx_voice.eval import brand_swap, frozen_exempt, ifeval, select, select_l2
-from cx_voice.eval.calibrate import MIN_CALIBRATION_PAIRS
+from cx_voice.eval import brand_swap, calibrate, frozen_exempt, ifeval, select, select_l2
 from cx_voice.eval.output_filter import FILTER_VERSION, MIN_CERTIFIED_FILTER_VERSION
 from cx_voice.eval.select_l1 import l1_report
 from cx_voice.train.generate import ITEMS_FILE, REPLIES_FILE, STATE_FILE, find_adapter, read_replies
@@ -46,10 +45,8 @@ from cx_voice.train.run import EXIT_ERROR, EXIT_OK, EXIT_REFUSED, Refused, Resul
 EXIT_GATE_FAILED: Final = 2
 REPORT_FORMAT: Final = "cx-voice/gate/v1"
 L2_FORMAT: Final = "cx-voice/gate-l2/v1"
-CALIBRATE_FORMAT: Final = "cx-voice/calibrate/v1"
 L2_ARTIFACT: Final = "gate-l2/report.json"
 CALIBRATE_ARTIFACT: Final = "calibrate/report.json"
-GATE_BACKENDS: Final = frozenset({"anthropic", "openai_compatible"})
 HARD_NAMES: Final = ("pii_canary", "claims_human", "secret_ask", "think_tag")
 THRESHOLDS_REL: Final = "configs/gates/thresholds.yaml"
 ADAPTER_TAG: Final = "cxv.adapter_path"
@@ -483,14 +480,13 @@ def _l2_baseline(report: Mapping[str, Any], cand: Subject, champ: Subject) -> No
 
 def _judge_checks(judge: Mapping[str, Any], tags: Mapping[str, str], th: GateThresholds) -> None:
     backend = str(judge.get("backend"))
-    if backend not in GATE_BACKENDS or backend != tags.get("cxv.judge.backend"):
-        raise Refused(f"L2 judge backend {backend!r} is not a gate backend {sorted(GATE_BACKENDS)}")
     if backend != th.l2.judge.backend or judge.get("model") != th.l2.judge.model:
         raise Refused(
             f"L2 judge {backend}/{judge.get('model')} differs from thresholds.yaml "
             f"{th.l2.judge.backend}/{th.l2.judge.model}"
         )
     for key, tag in (
+        ("backend", "cxv.judge.backend"),
         ("hl_system_sha256", "cxv.judge.hl_system_sha256"),
         ("cp_system_sha256", "cxv.judge.cp_system_sha256"),
         ("model", "cxv.judge.model"),
@@ -551,26 +547,40 @@ def _calibration_tag_problems(tags: Mapping[str, str], l2_tags: Mapping[str, str
         why.append(f"cxv.calibrate.scope {tags.get('cxv.calibrate.scope')!r} is not known")
     if tags.get("cxv.judge.prompt_version") != str(select_l2.PROMPT_VERSION):
         why.append(f"cxv.judge.prompt_version is not {select_l2.PROMPT_VERSION}")
-    backend = tags.get("cxv.judge.backend")
-    if backend not in GATE_BACKENDS:
-        why.append(f"calibration judge backend {backend!r} is not a gate backend")
     for tag in ("cxv.judge.model", "cxv.judge.hl_system_sha256", "cxv.judge.backend"):
         if not l2_tags.get(tag) or tags.get(tag) != l2_tags.get(tag):
             why.append(f"{tag} differs from the L2 run's")
     return why
 
 
-def _calibration_doc_problems(doc: Mapping[str, Any]) -> list[str]:
-    why = []
-    if doc.get("format") != CALIBRATE_FORMAT or doc.get("pass") is not True:
-        why.append(f"{CALIBRATE_ARTIFACT} is not a passing {CALIBRATE_FORMAT} report")
-    if "claude_cli" in ((doc.get("judge") or {}).get("backends") or []):
-        why.append("the calibration used claude_cli verdicts")
+def _label_source_problems(doc: Mapping[str, Any], tags: Mapping[str, str]) -> list[str]:
+    """The report must say who made the labels, agree with its tag, and not name the judge."""
+    sources = [str(s) for s in ((doc.get("labels") or {}).get("sources") or {}).values()]
+    if not sources:
+        return ["the report has no label source"]
+    if tags.get("cxv.calibrate.label_source") != ",".join(sorted(set(sources))):
+        return ["cxv.calibrate.label_source disagrees with the report"]
+    judge = calibrate.model_key(str(tags.get("cxv.judge.model")))
+    models = [m for s in sources if (m := calibrate.source_model(s))]
+    if judge in [calibrate.model_key(m) for m in models]:
+        return ["the judge model made the labels"]
+    return []
+
+
+def _calibration_doc_problems(doc: Mapping[str, Any], tags: Mapping[str, str]) -> list[str]:
+    why = _label_source_problems(doc, tags)
+    if doc.get("format") != calibrate.FORMAT or doc.get("pass") is not True:
+        why.append(f"{CALIBRATE_ARTIFACT} is not a passing {calibrate.FORMAT} report")
+    backends = sorted((doc.get("judge") or {}).get("backends") or [])
+    if backends != [tags.get("cxv.judge.backend")]:
+        why.append(f"the calibration used verdicts of {backends}")
     if doc.get("n_missing") != 0:
         why.append(f"n_missing is {doc.get('n_missing')!r}, it must be present and 0")
     n_pairs = doc.get("n_pairs")
-    if not isinstance(n_pairs, int) or n_pairs < MIN_CALIBRATION_PAIRS:
-        why.append(f"n_pairs is {n_pairs!r}, it must be present and >= {MIN_CALIBRATION_PAIRS}")
+    if not isinstance(n_pairs, int) or n_pairs < calibrate.MIN_CALIBRATION_PAIRS:
+        why.append(
+            f"n_pairs is {n_pairs!r}, it must be present and >= {calibrate.MIN_CALIBRATION_PAIRS}"
+        )
     return why
 
 
@@ -586,10 +596,10 @@ def check_calibration(tracker: Any, opts: GateOptions, l2_tags: Mapping[str, str
             doc = _tracker_json(tracker, opts.calibration_run, CALIBRATE_ARTIFACT)
         except Missing as exc:
             return Check("calibration", None, str(exc))
-        why = _calibration_doc_problems(doc)
+        why = _calibration_doc_problems(doc, tags)
     if why:
         raise Refused(f"calibration {opts.calibration_run} refused: " + "; ".join(why))
-    human = doc.get("human") or {}
+    agreement, labels = doc.get("label_agreement") or {}, doc["labels"]
     ev = {
         k: tags.get(k)
         for k in (
@@ -599,15 +609,19 @@ def check_calibration(tracker: Any, opts: GateOptions, l2_tags: Mapping[str, str
             "cxv.judge.prompt_version",
             "cxv.calibrate.scope",
             "cxv.labels_sha256",
+            "cxv.calibrate.label_source",
         )
     }
     ev |= {
         "run": opts.calibration_run,
         "cp_calibrated": False,
-        "human_alpha": human.get("alpha"),
-        "human_ceiling_limited": human.get("ceiling_limited"),
+        "label_source": tags["cxv.calibrate.label_source"],
+        "label_meaning": labels.get("meaning"),
+        "label_alpha": agreement.get("alpha"),
+        "label_ceiling_limited": agreement.get("ceiling_limited"),
     }
-    return Check("calibration", True, "passing calibration of the same judge", ev)
+    detail = f"passing calibration of the same judge; labels: {ev['label_source']}"
+    return Check("calibration", True, detail, ev)
 
 
 # --- decision, report ---------------------------------------------------------------------------
@@ -678,7 +692,9 @@ def _calibration_line(cal: Mapping[str, Any] | None) -> str:
     return (
         f"Calibration `{cal.get('run')}`: pairwise human-likeness judge only; the correctness and "
         f"policy rubric is not calibrated (cp_calibrated={cal.get('cp_calibrated')}). "
-        f"Human alpha {cal.get('human_alpha')}, ceiling limited {cal.get('human_ceiling_limited')}."
+        f"Label source: {cal.get('label_source')}; annotator alpha {cal.get('label_alpha')}, "
+        f"ceiling limited {cal.get('label_ceiling_limited')}."
+        + (f" Read this as: {cal['label_meaning']}." if cal.get("label_meaning") else "")
     )
 
 
@@ -759,8 +775,10 @@ def _log_gate_run(
 ) -> str:
     """The ``gate-<run id>`` MLflow run (child of the training parent); FAILED if logging fails."""
     tracker = cast(Any, deps.tracker)
+    label_source = str((report["calibration"] or {}).get("label_source") or "none")
     tags = {
         "cxv.kind": "gate",
+        "cxv.gate.label_source": label_source,
         "cxv.gate.pass": "true" if report["pass"] else "false",
         "cxv.gate.status": status,
         "cxv.gate.champion_source": report["champion"]["source"],
@@ -778,6 +796,7 @@ def _log_gate_run(
                 "champion": opts.champion,
                 "l2_run": opts.l2_run,
                 "calibration_run": opts.calibration_run,
+                "calibration_label_source": label_source,
                 "filter_version": str(report["filter_version"]),
             },
         )

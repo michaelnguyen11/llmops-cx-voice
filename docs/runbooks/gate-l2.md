@@ -5,13 +5,15 @@ the eval file: human-likeness (pairwise, both orders) and correctness / policy (
 reads the paired difference baseline - candidate. Rules, report contract and budget: spec §5
 "L2 LLM judge", bullet "Gate L2". Code: `src/cx_voice/eval/gate_l2.py`.
 
-Judge calls cost money (Anthropic API, `l2.judge` in `configs/gates/thresholds.yaml`). Any run
-that would call the judge needs `--max-calls N`; without it the command prints the estimate and
+The judge runs on the Claude subscription through `claude -p` (`l2.judge` in
+`configs/gates/thresholds.yaml`, ADR-016): no API key, but it uses up the login's usage window. Any
+run that would call the judge needs `--max-calls N`; without it the command prints the estimate and
 refuses (exit 3) before any job or MLflow run.
 
 ## Before you start
 
-- `CXV_JUDGE_MODEL` and `ANTHROPIC_API_KEY` in the repo `.env`; a queue worker running (replies
+- `CXV_JUDGE_MODEL` in the repo `.env` (a full model id); `claude` installed and logged in with the
+  subscription (`claude`, then `/login`); a queue worker running (replies
   are queued `swift infer` jobs); the MLflow server up.
 - The calibration precondition (task 4.3, enforced by `cxv gate run` in 4.4) is not checked here:
   a result before calibration is not a gate of record.
@@ -24,7 +26,7 @@ refuses (exit 3) before any job or MLflow run.
 EVAL=$CXV_CACHE_DIR/data/<build>/eval/eval-v3.jsonl
 SHA=$(sha256sum "$EVAL" | cut -d' ' -f1)
 
-# 1. Sample and cost estimate only: no jobs, no calls, no MLflow run.
+# 1. Sample and call estimate only: no jobs, no calls, no MLflow run.
 uv run cxv eval l2 --candidate <run_id> --baseline base --eval "$EVAL" --eval-sha256 "$SHA" --dry-run
 
 # 2. Stock baseline report (no decision): the base model of <run_id>, no adapter, vs gold.
@@ -41,23 +43,31 @@ uv run cxv eval l2 --candidate <run_id> --baseline base --eval "$EVAL" --eval-sh
     --max-calls 1056
 ```
 
+Calls for the default sample of 320 prompts: 960 per judged side (2 orders + 1 score each), so 960
+for a candidate once the baseline is stored, and 1,920 when both are new. A failed answer is retried
+once, so `--max-calls` must be at least the new calls + 1. Step 3 above assumes step 2 has run;
+without it use `--max-calls 2112`. The dry run prints the expected wall time (`wall_hours`).
+
+**Usage limit.** When the subscription's limit is reached the run stops with exit 1 and
+`status: paused_usage_limit` (with the reset time when Claude gives one). It is never a pass:
+`cxv.l2.complete` stays false. Finished verdicts are stored; run the same command after the reset.
+
 Re-run the same command to resume: replies, verdicts (`$CXV_RUNS_DIR/eval-gate/judge-<digest>/`)
 and the eval run are reused; a finished gate is a no-op. Once the replies exist, the command counts
-the exact new calls and refuses if that count is above `--max-calls`.
+the exact new calls and refuses if they do not fit in `--max-calls`.
 
 Options that change the decision rules are recorded in the report and the MLflow params:
 `--no-stock-superiority` (Q4), `--no-drop-rule-vs-stock` (Q5), `--reply-view filtered`,
-`--temperature/--top-p/--engine-seed` (Q6), `--seed`, `--n`. `--sync` uses one API call per item
-instead of the Batch API (twice the price).
+`--temperature/--top-p/--engine-seed` (Q6), `--seed`, `--n`.
 
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | 0 | Gate passed, stock report finished, dry run, jobs submitted or replies ready |
-| 1 | Incomplete (retryable judge failures, a `--max-calls` stop, untraced verdicts), jobs failed, another judge run holds the ledger, or an error: re-run |
+| 1 | Paused by a usage limit, incomplete (retryable judge failures, a `--max-calls` stop, untraced verdicts), jobs failed, another judge run holds the ledger, or an error: re-run |
 | 2 | A gate check failed, including `insufficient_pairs` (fewer than `l2.min_pairs` paired prompts, or over 2% of the sample failed); also Typer usage errors |
-| 3 | Refused: no `--max-calls`, too few calls allowed, eval sha256 mismatch, changed judge settings, bad options (`--extra-calls` above one side ceiling), or a side would pass its **ledger ceiling** (see below) |
+| 3 | Refused: no Claude login, no `--max-calls`, too few calls allowed, eval sha256 mismatch, changed judge settings, bad options (`--extra-calls` above one side ceiling), or a side would pass its **ledger ceiling** (see below) |
 
 Only a `--max-calls` stop is retryable by re-running with a larger `--max-calls`. The ledger
 ceiling is the per-side spend cap across runs and is **never raised automatically** (the owner
@@ -96,7 +106,7 @@ creating an MLflow run until `--extra-calls` covers the shortfall.
   records each verdict the gate run itself wrote (id and the fingerprint of that verdict) once
   the trace sink accepted its export, merged under `traced.json.lock`; a traced retryable
   failure never vouches for an older row. Any other row is a miss and is judged again (counted
-  against the ledger ceiling): a `claude_cli` or backend-less row, a verdict whose trace export
+  against the ledger ceiling): a row of another backend or of none, a verdict whose trace export
   failed, and **every verdict `cxv eval calibrate` writes into the gate store** (it stores
   through a plain `JudgeStore` and records no trace there). Calibrate verdicts are therefore
   never reused by the gate; giving calibrate its own store path is a follow-up (dedupe with
@@ -107,8 +117,7 @@ creating an MLflow run until `--extra-calls` covers the shortfall.
   `gate-l2 <identity> vs gold@sample-<sha12> judge-<hash12>` (`hash12` from both judge spec
   digests): `ceil(1.1 x 3 x N)` real calls per judged side and judge across runs. A rubric or
   judge model change starts a new key with a fresh allowance; the same judge keeps its count.
-  The ledger flock is held for the whole judging of a side, **including while a batch is
-  polled** (minutes to hours): any other gate run exits 1 with "another judge run holds the
+  The ledger flock is held for the whole judging of a side (minutes to hours): any other gate run exits 1 with "another judge run holds the
   call ledger" meanwhile. Wait and re-run. (`cxv eval select` uses its own `eval-select/`
   ledger and does not contend; `cxv eval calibrate` judging into the gate store uses this same
   `calls.json` and lock, so it does.)

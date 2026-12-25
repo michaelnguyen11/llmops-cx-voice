@@ -806,12 +806,7 @@ def run_select(
     except TrackingServerError as exc:
         return EXIT_REFUSED, {"status": "refused", "error": str(exc)}
     except JudgeLimitReached as exc:
-        return EXIT_ERROR, {
-            "status": "paused_usage_limit",
-            "reset": exc.reset,
-            "error": str(exc),
-            "hint": "re-run the same command after the reset; stored verdicts are kept",
-        }
+        return EXIT_ERROR, select_l2.paused(exc)
     except (JudgeError, TrackingError) as exc:
         return EXIT_ERROR, {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
     except (OSError, ValueError, KeyError) as exc:

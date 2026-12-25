@@ -7,7 +7,7 @@ l1:
   tool_call_validity_min_vs_base: 1.0
   ifeval_drop_max: 0.02              # IFEval via swift eval
 l2:
-  judge: {backend: anthropic, model: "${CXV_JUDGE_MODEL}"}   # or backend: openai_compatible + base_url
+  judge: {backend: claude_cli, model: "${CXV_JUDGE_MODEL}"}   # Claude subscription, no API key (ADR-016)
   human_likeness_ci: 0.95
   correctness_drop_max: 0.0
   policy_drop_max: 0.0

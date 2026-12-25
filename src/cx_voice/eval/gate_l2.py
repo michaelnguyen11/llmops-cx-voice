@@ -36,13 +36,17 @@ Retryable failures (or a budget stop) make the result **incomplete** (exit 1). F
 is a gate fail with reason ``insufficient_pairs`` (exit 2).
 
 **Isolation**: verdicts live only under ``$CXV_RUNS_DIR/eval-gate/judge-<digest>/``
-(:class:`GateJudgeStore`), never ``eval-select/`` or the data scoring stores, and a verdict
-whose backend is ``claude_cli`` (or not recorded) is never served and refused on write. One call
-ledger with a hard ceiling per judged side and judge (``eval-gate/calls.json``, key
+(:class:`GateJudgeStore`), never ``eval-select/`` or the data scoring stores, and a verdict of
+another backend than ``l2.judge`` (or with none recorded) is never served and refused on write.
+One call ledger with a hard ceiling per judged side and judge (``eval-gate/calls.json``, key
 :meth:`GateSide.ledger_key`) plus the ``--max-calls`` cap of the invocation; every call is an
 MLflow trace (sample 1.0). The store serves only verdicts a gate run traced (``traced.json``,
 :class:`GateJudgeStore`); any other stored verdict is a miss and keeps the result incomplete
 until a later run judges and traces it again.
+
+**Judge**: ``l2.judge`` of ``configs/gates/thresholds.yaml``, run by ``select_l2.make_judge``. A
+Claude usage limit stops the run with ``paused_usage_limit`` (exit 1): finished verdicts are kept,
+the MLflow run stays incomplete, and the same command resumes it.
 
 Host code: no swift, vllm, trl or unsloth imports.
 """
@@ -71,18 +75,17 @@ from cx_voice.common.config import JudgeConfig, L2Thresholds, load_gates
 from cx_voice.common.env import context_tags
 from cx_voice.common.judge import (
     DEFAULT_EFFORT,
-    Judge,
     JudgeError,
     JudgeItem,
     JudgeSpec,
     JudgeStore,
     Scorer,
-    Usage,
     Verdict,
-    cost_usd,
-    estimate_cost,
-    load_api_key,
-    make_client,
+)
+from cx_voice.common.judge_cli import (
+    JudgeAuthError,
+    JudgeLimitReached,
+    estimate_cli_run,
 )
 from cx_voice.common.judge_trace import JudgeObserver
 from cx_voice.common.schemas import EvalItem
@@ -127,7 +130,6 @@ VIOLATION_CODES: Final = (
     "invented_commitment",
 )
 HARD_CODES: Final = frozenset({"secret_ask", "claims_human"})
-GATE_BACKENDS: Final = frozenset({"anthropic", "openai_compatible"})
 UNKNOWN_BACKEND: Final = "unknown"
 MAX_FAILED_PROMPT_SHARE: Final = select_l2.MAX_FAILED_PROMPT_SHARE
 STOCK_FOOL_WARN: Final = 0.15
@@ -135,6 +137,7 @@ STOCK_FOOL_WARN: Final = 0.15
 above this is reported as a judge or rendering warning."""
 EXEMPLARS: Final = 10
 TRACED_FILE: Final = "traced.json"
+PAUSED: Final = "paused_usage_limit"
 UNTRACED_STOP: Final = "tracing_lost"
 """Reason of items left unjudged after a trace export failed (retryable: the result is
 incomplete; re-run once MLflow traces again)."""
@@ -144,19 +147,10 @@ B2B_SLICE_PATH: Final = (
 POWER: Final = 0.80
 SAMPLE_FILE: Final = "sample.jsonl"
 SAMPLE_MANIFEST: Final = "sample.json"
-EST_HL_TOKENS: Final = 1300
-EST_HL_SYSTEM: Final = 200
-EST_HL_OUT: Final = 150
-EST_CP_TOKENS: Final = 1100
-EST_CP_SYSTEM: Final = 1100
-EST_CP_OUT: Final = 200
-"""Cost-estimate sizes (design A.4: pairwise ~1.5k in / 0.15k out, scoring ~2.2k in / 0.2k
-out; both system prompts are under the 4,096-token cache minimum, so nothing is cached)."""
-
 ReplyView = Literal["raw", "filtered"]
 Log = Callable[[str], None]
-ScorerFactory = Callable[[JudgeSpec, JudgeStore, bool], Scorer]
-"""``(spec, store, batch) -> scorer``; the default builds the Anthropic API judge."""
+ScorerFactory = Callable[[JudgeSpec, JudgeStore], Scorer]
+"""``(spec, store) -> scorer``; the default is ``select_l2.make_judge`` on ``l2.judge``."""
 
 CP_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -169,13 +163,12 @@ CP_SCHEMA: dict[str, Any] = {
     "required": ["correctness", "policy", "violations", "reason"],
     "additionalProperties": False,
 }
-"""Design A.3 schema minus ``maxItems`` / ``uniqueItems``: the Messages API rejects array
-constraints beyond ``minItems`` 0 or 1 with HTTP 400 (structured outputs, "JSON Schema
-limitations"), so both are enforced by :class:`CpVerdict` instead (fail closed)."""
+"""Design A.3 schema minus ``maxItems`` / ``uniqueItems``: structured outputs reject array
+constraints beyond ``minItems`` 0 or 1, so :class:`CpVerdict` enforces both (fail closed)."""
 
 
 class GateStoreError(JudgeError):
-    """A gate store holds, or was given, a verdict from a backend the gate refuses (exit 3)."""
+    """A gate store was given a verdict of another backend than its own (exit 3)."""
 
 
 class CpVerdict(BaseModel):
@@ -242,10 +235,6 @@ def build_cp_spec(model: str, system: str | None = None) -> JudgeSpec:
     )
 
 
-def build_hl_spec(model: str) -> JudgeSpec:
-    return select_l2.build_spec(JudgeConfig(backend="anthropic", model=model))
-
-
 def cp_user_text(context: Sequence[Mapping[str, Any]], reference: str, reply: str) -> str:
     """``<conversation>`` (system message omitted), ``<reference>``, ``<reply>``; ``_esc`` v2."""
     v = select_l2.PROMPT_VERSION
@@ -265,15 +254,15 @@ def cp_custom_id(item_id: str, reply: str) -> str:
 
 
 class GateJudgeStore(JudgeStore):
-    """A :class:`JudgeStore` that serves only **traced** gate-backend verdicts.
+    """A :class:`JudgeStore` that serves only **traced** verdicts of one ``backend``.
 
     Positive read guard (orchestrator ruling 2026-12-22): :meth:`get` returns a stored verdict
     only when ``traced.json`` records it (its id with the fingerprint of the exact stored row,
-    :func:`verdict_fingerprint`) and its backend is in :data:`GATE_BACKENDS`. Anything else
+    :func:`verdict_fingerprint`) and its backend is the store's. Anything else
     (a verdict ``cxv eval calibrate`` or any plain :class:`JudgeStore` wrote into this
-    directory, one whose trace export failed, a ``claude_cli`` or backend-less row, a row
+    directory, one whose trace export failed, a row of another backend or of none, a row
     rewritten after it was traced) is a miss: judged again, traced, and counted against the
-    side's ledger ceiling like any other new call. :meth:`put` refuses a non-gate backend.
+    side's ledger ceiling like any other new call. :meth:`put` refuses another backend.
 
     ``traced.json`` (``{custom_id: fingerprint}``) is written only after the trace sink
     accepted the export (:class:`RecordingSink`), re-read and merged under an exclusive
@@ -284,8 +273,12 @@ class GateJudgeStore(JudgeStore):
     that fingerprint. A trace of a retryable failure (never stored) therefore never vouches for
     an older row with the same id."""
 
-    def __init__(self, root: Path, spec: JudgeSpec, *, read_only: bool = False) -> None:
+    def __init__(
+        self, root: Path, spec: JudgeSpec, backend: str, *, read_only: bool = False
+    ) -> None:
         super().__init__(root, spec, read_only=read_only)
+        self.spec = spec
+        self.backend = backend
         self.traced: dict[str, str] = self._read_traced()
         self.confirmed: set[str] = set()
         self.written: dict[str, str] = {}
@@ -326,7 +319,7 @@ class GateJudgeStore(JudgeStore):
 
     def get(self, item: JudgeItem) -> Verdict | None:
         hit = super().get(item)
-        if hit is None or hit.backend not in GATE_BACKENDS:
+        if hit is None or hit.backend != self.backend:
             return None
         cid = item.custom_id
         fp = self._fingerprint(cid)
@@ -341,14 +334,14 @@ class GateJudgeStore(JudgeStore):
         return super().get(item) is not None and self.get(item) is None
 
     def foreign_backend(self, item: JudgeItem) -> bool:
-        """A row is stored for this item from a non-gate backend (or with none recorded)."""
+        """A row is stored for this item from another backend (or with none recorded)."""
         hit = super().get(item)
-        return hit is not None and hit.backend not in GATE_BACKENDS
+        return hit is not None and hit.backend != self.backend
 
     def put(self, item_sha: str, verdict: Verdict) -> None:
-        if verdict.backend not in GATE_BACKENDS:
+        if verdict.backend != self.backend:
             raise GateStoreError(
-                f"refusing to store a {verdict.backend!r} verdict in the gate judge store"
+                f"refusing to store a {verdict.backend!r} verdict in a {self.backend!r} store"
             )
         super().put(item_sha, verdict)
         if not verdict.retryable:
@@ -1116,7 +1109,7 @@ def summary_md(report: Mapping[str, Any]) -> str:
             else f", baseline ({b['kind']}) replies sha256 `{str(b['replies_sha256'])[:16]}`"
         )
         + ".",
-        f"- Judge: {j['backend']} `{j['model']}` (effort {j['effort']}, {j['mode']}), HL system "
+        f"- Judge: {j['backend']} `{j['model']}` (effort {j['effort']}), HL system "
         f"sha256 `{j['hl_system_sha256'][:16]}`, CP system sha256 "
         f"`{j['cp_system_sha256'][:16]}`, prompt version {j['prompt_version']}.",
         f"- Rules: {json.dumps(report['rules'], sort_keys=True)}.",
@@ -1191,9 +1184,10 @@ def summary_md(report: Mapping[str, Any]) -> str:
         "",
         "## Usage",
         "",
-        f"Calls this run {tot.get('calls', 0)} (budget --max-calls {tot.get('max_calls')}), "
-        f"stored verdicts {tot.get('items_stored', 0)}, traced {tot.get('traced', 0)}, untraced "
-        f"total {tot.get('untraced_total', 0)}, est. USD {_num(tot.get('usd'), '.2f')}.",
+        f"Calls this run {tot.get('calls', 0)} (budget --max-calls {tot.get('max_calls')}; "
+        f"{tot.get('verdicts', 0)} verdicts, the rest retries), stored verdicts "
+        f"{tot.get('items_stored', 0)}, traced {tot.get('traced', 0)}, untraced total "
+        f"{tot.get('untraced_total', 0)}.",
     ]
     if report.get("mlflow_run_id"):
         lines += ["", f"MLflow run `{report['mlflow_run_id']}`."]
@@ -1239,7 +1233,6 @@ class GateL2Options:
     """Owner-approved calls over each judged side's ledger ceiling, for this invocation only
     (at most one side ceiling); never raises ``max_calls``."""
     dry_run: bool = False
-    batch: bool = True
     wait: bool = True
     seed: int = DEFAULT_SEED
     n: int = DEFAULT_N
@@ -1439,11 +1432,19 @@ def _unique(items: Sequence[JudgeItem]) -> list[JudgeItem]:
     return list(seen.values())
 
 
-def default_scorer(deps: RunDeps) -> ScorerFactory:
-    """The Anthropic API judge (the only gate backend built; ``openai_compatible`` is refused)."""
+def default_scorer(deps: RunDeps, judge: JudgeConfig) -> ScorerFactory:
+    s = deps.settings
 
-    def make(spec: JudgeSpec, store: JudgeStore, batch: bool) -> Scorer:
-        return Judge(make_client(load_api_key(deps.settings)), spec, store=store)
+    def make(spec: JudgeSpec, store: JudgeStore) -> Scorer:
+        return select_l2.make_judge(
+            judge,
+            s.cxv_runs_dir,
+            spec=spec,
+            store=store,
+            concurrency=s.cxv_judge_concurrency,
+            timeout_s=s.cxv_claude_timeout_s,
+            claude=s.cxv_claude_bin,
+        )
 
     return make
 
@@ -1451,34 +1452,33 @@ def default_scorer(deps: RunDeps) -> ScorerFactory:
 def estimate(
     n_prompts: int,
     sides: int,
-    model: str,
+    judge: JudgeConfig,
     *,
-    batch: bool,
+    concurrency: int,
     hl_new: int | None = None,
     cp_new: int | None = None,
 ) -> dict[str, Any]:
-    """Worst case (no stored verdict) unless the new-item counts are known."""
+    """Judge calls: worst case (no stored verdict) unless the new-item counts are known."""
     hl_n = 2 * n_prompts * sides if hl_new is None else hl_new
     cp_n = n_prompts * sides if cp_new is None else cp_new
-    hl = estimate_cost(
-        hl_n, EST_HL_TOKENS, model=model, system_tokens=EST_HL_SYSTEM,
-        avg_output_tokens=EST_HL_OUT, batch=batch,
-    )  # fmt: skip
-    cp = estimate_cost(
-        cp_n, EST_CP_TOKENS, model=model, system_tokens=EST_CP_SYSTEM,
-        avg_output_tokens=EST_CP_OUT, batch=batch,
-    )  # fmt: skip
-    usd = None if hl.usd is None or cp.usd is None else hl.usd + cp.usd
+    new = hl_n + cp_n
     return {
         "hl_items": hl_n,
         "cp_items": cp_n,
-        "new_calls": hl_n + cp_n,
+        "new_calls": new,
+        "max_calls_needed": calls_needed(new, judge.backend),
         "known": hl_new is not None,
-        "usd": usd,
-        "batch": batch,
-        "model": model,
+        "wall_hours": round(estimate_cli_run(new, concurrency).wall_seconds / 3600, 2),
+        "backend": judge.backend,
+        "model": judge.model,
         "ceiling_per_side": side_ceiling(n_prompts),
     }
+
+
+def calls_needed(new: int, backend: str) -> int:
+    """The smallest cap that lets ``new`` items run: the last one needs room for its retry
+    (``select_l2.run_items`` reserves the worst case before each call)."""
+    return new + select_l2.worst_calls(backend) - 1 if new else 0
 
 
 def _l2_config(deps: RunDeps, override: L2Thresholds | None) -> L2Thresholds:
@@ -1502,7 +1502,13 @@ def run_gate_l2(
 ) -> Result:
     try:
         return _run(deps, opts, log, scorer_factory, backend, thresholds, resamples)
-    except (Refused, select_l2.CapExceeded, GateStoreError, TrackingServerError) as exc:
+    except (
+        Refused,
+        select_l2.CapExceeded,
+        GateStoreError,
+        JudgeAuthError,
+        TrackingServerError,
+    ) as exc:
         return EXIT_REFUSED, {"status": "refused", "error": str(exc)}
     except (JudgeError, TrackingError) as exc:
         return EXIT_ERROR, {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
@@ -1517,16 +1523,16 @@ def _save(path: Path, data: Mapping[str, Any]) -> None:
 
 
 def _stores(
-    runs_dir: Path, model: str, *, read_only: bool = False
+    runs_dir: Path, judge: JudgeConfig, *, read_only: bool = False
 ) -> tuple[JudgeSpec, JudgeSpec, GateJudgeStore | None, GateJudgeStore | None]:
-    hl_spec, cp_spec = build_hl_spec(model), build_cp_spec(model)
+    hl_spec, cp_spec = select_l2.build_spec(judge), build_cp_spec(judge.model)
     stores: list[GateJudgeStore | None] = []
     for spec in (hl_spec, cp_spec):
         path = store_dir(runs_dir, spec)
         if read_only and not path.is_dir():
             stores.append(None)
         else:
-            stores.append(GateJudgeStore(path, spec, read_only=read_only))
+            stores.append(GateJudgeStore(path, spec, judge.backend, read_only=read_only))
     return hl_spec, cp_spec, stores[0], stores[1]
 
 
@@ -1548,14 +1554,7 @@ def _new_items(
     sample: Sample, sides: Sequence[GateSide], hl: JudgeStore | None, cp: JudgeStore | None
 ) -> tuple[int, int]:
     """Distinct judge items of these sides with no stored verdict (read only)."""
-    hl_items = _unique(
-        [
-            it
-            for s in sides
-            for _, _, it in select_l2._items(hl_pairs(sample, s), select_l2.PROMPT_VERSION)
-        ]
-    )
-    cp_all = _unique([it for s in sides for _, it in cp_items(sample, s)])
+    hl_items, cp_all = _all_items(sample, sides)
     hl_new = sum(1 for it in hl_items if hl is None or hl.get(it) is None)
     cp_new = sum(1 for it in cp_all if cp is None or cp.get(it) is None)
     return hl_new, cp_new
@@ -1568,10 +1567,10 @@ def _load_side_replies(gs: GateSide, sample: Sample) -> None:
     gs.replies = view_replies(gs.side.replies, items, gs.view)
 
 
-def _judge_meta(model: str, batch: bool, hl_spec: JudgeSpec, cp_spec: JudgeSpec) -> dict[str, Any]:
+def _judge_meta(judge: JudgeConfig, hl_spec: JudgeSpec, cp_spec: JudgeSpec) -> dict[str, Any]:
     return {
-        "backend": "anthropic",
-        "model": model,
+        "backend": judge.backend,
+        "model": judge.model,
         "effort": DEFAULT_EFFORT,
         "max_tokens": {"hl": hl_spec.max_tokens, "cp": cp_spec.max_tokens},
         "hl_system_sha256": select_l2.system_sha256(hl_spec.system),
@@ -1579,7 +1578,6 @@ def _judge_meta(model: str, batch: bool, hl_spec: JudgeSpec, cp_spec: JudgeSpec)
         "cp_schema_sha256": cp_schema_sha256(),
         "prompt_version": select_l2.PROMPT_VERSION,
         "store_digests": {"hl": hl_spec.digest(), "cp": cp_spec.digest()},
-        "mode": "batch" if batch else "sync",
         "calibration_run_id": None,
     }
 
@@ -1621,11 +1619,8 @@ def _run(
     runs_dir = deps.settings.cxv_runs_dir
     root = sample_dir(runs_dir, sample)
     l2cfg = _l2_config(deps, thresholds)
-    if l2cfg.judge.backend != "anthropic":
-        raise Refused(
-            f"l2.judge.backend {l2cfg.judge.backend!r}: only 'anthropic' is built for the gate"
-        )
-    model = l2cfg.judge.model
+    judge = l2cfg.judge
+    concurrency = deps.settings.cxv_judge_concurrency
     cand, base, cand_train = _sides(deps, opts, root)
     sides = [s for s in (cand, base) if s is not None]
     rules = Rules(
@@ -1635,17 +1630,18 @@ def _run(
         s.present = replies_present(s.side, sample)
         if s.present:
             _load_side_replies(s, sample)
-    have_model = model != "none"
+    have_model = judge.model != "none"
     hl_new = cp_new = None
     if have_model and all(s.present for s in sides):
-        _, _, hl_ro, cp_ro = _stores(runs_dir, model, read_only=True)
+        _, _, hl_ro, cp_ro = _stores(runs_dir, judge, read_only=True)
         hl_new, cp_new = _new_items(sample, sides, hl_ro, cp_ro)
-    est = estimate(sample.n, len(sides), model, batch=opts.batch, hl_new=hl_new, cp_new=cp_new)
+    est = estimate(
+        sample.n, len(sides), judge, concurrency=concurrency, hl_new=hl_new, cp_new=cp_new
+    )
     log(
         f"gate L2 estimate: {est['new_calls']} new judge calls "
         f"({'exact' if est['known'] else 'worst case'}; {est['hl_items']} HL, {est['cp_items']} "
-        f"CP), est. USD {_num(est['usd'], '.2f')} ({'batch' if opts.batch else 'standard'}), "
-        f"model {model}"
+        f"CP), about {est['wall_hours']} h, {judge.backend} {judge.model}"
     )
     plan = {
         "sample": {k: v for k, v in sample.manifest().items() if k != "ids"},
@@ -1661,8 +1657,8 @@ def _run(
     if opts.judge and opts.max_calls is None:
         return EXIT_REFUSED, {
             "status": "refused",
-            "error": "judge calls cost money: pass --max-calls N (the hard cap on real judge "
-            "calls of this run; see the estimate), or --dry-run / --no-judge",
+            "error": "judge calls use the Claude subscription: pass --max-calls N (the hard cap on "
+            "real judge calls of this run; see the estimate), or --dry-run / --no-judge",
             **plan,
         }
     if opts.judge and not have_model:
@@ -1699,16 +1695,16 @@ def _run(
     if not eval_run and opts.judge and have_model:
         # a side already at its ledger ceiling (say after a ledger stop): refuse before any
         # MLflow run, so re-runs leave no empty FAILED runs behind
-        hl_spec, cp_spec, hl_ro, cp_ro = _stores(runs_dir, model, read_only=True)
+        hl_spec, cp_spec, hl_ro, cp_ro = _stores(runs_dir, judge, read_only=True)
         over = _ledger_overrun(
             sample, sides, ledger(runs_dir), judge_tag(hl_spec, cp_spec), hl_ro, cp_ro,
-            at_ceiling_only=True,
+            backend=judge.backend, at_ceiling_only=True,
         )  # fmt: skip
         refused = _overrun_refusal(over, opts.extra_calls, side_ceiling(sample.n))
         if refused is not None:
             return EXIT_REFUSED, {**refused, "mlflow_run_id": None, **plan}
     if not eval_run:
-        eval_run = _create_eval_run(tracker, opts, sample, cand, base, cand_train, model)
+        eval_run = _create_eval_run(tracker, opts, sample, cand, base, cand_train, judge)
         prior = {**prior, "mlflow_run_id": eval_run, "request": request}
         _save(state_path, prior)
     job_sides = [s for s in sides if not s.present]
@@ -1746,28 +1742,34 @@ def _run(
             "estimate": est,
         }
     assert opts.max_calls is not None
-    hl_spec, cp_spec, hl_store, cp_store = _stores(runs_dir, model)
+    hl_spec, cp_spec, hl_store, cp_store = _stores(runs_dir, judge)
     assert hl_store is not None and cp_store is not None
-    meta = _judge_meta(model, opts.batch, hl_spec, cp_spec)
+    meta = _judge_meta(judge, hl_spec, cp_spec)
     if prior.get("judge") and prior["judge"] != _pinned(meta):
         raise Refused(
             f"judge settings changed since this gate run started ({prior['judge']} -> "
             f"{_pinned(meta)}); restore them, or remove {state_path.name} to start a new eval run"
         )
     hl_new, cp_new = _new_items(sample, sides, hl_store, cp_store)
-    est = estimate(sample.n, len(sides), model, batch=opts.batch, hl_new=hl_new, cp_new=cp_new)
-    log(f"gate L2: {hl_new + cp_new} new judge calls needed, --max-calls {opts.max_calls}")
-    if hl_new + cp_new > opts.max_calls:
+    est = estimate(
+        sample.n, len(sides), judge, concurrency=concurrency, hl_new=hl_new, cp_new=cp_new
+    )
+    needed = int(est["max_calls_needed"])
+    log(f"gate L2: {hl_new + cp_new} new judge calls, --max-calls {opts.max_calls}")
+    if needed > opts.max_calls:
         return EXIT_REFUSED, {
             "status": "refused",
-            "error": f"{hl_new + cp_new} new judge calls needed > --max-calls {opts.max_calls}",
+            "error": f"{hl_new + cp_new} new judge calls need --max-calls {needed} or more "
+            f"(given {opts.max_calls})",
             "mlflow_run_id": eval_run,
             **plan,
             "estimate": est,
         }
     led = ledger(runs_dir)
     ceiling = side_ceiling(sample.n)
-    over = _ledger_overrun(sample, sides, led, judge_tag(hl_spec, cp_spec), hl_store, cp_store)
+    over = _ledger_overrun(
+        sample, sides, led, judge_tag(hl_spec, cp_spec), hl_store, cp_store, backend=judge.backend
+    )
     refused = _overrun_refusal(over, opts.extra_calls, ceiling)
     if refused is not None:
         return EXIT_REFUSED, {**refused, "mlflow_run_id": eval_run, **plan, "estimate": est}
@@ -1779,18 +1781,17 @@ def _run(
             eval_run, {"extra_calls" if k == 1 else f"extra_calls.{k}": str(opts.extra_calls)}
         )
         tracker.set_tags(eval_run, {"cxv.l2.extra_calls": str(opts.extra_calls)})
-    factory = scorer_factory or default_scorer(deps)
-    hl_scorer = factory(hl_spec, hl_store, opts.batch)
-    cp_scorer = factory(cp_spec, cp_store, opts.batch)
+    factory = scorer_factory or default_scorer(deps, judge)
+    hl_scorer = factory(hl_spec, hl_store)
+    cp_scorer = factory(cp_spec, cp_store)
     remaining = opts.max_calls
-    mode: Literal["sync", "batch"] = "batch" if opts.batch else "sync"
     hl_all, cp_all = _all_items(sample, sides)
     foreign = sum(hl_store.foreign_backend(it) for it in hl_all) + sum(
         cp_store.foreign_backend(it) for it in cp_all
     )
     if foreign:
         log(
-            f"WARNING gate L2: {foreign} stored verdicts from a non-gate backend (or none "
+            f"WARNING gate L2: {foreign} stored verdicts from another backend (or none "
             "recorded) are skipped and judged again: the gate store is polluted"
         )
     hl_todo = [it for it in hl_all if hl_store.get(it) is None]
@@ -1801,11 +1802,15 @@ def _run(
             scores, usage, observers, remaining = _judge_sides(
                 sample, cand, base, hl_scorer, cp_scorer, hl_spec, cp_spec, led,
                 ceiling + opts.extra_calls,
-                remaining, mode, model, meta, sink, prior, state_path, hl_store, cp_store,
+                remaining, meta, sink, prior, state_path, hl_store, cp_store,
                 hl_todo, cp_todo,
             )  # fmt: skip
     except select_l2.CapExceeded as exc:
         return _ledger_stop(tracker, eval_run, prior, state_path, exc)
+    except JudgeLimitReached as exc:
+        with suppress(Exception):
+            tracker.set_tags(eval_run, {"cxv.l2.status": PAUSED})
+        return EXIT_ERROR, {**select_l2.paused(exc), "pass": None, "mlflow_run_id": eval_run}
     outstanding = sum(hl_store.stored_untraced(it) for it in hl_all) + sum(
         cp_store.stored_untraced(it) for it in cp_all
     )
@@ -1860,6 +1865,7 @@ def _ledger_overrun(
     hl: JudgeStore | None,
     cp: JudgeStore | None,
     *,
+    backend: str,
     at_ceiling_only: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Per judged side: calls made under its ledger key, new calls this run (items with no
@@ -1874,13 +1880,14 @@ def _ledger_overrun(
     for gs in sides:
         key = gs.ledger_key(sample, judge)
         made = led.made(key)
-        if at_ceiling_only and made < ceiling:
+        if at_ceiling_only and made + select_l2.worst_calls(backend) <= ceiling:
             continue
         if not gs.present:
             new = 3 * sample.n
             out[gs.side.role] = {
                 "ledger_key": key, "made": made, "new": new, "exact": False,
-                "ceiling": ceiling, "extra_calls_needed": max(0, made + new - ceiling),
+                "ceiling": ceiling,
+                "extra_calls_needed": max(0, made + calls_needed(new, backend) - ceiling),
             }  # fmt: skip
             continue
         hl_items = [
@@ -1898,7 +1905,7 @@ def _ledger_overrun(
             "new": new,
             "exact": True,
             "ceiling": ceiling,
-            "extra_calls_needed": max(0, made + new - ceiling),
+            "extra_calls_needed": max(0, made + calls_needed(new, backend) - ceiling),
         }
     return out
 
@@ -1938,8 +1945,6 @@ def _judge_sides(
     led: select_l2.CallLedger,
     ceiling: int,
     remaining: int,
-    mode: Literal["sync", "batch"],
-    model: str,
     meta: Mapping[str, Any],
     sink: RecordingSink,
     prior: dict[str, Any],
@@ -1956,14 +1961,15 @@ def _judge_sides(
     usage: dict[str, Any] = {"per_side": {}}
     scores: dict[str, SideScores] = {}
     obs_hl = JudgeObserver(
-        model=model, backend="anthropic", rubric_sha=meta["hl_system_sha256"],
+        model=meta["model"], backend=meta["backend"], rubric_sha=meta["hl_system_sha256"],
         sample=1.0, sink=sink, prefix="l2.hl",
     )  # fmt: skip
     obs_cp = JudgeObserver(
-        model=model, backend="anthropic", rubric_sha=meta["cp_system_sha256"],
+        model=meta["model"], backend=meta["backend"], rubric_sha=meta["cp_system_sha256"],
         sample=1.0, sink=sink, prefix="l2.cp",
     )  # fmt: skip
     observers = [obs_hl, obs_cp]
+    worst = select_l2.worst_calls(meta["backend"])
     try:
         for name, gs in (("cand", cand), ("base", base)):
             if gs is None:
@@ -1972,14 +1978,15 @@ def _judge_sides(
             cap = ceiling  # the side ceiling plus --extra-calls (never raised automatically)
             side_usage: dict[str, Any] = {"ledger_key": key, "ceiling": cap}
             # a trace export that failed turns tracing off (judge_trace): judge nothing more,
-            # the rest stays unrun (retryable) and the result incomplete. So does a used-up
-            # --max-calls budget (retries can spend it), which never reaches the ledger check:
-            # a CapExceeded below is always the side's ledger ceiling.
-            if obs_hl.sink is not None and remaining > 0:
+            # the rest stays unrun (retryable) and the result incomplete. So does a --max-calls
+            # budget with no room for one more item (retries can spend it), unless every verdict
+            # is stored: a CapExceeded below is always the side's ledger ceiling.
+            hl_items = [it for _, _, it in select_l2._items(hl_pairs(sample, gs))]
+            if obs_hl.sink is not None and (remaining >= worst or _all_stored(hl_items, hl_store)):
                 judging = select_l2.judge_pairs(
                     hl_pairs(sample, gs), hl_scorer, led, key, observer=obs_hl,
                     item_budget=2 * sample.n,
-                    ceiling=min(cap, led.made(key) + remaining), mode=mode,
+                    ceiling=min(cap, led.made(key) + remaining),
                 )  # fmt: skip
                 remaining -= judging.calls
                 hl_res = {r.item_id: r for r in judging.results}
@@ -1989,10 +1996,11 @@ def _judge_sides(
                 stop = select_l2.Answer(reason=why, retryable=True)
                 hl_res = {pid: select_l2.PairResult(pid, stop, stop) for pid in sample.ids}
             cps = cp_items(sample, gs)
-            if obs_cp.sink is not None and remaining > 0:
+            cp_all = _unique([it for _, it in cps])
+            if obs_cp.sink is not None and (remaining >= worst or _all_stored(cp_all, cp_store)):
                 run = select_l2.run_items(
-                    _unique([it for _, it in cps]), cp_scorer, led, key, observer=obs_cp,
-                    ceiling=min(cap, led.made(key) + remaining), mode=mode,
+                    cp_all, cp_scorer, led, key, observer=obs_cp,
+                    ceiling=min(cap, led.made(key) + remaining),
                 )  # fmt: skip
                 remaining -= run.calls
                 cp_res = {
@@ -2020,6 +2028,10 @@ def _judge_sides(
         prior["judge"] = _pinned(meta)
         _save(state_path, prior)
     return scores, usage, observers, remaining
+
+
+def _all_stored(items: Sequence[JudgeItem], store: JudgeStore) -> bool:
+    return all(store.get(it) is not None for it in items)
 
 
 def _ledger_stop(
@@ -2105,29 +2117,21 @@ def build_report(
             + " (owner question Q5)"
         )
     cp = {name: cp_aggregate(sc.cp) for name, sc in (("cand", c_sc), ("base", b_sc)) if sc}
-    calls = sum(o.calls for o in observers)
-    traced = sum(o.traces for o in observers)
-    tok = Usage(
-        input_tokens=sum(o.input_tokens for o in observers),
-        output_tokens=sum(o.output_tokens for o in observers),
-    )
+    per_judge = [u[j] for u in usage["per_side"].values() for j in ("hl", "cp") if j in u]
     totals = {
-        "calls": calls,
-        "traced": traced,
+        "calls": sum(int(u["calls"]) for u in per_judge),
+        "verdicts": sum(o.calls for o in observers),
+        "traced": sum(o.traces for o in observers),
         "untraced_total": untraced_total,
-        "items_stored": sum(
-            int(u.get(j, {}).get("items_stored", 0))
-            for u in usage["per_side"].values()
-            for j in ("hl", "cp")
-        ),
+        "items_stored": sum(int(u["items_stored"]) for u in per_judge),
         "max_calls": opts.max_calls,
         "budget_left": remaining,
         "ceiling_per_side": side_ceiling(sample.n),
         "extra_calls": opts.extra_calls,
         "ceiling_per_side_this_run": side_ceiling(sample.n) + opts.extra_calls,
-        "input_tokens": tok.input_tokens,
-        "output_tokens": tok.output_tokens,
-        "usd": cost_usd(tok, str(meta["model"]), batch=opts.batch),
+        "input_tokens": sum(o.input_tokens for o in observers),
+        "output_tokens": sum(o.output_tokens for o in observers),
+        "thinking_tokens": sum(o.thinking_tokens for o in observers),
     }
     decoding = dataclasses.asdict(opts.decoding)
     return {
@@ -2190,7 +2194,7 @@ def _create_eval_run(
     cand: GateSide,
     base: GateSide | None,
     cand_train: select.Side | None,
-    model: str,
+    judge: JudgeConfig,
 ) -> str:
     tags = {
         **context_tags(),
@@ -2202,8 +2206,8 @@ def _create_eval_run(
         "cxv.l2.pass": "not_evaluated",
         "cxv.decoding": opts.decoding.tag or "greedy",
         "cxv.l2.reply_view": opts.reply_view,
-        "cxv.judge.backend": "anthropic",
-        "cxv.judge.model": model,
+        "cxv.judge.backend": judge.backend,
+        "cxv.judge.model": judge.model,
         "cxv.judge.hl_system_sha256": select_l2.system_sha256(),
         "cxv.judge.cp_system_sha256": cp_system_sha256(),
         "cxv.l2.baseline_kind": base.kind if base else "none",
@@ -2238,7 +2242,6 @@ def _create_eval_run(
             "sample_sha256": sample.sha256,
             "candidate": cand.identity[:500],
             "baseline": (base.identity if base else "none")[:500],
-            "judge_mode": "batch" if opts.batch else "sync",
             "stock_superiority": str(opts.stock_superiority).lower(),
             "drop_rule_vs_stock": str(opts.drop_rule_vs_stock).lower(),
         },

@@ -13,7 +13,7 @@ from typer.testing import CliRunner
 from cx_voice import cli
 from cx_voice.cli import app
 from cx_voice.common.tracking import Tracker
-from cx_voice.eval import gate_l2
+from cx_voice.eval import select_l2
 from cx_voice.train.run import RunDeps
 
 runner = CliRunner()
@@ -26,9 +26,9 @@ def _wire(deps: RunDeps, tracker: Tracker, monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(cli, "_mem_gate", lambda *a, **k: None)
 
     def boom(*a: object, **k: object) -> None:
-        raise AssertionError("the CLI reached the real judge client")
+        raise AssertionError("the CLI reached the real judge")
 
-    monkeypatch.setattr(gate_l2, "make_client", boom)
+    monkeypatch.setattr(select_l2, "make_judge", boom)
     make_run(deps, tracker, CAND)
 
 
@@ -56,10 +56,10 @@ def test_judge_without_max_calls_is_refused_with_the_estimate(
 
 def test_dry_run_and_options_reach_the_run(eval_file: Path, deps: RunDeps) -> None:
     code, out = invoke("--candidate", CAND, "--baseline", "base", "--eval", str(eval_file),
-                       "--n", "6", "--seed", "7", "--sync", "--dry-run",
+                       "--n", "6", "--seed", "7", "--dry-run",
                        "--no-stock-superiority", "--no-drop-rule-vs-stock")  # fmt: skip
     assert code == 0 and out["status"] == "dry_run"
-    assert out["sample"]["sample_seed"] == 7 and out["estimate"]["batch"] is False
+    assert out["sample"]["sample_seed"] == 7 and out["estimate"]["backend"] == "claude_cli"
     assert out["rules"]["stock_superiority"] is False
     assert out["rules"]["drop_rule_vs_stock"] is False
     assert out["baseline_kind"] == "stock" and out["baseline"] == "base:Qwen/Qwen3.5-4B@abc"

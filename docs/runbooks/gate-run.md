@@ -10,7 +10,7 @@ The gate collects evidence and decides; it runs no GPU job and no judge call. Pr
 4. `drift.py plan --base` / `score` (baseline `base`); the report names C's adapter.
 5. `eval ifeval --run C` and `eval ifeval --run C --base`.
 6. `brand_swap score ... --champion-*` with K's replies (`--brand-swap-report`).
-7. `cxv eval l2` for C (`--l2-run`; greedy, raw replies, pinned eval file, baseline the stock base model or K) and a complete, passing `cxv eval calibrate` of the same judge and prompt version (`--calibration-run`). The calibration covers the pairwise human-likeness judge only; the correctness and policy rubric is not calibrated yet.
+7. `cxv eval l2` for C (`--l2-run`; greedy, raw replies, pinned eval file, baseline the stock base model or K) and a complete, passing `cxv eval calibrate` of the same judge and prompt version (`--calibration-run`). The calibration covers the pairwise human-likeness judge only; the correctness and policy rubric is not calibrated yet. The gate report names the calibration's label source: with AI labels (`ai:claude_cli:<model>`) a passing calibration shows consistency between models, not agreement with people.
 
 ## Run
 
