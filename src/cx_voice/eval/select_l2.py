@@ -51,24 +51,25 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal
 
-import anthropic
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from cx_voice.common.config import JudgeConfig
 from cx_voice.common.judge import (
     CLI_BACKEND,
     DEFAULT_EFFORT,
-    Judge,
     JudgeError,
     JudgeItem,
     JudgeSpec,
     JudgeStore,
-    Mode,
     Scorer,
     Verdict,
-    make_client,
 )
-from cx_voice.common.judge_cli import DEFAULT_CONCURRENCY, DEFAULT_TIMEOUT_S, ClaudeCliJudge
+from cx_voice.common.judge_cli import (
+    DEFAULT_CONCURRENCY,
+    DEFAULT_TIMEOUT_S,
+    ClaudeCliJudge,
+    JudgeLimitReached,
+)
 from cx_voice.common.judge_cli import MAX_ATTEMPTS as CLI_MAX_ATTEMPTS
 from cx_voice.common.judge_trace import JudgeObserver
 
@@ -125,6 +126,16 @@ class PairwiseVerdict(BaseModel):
 
 class CapExceeded(JudgeError):
     """The item budget or the call ceiling refuses the run before any call."""
+
+
+def paused(exc: JudgeLimitReached) -> dict[str, Any]:
+    """The result of a run a Claude usage limit stopped: never a pass, resumed by a re-run."""
+    return {
+        "status": "paused_usage_limit",
+        "reset": exc.reset,
+        "error": str(exc),
+        "hint": "re-run the same command after the reset; stored verdicts are kept",
+    }
 
 
 # --- prompt ----------------------------------------------------------------------------------
@@ -220,8 +231,8 @@ def renders_like_v1(*replies: str) -> bool:
 
 
 def build_spec(judge: JudgeConfig, system: str | None = None) -> JudgeSpec:
-    if judge.backend not in ("anthropic", CLI_BACKEND):
-        raise JudgeError("selection L2 judge backend must be 'anthropic' or 'claude_cli'")
+    if judge.backend != CLI_BACKEND:
+        raise JudgeError("the L2 judge backend must be 'claude_cli' (owner decision 2026-12-25)")
     if judge.model == "none":
         raise JudgeError("selection L2 needs a real judge model: set CXV_JUDGE_MODEL")
     return JudgeSpec(
@@ -238,23 +249,31 @@ def store_dir(runs_dir: Path, spec: JudgeSpec) -> Path:
     return runs_dir / "eval-select" / ("judge-" + spec.digest())
 
 
+def worst_calls(backend: str) -> int:
+    """Real calls one judge item can cost: ``claude_cli`` tries an item ``MAX_ATTEMPTS`` times."""
+    return CLI_MAX_ATTEMPTS if backend == CLI_BACKEND else 1
+
+
 def make_judge(
     judge: JudgeConfig,
     runs_dir: Path,
     *,
-    client: anthropic.Anthropic | None = None,
+    spec: JudgeSpec | None = None,
+    store: JudgeStore | None = None,
     concurrency: int = DEFAULT_CONCURRENCY,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     claude: str = "claude",
 ) -> Scorer:
-    """The judge with its resumable store (``scorer.store``) under ``eval-select/``."""
-    spec = build_spec(judge)
-    store = JudgeStore(store_dir(runs_dir, spec), spec)
-    if judge.backend == CLI_BACKEND:
-        return ClaudeCliJudge(
-            spec, store=store, concurrency=concurrency, timeout_s=timeout_s, claude=claude
-        )
-    return Judge(client or make_client(), spec, store=store)
+    """The judge with its resumable store (``scorer.store``). Default: the pairwise spec and its
+    store under ``eval-select/``; the gate, the calibration and its labels pass their own. An
+    answer that does not name its model is never a verdict (``require_model``)."""
+    spec = spec or build_spec(judge)
+    if store is None:
+        store = JudgeStore(store_dir(runs_dir, spec), spec)
+    return ClaudeCliJudge(
+        spec, store=store, concurrency=concurrency, timeout_s=timeout_s, claude=claude,
+        require_model=True,
+    )  # fmt: skip
 
 
 class CallLedger:
@@ -479,7 +498,6 @@ def run_items(
     *,
     observer: JudgeObserver,
     ceiling: int,
-    mode: Mode = "sync",
 ) -> ItemRun:
     """Judge ``items`` under the ledger ``key``: never more than ``ceiling`` real invocations
     for that key across runs, every call traced.
@@ -490,8 +508,7 @@ def run_items(
     that worst case and reconciled to the real count in a ``finally`` (a usage-limit pause, a
     login error or a crash gives back what was not used; only a SIGKILL leaves an over-count).
     Items left when the next chunk could pass the ceiling stay unjudged (``capped``). Refuses
-    before any call when the ceiling leaves no room for one item. ``mode`` is the scorer's run
-    mode (``sync``, or ``batch`` for the Message Batches API).
+    before any call when the ceiling leaves no room for one item.
     """
     if observer.sample < 1.0 or observer.sink is None:
         raise JudgeError("L2 traces every call: the observer needs a sink and sample 1.0")
@@ -499,7 +516,7 @@ def run_items(
     if spec is not None and spec.batch_size != 1:
         raise JudgeError("L2 needs batch_size 1 (one call per judge item)")
     store: JudgeStore | None = getattr(scorer, "store", None)
-    worst = CLI_MAX_ATTEMPTS if isinstance(scorer, ClaudeCliJudge) else 1
+    worst = worst_calls(str(getattr(scorer, "backend", "")))
     digest = spec.digest() if spec is not None else None
     previous = getattr(scorer, "observer", None)
     if hasattr(scorer, "observer"):
@@ -529,7 +546,7 @@ def run_items(
                 ledger.add(key, k * worst, digest)
                 before, snap = observer.calls, _snapshot(scorer)
                 try:
-                    got = scorer.run(chunk, mode=mode)
+                    got = scorer.run(chunk, mode="sync")
                     verdicts |= got
                     judged += sum(1 for it in chunk if it.custom_id in got)
                 finally:
@@ -556,7 +573,6 @@ def judge_pairs(
     item_budget: int = ITEM_BUDGET,
     ceiling: int = CALL_CEILING,
     prompt_version: int = PROMPT_VERSION,
-    mode: Mode = "sync",
 ) -> Judging:
     """Both orders of every pair: at most ``item_budget`` items, never more than ``ceiling`` real
     invocations for the ledger key ``candidate`` (the comparison) across runs (:func:`run_items`).
@@ -581,7 +597,6 @@ def judge_pairs(
         candidate,
         observer=observer,
         ceiling=ceiling,
-        mode=mode,
     )
     answers: dict[tuple[str, str], Answer] = {}
     for p, order, it in plan:
@@ -760,6 +775,8 @@ __all__ = [
     "load_system",
     "sign_test_p",
     "make_judge",
+    "paused",
     "run_items",
     "system_sha256",
+    "worst_calls",
 ]

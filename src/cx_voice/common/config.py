@@ -526,12 +526,14 @@ class L2Thresholds(ConfigModel):
     min_pairs: int = Field(gt=0)
 
     @model_validator(mode="after")
-    def _judge_not_claude_cli(self) -> L2Thresholds:
-        if self.judge.backend == "claude_cli":
+    def _judge_is_claude_cli(self) -> L2Thresholds:
+        if self.judge.backend != "claude_cli":
             raise ValueError(
-                "l2.judge.backend 'claude_cli' is for the data scorer only; gates use "
-                "'anthropic' or 'openai_compatible' (docs/adr/016-claude-cli-judge.md)"
+                f"l2.judge.backend {self.judge.backend!r}: gates judge with 'claude_cli', the "
+                "Claude subscription, never an API key (docs/adr/016-claude-cli-judge.md)"
             )
+        if self.judge.batch_size != 1:
+            raise ValueError("l2.judge.batch_size must be 1: one call per verdict")
         return self
 
 

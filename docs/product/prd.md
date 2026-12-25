@@ -80,7 +80,7 @@ Priority: **M** = must for Phase −1, **S** = should, **C** = could.
 |---|---|---|
 | FR-E1 | L1 automated checks: slop rate, length, markdown rate, PII canaries, tool-call validity, IFEval regression | M |
 | FR-E2 | L2 pairwise judge (Claude by default; any OpenAI-compatible endpoint allowed), both orders, logged to MLflow traces | M |
-| FR-E3 | Judge calibration against human labels: kappa and position-bias report | S |
+| FR-E3 | Judge calibration against labels: kappa and position-bias report that names the label source (AI-made until people label; owner decision 2026-12-25) | S |
 | FR-E4 | Gate command compares candidate with champion and sets the `candidate` alias only on pass | M |
 | FR-E5 | Thresholds live in a config file changed only by reviewed pull request | M |
 

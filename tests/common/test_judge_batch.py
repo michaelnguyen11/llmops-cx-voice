@@ -37,7 +37,10 @@ def _on_path(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(judge_cli.shutil, "which", lambda name: f"/usr/bin/{name}")
 
 
-def spec(size: int = 1, model: str = "claude-opus-5-5") -> JudgeSpec:
+MODEL = "claude-opus-5-5"
+
+
+def spec(size: int = 1, model: str = MODEL) -> JudgeSpec:
     return JudgeSpec(model, "RUBRIC TEXT", SCHEMA, Out, batch_size=size)
 
 
@@ -326,14 +329,14 @@ def refusal(is_error: bool = True) -> str:
 
 
 def test_refusal_envelope_is_classified_by_stop_reason_or_text() -> None:
-    by_reason = judge_cli.parse_envelope(refusal(), Out)
+    by_reason = judge_cli.parse_envelope(refusal(), Out, MODEL)
     assert by_reason.kind == "refused" and by_reason.detail == "refused"
     text_only = judge_cli.parse_envelope(
-        envelope(is_error=True, structured_output=None, result=REFUSAL_TEXT), Out
+        envelope(is_error=True, structured_output=None, result=REFUSAL_TEXT), Out, MODEL
     )
     assert text_only.kind == "refused"
     assert by_reason.usage.output_tokens == 0
-    flag_only = judge_cli.parse_envelope(refusal(is_error=False), Out)
+    flag_only = judge_cli.parse_envelope(refusal(is_error=False), Out, MODEL)
     assert flag_only.kind == "refused"
 
 
@@ -341,14 +344,14 @@ def test_limit_and_auth_win_over_refusal_stop_reason() -> None:
     limit = envelope(
         is_error=True, stop_reason="refusal", api_error="rate_limit", structured_output=None
     )
-    assert judge_cli.parse_envelope(limit, Out).kind == "limit"
+    assert judge_cli.parse_envelope(limit, Out, MODEL).kind == "limit"
     auth = envelope(
         is_error=True,
         stop_reason="refusal",
         api_error="authentication_failed",
         structured_output=None,
     )
-    assert judge_cli.parse_envelope(auth, Out).kind == "auth"
+    assert judge_cli.parse_envelope(auth, Out, MODEL).kind == "auth"
 
 
 def test_single_refusal_is_stored_unscored_without_retry(tmp_path: Path) -> None:

@@ -210,8 +210,9 @@ def make_grounded_judge(
     store = JudgeStore(runs_dir / "eval-grounded" / ("judge-" + spec.digest()), spec)
     if judge.backend == CLI_BACKEND:
         return ClaudeCliJudge(
-            spec, store=store, concurrency=concurrency, timeout_s=timeout_s, claude=claude
-        )
+            spec, store=store, concurrency=concurrency, timeout_s=timeout_s, claude=claude,
+            require_model=True,
+        )  # fmt: skip
     return Judge(client or make_client(), spec, store=store)
 
 

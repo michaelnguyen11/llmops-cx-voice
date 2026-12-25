@@ -7,16 +7,18 @@ Pure tests: no network, no queue, no MLflow (the end-to-end run is in
 from __future__ import annotations
 
 import json
+import subprocess
 from collections.abc import Sequence
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from pydantic import ValidationError
 
 from cx_voice.common.config import L2Thresholds
-from cx_voice.common.judge import JudgeItem, Verdict
+from cx_voice.common.judge import JudgeItem, JudgeSpec
+from cx_voice.common.judge import Verdict as _Verdict
+from cx_voice.common.judge_cli import ClaudeCliJudge
 from cx_voice.eval import gate_l2 as g
 from cx_voice.eval import select_l2
 from cx_voice.eval.select_l2 import Answer, PairResult
@@ -26,9 +28,21 @@ HL_SYSTEM_SHA256 = "ac335d12e92bf7ce3a87916036c1a7a0e56f21a3a6d4829e9213a40a0e59
 pairwise verdicts and any calibration on them stay valid only while this holds."""
 
 
+BACKEND = "claude_cli"
+
+
+def Verdict(*a: Any, **kw: Any) -> _Verdict:
+    """A verdict of the gate judge's backend, unless the test names another."""
+    return _Verdict(*a, **{"backend": BACKEND, **kw})
+
+
+def _gate_store(root: Path, spec: JudgeSpec) -> g.GateJudgeStore:
+    return g.GateJudgeStore(root, spec, BACKEND)
+
+
 def l2cfg(**kw: Any) -> L2Thresholds:
     base = {
-        "judge": {"backend": "anthropic", "model": "claude-test"},
+        "judge": {"backend": "claude_cli", "model": "claude-test"},
         "human_likeness_ci": 0.95,
         "correctness_drop_max": 0.0,
         "policy_drop_max": 0.0,
@@ -147,20 +161,20 @@ def test_cp_score_maps_failures() -> None:
 
 
 def _store(tmp_path: Path) -> g.GateJudgeStore:
-    return g.GateJudgeStore(tmp_path / "judge-x", g.build_cp_spec("claude-test"))
+    return _gate_store(tmp_path / "judge-x", g.build_cp_spec("claude-test"))
 
 
-def test_gate_store_refuses_to_write_a_claude_cli_verdict(tmp_path: Path) -> None:
+def test_gate_store_refuses_to_write_a_verdict_of_another_backend(tmp_path: Path) -> None:
     store = _store(tmp_path)
-    with pytest.raises(g.GateStoreError, match="claude_cli"):
-        store.put("sha", Verdict("c1", cp(), backend="claude_cli"))
-    store.put("sha", Verdict("c2", cp()))  # anthropic: kept, with its backend recorded
+    with pytest.raises(g.GateStoreError, match="anthropic"):
+        store.put("sha", Verdict("c1", cp(), backend="anthropic"))
+    store.put("sha", Verdict("c2", cp()))  # the gate's backend: kept, and recorded
     row = json.loads((tmp_path / "judge-x" / "verdicts.jsonl").read_text())
-    assert row["backend"] == "anthropic"
+    assert row["backend"] == BACKEND
 
 
-@pytest.mark.parametrize("backend", ["claude_cli", None])
-def test_gate_store_never_serves_a_claude_cli_or_unrecorded_verdict(
+@pytest.mark.parametrize("backend", ["anthropic", None])
+def test_gate_store_never_serves_a_foreign_or_unrecorded_verdict(
     tmp_path: Path, backend: str | None
 ) -> None:
     """Never a hit, even when traced.json lists the exact row."""
@@ -180,19 +194,19 @@ def test_gate_store_never_serves_a_claude_cli_or_unrecorded_verdict(
     assert store.get(item) is None and store.stored_untraced(item)
 
 
-def test_gate_store_serves_an_api_verdict_only_once_traced(tmp_path: Path) -> None:
+def test_gate_store_serves_a_verdict_only_once_traced(tmp_path: Path) -> None:
     store = _store(tmp_path)
     item = JudgeItem("c1", "text")
     store.put(item.content_sha, Verdict("c1", cp()))
     assert _store(tmp_path).get(item) is None  # stored, never traced: a miss
     store.save_traced(["c1"])
     hit = _store(tmp_path).get(item)
-    assert hit is not None and hit.backend == "anthropic"
+    assert hit is not None and hit.backend == BACKEND
 
 
 def test_a_plain_store_verdict_is_a_miss_until_a_gate_run_traces_it(tmp_path: Path) -> None:
-    """What ``cxv eval calibrate`` writes into the gate store (a plain JudgeStore, anthropic,
-    no trace record) is never reused by the gate; once a gate run judges and traces the item
+    """What a plain JudgeStore writes into the gate store (no trace record) is never reused by
+    the gate; once a gate run judges and traces the item
     it is a hit. A row rewritten after it was traced is a miss again."""
     from cx_voice.common.judge import JudgeStore
 
@@ -200,18 +214,18 @@ def test_a_plain_store_verdict_is_a_miss_until_a_gate_run_traces_it(tmp_path: Pa
     root = tmp_path / "judge-x"
     item = JudgeItem("c1", "text")
     JudgeStore(root, spec).put(item.content_sha, Verdict("c1", cp(correctness=2)))
-    gate = g.GateJudgeStore(root, spec)
+    gate = _gate_store(root, spec)
     assert gate.get(item) is None and gate.stored_untraced(item)
     gate.put(item.content_sha, Verdict("c1", cp(correctness=4)))  # the gate run's own call
     gate.save_traced(["c1"])  # its trace export was accepted
-    hit = g.GateJudgeStore(root, spec).get(item)
+    hit = _gate_store(root, spec).get(item)
     assert hit is not None and hit.payload is not None and hit.payload["correctness"] == 4
     JudgeStore(root, spec).put(item.content_sha, Verdict("c1", cp(correctness=1)))
-    assert g.GateJudgeStore(root, spec).get(item) is None
+    assert _gate_store(root, spec).get(item) is None
 
 
 def test_gate_dirs_are_isolated_from_selection(tmp_path: Path) -> None:
-    spec = g.build_hl_spec("claude-test")
+    spec = select_l2.build_spec(l2cfg().judge)
     assert g.store_dir(tmp_path, spec).parent == tmp_path / "eval-gate"
     assert select_l2.store_dir(tmp_path, spec) != g.store_dir(tmp_path, spec)
     assert g.ledger(tmp_path).path == tmp_path / "eval-gate" / "calls.json"
@@ -488,42 +502,16 @@ def test_l2_metrics_and_summary() -> None:
         "hard_flags": [],
         "human_likeness": {"cand": {"win_rate": 0.4}, "base": {"win_rate": 0.4}},
         "correctness_policy": {"cand": {"correctness_mean": 4.0, "policy_mean": 5.0}},
-        "usage": {"totals": {"calls": 3, "usd": None}},
+        "usage": {"totals": {"calls": 3}},
     }
     m = g.l2_metrics(report)
     assert m["l2.hl.drop"] == 0.0 and m["l2.hl.drop_ci_lo"] == 0.0 and m["l2.pass.overall"] == 1.0
     assert m["l2.hl.cand.win_rate"] == 0.4 and m["l2.corr.cand.mean"] == 4.0
-    assert m["l2.usage.calls"] == 3.0 and "l2.usage.usd" not in m
+    assert m["l2.usage.calls"] == 3.0
     assert m["l2.n_paired"] == 12.0 and m["l2.pass.corr"] == 1.0
 
 
-# --- the real Judge (batch) through run_items ---------------------------------------------------
-
-
-class _Batches:
-    def __init__(self) -> None:
-        self.requests: list[dict[str, Any]] = []
-
-    def create(self, requests: list[dict[str, Any]]) -> Any:
-        self.requests = list(requests)
-        return SimpleNamespace(id="batch-1")
-
-    def retrieve(self, batch_id: str) -> Any:
-        return SimpleNamespace(processing_status="ended")
-
-    def results(self, batch_id: str) -> list[Any]:
-        text = json.dumps(cp(correctness=3))
-        msg = SimpleNamespace(
-            stop_reason="end_turn",
-            content=[SimpleNamespace(type="text", text=text)],
-            usage=SimpleNamespace(input_tokens=100, output_tokens=20),
-        )
-        return [
-            SimpleNamespace(
-                custom_id=r["custom_id"], result=SimpleNamespace(type="succeeded", message=msg)
-            )
-            for r in self.requests
-        ]
+# --- the CLI judge through run_items -------------------------------------------------------------
 
 
 class _Sink:
@@ -534,47 +522,75 @@ class _Sink:
         self.ids.append(kw["inputs"]["custom_id"])
 
 
-def test_real_judge_batch_through_run_items_reconciles_the_ledger(tmp_path: Path) -> None:
-    from cx_voice.common.judge import Judge
+def _cli(spec: JudgeSpec, store: g.GateJudgeStore, bad_first: bool) -> ClaudeCliJudge:
+    """The real CLI judge with a fake ``claude``; its first answer can break the schema."""
+    answers = [{"not": "a verdict"}] if bad_first else []
+
+    def claude(argv: Sequence[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        if argv[1] == "--version":
+            out: Any = "2.1.337 (Claude Code)"
+        elif argv[1:3] == ["auth", "status"]:
+            auth = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty"}
+            out = json.dumps(auth)
+        else:
+            answer = answers.pop() if answers else cp(correctness=3)
+            usage = {"input_tokens": 10, "output_tokens": 30}
+            out = json.dumps(
+                {"type": "result", "subtype": "success", "is_error": False, "result": "",
+                 "structured_output": answer, "usage": usage}
+            )  # fmt: skip
+        return subprocess.CompletedProcess([], 0, out, "")
+
+    return ClaudeCliJudge(spec, store=store, concurrency=1, runner=claude)
+
+
+def test_cli_judge_through_run_items_reconciles_the_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two real calls for an item that is retried: the ledger holds the real count, and the last
+    item needs room for its retry."""
+    from cx_voice.common import judge_cli
     from cx_voice.common.judge_trace import JudgeObserver
 
+    monkeypatch.setattr(judge_cli.shutil, "which", lambda name: f"/usr/bin/{name}")
     spec = g.build_cp_spec("claude-opus-5-5")
-    store = g.GateJudgeStore(tmp_path / "judge-cp", spec)
-    batches = _Batches()
-    client = SimpleNamespace(messages=SimpleNamespace(batches=batches))
-    judge = Judge(client, spec, store=store, sleep=lambda _s: None)  # type: ignore[arg-type]
+    store = _gate_store(tmp_path / "judge-cp", spec)
+    judge = _cli(spec, store, bad_first=True)
     items = [JudgeItem(g.cp_custom_id(f"x:{i}#1", f"r{i}"), f"text {i}") for i in range(3)]
     led = g.ledger(tmp_path)
     sink = _Sink()
-    obs = JudgeObserver(model="m", backend="anthropic", rubric_sha="s", sample=1.0, sink=sink)
-    run = select_l2.run_items(items, judge, led, "k", observer=obs, ceiling=10, mode="batch")
-    assert run.calls == 3 and run.items_judged == 3 and led.made("k") == 3
-    assert sorted(sink.ids) == sorted(it.custom_id for it in items) and obs.traces == 3
-    assert all(v.batch and v.backend == "anthropic" for v in run.verdicts.values())
+    obs = JudgeObserver(model="m", backend=BACKEND, rubric_sha="s", sample=1.0, sink=sink)
+    run = select_l2.run_items(items, judge, led, "k", observer=obs, ceiling=10)
+    assert run.calls == 4 and run.items_judged == 3 and led.made("k") == 4
+    assert set(sink.ids) == {it.custom_id for it in items}
+    assert all(v.backend == BACKEND for v in run.verdicts.values())
     assert g.cp_score(run.verdicts[items[0].custom_id]).correctness == 3
     assert all(store.get(it) is None for it in items)  # not recorded as traced yet
     store.save_traced(sink.ids)
-    again = select_l2.run_items(items, judge, led, "k", observer=obs, ceiling=10, mode="batch")
-    assert again.calls == 0 and again.items_stored == 3 and led.made("k") == 3
+    again = select_l2.run_items(items, judge, led, "k", observer=obs, ceiling=10)
+    assert again.calls == 0 and again.items_stored == 3 and led.made("k") == 4
     with pytest.raises(select_l2.CapExceeded):
-        select_l2.run_items(
-            [JudgeItem("cnew", "t")], judge, led, "k", observer=obs, ceiling=3, mode="batch"
-        )
+        select_l2.run_items([JudgeItem("cnew", "t")], judge, led, "k", observer=obs, ceiling=5)
+
+
+def test_calls_needed_leaves_room_for_one_retry() -> None:
+    assert g.calls_needed(0, BACKEND) == 0
+    assert g.calls_needed(960, BACKEND) == 961 and g.calls_needed(960, "anthropic") == 960
 
 
 def test_traced_ids_merge_across_stores_sharing_a_directory(tmp_path: Path) -> None:
     """Two gate runs on one store: neither save drops the other's entries (merged under a
     lock); an id with no stored row is not recorded."""
     spec = g.build_cp_spec("claude-opus-5-5")
-    a = g.GateJudgeStore(tmp_path / "judge-cp", spec)
-    b = g.GateJudgeStore(tmp_path / "judge-cp", spec)
+    a = _gate_store(tmp_path / "judge-cp", spec)
+    b = _gate_store(tmp_path / "judge-cp", spec)
     for store, cid in ((a, "cx"), (b, "cy")):
         store.put("sha", Verdict(cid, cp()))
     b.save_traced(["cy", "cmissing"])
     a.save_traced(["cx"])  # a never saw cy: the file keeps it
     path = tmp_path / "judge-cp" / g.TRACED_FILE
     assert sorted(json.loads(path.read_text())) == ["cx", "cy"]
-    fresh = g.GateJudgeStore(tmp_path / "judge-cp", spec)
+    fresh = _gate_store(tmp_path / "judge-cp", spec)
     assert fresh.get(JudgeItem("cx", "t")) is None  # content sha differs from "sha"
     assert set(fresh.traced) == {"cx", "cy"}
 
@@ -588,11 +604,11 @@ def test_a_retryable_rejudge_never_vouches_for_a_stale_row(tmp_path: Path) -> No
     root = tmp_path / "judge-x"
     item = JudgeItem("c1", "text")
     JudgeStore(root, spec).put(item.content_sha, Verdict("c1", cp(correctness=2)))
-    gate = g.GateJudgeStore(root, spec)
+    gate = _gate_store(root, spec)
     assert gate.get(item) is None and not gate.foreign_backend(item)
     gate.put(item.content_sha, Verdict("c1", None, "rate_limited", retryable=True))
     gate.confirmed = {"c1"}  # the sink accepted the trace of the failed call
     assert gate.get(item) is None and gate.written == {}
     gate.save_traced(["c1"])
     assert not (root / g.TRACED_FILE).exists()
-    assert g.GateJudgeStore(root, spec).get(item) is None
+    assert _gate_store(root, spec).get(item) is None

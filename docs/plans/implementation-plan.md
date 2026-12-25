@@ -43,7 +43,7 @@ gantt
 | M1 Dataset | `cx-voice-data:v1` (sft, opsd/voice, opsd/base, eval-v1) on the Hub; MLflow input; `approved` |
 | M2 SFT | Voice LoRA for Qwen3.5-4B via `cxv train run`; MLflow run with sample replies and lineage; no OOM |
 | M3 OPSD | Student LoRA via OPSD; KL, length and L1 drift tracked; anchor pass decided from data; candidate pushed |
-| M4 Evaluation | Stock baseline report; L1 + L2 on the candidate; calibration from ~100 human labels; `cxv gate run` sets `candidate` |
+| M4 Evaluation | Stock baseline report; L1 + L2 on the candidate; calibration from ~100 labelled pairs (AI labels, named as such); `cxv gate run` sets `candidate` |
 | M5 Serving | `cx-voice-qwen35-4b:v1` (adapter, merged, card); `cx-voice-uat` served by `swift deploy`; rollback < 5 min |
 | M6 UAT | 20 blind reviews + 20 draft edits as MLflow traces; feedback dataset exported |
 | M7 Target | Qwen4-35B-A3B loads with LoRA in the swift image; 5 OPSD steps under the watchdog; peak memory and step time recorded; `*-qwen4-35b.yaml` values set |
@@ -122,7 +122,7 @@ Owner decision (2026-12-08): remove everything from the previous setup and rebui
 |---|---|---|---|
 | 4.1 | L1 checks; replies via queued `swift infer`; IFEval via `swift eval`. Sweep selection set (`cx_voice.eval.select_set`, owner-delegated sweep) | 2.5 | In progress |
 | 4.2 | L2 pairwise judge (Claude), both orders, traces, bootstrap intervals. Sweep selection L2 (`select_l2`, `cxv eval select`). Gate L2 (`gate_l2`, `cxv eval l2`): candidate and baseline vs gold, correctness / policy rubric, joint paired bootstrap, isolated `eval-gate/` store, `--max-calls` spend guard, stock baseline report mode (ADR-022, Proposed) | 2.5 | In review (gate L2 built and tested with fakes; no real judge call yet, owner questions Q1, Q4-Q6 defaulted as options) |
-| 4.3 | Calibration: ~100 labelled pairs, kappa, position bias. `cxv eval calibrate` (`cx_voice.eval.calibrate`, runbook `judge-calibration.md`) | 1.5 | In progress: pairwise done; score calibration follows 4.2 |
+| 4.3 | Calibration: ~100 labelled pairs, kappa, position bias. `cxv eval calibrate` (`cx_voice.eval.calibrate`), labels by two Claude models that are not the judge: `cxv eval calibrate-labels` (owner decision 2026-12-25; runbook `judge-calibration.md`) | 1.5 | In progress: pairwise built, not run yet; score calibration not built |
 | 4.4 | `cxv gate run`; stock Qwen3.5-4B baseline report | 1.5 | In progress: `eval/gate.py` collects evidence, decides, registers and sets `candidate` (needs the 4.2 L2 and 4.3 calibration runs to pass); the stock baseline L2 report is the 4.2 run's `baseline` identity |
 
 > Task 4.4 note: `cxv gate run` must refuse a candidate whose training run (or its parent) has `cxv.experiment_only=true`, `cxv.dataset_approved=false` or `cxv.dataset_partial=true` (tags from `cxv train run --allow-unapproved-dataset`). `Tracker.set_alias` already refuses these for all aliases; its test pins the rule until the gate lands.
@@ -174,5 +174,5 @@ Owner decision (2026-12-08): remove everything from the previous setup and rebui
 | NGC 26.09 transformers/vLLM predate Qwen4 | Install script checks; newer NGC vLLM base or a transformers upgrade within ms-swift's cap |
 | Dynamic OPSD drifts on tools/policy | L1 tool/policy checks every candidate; anchor pass or `sft_alpha` (3.2) |
 | Qwen4-35B-A3B does not fit with rollouts | FP8 or 4-bit base, lower `vllm_gpu_memory_utilization`, shorter rollouts; Megatron path; M7 decides before Phase 0 |
-| Judge disagrees with humans; data policy blocks the Claude API for real data | Calibrate in M4; `openai_compatible` backend to a local judge via `swift deploy` |
+| Judge disagrees with humans; data policy blocks the Claude API for real data | Calibrate in M4 (AI labels show consistency between models only); L3 blind human review; `openai_compatible` backend to a local judge via `swift deploy` (the L2 gate accepts only `claude_cli` today) |
 | Public data too noisy | ABCD as main voice source; tighten cleaning |

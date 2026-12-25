@@ -14,7 +14,7 @@ import yaml
 from cx_voice.common.config import load_gates
 from cx_voice.common.env import Settings
 from cx_voice.common.tracking import Tracker
-from cx_voice.eval import brand_swap, frozen_exempt, gate, ifeval
+from cx_voice.eval import brand_swap, calibrate, frozen_exempt, gate, ifeval
 from cx_voice.eval.output_filter import FILTER_VERSION, MIN_CERTIFIED_FILTER_VERSION
 from cx_voice.ops.queue import JobQueue
 from cx_voice.train.run import RunDeps
@@ -144,7 +144,7 @@ def _l2_report(adapter: Path | None = None, **over: Any) -> dict[str, Any]:
             },
         },
         "judge": {
-            "backend": "anthropic",
+            "backend": "claude_cli",
             "model": "claude-test",
             "hl_system_sha256": "hl1",
             "cp_system_sha256": "cp1",
@@ -164,12 +164,15 @@ def _l2_tags(**over: str) -> dict[str, str]:
         "cxv.train.run_id": CAND,
         "cxv.l2.complete": "true",
         "cxv.l2.pass": "true",
-        "cxv.judge.backend": "anthropic",
+        "cxv.judge.backend": "claude_cli",
         "cxv.judge.model": "claude-test",
         "cxv.judge.hl_system_sha256": "hl1",
         "cxv.judge.cp_system_sha256": "cp1",
         **over,
     }
+
+
+AI_SOURCES = "ai:claude_cli:claude-opus-4-8,ai:claude_cli:claude-sonnet-5"
 
 
 def _cal_tags(**over: str) -> dict[str, str]:
@@ -179,8 +182,9 @@ def _cal_tags(**over: str) -> dict[str, str]:
         "cxv.calibrate.pass": "true",
         "cxv.calibrate.scope": "pairwise",
         "cxv.calibrate.complete": "true",
+        "cxv.calibrate.label_source": AI_SOURCES,
         "cxv.judge.prompt_version": "2",
-        "cxv.judge.backend": "anthropic",
+        "cxv.judge.backend": "claude_cli",
         "cxv.judge.model": "claude-test",
         "cxv.judge.hl_system_sha256": "hl1",
         **over,
@@ -189,12 +193,18 @@ def _cal_tags(**over: str) -> dict[str, str]:
 
 def _cal_doc(**over: Any) -> dict[str, Any]:
     return {
-        "format": gate.CALIBRATE_FORMAT,
+        "format": calibrate.FORMAT,
         "pass": True,
-        "judge": {"backends": ["anthropic"]},
+        "judge": {"backends": {"claude_cli": 200}},
         "n_pairs": 100,
         "n_missing": 0,
-        "human": {"alpha": 0.7, "ceiling_limited": False},
+        "n_untraced": 0,
+        "label_agreement": {"alpha": 0.7, "ceiling_limited": False},
+        "labels": {
+            "kind": "ai",
+            "sources": dict(zip(("a1", "a2"), AI_SOURCES.split(","), strict=True)),
+            "meaning": calibrate.AI_MEANING,
+        },
         **over,
     }
 
@@ -702,11 +712,11 @@ def test_l2_for_another_run_refused(world: World) -> None:
     assert code == 3 and "not for" in out["error"]
 
 
-def test_l2_claude_cli_refused(world: World) -> None:
-    judge = {**_l2_report()["judge"], "backend": "claude_cli"}
-    _l2(world, _l2_report(judge=judge), **{"cxv.judge.backend": "claude_cli"})
+def test_l2_of_another_judge_backend_refused(world: World) -> None:
+    judge = {**_l2_report()["judge"], "backend": "anthropic"}
+    _l2(world, _l2_report(judge=judge), **{"cxv.judge.backend": "anthropic"})
     code, out = run(world)
-    assert code == 3 and "backend" in out["error"]
+    assert code == 3 and "thresholds.yaml" in out["error"]
 
 
 def test_l2_judge_model_differs_from_thresholds_refused(world: World) -> None:
@@ -744,7 +754,8 @@ def _cal(w: World, doc: dict[str, Any] | None = None, **tags: str) -> None:
         {"cxv.judge.model": "other"},
         {"cxv.judge.hl_system_sha256": "hl2"},
         {"cxv.judge.backend": "mixed"},
-        {"cxv.judge.backend": "claude_cli"},
+        {"cxv.judge.backend": "anthropic"},
+        {"cxv.calibrate.label_source": "human"},
     ],
 )
 def test_calibration_precondition_refused(world: World, tags: dict[str, str]) -> None:
@@ -754,11 +765,31 @@ def test_calibration_precondition_refused(world: World, tags: dict[str, str]) ->
     assert versions(world) == []
 
 
-def test_calibration_report_with_claude_cli_verdicts_refused(world: World) -> None:
-    doc = {"format": gate.CALIBRATE_FORMAT, "pass": True, "judge": {"backends": ["claude_cli"]}}
-    _cal(world, doc)
+@pytest.mark.parametrize("backends", [{"anthropic": 200}, {"anthropic": 1, "claude_cli": 199}, {}])
+def test_calibration_on_other_verdicts_refused(world: World, backends: dict[str, int]) -> None:
+    _cal(world, _cal_doc(judge={"backends": backends}))
     code, out = run(world)
-    assert code == 3 and "claude_cli" in out["error"]
+    assert code == 3 and "used verdicts of" in out["error"]
+
+
+@pytest.mark.parametrize(
+    ("labels", "tag", "why"),
+    [
+        ({}, AI_SOURCES, "no label source"),
+        ({"sources": {}}, "", "no label source"),
+        (
+            {"sources": {"a1": "ai:claude_cli:claude-test-20260101", "a2": "human"}},
+            "ai:claude_cli:claude-test-20260101,human",
+            "the judge model made the labels",
+        ),
+    ],
+)
+def test_calibration_label_source_problems_refused(
+    world: World, labels: dict[str, Any], tag: str, why: str
+) -> None:
+    _cal(world, _cal_doc(labels=labels), **{"cxv.calibrate.label_source": tag})
+    code, out = run(world)
+    assert code == 3 and why in out["error"], out
 
 
 def test_calibration_artifact_missing_not_evaluated(world: World) -> None:
@@ -900,14 +931,14 @@ def test_calibration_complete_tag_absent_refused(world: World) -> None:
     assert code == 3 and "complete" in out["error"]
 
 
-@pytest.mark.parametrize("over", [{"n_missing": 1}, {"n_pairs": 99}])
+@pytest.mark.parametrize("over", [{"n_missing": 1}, {"n_pairs": 99}, {"n_untraced": 1}])
 def test_calibration_counts_refused(world: World, over: dict[str, Any]) -> None:
     _cal(world, _cal_doc(**over))
     code, _ = run(world)
     assert code == 3
 
 
-@pytest.mark.parametrize("key", ["n_missing", "n_pairs"])
+@pytest.mark.parametrize("key", ["n_missing", "n_pairs", "n_untraced"])
 def test_calibration_counts_are_required(world: World, key: str) -> None:
     doc = _cal_doc()
     del doc[key]
@@ -917,15 +948,32 @@ def test_calibration_counts_are_required(world: World, key: str) -> None:
 
 
 def test_calibration_evidence_and_summary(world: World) -> None:
-    _cal(world, _cal_doc(human={"alpha": 0.55, "ceiling_limited": True}))
+    _cal(world, _cal_doc(label_agreement={"alpha": 0.55, "ceiling_limited": True}))
     code, out = run(world)
     assert code == 0
     ev = check(out, "calibration")["evidence"]
     assert ev["cp_calibrated"] is False
-    assert ev["human_alpha"] == 0.55 and ev["human_ceiling_limited"] is True
+    assert ev["label_alpha"] == 0.55 and ev["label_ceiling_limited"] is True
+    assert ev["label_source"] == AI_SOURCES
     report = world.tracker.load_json_artifact(out["gate_run_id"], "gate/report.json")
     summary = gate.render_summary(report)
     assert "cp_calibrated=False" in summary and "0.55" in summary
+    # AI labels are named as such wherever the gate reports them
+    assert AI_SOURCES in summary and "not agreement with people" in summary
+    assert "uman alpha" not in summary
+    data = world.tracker.client.get_run(out["gate_run_id"]).data
+    assert data.tags["cxv.gate.label_source"] == AI_SOURCES
+    assert data.params["calibration_label_source"] == AI_SOURCES
+
+
+def test_human_labels_are_still_accepted(world: World) -> None:
+    labels = {"kind": "human", "sources": {"a1": "human", "a2": "human"}, "meaning": None}
+    _cal(world, _cal_doc(labels=labels), **{"cxv.calibrate.label_source": "human"})
+    code, out = run(world)
+    assert code == 0, out
+    report = world.tracker.load_json_artifact(out["gate_run_id"], "gate/report.json")
+    summary = gate.render_summary(report)
+    assert "Label source: human;" in summary and "not agreement with people" not in summary
 
 
 def test_frozen_evidence_must_be_the_whole_file(world: World) -> None:

@@ -482,7 +482,7 @@ def eval_l2(
         typer.Option(
             min=1,
             help="Hard cap on real judge calls of this run; required for any judge call "
-            "(refused, exit 3, without it; the cost estimate is printed first)",
+            "(refused, exit 3, without it; the call estimate is printed first)",
         ),
     ] = None,
     extra_calls: Annotated[
@@ -494,11 +494,8 @@ def eval_l2(
         ),
     ] = 0,
     dry_run: Annotated[
-        bool, typer.Option("--dry-run", help="Sample and cost estimate only: no jobs, no calls")
+        bool, typer.Option("--dry-run", help="Sample and call estimate only: no jobs, no calls")
     ] = False,
-    batch: Annotated[
-        bool, typer.Option("--batch/--sync", help="Message Batches API (default) or sync calls")
-    ] = True,
     wait: Annotated[bool, typer.Option("--wait/--no-wait", help="Wait for the infer jobs")] = True,
     seed: Annotated[int, typer.Option(help="Sample seed")] = 42,
     n: Annotated[int, typer.Option("--n", min=1, help="Prompts in the sample")] = 320,
@@ -537,9 +534,11 @@ def eval_l2(
 
     Human-likeness (pairwise, both orders) and correctness / policy (1-5) per reply, a joint
     paired bootstrap of baseline - candidate, and the decision per check. Replies come from one
-    queued greedy `swift infer` per model (never regenerated). Verdicts live only under
+    queued greedy `swift infer` per model (never regenerated). The judge is `l2.judge` of
+    configs/gates/thresholds.yaml (Claude CLI, no API key). Verdicts live only under
     `$CXV_RUNS_DIR/eval-gate/`; every call is traced. Exit 0 passed / finished / submitted,
-    1 incomplete or error, 2 a gate check failed (incl. insufficient_pairs), 3 refused.
+    1 incomplete, paused by a usage limit (re-run to resume) or error, 2 a gate check failed
+    (incl. insufficient_pairs), 3 refused.
     """
     from cx_voice.eval import gate_l2
     from cx_voice.ops.hostmem import BUDGET_EVAL_SELECT_GB
@@ -553,7 +552,6 @@ def eval_l2(
         max_calls=max_calls,
         extra_calls=extra_calls,
         dry_run=dry_run,
-        batch=batch,
         wait=wait,
         seed=seed,
         n=n,
@@ -751,21 +749,17 @@ def eval_calibrate(
     store: Annotated[
         Path | None,
         typer.Option(
-            help="Judge store to read, read-only (e.g. an eval-select judge store). Default: the "
-            "gate store $CXV_RUNS_DIR/eval-gate/judge-<digest>/ for anthropic, the eval-select "
-            "store for claude_cli"
+            help="Judge store to read, read-only (e.g. the gate's eval-gate/judge-<digest>/). Only "
+            "verdicts its traced.json records count. Default: the calibration store "
+            "$CXV_RUNS_DIR/calibration/judge-<digest>/"
         ),
     ] = None,
-    judge_backend: Annotated[
-        JudgeBackendChoice,
-        typer.Option(help="The judge backend being calibrated (selects the default store)"),
-    ] = JudgeBackendChoice.anthropic,
     allow_judge_calls: Annotated[
         int,
         typer.Option(
             min=0,
-            help="Real judge calls this run may make for missing verdicts (anthropic, gate store "
-            "only; owner approval). Default 0: zero-cost, missing verdicts are reported",
+            help="Real judge calls this run may make for missing or untraced verdicts "
+            "(calibration store only). Default 0: no call, missing verdicts are reported",
         ),
     ] = 0,
     out_dir: Annotated[
@@ -773,18 +767,68 @@ def eval_calibrate(
         typer.Option(help="Local report dir (default $CXV_RUNS_DIR/calibration/calibrate-<sha8>)"),
     ] = None,
 ) -> None:
-    """Judge-human agreement and position bias of the pairwise human-likeness judge (4.3).
+    """Judge-label agreement and position bias of the pairwise human-likeness judge (4.3).
 
-    Reads stored verdicts only, unless --allow-judge-calls is given. Writes a top-level MLflow
-    eval run calibrate-<labels sha8> (calibrate/report.json, calibrate/summary.md) and the same
-    files locally. Exit 0 report written (pass or not), 1 error or incomplete, 3 refused.
+    The judge is `l2.judge` of configs/gates/thresholds.yaml. The report names the label source:
+    AI-made labels show consistency between models, not agreement with people. Reads stored
+    verdicts only, unless --allow-judge-calls is given. Writes a top-level MLflow eval run
+    calibrate-<labels sha8> (calibrate/report.json, calibrate/summary.md) and the same files
+    locally. Exit 0 report written (pass or not), 1 error, incomplete or paused by a usage
+    limit, 3 refused.
     """
     from cx_voice.eval import calibrate
 
-    opts = calibrate.CalibrateOptions(
-        labels, store, judge_backend.value, allow_judge_calls, out_dir
+    opts = calibrate.CalibrateOptions(labels, store, allow_judge_calls, out_dir)
+    deps = _train_deps(_settings())
+    code, payload = calibrate.run_calibrate(deps.settings, opts, _err, repo=deps.repo)
+    _emit(payload, code)
+
+
+@eval_app.command("calibrate-labels")
+def eval_calibrate_labels(
+    replies_dir: Annotated[
+        list[Path],
+        typer.Option(
+            help="Replies dir of `cxv eval l2` (eval-gate/sample-*/<model>) or `cxv eval select` "
+            "(eval-select/sel-*/<run>); repeatable, the pairs are drawn from them in turn"
+        ),
+    ],
+    label_model: Annotated[
+        list[str],
+        typer.Option(
+            help="Full id of a Claude model that labels; give it at least twice, all different "
+            "from each other and from the judge model"
+        ),
+    ],
+    max_calls: Annotated[
+        int | None,
+        typer.Option(min=1, help="Hard cap on real Claude calls of this run; required to label"),
+    ] = None,
+    n: Annotated[int, typer.Option("--n", help="Pairs to label (at least 100)")] = 100,
+    repeats: Annotated[
+        int, typer.Option(min=0, help="Pairs shown again in the swapped order")
+    ] = 10,
+    seed: Annotated[int, typer.Option(help="Seed of the sample and the slot orders")] = 42,
+    out: Annotated[
+        Path | None,
+        typer.Option(help="Label file (default $CXV_RUNS_DIR/calibration/labels-ai-<sha8>.jsonl)"),
+    ] = None,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Pairs and call count only: no calls")
+    ] = False,
+) -> None:
+    """AI-made labels for `cxv eval calibrate`: two Claude models label candidate-vs-gold pairs.
+
+    Every label carries its source (ai:claude_cli:<model>); they are never human labels. The
+    labellers never see a judge verdict. Exit 0 file written, 1 incomplete or paused by a usage
+    limit (re-run to resume), 3 refused.
+    """
+    from cx_voice.eval import calibrate_labels
+
+    opts = calibrate_labels.LabelOptions(
+        tuple(replies_dir), tuple(label_model), max_calls, n, repeats, seed, out, dry_run
     )
-    code, payload = calibrate.run_calibrate(_settings(), opts, _err)
+    code, payload = calibrate_labels.run_labels(_train_deps(_settings()), opts, _err)
     _emit(payload, code)
 
 
