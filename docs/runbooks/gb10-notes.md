@@ -386,12 +386,15 @@ bound GPU allocations, and the MemAvailable watchdog is the real guard.
 
 Plain SFT on the Jira data (v4) was killed twice by the memory watchdog (floor 18 GiB available):
 
-| MLflow run | Train batch × accumulation | Eval batch | Killed | GPU peak |
+| Queue job | Train batch × accumulation | Eval batch | Killed | GPU peak |
 |---|---|---|---|---|
-| 0c71a40d... | 8 × 2 | 8 | during the val eval | 84.7 GiB |
-| 5bd33c7e... | 8 × 2 | 2 | first train steps after the step-500 checkpoint | 89.4 GiB |
+| `01798175077504824972-aaae3b` | 8 × 2 | 8 | during the val eval | 84.7 GiB |
+| `01798197894556841946-9c93be` | 8 × 2 | 2 | first train steps after the step-500 checkpoint | 89.4 GiB |
 
-The second run used about 60 GiB until then, so a run that starts well proves little. ms-swift keeps
+The peaks are `job.gpu_mem_peak_gb` on the swift child runs `82197c6e4b5e414ba8787c4d39baca85` and
+`0906b300844140bda51b56a70c4c6e63` (parents `0c71a40db752498b8ae6c69125886399` and
+`5bd33c7ea62a4fdaa99cc7dc90a8489a`). The second run stayed at or below about 65 GiB until then, so a
+run that starts well proves little. ms-swift keeps
 logits from the earliest reply start in the batch to the batch's longest row
 (`swift/trainers/mixin.py:1339`), for every row, over the 248,320-token vocabulary. One row with a long
 reply, grouped with other long rows, decides the peak.
@@ -407,3 +410,8 @@ batches simulated for 40 seeds of a 2-epoch run; loss memory only (6 to 10 bytes
 So SFT trains at 4 × 4 (still 16 rows per optimizer step) and evaluates at 2. The longest batch comes
 first with `group_by_length`, but it is not the batch with the most loss positions: the first steps do
 not show the peak.
+
+Speed: 30-step probes on the older `v1` data gave about 15 s/step at 4 × 4
+(`49643f5553a74cfd8d3bd09d36de1506`, 18.5 GiB) and 18.6 s/step at 8 × 2
+(`e2ba285903dd4dbfbd45f19987c1d095`, 27.1 GiB), both without `group_by_length`. On `v4` with it, the
+average was 19.3 s/step at 8 × 2 (500 steps) and 19.0 s/step at 4 × 4 (first 200 steps).
