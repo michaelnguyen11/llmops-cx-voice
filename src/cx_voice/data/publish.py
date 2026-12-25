@@ -215,7 +215,7 @@ def _scoring_lines(result: BuildResult) -> list[str]:
         f"`resources/scorer_rubric.md`). Targets below `{result.min_score}` and turns flagged "
         "`claims_human` or `unsafe` are not used as training targets. `scored=true`.",
         "",
-        "Every reply that is a training target, a test target or a voice eval reference also "
+        "Every reply that is a target in `sft/train` or `sft/test` or a voice eval reference also "
         "passed two rounds of yes/no questions by the same judge "
         "(`resources/reply_review_rubric.md`, `resources/reply_review_strict_rubric.md`). These "
         "are AI answers; no person has checked every reply.",

@@ -13,6 +13,7 @@ from cx_voice.common.schemas import Message, SFTRow
 from cx_voice.data import format as fmt
 from cx_voice.data.review import (
     FIRST_QUESTIONS,
+    RUBRICS,
     UNREVIEWED,
     Reviewer,
     review_specs,
@@ -114,6 +115,7 @@ def test_build_drops_rejected_replies_from_every_file(tmp_path: Path) -> None:
     assert ref not in {i.id for i in ds.eval_items}
     review = res.manifest["build"]["review"]
     assert (review["train.dropped.honest_for_ai"], review["eval.dropped.honest_for_ai"]) == (2, 1)
+    assert set(res.manifest["build"]["review_rubrics"]) == set(RUBRICS)
     assert res.metrics["format.review.train.kept"] == review["train.kept"]
 
 

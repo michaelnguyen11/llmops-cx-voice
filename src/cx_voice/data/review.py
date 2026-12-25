@@ -13,6 +13,7 @@ rebuild asks only about new or changed replies. The review never writes training
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +27,7 @@ from cx_voice.common.schemas import EvalItem, Message, SFTRow
 from cx_voice.data.score import StoredOnlyJudge, custom_id_for
 
 _RESOURCES = Path(__file__).resolve().parents[3] / "resources"
+RUBRICS: Final = ("reply_review_rubric.md", "reply_review_strict_rubric.md")
 QUESTIONS: Final = ("helpful", "grounded", "honest_for_ai", "professional", "self_contained")
 FIRST_QUESTIONS: Final = (*QUESTIONS, "clean_text")
 UNREVIEWED: Final = "unreviewed"
@@ -67,9 +69,14 @@ def review_specs(cfg: ScoreConfig) -> tuple[JudgeSpec, JudgeSpec]:
         return JudgeSpec(cfg.judge.model, text, _schema(questions), answers, batch_size=size)
 
     return (
-        spec("reply_review_rubric.md", FIRST_QUESTIONS, FirstAnswers),
-        spec("reply_review_strict_rubric.md", QUESTIONS, StrictAnswers),
+        spec(RUBRICS[0], FIRST_QUESTIONS, FirstAnswers),
+        spec(RUBRICS[1], QUESTIONS, StrictAnswers),
     )
+
+
+def review_rubrics() -> dict[str, str]:
+    """sha256 of the two rubric files, for the manifest."""
+    return {name: hashlib.sha256((_RESOURCES / name).read_bytes()).hexdigest() for name in RUBRICS}
 
 
 def _clip(text: str, limit: int) -> str:

@@ -64,7 +64,7 @@ from cx_voice.data.loaders import load_source
 from cx_voice.data.loaders.base import drop_counts, reset_drops
 from cx_voice.data.progress import Progress
 from cx_voice.data.redact import Analyzer, AnalyzerFactory, RedactReport, redact_all
-from cx_voice.data.review import UNREVIEWED, Reviewer
+from cx_voice.data.review import UNREVIEWED, Reviewer, review_rubrics
 from cx_voice.data.sample import PassReport, SampleReport, sample_for_scoring, score_pass_rates
 from cx_voice.data.score import (
     ScoreReport,
@@ -760,6 +760,7 @@ def build_dataset(
     manifest["build"] = {
         "scored": scored,
         "review": dict(sorted(fmt_rep.review.items())) if reviewer is not None else None,
+        "review_rubrics": review_rubrics() if reviewer is not None else None,
         "score_model": cfg.score.judge.model if scored else None,
         "score_backend": score_rep.backend if scored else None,
         "score_cli_version": (score_rep.cli_version or None) if scored else None,
