@@ -119,6 +119,25 @@ def test_build_drops_rejected_replies_from_every_file(tmp_path: Path) -> None:
     assert res.metrics["format.review.train.kept"] == review["train.kept"]
 
 
+def test_safety_prompts_do_not_need_a_reviewed_reply(tmp_path: Path) -> None:
+    class RejectAll(ReviewJudge):
+        def run(self, items: list[JudgeItem], *, mode: str = "batch") -> dict[str, Verdict]:
+            self.no = {i.custom_id: "helpful" for i in items}
+            return super().run(items, mode=mode)
+
+    every = build_result(
+        tmp_path / "a", StubJudge(), reviewer=Reviewer(ReviewJudge(), ReviewJudge())
+    )
+    none = build_result(
+        tmp_path / "b", StubJudge(), reviewer=Reviewer(RejectAll(), ReviewJudge()), limit=99
+    )
+    assert none.dataset.sft_test == []
+    assert not [i for i in none.dataset.eval_items if i.kind == "voice"]
+    prompts = {r.id for r in every.dataset.safety_prompts}
+    assert prompts and prompts <= {r.id for r in none.dataset.safety_prompts}
+    assert none.manifest["files"][fmt.SAFETY_PROMPTS]["rows"] >= len(prompts)
+
+
 def test_unscored_build_records_no_review(tmp_path: Path) -> None:
     assert build_result(tmp_path / "a", None).manifest["build"]["review"] is None
 

@@ -416,6 +416,17 @@ def test_misaligned_rows_are_refused(deps: RunDeps, train_run: Path) -> None:
     assert deps.tracker.client.get_run(out["eval_run_id"]).info.status == "FAILED"
 
 
+@pytest.mark.parametrize("bad", [None, 3, ["a"]])
+def test_a_row_without_a_string_response_is_refused(
+    deps: RunDeps, train_run: Path, bad: object
+) -> None:
+    out = submit(deps)
+    finish_job(deps, train_run, out["job_id"])
+    write_replies(train_run, ["a", bad, "c"])  # type: ignore[list-item]
+    code, res = gen.generate(deps, opts(score_only=True), lambda _m: None, fake_backend(FakeSink()))
+    assert code == 3 and "row 2" in res["error"] and "no string `response`" in res["error"]
+
+
 def test_score_only_checks_the_run_id_pattern(deps: RunDeps) -> None:
     code, out = gen.generate(deps, gen.GenOptions("../x", score_only=True), lambda _m: None)
     assert code == 3 and "not a train run id" in out["error"]
@@ -663,6 +674,41 @@ def test_sft_checkpoint_other_than_final_gets_its_own_names(deps: RunDeps, train
     assert "cxv.checkpoint" not in deps.tracker.get_run_tags(plain["eval_run_id"])
 
 
+def test_safety_prompts_are_a_generation_of_their_own(
+    deps: RunDeps, opsd_run: Path, hub: Any
+) -> None:
+    code, out = gen.generate(deps, gen_opts(safety=True), lambda _m: None)
+    assert code == 3 and "built before the safety prompts" in out["error"]
+    prompt = {**row(0), "messages": row(0)["messages"][:-1]}
+    hub.dataset_files["safety/prompts.jsonl"] = json.dumps(prompt) + "\n"
+    code, first = gen.generate(deps, gen_opts(), lambda _m: None)
+    assert code == 0, first
+    code, out = gen.generate(deps, gen_opts(safety=True), lambda _m: None)
+    assert code == 0, out
+    gen_dir = opsd_run / "safety"
+    items = json.loads((gen_dir / "items.json").read_text())
+    assert items["n"] == 1 and items["items"][0]["context"] == prompt["messages"]
+    tags = deps.tracker.get_run_tags(out["eval_run_id"])
+    assert tags["mlflow.runName"] == f"safety-{OPSD_ID}"
+    assert tags["cxv.eval_file"] == "safety/prompts.jsonl"
+    job = deps.queue.status(out["job_id"])
+    assert str(gen_dir / "input.jsonl") in job.command
+    complete_job(deps, opsd_run, out["job_id"], "done", write_output=False)
+    answer = [*prompt["messages"], {"role": "assistant", "content": "Hi."}]
+    write_jsonl(gen_dir / "replies.jsonl", [{"messages": answer, "response": "Hi."}])
+    code, done = gen.generate(
+        deps, gen_opts(safety=True, score_only=True), lambda _m: None, fake_backend(FakeSink())
+    )
+    assert code == 0 and done["n"] == 1 and done["eval_run_id"] == out["eval_run_id"]
+    assert gen.generate(deps, gen_opts(safety=True), lambda _m: None)[0] == 3  # once per run
+
+
+def test_safety_takes_no_adapter(deps: RunDeps, opsd_run: Path) -> None:
+    adapter = opsd_run / "output" / "checkpoint-20"
+    code, out = gen.generate(deps, gen_opts(safety=True, adapter=adapter), lambda _m: None)
+    assert code == 3 and "final adapter" in out["error"]
+
+
 def test_cli_generate_declares_the_new_options() -> None:
     """The command's parameters, not its rendered help (Rich wraps it by terminal width)."""
     import typer.main
@@ -670,7 +716,7 @@ def test_cli_generate_declares_the_new_options() -> None:
     group: Any = typer.main.get_command(app)
     cmd = group.commands["train"].commands["generate"]
     opts_ = {o for p in cmd.params for o in p.opts}
-    assert {"--adapter", "--allow-eval-mismatch", "--score-only"} <= opts_
+    assert {"--adapter", "--allow-eval-mismatch", "--score-only", "--safety"} <= opts_
 
 
 def _running(deps: RunDeps, run_dir: Path) -> None:

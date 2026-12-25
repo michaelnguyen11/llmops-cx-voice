@@ -4,7 +4,7 @@
 (even a docstring) moves the key, forces a retrieve re-run and re-stamps ``called_at`` in the
 grounded rows. Pins computed on origin/main bc55d8a; schemas and KEY moved on purpose in 1.6
 (tool calls in voice histories; the ``written`` source) 1.1 (the ``jira`` source) and
-4.4 (the retail sources removed).
+4.4 (the retail sources removed; the safety prompts added).
 Offline, no build, no stage-cache read.
 """
 
@@ -34,11 +34,11 @@ FILES = {
         "2d752a33c73b9bf9cbef51abc732f800e9e401a2b1978df85debf7305276527f"
     ),
     "cx_voice.data.splits": "a455ba9c82fcc352ea6d65fe75d7f6c9fc2a0015d01c12e832996eefc5686614",
-    "cx_voice.common.schemas": "5facd0f7e5b2e93d66bbc38520a054630f3dfc227366512eb5e3c859895db15c",
+    "cx_voice.common.schemas": "1681154fdff3df749fa7575ff972a5b8fb57318b61a2687fbd4eb6d37e385f0e",
     "cx_voice.data.stage_cache": "c867b0f951f791ba76bc0c51104351add6613d52155e802d1acdf3a90d099cdb",
     "cx_voice.data.grounded": "bb1f72bb7d9c83a8f211f124259514065793181e9e5229d2285d746010c2320e",
 }
-KEY = "e7b87fb102eb1baa9b0c086c56e72f5b709bf9611ccf1719c215525f24d75ebd"
+KEY = "9e6597a3fbc9bfc76e195ca285ea73bc4ffe159aee61886a016a9fa3c5f94231"
 
 
 def test_retrieve_code_hashes_are_pinned() -> None:
