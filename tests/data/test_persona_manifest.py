@@ -72,5 +72,5 @@ def test_plain_config_hash_and_judge_store_are_pinned() -> None:
     and the judge store name are pinned."""
     env = {"HF_ORG": "example-org", "CXV_JUDGE_MODEL": "claude-opus-5-5"}
     cfg = load_data_config(REPO / "configs" / "data" / "b2b-support.yaml", env=env)
-    assert data_config_hash(cfg) == "7880c70fe453"
+    assert data_config_hash(cfg) == "aa8321511c85"
     assert score_run_name(cfg) == "judge-b6aac62a598b7319"

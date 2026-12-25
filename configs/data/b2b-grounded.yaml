@@ -36,7 +36,7 @@ data:
   split:
     by: conversation
     test: 0.05
-    eval: 0.05
+    eval: 0.15          # as in b2b-support.yaml: the same tickets stay held out
     seed: 42
   grounded:
     docs_source: multidoc2dial
