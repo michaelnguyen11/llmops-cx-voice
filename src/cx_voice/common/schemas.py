@@ -34,9 +34,6 @@ from pydantic import (
 )
 
 Source = Literal[
-    "abcd",
-    "twitter",
-    "ubuntu",
     "xlam",
     "bitext",
     "multidoc2dial",

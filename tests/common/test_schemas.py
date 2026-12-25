@@ -16,7 +16,7 @@ from cx_voice.common.schemas import (
     SFTRow,
 )
 
-LINEAGE = {"id": "abcd:1#3", "source": "abcd", "license": "MIT"}
+LINEAGE = {"id": "jira:1#3", "source": "jira", "license": "MIT"}
 USER = {"role": "user", "content": "my order never arrived"}
 AGENT = {"role": "assistant", "content": "Sorry about that, let me check."}
 
@@ -42,8 +42,8 @@ def _opsd(**kw: Any) -> dict[str, Any]:
 def test_conversation_ok() -> None:
     c = Conversation.model_validate(
         {
-            "conversation_id": "abcd:42",
-            "source": "abcd",
+            "conversation_id": "jira:42",
+            "source": "jira",
             "license": "MIT",
             "language": "en",
             "turns": [{"role": "customer", "text": "hi"}, {"role": "agent", "text": "hey"}],
@@ -63,7 +63,7 @@ def test_jira_is_a_source() -> None:
     assert Conversation.model_validate(row).source == "jira"
     assert SFTRow.model_validate(_sft(id="jira:SERVER-42#1", source="jira")).source == "jira"
     with pytest.raises(ValidationError):
-        Conversation.model_validate({**row, "conversation_id": "abcd:42"})  # prefix != source
+        Conversation.model_validate({**row, "conversation_id": "written:42"})  # prefix != source
 
 
 def test_written_is_a_source() -> None:
@@ -76,7 +76,7 @@ def test_written_is_a_source() -> None:
 @pytest.mark.parametrize(
     "patch",
     [
-        {"conversation_id": "twitter:42"},  # prefix != source
+        {"conversation_id": "written:42"},  # prefix != source
         {"conversation_id": "42"},
         {"source": "reddit"},
         {"language": "eng"},
@@ -87,8 +87,8 @@ def test_written_is_a_source() -> None:
 )
 def test_conversation_rejects(patch: dict[str, Any]) -> None:
     base = {
-        "conversation_id": "abcd:42",
-        "source": "abcd",
+        "conversation_id": "jira:42",
+        "source": "jira",
         "license": "MIT",
         "language": "en",
         "turns": [{"role": "customer", "text": "hi"}],
@@ -301,7 +301,7 @@ TOOL_ITEM = {
 
 def test_eval_items() -> None:
     item = EvalItem.model_validate(EVAL)
-    assert (item.source, item.license, item.tools) == ("abcd", "MIT", None)
+    assert (item.source, item.license, item.tools) == ("jira", "MIT", None)
     tool = EvalItem.model_validate(TOOL_ITEM)
     assert tool.tools == [TOOL]
     dumped = tool.model_dump(mode="json", exclude_none=True)
@@ -323,7 +323,7 @@ def test_eval_items() -> None:
         ({"source": None}, "source"),
         ({"source": "reddit"}, "source"),
         ({"license": ""}, "at least 1 character"),
-        ({"source": "twitter"}, "must start with 'twitter:'"),
+        ({"source": "written"}, "must start with 'written:'"),
         ({"tools": [TOOL]}, "tools is required for tool items"),  # voice item with tools
         ({"turn_scores": {}}, "Extra inputs"),
     ],

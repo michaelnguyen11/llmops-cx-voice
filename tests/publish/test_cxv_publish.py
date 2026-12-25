@@ -199,7 +199,7 @@ def test_card_content(deps: PublishDeps, hub: FakeHub) -> None:
     assert card.startswith("---\n") and "base_model: Qwen/Qwen3.5-4B" in card
     assert FILTER_VERSION in card and "ADR-020" in card
     assert "never claims to be human" in card
-    assert "Internal use only" in card and "twitter: unknown" in card
+    assert "Internal use only" in card and "written: unknown" in card
     assert (
         "Thinking is off" in card
         and f"gate certified with filter of-7; served behind output filter {FILTER_VERSION} "

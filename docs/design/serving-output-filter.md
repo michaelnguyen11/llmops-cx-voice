@@ -287,7 +287,7 @@ Added checks:
 
 `tests/eval/test_output_filter.py`:
 
-1. Clean replies (sample of v3h `sft/test` B2B slice gold, grounded fixtures): `changed=False`,
+1. Clean replies (sample of `sft/test` gold, grounded fixtures): `changed=False`,
    byte-identical.
 2. Secret asks: every positive case of `tests/eval/test_secret_ask.py` → template present, no
    `secret_ask` left, template inserted once; every negative case unchanged.

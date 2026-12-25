@@ -1,5 +1,5 @@
 {
-  "config_hash": "8fbbec298dc7",
+  "config_hash": "185755a9fdbe",
   "conversations": {
     "by_split_role": {
       "eval": {
@@ -20,23 +20,23 @@
     },
     "by_split_source": {
       "eval": {
-        "abcd": 3,
         "bitext": 3,
-        "twitter": 1,
+        "jira": 3,
+        "written": 1,
         "xlam": 5
       },
       "test": {
-        "abcd": 2,
         "bitext": 3,
-        "twitter": 1,
-        "ubuntu": 2,
+        "jira": 2,
+        "multidoc2dial": 2,
+        "written": 1,
         "xlam": 3
       },
       "train": {
-        "abcd": 1,
         "bitext": 6,
-        "twitter": 2,
-        "ubuntu": 2,
+        "jira": 1,
+        "multidoc2dial": 2,
+        "written": 2,
         "xlam": 8
       }
     }
@@ -47,15 +47,15 @@
       "by_kind": {
         "slop_negative": 3,
         "tool": 5,
-        "voice": 3
+        "voice": 4
       },
       "by_source": {
-        "abcd": 3,
         "bitext": 3,
+        "jira": 4,
         "xlam": 5
       },
-      "rows": 11,
-      "sha256": "5239bad887dfec1d1c8b4536fdf178cccb24e1837f21afc300e33df31efaee1c"
+      "rows": 12,
+      "sha256": "3f5aba3025d22c96a28ae7dc5d9029667dd965a9b4ec957d336a9585ec70913d"
     },
     "opsd/base.jsonl": {
       "by_source": {
@@ -66,44 +66,44 @@
     },
     "opsd/voice.jsonl": {
       "by_source": {
-        "abcd": 1,
-        "twitter": 3,
-        "ubuntu": 4
+        "jira": 1,
+        "multidoc2dial": 3,
+        "written": 4
       },
       "rows": 8,
-      "sha256": "3bef4e203ad670b4a8653a0bcf03ceb35cfd72fda13557c0e79e8e4447c375fb"
+      "sha256": "de9081bdb58bf600e44a717ae1db3a650160843a1792f4c12e7fa51e9002ed10"
     },
     "sft/test.jsonl": {
       "by_source": {
-        "abcd": 2,
-        "twitter": 2,
-        "ubuntu": 4
+        "jira": 3,
+        "multidoc2dial": 4,
+        "written": 2
       },
-      "rows": 8,
-      "sha256": "e6271a753c8d7ad4fb0eadd5085a54e9186ec75fdef53384080e2e0eed3ea706"
+      "rows": 9,
+      "sha256": "68f88e6664a778789384204b2a265827a904aab16b7983e5504f2217ba131eac"
     },
     "sft/train.jsonl": {
       "by_source": {
-        "abcd": 2,
-        "twitter": 4,
-        "ubuntu": 4
+        "jira": 2,
+        "multidoc2dial": 4,
+        "written": 4
       },
       "rows": 10,
-      "sha256": "27a8879d856d8a6b4c28f280139570594c05d908a04cd0699cf35339a7046f31"
+      "sha256": "686e00cd76947e08ed7c071ba493ef7b01b932b253e8e0ba6a92f9bb617125b7"
     }
   },
   "licenses": {
-    "abcd": [
-      "MIT"
-    ],
     "bitext": [
       "CDLA-Sharing-1.0"
     ],
-    "twitter": [
-      "CC-BY-NC-SA-4.0"
+    "jira": [
+      "MIT"
     ],
-    "ubuntu": [
+    "multidoc2dial": [
       "unknown"
+    ],
+    "written": [
+      "CC-BY-NC-SA-4.0"
     ],
     "xlam": [
       "CC-BY-4.0"
@@ -135,10 +135,10 @@
     }
   },
   "roles": {
-    "abcd": "voice",
     "bitext": "negative",
-    "twitter": "voice",
-    "ubuntu": "voice",
+    "jira": "voice",
+    "multidoc2dial": "voice",
+    "written": "voice",
     "xlam": "base"
   },
   "seed": 42,

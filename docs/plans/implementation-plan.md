@@ -88,14 +88,13 @@ Owner decision (2026-12-08): remove everything from the previous setup and rebui
 ### M1 Dataset pipeline
 | # | Task | Est. | Status |
 |---|---|---|---|
-| 1.1 | Loaders: ABCD, Twitter, Ubuntu, xLAM, Bitext → Conversation | 3 | Done |
+| 1.1 | Loaders: Jira, xLAM, Bitext, MultiDoc2Dial → Conversation | 3 | Done |
 | 1.2 | Cleaning rules | 1 | Done |
 | 1.3 | Presidio redaction with surrogates + entity report | 1.5 | Done |
 | 1.4 | De-macro: template match + MinHash | 1 | Done |
 | 1.5 | Scorer via the judge client (Claude by default) | 1 | Done |
 | 1.6 | Format to ms-swift JSONL (sft, opsd/voice with `teacher_prompt`, opsd/base with `tools`, eval); split by conversation | 1.5 | Done |
-| 1.6b | Secret-ask cleaning of the grounded rows (`variants._abcd_candidates`; after #166: 11 asking `multidoc2dial` targets and 248 asking histories across grounded train and test). Must land before any grounded training on v3j or later (follow-up of #165) | 0.5 | Done (PR #168) |
-| 1.6c | Regenerate the B2B eval slice with the v3j detector (`b2b-slice-3`, follow-up of #165) | 0.25 | Done (PR #166) |
+| 1.6b | Secret-ask cleaning of the grounded rows (`variants._secret_reason`; after #166: 11 asking `multidoc2dial` targets and 248 asking histories across grounded train and test). Must land before any grounded training on v3j or later (follow-up of #165) | 0.5 | Done (PR #168) |
 | 1.7 | Publish to Hub with tag + card; MLflow input; `cxv data approve`. Refuse to publish `eval-vE` if the Hub tag exists with a different file `sha256` (spec 2.4, ADR-015); log `student_system_sha256` from the manifest | 1 | Done |
 
 ### M2 SFT (ms-swift)
@@ -175,4 +174,4 @@ Owner decision (2026-12-08): remove everything from the previous setup and rebui
 | Dynamic OPSD drifts on tools/policy | L1 tool/policy checks every candidate; anchor pass or `sft_alpha` (3.2) |
 | Qwen4-35B-A3B does not fit with rollouts | FP8 or 4-bit base, lower `vllm_gpu_memory_utilization`, shorter rollouts; Megatron path; M7 decides before Phase 0 |
 | Judge disagrees with humans; data policy blocks the Claude API for real data | Calibrate in M4 (AI labels show consistency between models only); L3 blind human review; `openai_compatible` backend to a local judge via `swift deploy` (the L2 gate accepts only `claude_cli` today) |
-| Public data too noisy | ABCD as main voice source; tighten cleaning |
+| Public data too noisy | B2B vendor tickets (Jira) as the voice source; tighten cleaning |

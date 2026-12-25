@@ -31,10 +31,10 @@ def _write(path: Path, rows: list[dict[str, Any]]) -> Path:
 
 
 def _data(tmp_path: Path) -> Path:
-    rows = [_row(f"abcd:{c}#{t}", "abcd") for c in range(80) for t in (3, 7)]
-    rows += [_row(f"twitter:{c}#1", "twitter") for c in range(15)]
-    rows += [_row(f"ubuntu:{c}#2", "ubuntu") for c in range(5)]
-    rows += [_row("abcd:999#1", "abcd", reply="  ")]  # unusable: empty reference
+    rows = [_row(f"jira:{c}#{t}", "jira") for c in range(80) for t in (3, 7)]
+    rows += [_row(f"written:{c}#1", "written") for c in range(15)]
+    rows += [_row(f"multidoc2dial:{c}#2", "multidoc2dial") for c in range(5)]
+    rows += [_row("jira:999#1", "jira", reply="  ")]  # unusable: empty reference
     return _write(tmp_path / "v3" / "sft" / "test.jsonl", rows)
 
 
@@ -53,12 +53,12 @@ def test_build_one_turn_per_conversation_stratified_deterministic(tmp_path: Path
     m1 = ss.build(src, tmp_path / "out", "v3", n=30, seed=42)
     rows, manifest = ss.load(tmp_path / "out" / m1["file"])
     assert manifest == m1 and m1["n"] == 30 == len(rows)
-    assert m1["per_source"] == {"abcd": 24, "twitter": 5, "ubuntu": 1}
-    assert m1["conversations_available"] == {"abcd": 80, "twitter": 15, "ubuntu": 5}
+    assert m1["per_source"] == {"jira": 24, "written": 4, "multidoc2dial": 2}
+    assert m1["conversations_available"] == {"jira": 80, "written": 15, "multidoc2dial": 5}
     convs = [ss.conversation_of(r["id"]) for r in rows]
     assert len(set(convs)) == len(convs)
     assert [r["id"] for r in rows] == sorted(r["id"] for r in rows)
-    assert "abcd:999#1" not in {r["id"] for r in rows}
+    assert "jira:999#1" not in {r["id"] for r in rows}
     m2 = ss.build(src, tmp_path / "out2", "v3", n=30, seed=42)
     assert m2["sha256"] == m1["sha256"]
     m3 = ss.build(src, tmp_path / "out3", "v3", n=30, seed=7)
@@ -75,7 +75,7 @@ def test_rows_are_verbatim(tmp_path: Path) -> None:
 
 
 def test_refuses_eval_files_and_tampering(tmp_path: Path) -> None:
-    ev = _write(tmp_path / "data" / "eval" / "eval-v1.jsonl", [_row("x:1#1", "abcd")])
+    ev = _write(tmp_path / "data" / "eval" / "eval-v1.jsonl", [_row("x:1#1", "jira")])
     with pytest.raises(ss.SelectionError, match="frozen eval"):
         ss.build(ev, tmp_path / "out", "v1", n=1)
     m = ss.build(_data(tmp_path), tmp_path / "out", "v3", n=5)

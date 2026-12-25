@@ -32,7 +32,7 @@ from cx_voice.data import cli_ops
 from cx_voice.data import redact as R
 
 CANARY_NAME = "Zelda Quillfeather"
-CANARY_EMAIL = "zelda.quillfeather@example.org"
+CANARY_EMAIL = "zelda.quillfeather@quill-support.net"  # not example.*: kept in technical text
 
 
 @pytest.fixture(autouse=True)
@@ -52,10 +52,10 @@ def canary_conv() -> Conversation:
     ]
     return Conversation.model_validate(
         {
-            "conversation_id": "abcd:9001",
+            "conversation_id": "jira:9001",
             "language": "en",
             "license": "MIT",
-            "source": "abcd",
+            "source": "jira",
             "turns": [{"role": r, "text": t} for r, t in turns],
         }
     )
@@ -70,7 +70,7 @@ def add_canary(monkeypatch: pytest.MonkeyPatch) -> None:
 
     def load(name: str, src: Any, limit: int | None = None) -> Any:
         rows = list(real(name, src, limit=limit))
-        return [*rows, canary_conv()] if name == "abcd" else rows
+        return [*rows, canary_conv()] if name == "jira" else rows
 
     monkeypatch.setattr(build_mod, "load_source", load)
 
@@ -104,7 +104,7 @@ def test_canary_never_reaches_mlflow(
     (run,) = runs(tracker)
     # coverage: the canary conversation was scored, so it is in the table and was sent to the judge
     table = Path(tracker.client.download_artifacts(run.info.run_id, "review_sample.json"))
-    assert "abcd:9001" in table.read_text()
+    assert "jira:9001" in table.read_text()
     assert len(traces(tracker)) > 0 and any(i.custom_id for i in stub.seen)
     blob = everything_in_mlflow(tracker, run.info.run_id)
     for secret in (CANARY_NAME, CANARY_EMAIL, "Quillfeather", "zelda.quill", "hf_secret_token"):
@@ -119,10 +119,10 @@ def test_loader_validation_error_leaves_no_row_text_in_tags(
         return [
             Conversation.model_validate(
                 {
-                    "conversation_id": "abcd:1",
+                    "conversation_id": "jira:1",
                     "language": "en",
                     "license": "MIT",
-                    "source": "abcd",
+                    "source": "jira",
                     "turns": [
                         {"role": "customer", "text": CANARY_EMAIL},
                         {"role": f"robot {CANARY_EMAIL}", "text": "x"},

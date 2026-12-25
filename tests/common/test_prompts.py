@@ -196,6 +196,13 @@ def test_source_context_yaml_is_valid() -> None:
     ctx = source_context()
     brands = ctx["sources"]["jira"]["brands"]
     assert set(ctx["sources"]) == {"jira"} and set(brands) == set(PROJECTS)  # every tracker we load
+    # the display names the student is told: changing one needs a new dataset vN and eval version
+    assert brands == {
+        "MongoDB": "MongoDB",
+        "Jira": "Atlassian",
+        "JFrog": "JFrog",
+        "Sonatype": "Sonatype",
+    }
     assert all(isinstance(k, str) and isinstance(v, str) and v.strip() for k, v in brands.items())
     assert len({k.casefold() for k in brands}) == len(brands)  # case-insensitive lookup is safe
     assert SOURCE_CONTEXT_PATH.parent == REPO / "resources"
@@ -246,7 +253,7 @@ def test_template_with_bad_placeholders_is_refused(tmp_path: Path) -> None:
 
 def test_invalid_source_context_is_refused(tmp_path: Path) -> None:
     ctx = tmp_path / "c.yaml"
-    ctx.write_text("serving: {brand: X, channel: y}\nsources:\n  abcd: {brand: Z}\n")
+    ctx.write_text("serving: {brand: X, channel: y}\nsources:\n  jira: {brand: Z}\n")
     source_context.cache_clear()
     with pytest.raises(ValueError, match="channel"):
         source_context(ctx)

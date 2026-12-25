@@ -28,20 +28,20 @@ from cx_voice.data.sample import SampleReport, sample_for_scoring
 
 ROOT = Path(__file__).resolve().parents[2]
 ENV = {"HF_ORG": "acme", "CXV_JUDGE_MODEL": "claude-judge"}
-BUDGET = 1500  # below the synthetic voice turns, above abcd kept whole: the budget bites
+BUDGET = 1500  # below the synthetic voice turns, above jira kept whole: the budget bites
 # one whole and two sampled voice sources (labels of the source contract only)
 SOURCES = {
     name: SourceConfig(role="voice", hf_id="org/name", weight=weight, sample=sample)
     for name, weight, sample in (
-        ("abcd", 1.0, False),
-        ("twitter", 0.5, True),
-        ("ubuntu", 0.2, True),
+        ("jira", 1.0, False),
+        ("written", 0.5, True),
+        ("multidoc2dial", 0.2, True),
     )
 }
 
 # sha256 over the stage output (jsonl_bytes of the kept conversations, in order) and its report,
-# computed on main bc55d8a with this same test body.
-PIN = "c72b11903a1567c1d5e495e8d92bc0466505a502b60e0fcda27ece0f2e06f575"
+# with the source names above.
+PIN = "6c3290e63593eab0c794387644e4e2bf7ce075db5600a8cca18ecd0d3fe583e2"
 
 
 def _words(rng: random.Random) -> str:
@@ -70,8 +70,8 @@ def _convs(cfg: DataConfig) -> list[Conversation]:
         if src.role != "voice":
             continue
         for i in range(250):
-            # every third twitter/ubuntu conversation joins a 4-conversation dialogue group
-            dialogue = f"{name}-d{i // 4}" if name != "abcd" and i % 3 == 0 else None
+            # every third written/multidoc2dial conversation joins a 4-conversation dialogue group
+            dialogue = f"{name}-d{i // 4}" if name != "jira" and i % 3 == 0 else None
             out.append(_conv(name, i, 1 + (i * 7) % 5, dialogue))
     random.Random(7).shuffle(out)  # input order is arbitrary; output keeps it
     return out

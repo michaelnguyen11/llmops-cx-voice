@@ -44,8 +44,9 @@ ENV = {"HF_ORG": "acme", "CXV_JUDGE_MODEL": "claude-judge"}
 # "Filter fixes DM asks") moved it from 955999deead8: brand_swap.g2_serving_channel_move_max became
 # g2_filtered_serving_channel_move_max plus g2_raw_vs_champion_ci_upper_max. The task 4.4 contract
 # PR (owner decision 2026-12-25, gates judge on claude_cli only) moved it from 3b9faea8aeeb: the
-# fixture's l2.judge changed backend.
-GOLDEN_HASH = "9ae8b013bbfb"
+# fixture's l2.judge changed backend. Removing the retail sources from the ``source`` enum
+# (task 4.4) moved it from 9ae8b013bbfb: the fixture's voice source is now ``jira``.
+GOLDEN_HASH = "3594dbef0b63"
 RAW_GOLDEN_HASH = "5589b775d85f"
 
 
@@ -121,7 +122,7 @@ def test_judge_base_url_rejects_userinfo(url: str) -> None:
 def _data(**patch: Any) -> dict[str, Any]:
     d: dict[str, Any] = {
         "output_repo": "acme/cx-voice-data",
-        "sources": {"abcd": {"role": "voice", "url": "https://x.org/abcd"}},
+        "sources": {"jira": {"role": "voice", "url": "https://x.org/jira"}},
         "score": {"judge": {"backend": "anthropic", "model": "m"}},
     }
     d.update(patch)
@@ -163,13 +164,13 @@ def test_data_config_rejects(patch: dict[str, Any]) -> None:
 
 def test_score_budget_is_optional_and_off_by_default() -> None:
     cfg = DataConfig.model_validate(_data())
-    assert cfg.score.max_turns is None and not cfg.sources["abcd"].sample
+    assert cfg.score.max_turns is None and not cfg.sources["jira"].sample
     budget = {"judge": {"backend": "anthropic", "model": "m"}, "max_turns": 10}
     ok = DataConfig.model_validate(
         _data(
             score=budget,
             sources={
-                "abcd": {"role": "voice", "url": "https://x.org/abcd"},
+                "jira": {"role": "voice", "url": "https://x.org/jira"},
                 "tw": {"role": "voice", "hf_id": "a/b", "sample": True},
             },
         )
@@ -408,7 +409,7 @@ def _grounded_data(**grounded: Any) -> dict[str, Any]:
     return {
         "output_repo": "acme/data",
         "sources": {
-            "abcd": {"role": "voice", "url": "https://example.com/abcd"},
+            "jira": {"role": "voice", "url": "https://example.com/jira"},
             "xlam": {"role": "base", "hf_id": "x/xlam"},
             "multidoc2dial": {"role": "grounded", "url": "https://example.com/md2d"},
         },
@@ -471,7 +472,7 @@ def test_absent_grounded_block_keeps_the_dump_and_hash() -> None:
             {
                 **_grounded_data(),
                 "grounded": None,
-                "sources": {"abcd": {"role": "voice", "url": "https://example.com/abcd"}},
+                "sources": {"jira": {"role": "voice", "url": "https://example.com/jira"}},
             }
         )
     )
@@ -544,7 +545,7 @@ def test_oscar_rag_retriever() -> None:
             "may only narrow",
         ),
         ({"min_grounded_share": 1.5}, "min_grounded_share"),
-        ({"docs_source": "abcd"}, "role 'grounded'"),
+        ({"docs_source": "jira"}, "role 'grounded'"),
         ({"docs_source": "nope"}, "role 'grounded'"),
         ({"filler_source": "jira"}, "Extra"),
         ({"extra": 1}, "Extra"),
@@ -638,7 +639,7 @@ def test_b2b_support_config_hashes_and_store_keys_are_pinned() -> None:
     assert data_config_hash(cfg) == "f41e0f2a0cfd"
     assert config_hash(cfg) == "8bc77a9a5292"
     assert _sample_key("a" * 64, cfg) == (
-        "c1e5fd6d311efbc1244cb3643429518f28721947b5e1a04580a9733a9ed9010b"
+        "25a4111dea3e08b73ce852b1eaa90e9d16510ec2d3d0bf4b70a201774e6628cb"
     )
     assert score_run_name(cfg) == "judge-d4828ac42a866e8a"
 

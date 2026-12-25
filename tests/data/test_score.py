@@ -36,22 +36,22 @@ from cx_voice.data.score import (
 MODEL = "claude-opus-5-5"
 CFG = ScoreConfig(judge=JudgeConfig(backend="anthropic", model=MODEL), min_score=0.6)
 ROLES: dict[str, SourceRole] = {
-    "twitter": "voice",
-    "ubuntu": "voice",
+    "written": "voice",
+    "multidoc2dial": "voice",
     "xlam": "base",
     "bitext": "negative",
 }
 
 
 def conv(
-    cid: str = "twitter:1",
+    cid: str = "written:1",
     turns: Sequence[tuple[str, str]] = (
         ("customer", "my wifi drops"),
         ("agent", "Try restarting the router and tell me if it helps."),
         ("customer", "still broken"),
         ("agent", "Okay, which lights are on?"),
     ),
-    source: str = "twitter",
+    source: str = "written",
     meta: dict[str, Any] | None = None,
     actions: dict[int, dict[str, Any]] | None = None,
 ) -> Conversation:
@@ -125,7 +125,7 @@ def test_eligible_turns_skips_macro_action_empty_and_leading_agent() -> None:
 
 
 def test_only_voice_sources_are_scored_and_others_untouched() -> None:
-    voice = conv("twitter:1")
+    voice = conv("written:1")
     base = conv("xlam:1", source="xlam")
     neg = conv("bitext:1", source="bitext")
     out, judge, rep = run([voice, base, neg])
@@ -140,10 +140,10 @@ def test_only_voice_sources_are_scored_and_others_untouched() -> None:
 
 
 def test_custom_id_is_safe_stable_and_distinct() -> None:
-    a = custom_id_for("twitter:1", 1)
+    a = custom_id_for("written:1", 1)
     assert re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", a)
-    assert a == custom_id_for("twitter:1", 1)
-    assert len({a, custom_id_for("twitter:1", 3), custom_id_for("twitter:2", 1)}) == 3
+    assert a == custom_id_for("written:1", 1)
+    assert len({a, custom_id_for("written:1", 3), custom_id_for("written:2", 1)}) == 3
     assert len(custom_id_for("x:" + "y" * 500, 99999)) <= 64
 
 
@@ -273,7 +273,7 @@ def test_min_score_filter_boundary_and_context_kept() -> None:
 
 
 def test_conversation_without_surviving_target_is_reported_not_dropped() -> None:
-    out, _, rep = run([conv(), conv("twitter:2")], StubJudge(lambda t: 0.1))
+    out, _, rep = run([conv(), conv("written:2")], StubJudge(lambda t: 0.1))
     assert len(out) == 2
     assert rep.no_target_conversations == 2
     assert all(sft_target_indices(c, 0.6) == [] for c in out)
@@ -333,11 +333,11 @@ def test_unscored_turns_are_excluded_and_reported_never_crash() -> None:
 
 
 def test_input_not_mutated_and_order_kept() -> None:
-    a, b = conv("twitter:1"), conv("ubuntu:2", source="ubuntu")
+    a, b = conv("written:1"), conv("multidoc2dial:2", source="multidoc2dial")
     before = a.model_dump()
     out, _, _ = run([a, b])
     assert a.model_dump() == before
-    assert [c.conversation_id for c in out] == ["twitter:1", "ubuntu:2"]
+    assert [c.conversation_id for c in out] == ["written:1", "multidoc2dial:2"]
 
 
 def test_mode_is_passed_through() -> None:

@@ -156,7 +156,7 @@ class FakeHub:
         self.model_tags: dict[str, str] = {}
         self.dataset_tags: dict[str, str] = {"v1": DATA_SHA, "v1-approved": DATA_SHA}
         self.manifest: dict[str, Any] = {
-            "licenses": {"twitter": ["unknown"], "abcd": ["MIT"]},
+            "licenses": {"written": ["unknown"], "jira": ["MIT"]},
             "build": {"mlflow_run_id": "build-run"},
         }
         self.manifest_error: Exception | None = None

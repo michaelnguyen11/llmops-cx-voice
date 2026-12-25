@@ -29,7 +29,7 @@ def _english(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(clean_mod, "MIN_AGENT_WORDS", 0)
 
 
-def conv(*turns: tuple[str, str], source: str = "twitter") -> Conversation:
+def conv(*turns: tuple[str, str], source: str = "written") -> Conversation:
     return Conversation(
         conversation_id=f"{source}:1",
         source=source,  # type: ignore[arg-type]
@@ -248,8 +248,8 @@ def test_tool_turns_untouched_and_not_merged() -> None:
 
 def test_action_agent_turns_not_merged_with_neighbours() -> None:
     c = Conversation(
-        conversation_id="abcd:1",
-        source="abcd",
+        conversation_id="jira:1",
+        source="jira",
         license="MIT",
         language="en",
         turns=[
@@ -266,8 +266,8 @@ def test_action_agent_turns_not_merged_with_neighbours() -> None:
 
 def test_timestamp_and_meta_preserved_and_input_not_mutated() -> None:
     c = Conversation(
-        conversation_id="abcd:2",
-        source="abcd",
+        conversation_id="jira:2",
+        source="jira",
         license="MIT",
         language="en",
         intent="refund",
@@ -286,7 +286,7 @@ def test_timestamp_and_meta_preserved_and_input_not_mutated() -> None:
     assert out is not None
     assert out.turns[0].ts == "t0"
     assert out.turns[0].text == "a b\nc"
-    assert (out.intent, out.meta, out.conversation_id) == ("refund", {"k": 1}, "abcd:2")
+    assert (out.intent, out.meta, out.conversation_id) == ("refund", {"k": 1}, "jira:2")
 
 
 # --- drop reasons and roles -----------------------------------------------------------------
@@ -371,8 +371,8 @@ def test_deterministic_and_idempotent() -> None:
 
 def test_handles_kept_when_conversation_has_action_turn() -> None:
     c = Conversation(
-        conversation_id="abcd:9",
-        source="abcd",
+        conversation_id="jira:9",
+        source="jira",
         license="MIT",
         language="en",
         turns=[
@@ -389,17 +389,17 @@ def test_handles_kept_when_conversation_has_action_turn() -> None:
 
 def test_roles_by_source() -> None:
     srcs = {
-        "abcd": SourceConfig(role="voice", url="https://x.io/a"),
+        "jira": SourceConfig(role="voice", url="https://x.io/a"),
         "xlam": SourceConfig(role="base", hf_id="a/b"),
     }
-    assert roles_by_source(srcs) == {"abcd": "voice", "xlam": "base"}
+    assert roles_by_source(srcs) == {"jira": "voice", "xlam": "base"}
 
 
 def test_clean_all_and_metrics() -> None:
     good = conv(("customer", "hi @a"), ("agent", "a ^JD"), ("customer", "k"), ("agent", "b"))
     bad = conv(("customer", "hi"), ("agent", "a"))
     rep = CleanReport()
-    kept = clean_all([good, bad], CFG, roles={"twitter": "voice"}, report=rep)
+    kept = clean_all([good, bad], CFG, roles={"written": "voice"}, report=rep)
     assert len(kept) == 1
     m = rep.as_metrics()
     assert m["clean.seen"] == 2
@@ -464,7 +464,7 @@ def test_base_needs_a_customer_turn() -> None:
 
 def test_per_role_counters_in_metrics() -> None:
     rep = CleanReport()
-    roles: dict[str, Any] = {"xlam": "base", "twitter": "voice"}
+    roles: dict[str, Any] = {"xlam": "base", "written": "voice"}
     voice = conv(("customer", "hi"), ("agent", "a"))
     clean_all([xlam(), xlam(tools=[]), voice], CFG, roles=roles, report=rep)
     m = rep.as_metrics()

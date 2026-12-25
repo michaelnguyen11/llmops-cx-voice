@@ -22,9 +22,9 @@ PERSONA = Path(__file__).resolve().parents[2] / "resources" / "persona.md"
 DATA: dict[str, Any] = {
     "output_repo": "acme/cx-voice-data",
     "sources": {
-        "abcd": {"role": "voice", "url": "https://example.com/abcd", "license": "MIT"},
-        "twitter": {"role": "voice", "hf_id": "x/twitter", "license": "CC-BY-NC-SA-4.0"},
-        "ubuntu": {"role": "voice", "hf_id": "x/ubuntu", "license": "unknown"},
+        "jira": {"role": "voice", "url": "https://example.com/jira", "license": "MIT"},
+        "written": {"role": "voice", "hf_id": "x/written", "license": "CC-BY-NC-SA-4.0"},
+        "multidoc2dial": {"role": "voice", "hf_id": "x/multidoc2dial", "license": "unknown"},
         "xlam": {"role": "base", "hf_id": "x/xlam", "license": "CC-BY-4.0"},
         "bitext": {"role": "negative", "hf_id": "x/bitext", "license": "CDLA-Sharing-1.0"},
     },

@@ -135,8 +135,8 @@ def test_grounded_rows_share_one_key_set() -> None:
 
 def test_plain_rows_are_unchanged() -> None:
     plain = SFTRow(
-        id="abcd:1#1",
-        source="abcd",
+        id="jira:1#1",
+        source="jira",
         license="MIT",
         messages=[Message(role="user", content="hi"), Message(role="assistant", content="hey")],
     )

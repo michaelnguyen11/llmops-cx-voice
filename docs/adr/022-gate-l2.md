@@ -1,6 +1,6 @@
 # ADR-022: Gate L2 judge: candidate and baseline each vs gold, paired difference
 
-- **Status:** Proposed (2026-12-22); amended 2026-12-25 (judge on `claude_cli`, ADR-016 Amendment 1). Owner sign-off pending on Q1, Q4, Q5 and Q6 (below). Each of these is a recorded, overridable option of `cxv eval l2`, and the default is set out here.
+- **Status:** Proposed (2026-12-22); amended 2026-12-25 (judge on `claude_cli`, ADR-016 Amendment 1; the frozen secret-ask id list left the sample pool with the retail data). Owner sign-off pending on Q1, Q4, Q5 and Q6 (below). Each of these is a recorded, overridable option of `cxv eval l2`, and the default is set out here.
 - **Date:** 2026-12-22
 - **Serves:** task 4.2 (FR-E2; spec §1 `cxv eval l2` and §5 "Gate L2"). The calibration precondition, that `cxv gate run` refuses without a passing calibration run for the same judge digests, belongs to task 4.4 (and 4.3 for calibration) and is not part of this ADR. Builds on ADR-016 (the `claude_cli` judge).
 
@@ -70,8 +70,7 @@ The outcomes:
 - **Pool**, built in this order:
   1. voice items;
   2. minus grounded items;
-  3. minus the frozen secret-ask ids;
-  4. minus the `gold_norm v1` exclusions.
+  3. minus the `gold_norm v1` exclusions.
 - **Selection:** one turn per conversation, stratified by source, N = 320, seed 42.
 
 ### Replies (R-A4.3; Q6)

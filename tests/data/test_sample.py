@@ -31,7 +31,7 @@ from cx_voice.data.sample import (
 )
 from cx_voice.data.score import custom_id_for, eligible_turns
 
-LICENSES = {"abcd": "MIT", "twitter": "CC-BY-NC-SA-4.0", "ubuntu": "unknown"}
+LICENSES = {"jira": "MIT", "written": "CC-BY-NC-SA-4.0", "multidoc2dial": "unknown"}
 
 
 @pytest.fixture(autouse=True)
@@ -62,17 +62,17 @@ def conv(source: str, i: int, agent_turns: int, *, dialogue: str | None = None) 
 
 
 def corpus() -> list[Conversation]:
-    """abcd: 6 conversations; twitter and ubuntu: 60 each, 2-5 agent turns."""
-    out = [conv("abcd", i, 2 + i % 3) for i in range(6)]
-    for source in ("twitter", "ubuntu"):
+    """jira: 6 conversations; written and multidoc2dial: 60 each, 2-5 agent turns."""
+    out = [conv("jira", i, 2 + i % 3) for i in range(6)]
+    for source in ("written", "multidoc2dial"):
         out += [conv(source, i, 2 + i % 4) for i in range(60)]
     return out
 
 
 def cfg_with(max_turns: int | None, *, seed: int = 42, **sample: bool) -> DataConfig:
     data: dict[str, Any] = json.loads(json.dumps(DATA))
-    data["sources"]["twitter"]["weight"] = 0.5
-    data["sources"]["ubuntu"]["weight"] = 0.2
+    data["sources"]["written"]["weight"] = 0.5
+    data["sources"]["multidoc2dial"]["weight"] = 0.2
     for name, flag in sample.items():
         data["sources"][name]["sample"] = flag
     data["score"]["max_turns"] = max_turns
@@ -81,7 +81,7 @@ def cfg_with(max_turns: int | None, *, seed: int = 42, **sample: bool) -> DataCo
 
 
 def budget_cfg(max_turns: int = 120, seed: int = 42) -> DataConfig:
-    return cfg_with(max_turns, seed=seed, twitter=True, ubuntu=True)
+    return cfg_with(max_turns, seed=seed, written=True, multidoc2dial=True)
 
 
 def turns_of(convs: list[Conversation]) -> int:
@@ -126,17 +126,17 @@ def test_budget_is_respected_within_one_conversation() -> None:
         rep = SampleReport()
         out = sample_for_scoring(convs, budget_cfg(budget), rep)
         assert turns_of(out) == rep.turns_to_score <= budget
-        for name in ("twitter", "ubuntu"):
+        for name in ("written", "multidoc2dial"):
             s = rep.by_source[name]
             assert s.turns_quota is not None and s.turns_to_score <= s.turns_quota
             biggest = max(turns_of([c]) for c in convs if c.source == name)
             assert s.turns_quota - s.turns_to_score < biggest  # under by less than one conversation
 
 
-def test_abcd_is_kept_whole_and_other_roles_pass_through() -> None:
+def test_jira_is_kept_whole_and_other_roles_pass_through() -> None:
     convs = corpus() + fixture_convs()
     out = sample_for_scoring(convs, budget_cfg(60), SampleReport())
-    for source in ("abcd", "xlam", "bitext"):
+    for source in ("jira", "xlam", "bitext"):
         assert ids([c for c in out if c.source == source]) == ids(
             [c for c in convs if c.source == source]
         )
@@ -187,17 +187,17 @@ def test_budget_without_sampled_sources_is_a_ceiling() -> None:
 
 def test_whole_sources_over_budget_fail_loudly() -> None:
     convs = corpus()
-    abcd = turns_of([c for c in convs if c.source == "abcd"])
-    with pytest.raises(BudgetError, match=f"abcd {abcd}"):
-        sample_for_scoring(convs, budget_cfg(abcd - 1), SampleReport())
+    jira = turns_of([c for c in convs if c.source == "jira"])
+    with pytest.raises(BudgetError, match=f"jira {jira}"):
+        sample_for_scoring(convs, budget_cfg(jira - 1), SampleReport())
     rep = SampleReport()  # exactly the whole sources: the sampled ones get nothing
-    out = sample_for_scoring(convs, budget_cfg(abcd), rep)
-    assert {c.source for c in out} == {"abcd"} and rep.turns_to_score == abcd
+    out = sample_for_scoring(convs, budget_cfg(jira), rep)
+    assert {c.source for c in out} == {"jira"} and rep.turns_to_score == jira
 
 
 def test_dialogue_windows_are_sampled_together() -> None:
     convs = corpus()
-    group = [conv("twitter", 1000 + i, 2, dialogue="d1") for i in range(3)]
+    group = [conv("written", 1000 + i, 2, dialogue="d1") for i in range(3)]
     keys = {split_key(c) for c in group}
     assert len(keys) == 1
     for budget in range(20, 200, 10):
@@ -212,11 +212,11 @@ def test_report_counts() -> None:
     out = sample_for_scoring(convs, budget_cfg(100), rep)
     d = rep.as_dict()
     assert d["max_turns"] == 100 and d["seed"] == 42
-    abcd = d["by_source"]["abcd"]
-    assert abcd["mode"] == "whole" and abcd["turns_quota"] is None
-    assert abcd["conversations_available"] == abcd["conversations_sampled"] == 6
-    assert d["whole_turns"] == abcd["turns_eligible"] == abcd["turns_to_score"]
-    for name in ("twitter", "ubuntu"):
+    jira = d["by_source"]["jira"]
+    assert jira["mode"] == "whole" and jira["turns_quota"] is None
+    assert jira["conversations_available"] == jira["conversations_sampled"] == 6
+    assert d["whole_turns"] == jira["turns_eligible"] == jira["turns_to_score"]
+    for name in ("written", "multidoc2dial"):
         s = d["by_source"][name]
         mine = [c for c in out if c.source == name]
         assert s["mode"] == "sampled" and s["conversations_available"] == 60
@@ -225,12 +225,12 @@ def test_report_counts() -> None:
         assert s["turns_eligible"] == turns_of([c for c in convs if c.source == name])
     # weights 0.5 : 0.2 over the remainder
     rest = 100 - d["whole_turns"]
-    assert d["by_source"]["twitter"]["turns_quota"] == rest * 5 // 7
-    assert d["by_source"]["ubuntu"]["turns_quota"] == rest * 2 // 7
+    assert d["by_source"]["written"]["turns_quota"] == rest * 5 // 7
+    assert d["by_source"]["multidoc2dial"]["turns_quota"] == rest * 2 // 7
     m = rep.as_metrics()
     assert m["sample.turns_to_score"] == d["turns_to_score"]
-    assert m["sample.twitter.turns_quota"] == d["by_source"]["twitter"]["turns_quota"]
-    assert "sample.abcd.turns_quota" not in m
+    assert m["sample.written.turns_quota"] == d["by_source"]["written"]["turns_quota"]
+    assert "sample.jira.turns_quota" not in m
 
 
 # --- score store name ------------------------------------------------------------------------
@@ -255,11 +255,11 @@ def test_store_name_is_the_judge_identity_only(
     name = cli_ops.score_run_name(cfg)
     assert name == "judge-" + score_mod.build_spec(cfg.score).digest()
     same = [
-        _with(cfg, sources__twitter__weight=0.9),
+        _with(cfg, sources__written__weight=0.9),
         _with(cfg, split__seed=7),
         _with(cfg, split__eval=0.2),
         _with(cfg, score__max_turns=75_000),
-        _with(cfg, sources__ubuntu__sample=False),
+        _with(cfg, sources__multidoc2dial__sample=False),
         cfg_with(None),
         _with(cfg, clean__min_agent_turns=3, clean__drop_promo=False),
         _with(cfg, demacro__minhash_threshold=0.9),
@@ -325,13 +325,13 @@ def test_unsampled_conversations_reach_no_output(
     monkeypatch.setattr(build_mod, "score_conversations", spy)
     res = build(budget_cfg(80), tmp_path / "out", StubJudge())
     kept = ids(seen[0])
-    dropped = {f"{s}:{i}" for s in ("twitter", "ubuntu") for i in range(60)} - kept
+    dropped = {f"{s}:{i}" for s in ("written", "multidoc2dial") for i in range(60)} - kept
     assert dropped and kept
     out = _output_conversations(res)
     assert out and not (out & dropped)
-    assert {c for c in out if c.startswith(("twitter:", "ubuntu:"))} <= kept
+    assert {c for c in out if c.startswith(("written:", "multidoc2dial:"))} <= kept
     # eval is drawn from the sample like sft and opsd
-    assert any(i.id.startswith(("twitter:", "ubuntu:")) for i in res.dataset.eval_items)
+    assert any(i.id.startswith(("written:", "multidoc2dial:")) for i in res.dataset.eval_items)
     assert turns_of(seen[0]) <= 80
 
 
@@ -343,15 +343,15 @@ def test_manifest_stage_and_metrics(tmp_path: Path) -> None:
         assert cur.n_in == prev.n_out
     sample = res.manifest["build"]["sample"]
     assert sample["max_turns"] == 80 and sample["turns_to_score"] <= 80
-    assert sample["by_source"]["abcd"]["mode"] == "whole"
+    assert sample["by_source"]["jira"]["mode"] == "whole"
     on_disk = json.loads((tmp_path / "out" / "manifest.json").read_text())
     assert on_disk["build"]["sample"] == sample
     assert res.metrics["sample.turns_to_score"] == sample["turns_to_score"]
     assert res.metrics["score.eligible_turns"] == sample["turns_to_score"]  # what was sent
     assert res.stage_info["sample"]["cached"] is False
     stage = res.stages[names.index("sample")]
-    assert stage.by_source["abcd"] == 6
-    assert stage.by_source["twitter"] == sample["by_source"]["twitter"]["conversations_sampled"]
+    assert stage.by_source["jira"] == 6
+    assert stage.by_source["written"] == sample["by_source"]["written"]["conversations_sampled"]
 
 
 def test_no_budget_build_is_unchanged(tmp_path: Path) -> None:
@@ -383,7 +383,9 @@ def test_cap_change_reruns_the_sample_not_the_cached_stages(tmp_path: Path) -> N
     assert b <= 60 < 80 and a != b
     # weights and the sampled-source set are part of the key too
     reweighted = budget_cfg(80)
-    reweighted.sources["ubuntu"] = reweighted.sources["ubuntu"].model_copy(update={"weight": 0.9})
+    reweighted.sources["multidoc2dial"] = reweighted.sources["multidoc2dial"].model_copy(
+        update={"weight": 0.9}
+    )
     third = build(reweighted, out, eval_version=3)
     assert third.stage_info["sample"]["key"] != first.stage_info["sample"]["key"]
 
@@ -400,7 +402,7 @@ def test_sampled_source_counts_by_split_follow_the_sample(tmp_path: Path) -> Non
     for per_source in by_split.values():
         total.update(per_source)
     sample = res.manifest["build"]["sample"]["by_source"]
-    for name in ("abcd", "twitter", "ubuntu"):
+    for name in ("jira", "written", "multidoc2dial"):
         assert total[name] == sample[name]["conversations_sampled"]
 
 
@@ -415,31 +417,35 @@ def _scored(source: str, i: int, scores: dict[str, float], hard: list[int]) -> C
 def test_pass_rate_counts_scored_and_passed_turns() -> None:
     convs = [
         # 3 scored (one hard-flagged, never a pass even at 0.95), 1 passes at min_score 0.6
-        _scored("abcd", 0, {"1": 0.9, "3": 0.5}, [5]),
-        _scored("abcd", 1, {"1": 0.6, "7": 0.59}, []),  # 0.6 passes, 0.59 does not
-        _scored("twitter", 0, {"1": 0.1}, []),
-        conv("ubuntu", 0, 3),  # not scored (no score meta)
+        _scored("jira", 0, {"1": 0.9, "3": 0.5}, [5]),
+        _scored("jira", 1, {"1": 0.6, "7": 0.59}, []),  # 0.6 passes, 0.59 does not
+        _scored("written", 0, {"1": 0.1}, []),
+        conv("multidoc2dial", 0, 3),  # not scored (no score meta)
     ] + fixture_convs()  # xlam/bitext never count
     rep = score_pass_rates(convs, budget_cfg(75))
     d = rep.as_dict()
     assert d["min_score"] == 0.6 and d["budget_turns"] == 75
-    assert d["by_source"]["abcd"] == {"turns_scored": 5, "turns_passed": 2, "pass_rate": 0.4}
-    assert d["by_source"]["twitter"] == {"turns_scored": 1, "turns_passed": 0, "pass_rate": 0.0}
-    assert d["by_source"]["ubuntu"] == {"turns_scored": 0, "turns_passed": 0, "pass_rate": None}
-    assert set(d["by_source"]) == {"abcd", "twitter", "ubuntu"}
+    assert d["by_source"]["jira"] == {"turns_scored": 5, "turns_passed": 2, "pass_rate": 0.4}
+    assert d["by_source"]["written"] == {"turns_scored": 1, "turns_passed": 0, "pass_rate": 0.0}
+    assert d["by_source"]["multidoc2dial"] == {
+        "turns_scored": 0,
+        "turns_passed": 0,
+        "pass_rate": None,
+    }
+    assert set(d["by_source"]) == {"jira", "written", "multidoc2dial"}
     assert (d["turns_scored"], d["turns_passed"], d["pass_rate"]) == (6, 2, 0.3333)
     m = rep.as_metrics()
     assert m["score.budget_turns"] == 75
-    assert m["score.pass_rate.abcd"] == pytest.approx(0.4)
-    assert m["score.pass_rate.twitter"] == 0.0
-    assert "score.pass_rate.ubuntu" not in m  # 0/0 is not a rate
-    assert m["score.turns_scored.ubuntu"] == 0
+    assert m["score.pass_rate.jira"] == pytest.approx(0.4)
+    assert m["score.pass_rate.written"] == 0.0
+    assert "score.pass_rate.multidoc2dial" not in m  # 0/0 is not a rate
+    assert m["score.turns_scored.multidoc2dial"] == 0
     assert m["score.pass_rate"] == pytest.approx(2 / 6)
     assert "score.budget_turns" not in score_pass_rates(convs, cfg_with(None)).as_metrics()
 
 
 class SourceJudge:
-    """abcd scores 0.8, twitter 0.3, ubuntu 0.9 with its first turn flagged claims_human and
+    """jira scores 0.8, written 0.3, multidoc2dial 0.9 with its first turn flagged claims_human and
     its second one failing (no verdict payload)."""
 
     def __init__(self) -> None:
@@ -456,13 +462,13 @@ class SourceJudge:
             src = self.source[it.custom_id]
             self.sent[src] += 1
             payload: dict[str, Any] | None = {
-                "score": {"abcd": 0.8, "twitter": 0.3, "ubuntu": 0.9}[src],
+                "score": {"jira": 0.8, "written": 0.3, "multidoc2dial": 0.9}[src],
                 "reasons": "r",
                 "flags": [],
             }
-            if src == "ubuntu" and self.sent[src] == 1:
+            if src == "multidoc2dial" and self.sent[src] == 1:
                 payload = {**(payload or {}), "flags": ["claims_human"]}
-            elif src == "ubuntu" and self.sent[src] == 2:
+            elif src == "multidoc2dial" and self.sent[src] == 2:
                 payload = None
             out[it.custom_id] = Verdict(it.custom_id, payload, None if payload else "api_error")
         return out
@@ -474,23 +480,23 @@ def test_build_records_pass_rate_in_manifest_and_metrics(tmp_path: Path) -> None
     sp = res.manifest["build"]["score_pass"]
     sample = res.manifest["build"]["sample"]["by_source"]
     assert sp["budget_turns"] == 80 and sp["min_score"] == 0.6
-    for name in ("abcd", "twitter"):
+    for name in ("jira", "written"):
         assert sp["by_source"][name]["turns_scored"] == sample[name]["turns_to_score"]
         assert judge.sent[name] == sample[name]["turns_to_score"]
-    assert sp["by_source"]["abcd"]["pass_rate"] == 1.0
-    assert sp["by_source"]["twitter"]["pass_rate"] == 0.0
-    ub = sp["by_source"]["ubuntu"]
-    n = sample["ubuntu"]["turns_to_score"]
+    assert sp["by_source"]["jira"]["pass_rate"] == 1.0
+    assert sp["by_source"]["written"]["pass_rate"] == 0.0
+    ub = sp["by_source"]["multidoc2dial"]
+    n = sample["multidoc2dial"]["turns_to_score"]
     assert n >= 2
     assert ub["turns_scored"] == n - 1  # the failed call is not scored
     assert ub["turns_passed"] == n - 2  # the hard-flagged one is scored but never passes
-    assert res.metrics["score.pass_rate.twitter"] == 0.0
-    assert res.metrics["score.pass_rate.ubuntu"] == pytest.approx((n - 2) / (n - 1))
+    assert res.metrics["score.pass_rate.written"] == 0.0
+    assert res.metrics["score.pass_rate.multidoc2dial"] == pytest.approx((n - 2) / (n - 1))
     assert res.metrics["score.budget_turns"] == 80
     on_disk = json.loads((tmp_path / "out" / "manifest.json").read_text())
     assert on_disk["build"]["score_pass"] == sp
-    # no twitter row survives the filter: the set is what passes, never topped up
-    assert not any(r.source == "twitter" for r in res.dataset.sft_train + res.dataset.sft_test)
+    # no written row survives the filter: the set is what passes, never topped up
+    assert not any(r.source == "written" for r in res.dataset.sft_train + res.dataset.sft_test)
 
 
 def test_unscored_build_has_no_pass_rate(tmp_path: Path) -> None:
@@ -507,16 +513,16 @@ def test_card_shows_budget_and_pass_rate(tmp_path: Path) -> None:
     sp = res.manifest["build"]["score_pass"]
     assert "at most 80 agent turns sent to the judge" in card
     assert f"{sample['turns_to_score']} were selected" in card
-    assert "Kept whole: abcd. Sampled by whole conversation: twitter, ubuntu." in card
+    assert "Kept whole: jira. Sampled by whole conversation: multidoc2dial, written." in card
     assert "not topped up" in card
     assert "| Source | Budget | Turns to score | Scored | Passed (>= 0.6) | Pass rate |" in card
-    a = sp["by_source"]["abcd"]
+    a = sp["by_source"]["jira"]
     assert (
-        f"| abcd | whole | {sample['by_source']['abcd']['turns_to_score']} | "
+        f"| jira | whole | {sample['by_source']['jira']['turns_to_score']} | "
         f"{a['turns_scored']} | {a['turns_passed']} | 100.0% |"
     ) in card
-    t = sp["by_source"]["twitter"]
-    assert f"| twitter | sampled | {sample['by_source']['twitter']['turns_to_score']} | " in card
+    t = sp["by_source"]["written"]
+    assert f"| written | sampled | {sample['by_source']['written']['turns_to_score']} | " in card
     assert f"| {t['turns_scored']} | 0 | 0.0% |" in card
     assert "| **all** |" in card and "Pass rate = turns scored >= `min_score`" in card
     # the section sits under Scoring, before Files
@@ -533,7 +539,7 @@ def test_card_without_budget_or_scores_has_no_budget_section(tmp_path: Path) -> 
     scored = build(cfg, tmp_path / "b", StubJudge())  # scored, no budget: rates, no budget line
     card = pub.render_card(cfg, scored, "v1", git_commit="abc", git_dirty=False)
     assert "Scoring budget" not in card
-    assert "| twitter | no budget | n/a |" in card and "100.0%" in card
+    assert "| written | no budget | n/a |" in card and "100.0%" in card
 
 
 # --- weight 0 and empty sampled sources ------------------------------------------------------
@@ -541,18 +547,18 @@ def test_card_without_budget_or_scores_has_no_budget_section(tmp_path: Path) -> 
 
 def test_sampled_source_with_weight_zero_is_rejected() -> None:
     with pytest.raises(ValueError, match="weight 0"):
-        _with(budget_cfg(120), sources__twitter__weight=0.0)
+        _with(budget_cfg(120), sources__written__weight=0.0)
     with pytest.raises(ValueError, match="weight 0"):
         SourceConfig(role="voice", hf_id="a/b", weight=0.0, sample=True)
     # weight 0 stays fine on a whole source
-    assert _with(budget_cfg(120), sources__abcd__weight=0.0).sources["abcd"].weight == 0.0
+    assert _with(budget_cfg(120), sources__jira__weight=0.0).sources["jira"].weight == 0.0
 
 
 def test_empty_sampled_source_is_warned(tmp_path: Path) -> None:
-    abcd = turns_of([c for c in corpus() if c.source == "abcd"])
+    jira = turns_of([c for c in corpus() if c.source == "jira"])
     notes: list[str] = []
     res = build_dataset(
-        budget_cfg(abcd),  # exactly the whole sources: nothing left for twitter and ubuntu
+        budget_cfg(jira),  # exactly the whole sources: nothing left for written and multidoc2dial
         tmp_path / "empty",
         eval_version=1,
         analyzer=no_pii,
@@ -561,9 +567,9 @@ def test_empty_sampled_source_is_warned(tmp_path: Path) -> None:
     )
     warned = [n for n in notes if n.startswith("WARNING: sample:")]
     assert len(warned) == 2
-    assert "'twitter' ends with 0 conversations" in warned[0]
-    assert "'ubuntu' ends with 0 conversations" in warned[1]
-    assert res.manifest["build"]["sample"]["by_source"]["twitter"]["conversations_sampled"] == 0
+    assert "'multidoc2dial' ends with 0 conversations" in warned[0]
+    assert "'written' ends with 0 conversations" in warned[1]
+    assert res.manifest["build"]["sample"]["by_source"]["written"]["conversations_sampled"] == 0
     notes.clear()
     build_dataset(
         budget_cfg(80),

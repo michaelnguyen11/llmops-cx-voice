@@ -143,10 +143,6 @@ targets and chunks as the v0 build) a row grows by 51.5 characters on average an
 
 Chunks shown per grounded row: 2–4 in the approximation (mean 2.3); G.4 shows 2–5 (72% two).
 All MultiDoc2Dial agent replies with two markers: 0.07% are over 128 tokens, 0.004% over 256.
-Historical measurement (the retail, IRC and social-media sources are removed; Jira is not measured).
-Plain OPSD prompts by source (whole file, 48,838 rows): ABCD max 860, Ubuntu max 1,080, Twitter
-max 2,266 (teacher view 2,357).
-
 **Chosen.**
 
 - **The binding length is the OPSD teacher view, not the student prompt.** ms-swift resamples a
@@ -158,8 +154,7 @@ max 2,266 (teacher view 2,357).
   `tests/test_swift_configs.py`: measured teacher-view max (1,630) + `max_completion_length` ≤
   `max_length`.
 - OPSD `max_length: 4096` (unchanged from the plain config; owner decision). Measured need is
-  1,630 + 128 = 1,758, and the earlier ABCD-native `not_covered` rows (MultiDoc2Dial chunks on ABCD
-  histories, max 860) were estimated up to ~2k. With G.4's docs cap (being lowered) the theoretical bound is
+  1,630 + 128 = 1,758; Jira filler rows are not measured. With G.4's docs cap (being lowered) the theoretical bound is
   ~3.1k, so 3072 had no margin left.
 - SFT `max_length: 3072`. An SFT row over it is skipped, not fatal; the longest measured row is
   1,541. Batches pad to their longest row, so either value is a ceiling, not a per-step cost.
@@ -193,7 +188,7 @@ grounded SFT run; plain SFT on v1 peaked at 42.2 GiB with group_by_length (longe
 
 ## Expected rows
 
-Historical estimates from the G.4 pilot with ABCD filler. Now written replies fill `not_covered` and
+Historical estimates from the G.4 pilot, whose filler came from a removed source. Now written replies fill `not_covered` and
 most `small_talk`, each at most 10 times per split (ADR-018 amendment 7, with measured counts).
 
 - **Grounded, as G.4 stands: ~3.6k train rows.** `plan_counts` takes the largest N that fills

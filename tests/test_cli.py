@@ -87,8 +87,6 @@ def test_gate_run_options_are_explicit_evidence_pointers() -> None:
         "--champion",
         "--brand-swap-report",
         "--drift-report",
-        "--frozen-gen-dir",
-        "--champion-frozen-gen-dir",
         "--l2-run",
         "--calibration-run",
     } <= opts

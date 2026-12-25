@@ -2,7 +2,7 @@
 data:
   output_repo: "${HF_ORG}/cx-voice-data"
   sources:
-    abcd: {role: voice, url: "https://github.com/asappresearch/abcd"}
+    jira: {role: voice, url: "https://github.com/asappresearch/jira"}
     xlam: {role: base, hf_id: "Salesforce/xlam-function-calling-60k", license: "CC-BY-4.0"}
   score:
     judge: {backend: anthropic, model: "${CXV_JUDGE_MODEL}"}

@@ -41,9 +41,9 @@ def _items() -> list[EvalItem]:
     return [
         item("a1", public=[1]),
         item("a2", domain="ssa", reference="Renew online unless it expired [1]."),
-        item("b1", "abstain", domain="abcd"),
+        item("b1", "abstain", domain="jira"),
         item("b2", "abstain", domain="va"),
-        item("c1", "small_talk", domain="abcd"),
+        item("c1", "small_talk", domain="jira"),
     ]
 
 
@@ -103,7 +103,7 @@ def test_replies_must_cover_every_item_once(tmp_path: Path) -> None:
     missing = write_replies(tmp_path / "m.jsonl", {i: "x" for i in ids[1:]})
     with pytest.raises(PreconditionError, match="no reply"):
         load_replies(missing, ids)
-    unknown = write_replies(tmp_path / "u.jsonl", {**ok, "abcd:zzz#1": "x"})
+    unknown = write_replies(tmp_path / "u.jsonl", {**ok, "jira:zzz#1": "x"})
     with pytest.raises(PreconditionError, match="not a grounded eval item"):
         load_replies(unknown, ids)
     rows: list[dict[str, Any]] = [{"id": i, "reply": "x"} for i in ids] + [
@@ -151,7 +151,7 @@ def test_compare_flags_hard_limits_and_deltas() -> None:
     assert d["bad_link_rate"]["delta"] == 0.0
     assert not {"url_rate", "unprovenanced_url_rate", "citation_rate"} & set(d)
     assert d["abstention_accuracy"]["delta"] == 0.0
-    assert rep["by_domain"] == {"abcd": 2, "dmv": 1, "ssa": 1, "va": 1}
+    assert rep["by_domain"] == {"jira": 2, "dmv": 1, "ssa": 1, "va": 1}
 
 
 def test_compare_link_rules_flow_into_report_and_markdown() -> None:
@@ -221,7 +221,7 @@ def test_cli_ok_writes_report(files: dict[str, Path], tmp_path: Path) -> None:
     assert "All models pass the hard limits." in md
     assert str(tmp_path) not in md  # file names only, no local paths
     assert str(tmp_path) not in (tmp_path / "out" / "grounded-compare-t.json").read_text()
-    assert "### abstention_accuracy by domain" in md and "| abcd |" in md
+    assert "### abstention_accuracy by domain" in md and "| jira |" in md
     assert "## Deltas vs `plain`" in md
     data = json.loads((tmp_path / "out" / "grounded-compare-t.json").read_text())
     assert data["models"]["plain"]["l1"]["rates"]["abstention_accuracy"]["k"] == 1

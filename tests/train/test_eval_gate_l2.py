@@ -61,8 +61,8 @@ def voice(source: str, conv: int) -> dict[str, Any]:
 
 @pytest.fixture
 def eval_file(tmp_path: Path) -> Path:
-    rows = [voice("abcd", i) for i in range(10)] + [voice("twitter", i) for i in range(6)]
-    path = tmp_path / "eval" / "eval-v3.jsonl"
+    rows = [voice("jira", i) for i in range(10)] + [voice("written", i) for i in range(6)]
+    path = tmp_path / "eval" / "eval-v4.jsonl"
     path.parent.mkdir()
     path.write_text("".join(json.dumps(r) + "\n" for r in rows))
     return path
@@ -258,7 +258,7 @@ def test_dry_run_samples_and_estimates_only(
     factory = Factory()
     code, out = run(deps, opts(eval_file, dry_run=True), factory)
     assert code == 0 and out["status"] == "dry_run"
-    assert out["sample"]["n_sampled"] == N and out["sample"]["strata"] == {"abcd": 8, "twitter": 4}
+    assert out["sample"]["n_sampled"] == N and out["sample"]["strata"] == {"jira": 8, "written": 4}
     assert out["estimate"]["max_calls_needed"] == 3 * N * 2 + 1
     assert out["estimate"]["ceiling_per_side"] == 40
     assert factory.made == 0 and jobs(deps) == [] and eval_runs(tracker) == []

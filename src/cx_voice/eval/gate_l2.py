@@ -13,8 +13,7 @@ prompts of the frozen eval file, and the gate reads the **paired difference** (A
   itself (policy above 3 with a violation, below 4 without one, a hard code without policy 1,
   ...) is ``bad_verdict``.
 
-**Sample** (:func:`build_sample`): the voice items of the eval file, minus grounded items, minus
-the frozen secret-ask ids (``frozen_exempt``, kinds target / history / abcd_mention), minus the
+**Sample** (:func:`build_sample`): the voice items of the eval file, minus grounded items, minus the
 ``gold_norm v1`` exclusions, then one turn per conversation, stratified by source (proportional,
 largest remainder), ``N = 320``, seed 42, ranked by ``sha256(f"{seed}|{id}")``. The sample file
 (``$CXV_RUNS_DIR/eval-gate/sample-<sha12>/sample.jsonl``) and its sha256 are the same for every
@@ -90,7 +89,7 @@ from cx_voice.common.judge_cli import (
 from cx_voice.common.judge_trace import JudgeObserver
 from cx_voice.common.schemas import EvalItem
 from cx_voice.common.tracking import TrackingError, TrackingServerError
-from cx_voice.eval import frozen_exempt, gold_norm, select, select_l2, select_set
+from cx_voice.eval import gold_norm, select, select_l2, select_set
 from cx_voice.eval.decoding import GREEDY, Decoding
 from cx_voice.eval.output_filter import FILTER_VERSION, Grounding, filter_reply
 from cx_voice.ops.queue import DONE
@@ -141,9 +140,6 @@ PAUSED: Final = "paused_usage_limit"
 UNTRACED_STOP: Final = "tracing_lost"
 """Reason of items left unjudged after a trace export failed (retryable: the result is
 incomplete; re-run once MLflow traces again)."""
-B2B_SLICE_PATH: Final = (
-    Path(__file__).resolve().parents[3] / "resources" / "eval_slices" / "b2b-eval-v3.ids"
-)
 POWER: Final = 0.80
 SAMPLE_FILE: Final = "sample.jsonl"
 SAMPLE_MANIFEST: Final = "sample.json"
@@ -396,12 +392,6 @@ def _h(seed: int, key: str) -> str:
     return hashlib.sha256(f"{seed}|{key}".encode()).hexdigest()
 
 
-def secret_exempt_ids(path: Path = frozen_exempt.EXEMPT_PATH) -> frozenset[str]:
-    """The frozen secret-ask ids (kinds ``target``, ``history``, ``abcd_mention``)."""
-    _, ids = frozen_exempt.load(path)
-    return frozenset(i for i, why in ids.items() if why in frozen_exempt.EXEMPT_REASONS)
-
-
 @dataclass(frozen=True)
 class Sample:
     eval_file: str
@@ -489,17 +479,15 @@ def build_sample(
     eval_sha256: str,
     n: int = DEFAULT_N,
     seed: int = DEFAULT_SEED,
-    exempt: frozenset[str] | None = None,
 ) -> Sample:
     """The gate sample (R-A4.1, R-A4.2); see the module docstring. Exclusions are counted by
-    reason; ``gold_norm v1`` and the secret-ask exclusions apply before the one-turn rule, so a
-    conversation whose sampled turn is excluded can still give another turn."""
+    reason; ``gold_norm v1`` applies before the one-turn rule, so a conversation whose sampled turn
+    is excluded can still give another turn."""
     if n < 1:
         raise Refused("--n must be >= 1")
-    exempt = secret_exempt_ids() if exempt is None else exempt
     kinds: Counter[str] = Counter()
     gold_why: Counter[str] = Counter()
-    grounded = secret = 0
+    grounded = 0
     pool: list[Mapping[str, Any]] = []
     gold: dict[str, str] = {}
     for r in rows:
@@ -509,19 +497,13 @@ def build_sample(
         if any(r.get(k) is not None for k in ("rag_context", "retrieval", "expected_behavior")):
             grounded += 1
             continue
-        rid = str(r["id"])
-        if rid in exempt:
-            secret += 1
-            continue
-        text, _ = gold_norm.normalise(
-            str(r["reference"]), gold_norm.source_of(r), gold_norm.customer_text(r)
-        )
+        text, _ = gold_norm.normalise(str(r["reference"]))
         why = gold_norm.exclusion(text) or (None if text.strip() else "empty")
         if why:
             gold_why[why] += 1
             continue
         pool.append(r)
-        gold[rid] = text
+        gold[str(r["id"])] = text
     best: dict[str, Mapping[str, Any]] = {}
     for r in pool:
         conv = select_set.conversation_of(str(r["id"]))
@@ -545,8 +527,6 @@ def build_sample(
     exclusions = {
         "kind": dict(sorted(kinds.items())),
         "grounded": grounded,
-        "secret_exempt": secret,
-        "secret_exempt_rule": frozen_exempt.RULE_VERSION,
         "gold_norm": {"version": gold_norm.VERSION, **dict(sorted(gold_why.items()))},
         "other_turns_of_conversation": len(pool) - len(best),
         "not_sampled": len(best) - len(chosen),
@@ -976,38 +956,16 @@ def hard_flags(sample: Sample, scores: Mapping[str, CpScore]) -> list[dict[str, 
     return out
 
 
-def load_slice(path: Path = B2B_SLICE_PATH) -> tuple[str, frozenset[str]]:
-    sha, ids = "", set()
-    if not path.is_file():
-        return sha, frozenset()
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.startswith("# input:"):
-            sha = line.rsplit(" ", 1)[1]
-        elif line.strip() and not line.startswith("#"):
-            ids.add(line.split()[0])
-    return sha, frozenset(ids)
-
-
-def breakdown(prompts: Sequence[Prompt], eval_sha256: str) -> dict[str, Any]:
-    """Per-source and B2B-slice point drops (informative; never gate: n is too small)."""
-
-    def agg(ps: Sequence[Prompt]) -> dict[str, Any]:
-        d = _diffs(ps)
-        return {"n": len(ps), **{f"{m}_drop": _mean(d[m]) for m in METRICS}}
-
+def per_source(prompts: Sequence[Prompt]) -> dict[str, Any]:
+    """Per-source point drops (informative; never gate: n is too small)."""
     by: dict[str, list[Prompt]] = defaultdict(list)
     for p in prompts:
         by[p.source].append(p)
-    slice_sha, slice_ids = load_slice()
-    return {
-        "per_source": {s: agg(ps) for s, ps in sorted(by.items())},
-        "b2b_slice": {
-            "rule": "b2b-slice-3",
-            "slice_input_sha256": slice_sha or None,
-            "matches_eval": slice_sha == eval_sha256,
-            **agg([p for p in prompts if p.id in slice_ids]),
-        },
-    }
+    out = {}
+    for source, ps in sorted(by.items()):
+        d = _diffs(ps)
+        out[source] = {"n": len(ps), **{f"{m}_drop": _mean(d[m]) for m in METRICS}}
+    return out
 
 
 def exemplars(
@@ -1246,6 +1204,11 @@ class GateL2Options:
     decoding: Decoding = GREEDY
 
 
+def replies_digest(replies: Sequence[str]) -> str:
+    """The ``replies_sha256`` of a judged side (``cxv gate run`` checks it)."""
+    return hashlib.sha256(json.dumps(list(replies), ensure_ascii=False).encode()).hexdigest()
+
+
 @dataclass
 class GateSide:
     """One judged model: its generation side and the reply view the judge sees."""
@@ -1275,7 +1238,7 @@ class GateSide:
     def replies_sha256(self) -> str | None:
         if not self.replies:
             return None
-        return hashlib.sha256(json.dumps(self.replies, ensure_ascii=False).encode()).hexdigest()
+        return replies_digest(self.replies)
 
     def doc(self) -> dict[str, Any]:
         s = self.side
@@ -2180,7 +2143,7 @@ def build_report(
         "worst_case": worst_case(sample.ids, c_sc, b_sc),
         "correctness_policy": cp,
         "hard_flags": hard_flags(sample, c_sc.cp),
-        **breakdown(pairing.prompts, sample.eval_sha256),
+        "per_source": per_source(pairing.prompts),
         "bootstrap": {"resamples": resamples, "seed": seed, "joint": True},
         "usage": {**usage, "totals": totals},
         "warnings": warnings,

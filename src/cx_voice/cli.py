@@ -834,17 +834,17 @@ def eval_calibrate_labels(
 @gate_app.command("run")
 def gate_run(
     candidate: Annotated[str, typer.Option(help="Candidate train run id (finished, pushed)")],
-    champion: Annotated[str, typer.Option(help="Champion train run id (the comparison model)")],
+    champion: Annotated[
+        str,
+        typer.Option(
+            help="Reference model: the registry champion's train run id, or `base` (the stock base "
+            "model) while the registry has no champion"
+        ),
+    ],
     brand_swap_report: Annotated[
         Path, typer.Option(help="`brand_swap score` report JSON of the candidate, with champion")
     ],
     drift_report: Annotated[Path, typer.Option(help="`drift score` report JSON (baseline base)")],
-    frozen_gen_dir: Annotated[
-        Path, typer.Option(help="Candidate's `train generate` dir on the frozen v3h test file")
-    ],
-    champion_frozen_gen_dir: Annotated[
-        Path, typer.Option(help="Champion's generate dir on the same frozen v3h file (slop)")
-    ],
     l2_run: Annotated[str, typer.Option(help="MLflow run id of `cxv eval l2` for the candidate")],
     calibration_run: Annotated[
         str, typer.Option(help="MLflow run id of the passing `cxv eval calibrate`")
@@ -862,8 +862,6 @@ def gate_run(
         champion,
         brand_swap_report,
         drift_report,
-        frozen_gen_dir,
-        champion_frozen_gen_dir,
         l2_run,
         calibration_run,
     )

@@ -116,7 +116,7 @@ llmops-cx-voice/
 │   ├── mlflow/               # MLflow + PostgreSQL (Compose, user-level)
 │   ├── serve/                # cx-voice-serve (Compose, swift deploy)
 │   └── systemd/              # cxv-queue user unit
-├── resources/                # persona, prompts, rubrics, phrase lists, eval slices and holdouts
+├── resources/                # persona, prompts, rubrics, phrase lists
 ├── src/cx_voice/{common,data,train,eval,publish,ops}/ , cli.py
 ├── reports/                  # committed data, eval and training reports (no data or weights)
 ├── tests/                    # unit, contract (CPU); test_smoke_*.py (GB10, swift image)

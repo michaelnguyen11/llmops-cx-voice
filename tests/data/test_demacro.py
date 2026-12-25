@@ -21,8 +21,8 @@ GOLDEN = (4184647963224365819, 12665708662505718288, 2076685955711690006, 959123
 
 CFG = DemacroConfig()
 ROLES: dict[str, SourceRole] = {
-    "twitter": "voice",
-    "ubuntu": "voice",
+    "written": "voice",
+    "multidoc2dial": "voice",
     "xlam": "base",
     "bitext": "negative",
 }
@@ -33,7 +33,7 @@ LONG = (
 
 
 def conv(
-    cid: str, *turns: tuple[str, str], source: str = "twitter", meta: dict[str, Any] | None = None
+    cid: str, *turns: tuple[str, str], source: str = "written", meta: dict[str, Any] | None = None
 ) -> Conversation:
     return Conversation(
         conversation_id=f"{source}:{cid}",
@@ -90,7 +90,7 @@ def test_verbatim_and_near_verbatim_macro_marked_not_removed() -> None:
     out = run(convs, k=2, rep=rep)
     assert len(out) == 4
     assert all((c.meta or {}).get("macro_turns") == [1] for c in out)
-    assert rep.macro_turns["twitter"] == 4
+    assert rep.macro_turns["written"] == 4
     assert rep.top_templates[0][1] == 4
 
 
@@ -123,7 +123,7 @@ def test_seed_phrase_marks_voice_but_not_bitext() -> None:
     v = conv("1", ("customer", "help"), ("agent", slop), ("customer", "ok"), ("agent", "Reset it."))
     b = conv("1", ("customer", "help"), ("agent", slop), source="bitext")
     out = {c.conversation_id: c for c in run([v, b])}
-    assert out["twitter:1"].meta == {"macro_turns": [1]}
+    assert out["written:1"].meta == {"macro_turns": [1]}
     assert out["bitext:1"] == b
 
 
@@ -134,7 +134,7 @@ def test_near_duplicate_kept_once_longest_wins() -> None:
     other = conv("c", ("customer", "a different topic about billing " * 6), ("agent", "ok"))
     rep = DemacroReport()
     out = run([a, b, other], rep=rep)
-    assert ids(out) == ["twitter:b", "twitter:c"]
+    assert ids(out) == ["written:b", "written:c"]
     assert rep.dup_clusters == 1
     assert rep.dropped["near_duplicate"] == 1
 
@@ -224,7 +224,7 @@ def test_pair_below_threshold_both_kept() -> None:
     assert 0.6 <= len(ja & jb) / len(ja | jb) <= 0.7
     a = conv("a", ("customer", " ".join(a_words)), ("agent", "x"))
     b = conv("b", ("customer", " ".join(b_words)), ("agent", "x"))
-    assert sorted(ids(run([a, b]))) == ["twitter:a", "twitter:b"]
+    assert sorted(ids(run([a, b]))) == ["written:a", "written:b"]
 
 
 def _shingles_of(words: list[str]) -> set[int]:
@@ -241,7 +241,7 @@ def test_short_texts_only_exact_matches_drop() -> None:
     c = mk("c", "my wifi is down since this morning please advise")
     rep = DemacroReport()
     out = run([a, b, c], k=5, rep=rep)
-    assert ids(out) == ["twitter:a", "twitter:c"]
+    assert ids(out) == ["written:a", "written:c"]
     assert rep.dropped["exact_duplicate"] == 1
     assert rep.dropped["near_duplicate"] == 0
 

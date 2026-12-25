@@ -57,7 +57,7 @@ MIXED_MOSTLY_ES = [ES[0], ES[1], ("customer", "Thanks, I will wait for the parce
 
 
 def conv(
-    turns: list[tuple[str, str]], source: str = "twitter", actions: dict[int, Any] | None = None
+    turns: list[tuple[str, str]], source: str = "written", actions: dict[int, Any] | None = None
 ) -> Conversation:
     built = [
         Turn(role=r, text=t, action=(actions or {}).get(i))  # type: ignore[arg-type]
@@ -86,11 +86,11 @@ def test_english_conversation_is_kept() -> None:
 )
 def test_non_english_conversation_is_dropped_and_counted(turns: list[tuple[str, str]]) -> None:
     rep = CleanReport()
-    assert clean_conversation(conv(turns, source="ubuntu"), CFG, report=rep) is None
+    assert clean_conversation(conv(turns, source="multidoc2dial"), CFG, report=rep) is None
     assert rep.dropped == {DROP_NON_ENGLISH: 1}
     assert rep.by_role["voice.dropped.non_english"] == 1
-    assert rep.by_source["ubuntu.dropped.non_english"] == 1
-    assert rep.by_source["ubuntu.seen"] == 1
+    assert rep.by_source["multidoc2dial.dropped.non_english"] == 1
+    assert rep.by_source["multidoc2dial.seen"] == 1
 
 
 def test_language_is_decided_after_stripping() -> None:
@@ -162,7 +162,7 @@ def test_word_count(text: str, words: int) -> None:
 def test_one_word_agent_turn_is_kept_as_context() -> None:
     turns = [*EN, ("customer", "Great, thank you for your help today."), ("agent", "Okay.")]
     rep = CleanReport()
-    out = clean_conversation(conv(turns, source="ubuntu"), CFG, report=rep)
+    out = clean_conversation(conv(turns, source="multidoc2dial"), CFG, report=rep)
     assert out is not None and out.turns[-1].text == "Okay."
     assert not rep.dropped
 
@@ -171,10 +171,10 @@ def test_conversation_with_only_short_agent_turns_is_dropped() -> None:
     turns = [("customer", "Hello there, is anyone around?"), ("agent", "Yes."),
              ("customer", "Great, I need help with my order."), ("agent", "Sure.")]  # fmt: skip
     rep = CleanReport()
-    assert clean_conversation(conv(turns, source="ubuntu"), CFG, report=rep) is None
+    assert clean_conversation(conv(turns, source="multidoc2dial"), CFG, report=rep) is None
     assert rep.dropped == {DROP_NO_USABLE_AGENT: 1}
     assert rep.by_role["voice.dropped.no_usable_agent_turn"] == 1
-    assert rep.by_source["ubuntu.dropped.no_usable_agent_turn"] == 1
+    assert rep.by_source["multidoc2dial.dropped.no_usable_agent_turn"] == 1
 
 
 def test_is_short_target() -> None:
@@ -236,18 +236,18 @@ def test_per_source_counters_in_metrics() -> None:
     rep = CleanReport()
     clean_all(
         [
-            conv(EN, "abcd"),
-            conv(ES, "twitter"),
-            conv([EN[0], ("agent", "ok"), EN[2], ("agent", "yes")], "ubuntu"),
+            conv(EN, "jira"),
+            conv(ES, "written"),
+            conv([EN[0], ("agent", "ok"), EN[2], ("agent", "yes")], "multidoc2dial"),
         ],
         CFG,
-        roles={"abcd": "voice", "twitter": "voice", "ubuntu": "voice"},
+        roles={"jira": "voice", "written": "voice", "multidoc2dial": "voice"},
         report=rep,
     )
     m = rep.as_metrics()
-    assert m["clean.source.abcd.kept"] == 1
-    assert m["clean.source.twitter.dropped.non_english"] == 1
-    assert m["clean.source.ubuntu.dropped.no_usable_agent_turn"] == 1
+    assert m["clean.source.jira.kept"] == 1
+    assert m["clean.source.written.dropped.non_english"] == 1
+    assert m["clean.source.multidoc2dial.dropped.no_usable_agent_turn"] == 1
     assert m["clean.dropped.non_english"] == 1
 
 
@@ -271,7 +271,7 @@ def test_scorer_sft_opsd_and_eval_agree_on_short_targets() -> None:
         ("customer", "Thanks, and can you send me the tracking number as well?"),
         ("agent", "Sure"),  # 5: short
     ]
-    c = conv(turns, source="abcd")
+    c = conv(turns, source="jira")
     idx, skipped = eligible_turns(c)
     assert idx == [3] and skipped["short_target"] == 2
     rep = FormatReport()
@@ -279,21 +279,21 @@ def test_scorer_sft_opsd_and_eval_agree_on_short_targets() -> None:
     assert [r.id.split("#")[1] for r in rows] == ["3"]
     # the short turn stays in the history of the later target
     assert [m.content for m in rows[0].messages if m.role == "assistant"][0] == "Okay."
-    assert rep.skipped["short_target"] == 2 and rep.skipped["short_target.abcd"] == 2
+    assert rep.skipped["short_target"] == 2 and rep.skipped["short_target.jira"] == 2
     assert [i.id.split("#")[1] for i in voice_eval_items(c, FormatReport())] == ["3"]
     prompts = opsd_voice_rows(c, "persona", FormatReport())
     assert [p.id.split("#")[1] for p in prompts] == ["2"]  # the prompt before the target only
 
 
 def test_conversation_whose_only_long_agent_turns_carry_actions_is_dropped() -> None:
-    # action turns are never targets, so they do not make a conversation usable (ABCD)
+    # action turns are never targets, so they do not make a conversation usable (Jira)
     turns = [
         ("customer", "Hi, I need to reset the password on my account please."),
         ("agent", "Sure"),
         ("customer", "My email address is on the account already, can you look it up?"),
         ("agent", "Pulling up your account details right now"),
     ]
-    c = conv(turns, source="abcd", actions={3: {"name": "pull-up-account"}})
+    c = conv(turns, source="jira", actions={3: {"name": "pull-up-account"}})
     rep = CleanReport()
     assert clean_conversation(c, CFG, report=rep) is None
     assert rep.dropped == {DROP_NO_USABLE_AGENT: 1}

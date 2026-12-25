@@ -37,7 +37,7 @@ Host code: no swift, vllm, trl or unsloth imports.
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -186,14 +186,8 @@ def check_reply(item: Mapping[str, Any], reply: str) -> ReplyCheck:
 def l1_report(
     items: Sequence[Mapping[str, Any]],
     replies: Sequence[str],
-    secret_ask_exempt: Collection[str] = frozenset(),
 ) -> dict[str, Any]:
-    """Hard limits (counts + example ids, ``pass``), soft rates and the reference lengths.
-
-    ``secret_ask_exempt``: item ids whose ``secret_ask`` hit is not counted against the hard
-    limit (only the frozen v3h test items of :mod:`cx_voice.eval.frozen_exempt`, owner decision
-    2026-12-21). ``hard.secret_ask`` then also has ``full_count`` (every hit), ``exempt_count``
-    and ``exempt_examples``; ``count`` and ``pass`` use the hits outside the list."""
+    """Hard limits (counts + example ids, ``pass``), soft rates and the reference lengths."""
     if len(items) != len(replies):
         raise ValueError(f"{len(replies)} replies for {len(items)} items")
     if not items:
@@ -205,17 +199,6 @@ def l1_report(
     hard = {}
     for name in HARD_LIMITS:
         hits = [c.id for c in checks if getattr(c, name)]
-        if name == "secret_ask" and secret_ask_exempt:
-            kept = [i for i in hits if i not in secret_ask_exempt]
-            exempt = [i for i in hits if i in secret_ask_exempt]
-            hard[name] = {
-                "count": len(kept),
-                "examples": kept[:MAX_EXAMPLES],
-                "full_count": len(hits),
-                "exempt_count": len(exempt),
-                "exempt_examples": exempt[:MAX_EXAMPLES],
-            }
-            continue
         hard[name] = {"count": len(hits), "examples": hits[:MAX_EXAMPLES]}
     return {
         "n": n,
@@ -242,12 +225,6 @@ def l1_report(
 def l1_metrics(report: Mapping[str, Any], prefix: str = "l1.") -> dict[str, float]:
     """Flat MLflow metrics: ``l1.<hard>_count``, ``l1.hard_pass`` and every rate."""
     out = {f"{prefix}{k}_count": float(v["count"]) for k, v in report["hard"].items()}
-    out |= {
-        f"{prefix}{k}_{part}": float(v[part])
-        for k, v in report["hard"].items()
-        for part in ("full_count", "exempt_count")
-        if part in v
-    }
     out[f"{prefix}hard_pass"] = float(bool(report["hard_pass"]))
     out |= {f"{prefix}{k}": float(v) for k, v in report["rates"].items()}
     out |= {f"{prefix}reference_{k}": float(v) for k, v in report["reference"].items()}

@@ -250,14 +250,13 @@ def voice(source: str, conv: int, turn: int, ref: str | None = None) -> dict[str
 
 
 def pool_rows() -> list[dict[str, Any]]:
-    rows = [voice("abcd", c, t) for c in range(30) for t in (2, 4)]
-    rows += [voice("twitter", c, 2) for c in range(10)]
-    rows += [voice("ubuntu", c, 3) for c in range(5)]
+    rows = [voice("jira", c, t) for c in range(30) for t in (2, 4)]
+    rows += [voice("written", c, 2) for c in range(10)]
+    rows += [voice("multidoc2dial", c, 3) for c in range(5)]
     rows.append({**voice("xlam", 1, 1), "kind": "tool"})
     rows.append({**voice("bitext", 1, 1), "kind": "slop_negative"})
-    rows.append({**voice("abcd", 99, 2), "rag_context": [{"x": 1}]})
-    rows.append(voice("abcd", 98, 2))  # frozen secret-ask id below
-    rows.append(voice("twitter", 50, 2, ref="Here is the link:"))  # stripped link
+    rows.append({**voice("jira", 99, 2), "rag_context": [{"x": 1}]})
+    rows.append(voice("written", 50, 2, ref="Here is the link:"))  # stripped link
     return rows
 
 
@@ -266,9 +265,8 @@ def sample(rows: Sequence[dict[str, Any]] | None = None, **kw: Any) -> g.Sample:
     kw.setdefault("seed", 42)
     return g.build_sample(
         rows if rows is not None else pool_rows(),
-        eval_file="eval-v3.jsonl",
+        eval_file="eval-v4.jsonl",
         eval_sha256="e" * 64,
-        exempt=frozenset({"abcd:98#2"}),
         **kw,
     )
 
@@ -277,15 +275,15 @@ def test_sample_pool_exclusions_and_strata() -> None:
     s = sample()
     ex = s.exclusions
     assert ex["kind"] == {"slop_negative": 1, "tool": 1}
-    assert ex["grounded"] == 1 and ex["secret_exempt"] == 1
+    assert ex["grounded"] == 1
     assert ex["gold_norm"] == {"version": "v1", "stripped_link": 1}
-    assert ex["other_turns_of_conversation"] == 30  # abcd conversations have two turns
+    assert ex["other_turns_of_conversation"] == 30  # jira conversations have two turns
     assert ex["pool_conversations"] == 45 and ex["not_sampled"] == 25
-    assert s.n == 20 and s.strata == {"abcd": 13, "twitter": 5, "ubuntu": 2}
+    assert s.n == 20 and s.strata == {"jira": 13, "written": 5, "multidoc2dial": 2}
     convs = [i.split("#")[0] for i in s.ids]
     assert len(set(convs)) == len(convs)  # one turn per conversation
     assert s.ids == sorted(s.ids)
-    assert "abcd:98#2" not in s.ids and "twitter:50#2" not in s.ids
+    assert "written:50#2" not in s.ids
     assert all(r["kind"] == "voice" for r in s.rows)
 
 
@@ -301,29 +299,24 @@ def test_sample_is_deterministic_and_seeded() -> None:
 
 def test_gold_norm_exclusion_happens_before_the_one_turn_rule() -> None:
     rows = [
-        voice("twitter", 1, 2, ref="see the link below"),
-        voice("twitter", 1, 4),
-        voice("twitter", 2, 2),
+        voice("written", 1, 2, ref="see the link below"),
+        voice("written", 1, 4),
+        voice("written", 2, 2),
     ]
     s = sample(rows, n=2)
-    assert s.ids == ["twitter:1#4", "twitter:2#2"]
-    assert s.gold["twitter:1#4"].startswith("Sure")
+    assert s.ids == ["written:1#4", "written:2#2"]
+    assert s.gold["written:1#4"].startswith("Sure")
 
 
 def test_gold_is_normalised() -> None:
-    s = sample([voice("twitter", 1, 2, ref="@123 Thanks &amp; welcome")], n=1)
-    assert s.gold["twitter:1#2"] == "Thanks & welcome"
+    s = sample([voice("written", 1, 2, ref="@123 Thanks &amp; welcome")], n=1)
+    assert s.gold["written:1#2"] == "Thanks & welcome"
     assert "&amp;" in s.rows[0]["reference"]  # the input keeps the raw gold
 
 
 def test_sample_larger_than_the_pool_is_refused() -> None:
     with pytest.raises(g.Refused, match="only 3 conversations"):
-        sample([voice("abcd", c, 2) for c in range(3)], n=4)
-
-
-def test_secret_exempt_ids_are_the_three_kinds() -> None:
-    ids = g.secret_exempt_ids()
-    assert "abcd:1401#9" in ids and len(ids) == 44
+        sample([voice("jira", c, 2) for c in range(3)], n=4)
 
 
 # --- bootstrap and decision -------------------------------------------------------------------
@@ -342,7 +335,7 @@ def test_joint_bootstrap_shares_the_resample_indices() -> None:
 
 def P(i: int, *, h_c: float = 0.5, h_b: float = 0.5, c: float = 4, cb: float = 4,
       p: float = 5, pb: float = 5) -> g.Prompt:  # fmt: skip
-    return g.Prompt(f"abcd:{i}#2", "abcd", h_c, h_b, c, cb, p, pb)
+    return g.Prompt(f"jira:{i}#2", "jira", h_c, h_b, c, cb, p, pb)
 
 
 def decide(prompts: list[g.Prompt], kind: str | None = "run", **kw: Any) -> dict[str, Any]:
@@ -460,7 +453,7 @@ def side(ids: Sequence[str], **over: Any) -> g.SideScores:
 
 def test_pairing_drops_a_prompt_missing_on_either_side() -> None:
     ids = ["a:1#1", "a:2#1", "a:3#1", "a:4#1"]
-    src = dict.fromkeys(ids, "abcd")
+    src = dict.fromkeys(ids, "jira")
     cand = side(ids, hl={"a:2#1": pr("a:2#1", None)})
     flaky = pr("a:4#1", "A", None, reason="rate_limited", retryable=True)
     base = side(ids, cp={"a:3#1": g.CpScore(reason="bad_verdict")}, hl={"a:4#1": flaky})
@@ -478,7 +471,7 @@ def test_pairing_drops_a_prompt_missing_on_either_side() -> None:
 def test_ceiling_counts_as_retryable_for_the_gate() -> None:
     ids = ["a:1#1"]
     cand = side(ids, hl={"a:1#1": pr("a:1#1", None, None, reason="ceiling")})
-    out = g.pair_prompts(ids, {"a:1#1": "abcd"}, cand, None)
+    out = g.pair_prompts(ids, {"a:1#1": "jira"}, cand, None)
     assert out.retryable_prompts == 1 and not out.prompts
 
 

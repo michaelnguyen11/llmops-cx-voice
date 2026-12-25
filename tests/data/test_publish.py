@@ -336,7 +336,7 @@ def test_card_contents(tracker: Tracker, built: BuildResult, unscored: BuildResu
     sha = built.manifest["student_system_sha256"]
     for needle in (
         "CX Voice data v1",
-        "`abcd`".replace("`", ""),
+        "`jira`".replace("`", ""),
         "MIT",
         "CC-BY-NC-SA-4.0",
         "CDLA-Sharing-1.0",
@@ -575,7 +575,7 @@ def test_card_shows_the_voice_keep_mix() -> None:
     assert _voice_keep_lines({}) == []
     mix = {
         "voice_keep": {
-            "twitter": {
+            "written": {
                 "keep": 0.5,
                 "conversations": {"before": 40, "after": 20},
                 "rows": {
@@ -589,8 +589,8 @@ def test_card_shows_the_voice_keep_mix() -> None:
                 "sft": {
                     "rows": 100,
                     "by_source": {
-                        "abcd": {"rows": 20, "share": 0.2},
-                        "twitter": {"rows": 80, "share": 0.8},
+                        "jira": {"rows": 20, "share": 0.2},
+                        "written": {"rows": 80, "share": 0.8},
                     },
                 },
             },
@@ -598,8 +598,8 @@ def test_card_shows_the_voice_keep_mix() -> None:
                 "sft": {
                     "rows": 60,
                     "by_source": {
-                        "abcd": {"rows": 20, "share": 0.3333},
-                        "twitter": {"rows": 40, "share": 0.6667},
+                        "jira": {"rows": 20, "share": 0.3333},
+                        "written": {"rows": 40, "share": 0.6667},
                     },
                 },
             },
@@ -608,7 +608,7 @@ def test_card_shows_the_voice_keep_mix() -> None:
     text = "\n".join(_voice_keep_lines(mix))
     assert "keep 0.5 of train conversations (40 -> 20)" in text
     assert "`sft/train` rows 80 -> 40" in text
-    assert "twitter 80.0% -> 66.7%" in text
+    assert "written 80.0% -> 66.7%" in text
     # adopted for promotion (owner 2026-12-22): no experiment marker, approval is the tag
     assert "**Experiment dataset:**" not in text
     assert "not for promotion" not in text

@@ -361,7 +361,7 @@ def test_experiment_limit_logs_a_killed_run_with_partial_stats(
     assert stopped.limit and stopped.reset == "7pm"
     assert stopped.stats.calls == 2 and len(stopped.verdicts) == 5  # one batch stored
     args = argparse.Namespace(model="claude-test", batch_size=5)
-    picked = [(i, "abcd") for i in items]
+    picked = [(i, "jira") for i in items]
     score_experiment._log_stopped(args, cfg, settings, picked, stopped, 1, 2.0)
     (run,) = tracker.client.search_runs([tracker.experiment_id()])
     t, m = run.data.tags, run.data.metrics
@@ -375,7 +375,7 @@ def test_experiment_limit_logs_a_killed_run_with_partial_stats(
 def test_experiment_completed_run_has_git_and_prompt_tags(
     settings: Settings, tracker: Tracker
 ) -> None:
-    rows = [{"custom_id": "a", "source": "abcd"}]
+    rows = [{"custom_id": "a", "source": "jira"}]
     run_id = score_experiment.log_experiment(
         tracker, model="m", batch_size=1, concurrency=1, rubric="r", digest="d", rows=rows,
         metrics={"calls": 1.0}, git=GIT,

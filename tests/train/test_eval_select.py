@@ -35,8 +35,8 @@ REF = "sft-20261211T104452Z-00000a"
 
 def conv(i: int) -> dict[str, Any]:
     return {
-        "id": f"abcd:{i}#2",
-        "source": "abcd" if i % 3 else "twitter",
+        "id": f"jira:{i}#2",
+        "source": "jira" if i % 3 else "written",
         "license": "x",
         "score": 1.0,
         "messages": [

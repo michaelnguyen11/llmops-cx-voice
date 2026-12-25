@@ -98,7 +98,7 @@ def test_cache_only_build_runs_end_to_end_without_claude(
     assert (run_dir / "verdicts.jsonl").stat().st_mtime_ns == before.st_mtime_ns
     assert (run_dir / "verdicts.jsonl").stat().st_size == before.st_size
     man = json.loads((tmp_path / "second" / "grounded" / "manifest.json").read_text())
-    assert man["scored"] is False  # the ABCD filler turns were not scored
+    assert man["scored"] is False  # the Jira filler turns were not scored
     plain = json.loads((tmp_path / "second" / "manifest.json").read_text())
     lab = plain["build"]["grounded"]["label"]
     assert lab["cache_only"] is True and lab["store_hits"] == lab["sent"] > 0

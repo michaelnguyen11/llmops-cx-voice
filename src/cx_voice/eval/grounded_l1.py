@@ -87,7 +87,8 @@ typos fixed ("Im", "I;ll", "Ill"). Pieces: the reply split after ``. ! ? ; ,`` a
    not small talk.
 5. ``answer``: everything else.
 
-Hand audit (third review, ABCD v1.1, all 95,129 raw agent turns; 6,963 contain a hold phrase:
+Hand audit (third review, on ABCD v1.1, a source removed since and not repeated on the current
+data; all 95,129 raw agent turns; 6,963 contain a hold phrase:
 6,511 ``abstain``, 452 ``hedged_answer``; at 32f56f0 it was 5,628: 4,036 and 1,592). A seeded
 sample of 100 per class (seed ``g7-final2-2026-12-10``, drawn at the frozen rule set; all 200
 turns keep their class at this commit) was read by hand for real content (a fact, policy,

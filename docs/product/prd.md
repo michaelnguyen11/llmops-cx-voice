@@ -56,7 +56,7 @@ Priority: **M** = must for Phase −1, **S** = should, **C** = could.
 ### Data
 | ID | Requirement | Priority |
 |---|---|---|
-| FR-D1 | Load ABCD, Customer Support on Twitter, Ubuntu Dialogue, xLAM and Bitext into one shared conversation schema | M |
+| FR-D1 | Load the public Jira tickets of software vendors, xLAM, Bitext and MultiDoc2Dial into one shared conversation schema | M |
 | FR-D2 | Clean sources: strip handles, sign-offs, URLs and promo posts; drop conversations with fewer than 2 agent turns | M |
 | FR-D3 | Redact PII with realistic surrogates and write an entity report | M |
 | FR-D4 | Drop or tag templated replies and near-duplicates | M |

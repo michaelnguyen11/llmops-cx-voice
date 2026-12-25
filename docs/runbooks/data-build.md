@@ -200,11 +200,11 @@ tag `eval-vE` (when new) and then `vN`. The commit is pinned to the `main` sha r
   redaction method, that tool turns are `tool` messages in the context and not loss targets, the scoring model or that the data is
   unscored, and `student_system_sha256`.
 - The student system prompt is a per-source brand template (spec 2.6): plain SFT rows and `voice`
-  eval items carry `student_system_for(source, meta)`; OPSD voice, grounded, tool and
+  eval items and OPSD voice rows carry `student_system_for(source, meta)`; grounded, tool and
   `slop_negative` rows stay neutral. `student_system_sha256` hashes `student_system.md`,
   `student_system_brand.md` and `source_context.yaml` together, so editing any of them needs a new
   `vN` and a new eval version `E`. The format report counts rows per prompt
-  (`format.system_prompt.<sft|eval>.<source>.<brand|neutral>`); a `jira` row
+  (`format.system_prompt.<sft|eval|opsd>.<source>.<brand|neutral>`); a `jira` row
   counted `neutral` means its tracker is not in the map.
 - MLflow run `data-build-vN` (experiment `cx-voice`): params `hf_id`, `hf_revision`, `git_commit`,
   `student_system_sha256`, `scored`, the lineage record, config, metrics, the dataset as an input,
@@ -266,33 +266,17 @@ CXV_CLAUDE_BIN=/nonexistent uv run cxv data build --config configs/data/b2b-supp
 
 ## Secret asks
 
-Datasets v3e to v3h were built from the removed retail, social-media and IRC configs and cannot be
-rebuilt from this repo. The rules they introduced still run in `format` (spec 2.6).
-
 The secret-ask drop (`_clean_secret_asks`, task 1.6) drops rows (never rewrites them) in
 `sft/train`, `sft/test`, `sft/base` and `opsd/voice` whose target asks or whose history has an asking
 agent turn. Check
 `format.secret_ask.*` per reason, split and source, `mix.secret_ask_dropped`, and that
 `cx_voice.eval.secret_ask` is 0 on every gold target and history turn of every split.
 
-Because v3h's frozen `sft/test` keeps its asking rows, 44 of its items (gold or history asks) are excluded from the L1 `secret_ask` hard limit on that file only (owner decision 2026-12-21; list
-`resources/eval_holdout/v3h-test-secret-exempt.ids`, rule `frozen-secret-exempt-1`). A detector
-change regenerates the list with `python -m cx_voice.eval.frozen_exempt build --input
-<v3h>/sft/test.jsonl`; bump `RULE_VERSION` and the pinned ids in `tests/eval/test_frozen_exempt.py`
-in the same PR. Reports give the full count beside the count after the exclusion.
-
 Known detector issues, not fixed in task 1.6: false hits that predate it on B2B configuration
 wording ("The kiosk requires a PIN for each scan session.", "We require a password of at least
 12 characters.", "Please enter the OTP on the sign-in screen to finish enrollment.", "Do you have
 a PIN set up on the kiosk?" by design); and list-span granularity: a list ask is reported
-as one span over the whole list, so the serving filter replaces the whole list sentence. The B2B eval slice ids (`resources/eval_slices/b2b-eval-v3.ids`) were regenerated as rule
-`b2b-slice-3` (task 1.6c) from the same frozen inputs (v3h `sft/test` 2acbb674, `eval-v3`
-3e454e1f). `b2b-slice-2` was out of date after #165 (the widened detector) and #161 (of-3
-channel-move precision); every change below comes from those two, not from the #166 cues
-(regenerating with main's detector gives the same file): `eval-v3` 1,422 → 1,418
-(4 ABCD and 2 Twitter items left on secret asks; 2 Twitter items joined because the of-3
-channel-move precision change in #161 no longer flags "send us a note here;" with its link
-stripped). Slices of different rules are not comparable.
+as one span over the whole list, so the serving filter replaces the whole list sentence.
 
 Grounded rows (task 1.6b): selected train and test rows with a secret ask in the prompt or target
 are dropped after selection, so every kept row is byte-identical. Frozen eval items that would be drops are
