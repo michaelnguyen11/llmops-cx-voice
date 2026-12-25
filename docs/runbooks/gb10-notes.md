@@ -411,7 +411,7 @@ So SFT trains at 4 × 4 (still 16 rows per optimizer step) and evaluates at 2. T
 first with `group_by_length`, but it is not the batch with the most loss positions: the first steps do
 not show the peak.
 
-Speed: 30-step probes on the older `v1` data gave about 15 s/step at 4 × 4
-(`49643f5553a74cfd8d3bd09d36de1506`, 18.5 GiB) and 18.6 s/step at 8 × 2
-(`e2ba285903dd4dbfbd45f19987c1d095`, 27.1 GiB), both without `group_by_length`. On `v4` with it, the
-average was 19.3 s/step at 8 × 2 (500 steps) and 19.0 s/step at 4 × 4 (first 200 steps).
+Speed: probes on the older `v1` data gave 15.7 s/step at 4 × 4 (20 steps,
+`49643f5553a74cfd8d3bd09d36de1506`, 18.5 GiB) and 18.6 s/step at 8 × 2 (30 steps,
+`e2ba285903dd4dbfbd45f19987c1d095`, 27.1 GiB), both without `group_by_length`. On `v4` with it, the
+first 200 steps (before any val eval) averaged 18.6 s/step at 8 × 2 and 19.0 s/step at 4 × 4.
