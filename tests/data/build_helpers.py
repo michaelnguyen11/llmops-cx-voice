@@ -15,6 +15,7 @@ from cx_voice.common.schemas import Conversation
 from cx_voice.data import build as build_mod
 from cx_voice.data.build import BuildResult, build_dataset
 from cx_voice.data.redact import Span
+from cx_voice.data.review import FIRST_QUESTIONS, Reviewer
 
 FIXTURES = Path(__file__).parent / "fixtures"
 PERSONA = Path(__file__).resolve().parents[2] / "resources" / "persona.md"
@@ -62,6 +63,28 @@ class StubJudge:
     def run(self, items: Sequence[JudgeItem], *, mode: str = "batch") -> dict[str, Verdict]:
         payload = {"score": 0.9, "reasons": "ok", "flags": []}
         return {it.custom_id: Verdict(it.custom_id, payload, None, Usage(), True) for it in items}
+
+
+class ReviewJudge:
+    """Answers yes to every review question, except ``no[custom_id]`` (a question)."""
+
+    def __init__(self, no: dict[str, str] | None = None) -> None:
+        self.no = no or {}
+        self.items: list[JudgeItem] = []
+
+    def run(self, items: Sequence[JudgeItem], *, mode: str = "batch") -> dict[str, Verdict]:
+        self.items += items
+        return {
+            it.custom_id: Verdict(
+                it.custom_id,
+                {q: self.no.get(it.custom_id) != q for q in FIRST_QUESTIONS} | {"note": "ok"},
+            )
+            for it in items
+        }
+
+
+def pass_all_reviewer() -> Reviewer:
+    return Reviewer(ReviewJudge(), ReviewJudge())
 
 
 def patch_loaders(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -103,7 +103,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from pydantic import ValidationError
 
@@ -133,6 +133,9 @@ from cx_voice.data.splits import split_of as split_of
 from cx_voice.data.target_rules import claims_change, claims_hands_on, promises_action
 from cx_voice.eval.brand_claims import contact_spans
 from cx_voice.eval.secret_ask import secret_ask
+
+if TYPE_CHECKING:  # review pulls in the judge clients
+    from cx_voice.data.review import Reviewer
 from cx_voice.train.privileged import build_teacher_prompt
 
 SPLITS: tuple[Split, ...] = ("train", "test", "eval")
@@ -142,6 +145,15 @@ COPY_RUN: Final = 8
 COPY_MIN_RUNS: Final = 10
 COPY_SHARE: Final = 0.3
 COPY_COMMON: Final = 20
+CLOSING_SHARE: Final = 0.03
+"""Largest share of closings ("Glad to hear it!") in ``sft/train``."""
+CLOSING_WORDS: Final = 12
+_CLOSING: Final = re.compile(
+    r"\b(?:glad|welcome|no (?:problem|worries)|thanks|thank you|happy to help|pleasure|cheers)\b",
+    re.I,
+)
+_CLOSING_CONTENT: Final = re.compile(r"[?`]|https?://|\bplease (?!let )", re.I)
+"""A question, code, a link or a request: more than a closing."""
 LEGACY_SPLIT_NAMES: Final = {"test": "dev"}
 """Deliberate compatibility shim (owner decision 2026-12-11, task 1.6): the ``test`` split was
 called ``dev`` until then. Local build directories, stage caches, attempt groups and label
@@ -341,6 +353,10 @@ class FormatReport:
     SFT and ``voice`` eval rows, and ``opsd.<source>.<brand|neutral>`` (written
     ``opsd/voice.jsonl`` rows, after the mix sample)."""
 
+    review: Counter[str] = field(default_factory=Counter)
+    """Strict review (:mod:`cx_voice.data.review`) of the replies of ``train``, ``test`` and
+    ``eval``: ``<split>.kept`` and ``<split>.dropped.<reason>``. Empty: it did not run."""
+
     secret_ask: Counter[str] = field(default_factory=Counter)
     """Secret-ask cleaning (task 1.6, v3j), rows dropped by reason: ``target.<split>.<source>``
     (the target asks) and ``history.<split>.<source>`` (an agent turn of the history asks).
@@ -359,6 +375,7 @@ class FormatReport:
         out.update({f"format.excluded.{k}": v for k, v in sorted(self.excluded.items())})
         out["format.signatures_stripped"] = self.signatures_stripped
         out.update({f"format.system_prompt.{k}": v for k, v in sorted(self.system_prompts.items())})
+        out.update({f"format.review.{k}": v for k, v in sorted(self.review.items())})
         out.update({f"format.secret_ask.{k}": v for k, v in sorted(self.secret_ask.items())})
         return out
 
@@ -776,11 +793,14 @@ def format_dataset(
     persona: str,
     report: FormatReport | None = None,
     strict_mix: bool = True,
+    reviewer: Reviewer | None = None,
 ) -> FormattedDataset:
     """Split by conversation, then build every file's rows. Deterministic, input-order free.
 
     ``strict_mix=False`` (pilot builds that never publish) records an empty weighted OPD source
-    in ``mix.empty_sources`` instead of raising :class:`MixError`.
+    in ``mix.empty_sources`` instead of raising :class:`MixError`. ``reviewer`` keeps only the
+    replies that pass the strict review, then drops repeats and extra closings from
+    ``sft/train``, before the mix shares are computed.
     """
     rep = report if report is not None else FormatReport()
     min_score = cfg.score.min_score
@@ -831,6 +851,9 @@ def format_dataset(
             ds.eval_items += slop_eval_items(conv, rep)
         else:
             rep.excluded[f"negative_{split}"] += 1
+    if reviewer is not None:
+        voice_prompts = _apply_review(ds, voice_prompts, reviewer, rep)
+        _drop_repeats(ds, rep)
     _apply_mix(ds, cfg, voice_prompts, base_prompts, strict=strict_mix)
     if sft_share > 0:
         _apply_sft_mix(ds, cfg, tool_rows, eval_queries, strict=strict_mix)
@@ -842,6 +865,62 @@ def format_dataset(
     _count_opsd_prompts(ds.opsd_voice, rep)
     _count_rows(ds, rep)
     return ds
+
+
+def _apply_review(
+    ds: FormattedDataset, prompts: list[OPSDRow], reviewer: Reviewer, rep: FormatReport
+) -> list[OPSDRow]:
+    """Keep the SFT targets and ``voice`` eval items whose reply passes the strict review, and the
+    OPSD prompts whose real reply (the next turn) does. Returns the prompts."""
+    voice = [i for i in ds.eval_items if i.kind == "voice"]
+    result = reviewer.outcomes([*ds.sft_train, *ds.sft_test, *voice])
+    for split, rows in (("train", ds.sft_train), ("test", ds.sft_test), ("eval", voice)):
+        for row in rows:
+            why = result[row.id]
+            rep.review[f"{split}.kept" if why is None else f"{split}.dropped.{why}"] += 1
+    passed = {row_id for row_id, why in result.items() if why is None}
+    ds.sft_train = [r for r in ds.sft_train if r.id in passed]
+    ds.sft_test = [r for r in ds.sft_test if r.id in passed]
+    ds.eval_items = [i for i in ds.eval_items if i.kind != "voice" or i.id in passed]
+
+    def reply_id(prompt: OPSDRow) -> str:
+        conv_id, turn = prompt.id.rsplit("#", 1)
+        return f"{conv_id}#{int(turn) + 1}"
+
+    return [p for p in prompts if reply_id(p) in passed]
+
+
+def _is_closing(reply: str) -> bool:
+    """A short thank-you or goodbye that carries no support content."""
+    return (
+        len(reply.split()) <= CLOSING_WORDS
+        and _CLOSING.search(reply) is not None
+        and _CLOSING_CONTENT.search(reply) is None
+    )
+
+
+def _drop_repeats(ds: FormattedDataset, rep: FormatReport) -> None:
+    """Each training reply once, and at most ``CLOSING_SHARE`` closings (task 1.6).
+
+    Replies are compared by their lower-case words; the first in id order stays. The closings that
+    stay are the first by ``sha256("<split.seed>:closing:<id>")``. Counted
+    ``skipped["repeated_target"]`` and ``skipped["closing_target"]``.
+    """
+    seen: set[str] = set()
+    rows: list[SFTRow] = []
+    for row in ds.sft_train:
+        key = " ".join(re.findall(r"\w+", (row.messages[-1].content or "").lower()))
+        if key and key in seen:
+            rep.skipped["repeated_target"] += 1
+        else:
+            seen.add(key)
+            rows.append(row)
+    closings = [r.id for r in rows if _is_closing(r.messages[-1].content or "")]
+    closings.sort(key=lambda i: hashlib.sha256(f"{ds.seed}:closing:{i}".encode()).hexdigest())
+    allowed = round(CLOSING_SHARE / (1 - CLOSING_SHARE) * (len(rows) - len(closings)))
+    dropped = set(closings[allowed:])
+    rep.skipped["closing_target"] += len(dropped)
+    ds.sft_train = [r for r in rows if r.id not in dropped]
 
 
 def _empty_sources(available: Mapping[str, int], weights: Mapping[str, float]) -> list[str]:
