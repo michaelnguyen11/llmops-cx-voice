@@ -18,8 +18,9 @@ this module reads the replies dirs and its own label stores
 (``$CXV_RUNS_DIR/calibration/labeller-<digest>/``), never a judge store.
 
 **Calls.** ``ClaudeCliJudge`` only, at most ``max_calls`` per run, counted in the ledger
-``$CXV_RUNS_DIR/calibration/calls.json``, each one an MLflow trace. Labels whose trace was not
-accepted are asked again (``GateJudgeStore``). A usage-limit pause keeps the finished labels; no
+``$CXV_RUNS_DIR/calibration/calls.json``, each one an MLflow trace. Labels whose trace the
+server does not have are asked again (``GateJudgeStore``). A pair that another model answers in
+``MAX_FAILED_RUNS`` runs is excluded. A usage-limit pause keeps the finished labels; no
 label file is written until every row is answered.
 """
 
@@ -36,7 +37,7 @@ from typing import Any, Final, cast
 
 from cx_voice.common.config import JudgeConfig
 from cx_voice.common.env import context_tags
-from cx_voice.common.judge import JudgeError, JudgeItem
+from cx_voice.common.judge import JudgeError, JudgeItem, Verdict
 from cx_voice.common.judge_cli import (
     JudgeAuthError,
     JudgeLimitReached,
@@ -51,6 +52,12 @@ from cx_voice.train.generate import real_backend as default_backend
 from cx_voice.train.run import EXIT_ERROR, EXIT_OK, EXIT_REFUSED, Refused, Result, RunDeps
 
 FORMAT: Final = "cx-voice/calibration-labels/v1"
+FAILURES_FILE: Final = "failed-runs.json"
+MODEL_FAILURES: Final = frozenset({"wrong_model", "model_unknown"})
+"""Answers that are never stored because the asked model did not (provably) write them. Timeouts
+and API errors are not counted: they say nothing about the pair."""
+MAX_FAILED_RUNS: Final = 3
+"""Runs (two calls each) after which such a pair is excluded instead of asked again."""
 DEFAULT_REPEATS: Final = 10
 DEFAULT_SEED: Final = 42
 
@@ -238,8 +245,41 @@ class _Labeller:
     items: dict[str, JudgeItem]
     """``pair_id`` -> the prompt this annotator sees."""
 
+    @property
+    def _failures_path(self) -> Path:
+        return self.store.root / FAILURES_FILE
+
+    def _failures(self) -> dict[str, dict[str, Any]]:
+        path = self._failures_path
+        return dict(json.loads(path.read_text())) if path.is_file() else {}
+
+    def count_failures(self, items: Sequence[JudgeItem], got: Mapping[str, Verdict]) -> None:
+        """One more failed run for every item another model answered (or an unnamed one)."""
+        failures = self._failures()
+        for it in items:
+            v = got.get(it.custom_id)
+            if v is not None and v.reason in MODEL_FAILURES:
+                runs = int(failures.get(it.custom_id, {}).get("runs", 0)) + 1
+                failures[it.custom_id] = {"runs": runs, "reason": v.reason}
+        tmp = self._failures_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(failures, sort_keys=True) + "\n", encoding="utf-8")
+        tmp.replace(self._failures_path)
+
+    def given_up(self) -> dict[str, str]:
+        """``custom_id`` -> reason of the items that failed that way in ``MAX_FAILED_RUNS`` runs."""
+        return {
+            cid: str(f["reason"])
+            for cid, f in self._failures().items()
+            if f["runs"] >= MAX_FAILED_RUNS
+        }
+
     def new(self) -> list[JudgeItem]:
-        return [it for it in self.items.values() if self.store.get(it) is None]
+        done = self.given_up()
+        return [
+            it
+            for it in self.items.values()
+            if self.store.get(it) is None and it.custom_id not in done
+        ]
 
 
 def _run(
@@ -355,12 +395,12 @@ def _ask(
     ledger = select_l2.CallLedger(deps.settings.cxv_runs_dir, calibrate.DIR)
     calls = 0
     with backend(run_id) as raw:
-        sink = gate_l2.RecordingSink(raw)
         for lb in labellers:
             items = lb.new()
             if not items:
                 continue
             spec = lb.store.spec
+            sink = gate_l2.RecordingSink(raw)
             lb.store.confirmed = sink.ids
             observer = JudgeObserver(
                 model=spec.model, backend=lb.store.backend,
@@ -374,8 +414,10 @@ def _ask(
                     ceiling=ledger.made(key) + opts.max_calls - calls,
                 )  # fmt: skip
             finally:
-                lb.store.save_traced(it.custom_id for it in items if it.custom_id in sink.ids)
+                sink.confirm()
+                lb.store.save_traced(sink.ids)
             calls += got.calls
+            lb.count_failures(items, got.verdicts)
             if observer.sink is None:
                 break  # tracing lost: ask nothing more
     return {"calls": calls}
@@ -385,14 +427,19 @@ def _write(
     root: Path, opts: LabelOptions, drafts: Sequence[Draft], labellers: Sequence[_Labeller]
 ) -> dict[str, Any]:
     """The label file, once every row has a final answer from every labeller. A pair one of them
-    can never label (refused, bad answer) is left out with its repeat; an ``excluded`` row of the
-    file names it and the reason."""
+    can never label (refused, bad answer, another model answered) is left out with its repeat; an
+    ``excluded`` row of the file names it and the reason."""
     labels: dict[str, list[dict[str, str]]] = {d.pair_id: [] for d in drafts}
     excluded: dict[str, str] = {}
     open_rows = 0
+    given_up = {lb.annotator: lb.given_up() for lb in labellers}
     for d in drafts:
         for lb in labellers:
-            v = lb.store.get(lb.items[d.pair_id])
+            item = lb.items[d.pair_id]
+            v = lb.store.get(item)
+            if v is None and (why := given_up[lb.annotator].get(item.custom_id)):
+                excluded.setdefault(d.pair_id, why)
+                continue
             if v is None:
                 open_rows += 1
                 continue

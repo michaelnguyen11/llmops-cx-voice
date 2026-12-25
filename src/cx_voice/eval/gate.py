@@ -735,7 +735,8 @@ def _calibration_line(cal: Mapping[str, Any] | None) -> str:
         f"Calibration `{cal.get('run')}`: pairwise human-likeness judge only; the correctness and "
         f"policy rubric is not calibrated (cp_calibrated={cal.get('cp_calibrated')}). "
         f"Label source: {cal.get('label_source')}; annotator alpha {cal.get('label_alpha')}, "
-        f"ceiling limited {cal.get('label_ceiling_limited')}."
+        f"ceiling limited {cal.get('label_ceiling_limited')}; pairs excluded from the labels "
+        f"(repeats included): {cal.get('label_excluded_rows')}."
         + (f" Read this as: {cal['label_meaning']}." if cal.get("label_meaning") else "")
     )
 

@@ -33,6 +33,9 @@ log = logging.getLogger(__name__)
 TRACE_NAME = "judge.score_turn"
 BATCH_TRACE_NAME = "judge.score_batch"
 _SAMPLE_BUCKETS = 10_000
+LOOKUP_PAGE = 100
+LOOKUP_DELAYS_S = (0.0, 1.0, 2.0, 4.0)
+"""Waits before each look-up of traces on the server: at most four look-ups, 7 s of waiting."""
 
 
 class TraceSink(Protocol):
@@ -47,7 +50,9 @@ class TraceSink(Protocol):
         start_ns: int,
         end_ns: int,
         ok: bool,
-    ) -> None: ...
+    ) -> str | None:
+        """The trace id, when the sink has one."""
+        ...
 
 
 class MlflowTraceSink:
@@ -77,7 +82,7 @@ class MlflowTraceSink:
         start_ns: int,
         end_ns: int,
         ok: bool,
-    ) -> None:
+    ) -> str:
         span = self._client.start_trace(
             name,
             span_type="LLM",
@@ -94,6 +99,56 @@ class MlflowTraceSink:
             status="OK" if ok else "ERROR",
             end_time_ns=end_ns,
         )
+        return span.trace_id
+
+    def on_server(self, trace_ids: Mapping[str, str]) -> set[str]:
+        """The ``custom_id`` s whose trace (``{custom_id: trace id}``) the server has.
+
+        The export is asynchronous and its errors are only logged by MLflow
+        (``mlflow/tracing/export/mlflow_v3.py`` ``_log_trace``, 3.18.0), so an emitted trace proves
+        nothing. This flushes the queue (``mlflow/tracking/fluent.py``
+        ``flush_trace_async_logging``) and reads the run's traces back page by page
+        (``mlflow/tracking/client.py`` ``MlflowClient.search_traces``: ``run_id`` with
+        ``locations``, next page in ``.token``). A trace counts when it is finished and its span
+        holds the ``custom_id``. Missing traces are looked up again after each of
+        :data:`LOOKUP_DELAYS_S`. Never raises: what a server error hides is not found.
+        """
+        import mlflow
+
+        found: set[str] = set()
+        for delay in LOOKUP_DELAYS_S:
+            if len(found) == len(trace_ids):
+                break
+            time.sleep(delay)
+            try:
+                mlflow.flush_trace_async_logging()
+                found |= self._lookup(trace_ids)
+            except Exception as exc:
+                log.warning("trace lookup failed (%s)", type(exc).__name__)
+        return found
+
+    def _lookup(self, trace_ids: Mapping[str, str]) -> set[str]:
+        from mlflow.entities.trace_state import TraceState
+
+        by_trace = {tid: cid for cid, tid in trace_ids.items()}
+        found: set[str] = set()
+        token: str | None = None
+        while True:
+            page = self._client.search_traces(
+                locations=[self._experiment_id],
+                run_id=self._run_id,
+                max_results=LOOKUP_PAGE,
+                page_token=token,
+            )
+            for trace in page:
+                cid = by_trace.get(trace.info.trace_id)
+                if cid is None or trace.info.state not in (TraceState.OK, TraceState.ERROR):
+                    continue
+                if any((s.inputs or {}).get("custom_id") == cid for s in trace.data.spans):
+                    found.add(cid)
+            token = page.token
+            if not token:
+                return found
 
 
 def sampled(custom_id: str, fraction: float) -> bool:

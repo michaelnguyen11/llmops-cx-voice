@@ -125,6 +125,9 @@ class Sink:
             raise RuntimeError("trace export failed")
         self.n += 1
 
+    def on_server(self, trace_ids: dict[str, str]) -> set[str]:
+        return set(trace_ids)
+
 
 def run(
     deps: RunDeps, *dirs: Path, factory: Factory | None = None, sink: Sink | None = None, **kw: Any
@@ -249,6 +252,60 @@ def test_untraced_labels_write_no_file_and_are_asked_again(deps: RunDeps) -> Non
     factory = Factory()
     code, out = run(deps, path, factory=factory)
     assert code == 0 and len(factory.calls) == 2 * ROWS, out
+
+
+def test_one_labeller_does_not_vouch_for_the_other(deps: RunDeps) -> None:
+    """Two labellers that see a pair in the same slot order share its ``custom_id``: the trace of
+    the first must not count for the second."""
+
+    class SecondLost(Sink):
+        def emit(self, name: str, **kw: Any) -> str:
+            super().emit(name)
+            return str(kw["inputs"]["model"])
+
+        def on_server(self, trace_ids: dict[str, str]) -> set[str]:
+            return {cid for cid, model in trace_ids.items() if model == MODELS[0]}
+
+    code, out = run(deps, replies_dir(deps), sink=SecondLost())
+    assert code == 1 and out["status"] == "incomplete", out
+    assert f"{ROWS} labels" in out["error"]
+
+
+@pytest.mark.parametrize(("reason", "blocks"), [("wrong_model", False), ("timeout", True)])
+def test_a_pair_another_model_always_answers_is_excluded_after_three_runs(
+    deps: RunDeps, reason: str, blocks: bool
+) -> None:
+    path = replies_dir(deps)
+    bad = cl.draw([cl.load_pairs(path)], 101, 10, cl.DEFAULT_SEED)[50]
+
+    class Failing(Labeller):
+        def run(self, items: Sequence[JudgeItem], *, mode: str = "batch") -> dict[str, Verdict]:
+            out = {}
+            for it in [it for it in items if bad.candidate + "\n" in it.user_text]:
+                self.log.append((self.spec.model, it.user_text))
+                v = Verdict(it.custom_id, None, reason, retryable=True, backend=self.backend)
+                if self.observer is not None:
+                    self.observer.record(it, v, start_ns=0)
+                out[it.custom_id] = v
+            return out | super().run([it for it in items if it.custom_id not in out], mode=mode)
+
+    class FailingFactory(Factory):
+        def __call__(self, spec: JudgeSpec, store: JudgeStore) -> Any:
+            return Failing(spec, store, self.calls, None)
+
+    for _ in range(cl.MAX_FAILED_RUNS - 1):
+        code, out = run(deps, path, factory=FailingFactory(), n=101)
+        assert code == 1 and out["status"] == "incomplete", out
+    code, out = run(deps, path, factory=FailingFactory(), n=101)
+    if blocks:  # an outage says nothing about the pair
+        assert code == 1 and out["status"] == "incomplete", out
+        return
+    assert code == 0 and out["excluded_by_reason"] == {"wrong_model": 1}, out
+    (row,) = calibrate.load_labels(Path(out["labels"])).excluded
+    assert row.pair_id == bad.pair_id and row.reason == "wrong_model"
+    after = FailingFactory()
+    code, again = run(deps, path, factory=after, n=101)  # not asked again
+    assert code == 0 and after.calls == [] and again["labels_sha256"] == out["labels_sha256"]
 
 
 def test_refused_pairs_are_named_in_the_file(deps: RunDeps) -> None:
