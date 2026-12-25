@@ -1,5 +1,5 @@
 # B2B technical support, grounded voice build (ADR-018, tasks G.1-G.7). Typed: DataConfig (spec 3.4).
-# b2b-support.yaml plus the multidoc2dial source, mix.sft.base and the `grounded:` block. The RAG
+# b2b-support.yaml plus the multidoc2dial source and the `grounded:` block. The RAG
 # prompt layout is PROVISIONAL (cx_voice.common.rag_prompt, spec 2.7), not OSCAR's production one.
 data:
   output_repo: "${HF_ORG}/cx-voice-data"

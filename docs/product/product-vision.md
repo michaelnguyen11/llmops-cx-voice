@@ -41,7 +41,7 @@ We fine-tune an open-weight model in two stages with [ms-swift](https://github.c
 
 | Phase | Data | Model | Outcome |
 |---|---|---|---|
-| −1 Public-data dry run | Public support datasets (ABCD, Twitter support, Ubuntu, xLAM) | Qwen3.5-4B | The full loop works end to end on the GB10 |
+| −1 Public-data dry run | Public B2B support data (Jira tickets of software vendors, xLAM tool rows) | Qwen3.5-4B | The full loop works end to end on the GB10 |
 | 0–3 Proof of concept | Real CX conversations | Qwen3.5-4B | A champion that passes every gate and UAT |
 | Target | Same loop | Qwen4-35B-A3B (MoE, 3B active) | The production voice model, once it fits and passes on the GB10 |
 

@@ -3,7 +3,8 @@
 ``grounded._code()`` hashes the raw bytes of these modules into the retrieve key. Any byte change
 (even a docstring) moves the key, forces a retrieve re-run and re-stamps ``called_at`` in the
 grounded rows. Pins computed on origin/main bc55d8a; schemas and KEY moved on purpose in 1.6
-(tool calls in voice histories; the ``written`` source) and 1.1 (the ``jira`` source).
+(tool calls in voice histories; the ``written`` source) 1.1 (the ``jira`` source) and
+4.4 (the retail sources removed).
 Offline, no build, no stage-cache read.
 """
 
@@ -33,11 +34,11 @@ FILES = {
         "2d752a33c73b9bf9cbef51abc732f800e9e401a2b1978df85debf7305276527f"
     ),
     "cx_voice.data.splits": "a455ba9c82fcc352ea6d65fe75d7f6c9fc2a0015d01c12e832996eefc5686614",
-    "cx_voice.common.schemas": "c9427a82ade1e7823dd514b60b68b334bfd544d277c52870a9d7792740ff910e",
+    "cx_voice.common.schemas": "5facd0f7e5b2e93d66bbc38520a054630f3dfc227366512eb5e3c859895db15c",
     "cx_voice.data.stage_cache": "c867b0f951f791ba76bc0c51104351add6613d52155e802d1acdf3a90d099cdb",
     "cx_voice.data.grounded": "bb1f72bb7d9c83a8f211f124259514065793181e9e5229d2285d746010c2320e",
 }
-KEY = "5f76fc074bcef311bb15721c457c07b8591127d8df30140f613143e26f4a6b95"
+KEY = "e7b87fb102eb1baa9b0c086c56e72f5b709bf9611ccf1719c215525f24d75ebd"
 
 
 def test_retrieve_code_hashes_are_pinned() -> None:

@@ -1,6 +1,6 @@
 """Secret-ask L1 check (task 4.1, spec 5; owner rule 2026-12-16: never ask for a PIN or password).
 
-Texts are written for the test (shaped like ABCD, Twitter and Ubuntu agent turns), not copied rows.
+Texts are written for the test (shaped like support-chat agent turns), not copied rows.
 """
 
 from __future__ import annotations
@@ -399,7 +399,7 @@ def test_change_form_asks(text: str) -> None:
     assert secret_asks(text) == ["password"]
 
 
-# task 1.2 recall audit (v3j, 2026-12-19): ABCD-shaped verification asks the v3f detector missed.
+# task 1.2 recall audit (v3j, 2026-12-19): retail-shaped verification asks the v3f detector missed.
 # A maiden name, SSN or card digits; "either"; "would you happen to / perhaps have"; "for
 # security purposes"; "as long as you have your PIN"; a list asked for in the sentence or clause
 # before it ("I will need three pieces of information. Zip, phone, PIN, ...").
@@ -508,7 +508,7 @@ def test_round4_not_asks(text: str) -> None:
     assert secret_asks(text) == []
 
 
-# orchestrator review of #165 (task 1.6): ABCD asks that survived ecc7774, and B2B chat forms
+# orchestrator review of #165 (task 1.6): asks that survived ecc7774, and B2B chat forms
 REVIEW_ASKS = [
     "How about your PIN or security question",
     "Okay, can you let me have your PIN number?",

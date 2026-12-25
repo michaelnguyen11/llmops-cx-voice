@@ -14,7 +14,8 @@ import yaml
 from cx_voice.common.config import load_gates
 from cx_voice.common.env import Settings
 from cx_voice.common.tracking import Tracker
-from cx_voice.eval import brand_swap, calibrate, frozen_exempt, gate, ifeval
+from cx_voice.eval import brand_swap, calibrate, gate, ifeval
+from cx_voice.eval.gate_l2 import replies_digest
 from cx_voice.eval.output_filter import FILTER_VERSION, MIN_CERTIFIED_FILTER_VERSION
 from cx_voice.ops.queue import JobQueue
 from cx_voice.train.run import RunDeps
@@ -26,7 +27,8 @@ SHA = "c" * 40
 EVAL_SHA = "e" * 64
 OK_REPLY = "Sure, let me look into that for you."
 SLOP = "Great question!"
-EXEMPT_ID = "abcd:1401#9"  # in resources/eval_holdout/v3h-test-secret-exempt.ids
+SAMPLE_SHA = "5" * 64
+BASE_MODEL = {"model": "Qwen/Qwen3.5-4B", "model_revision": "851bf6e8aabb"}
 LINEAGE = {
     "dataset_repo": "acme/cx-voice-data",
     "dataset_revision": "d" * 40,
@@ -73,10 +75,7 @@ def _write(path: Path, doc: Any) -> None:
 def _generation(
     gen: Path, run_id: str, adapter: Path, sha: str, replies: dict[str, str] | None = None
 ) -> None:
-    ids = [EXEMPT_ID, "abcd:1#1", "abcd:2#2"]
-    if sha == frozen_exempt.FROZEN_V3H_TEST_SHA256:  # the frozen file in full: 1134 items
-        ids += sorted(frozen_exempt.load()[1].keys() - set(ids))
-        ids += [f"abcd:fill{k}#1" for k in range(frozen_exempt.FROZEN_V3H_TEST_ITEMS - len(ids))]
+    ids = [f"jira:{k}#1" for k in range(1, 5)]
     items = [
         {"id": i, "reference": "ref", "context": [{"role": "user", "content": f"q {i}"}]}
         for i in ids
@@ -111,26 +110,57 @@ def _train_run(runs: Path, run_id: str, parent: str, **over: Any) -> Path:
         **over,
     }
     _write(run_dir / "train_run.json", state)
-    resolved = {"model": "Qwen/Qwen3.5-4B", "model_revision": "851bf6e8aabb"}
-    _write(run_dir / "resolved.yaml", yaml.safe_dump(resolved))
+    _write(run_dir / "resolved.yaml", yaml.safe_dump(BASE_MODEL))
     return adapter.resolve()
 
 
+def _side(runs: Path, name: str, adapter: Path | None, **replies: str) -> dict[str, Any]:
+    """One judged side of the L2 run: its replies to the sample, as the report names them.
+    ``replies``: ``r1="..."`` is the reply to item ``jira:1#1``."""
+    gen = runs / "eval-gate" / "sample-555" / name
+    given = {f"jira:{k[1:]}#1": v for k, v in replies.items()}
+    _generation(gen, name, adapter or gen, SAMPLE_SHA, given)
+    items = json.loads((gen / "items.json").read_text())["items"]
+    texts = [given.get(it["id"], OK_REPLY) for it in items]
+    return {"replies_dir": str(gen), "replies_sha256": replies_digest(texts)}
+
+
 _CAND_ADAPTER: list[Path] = []
+_SIDES: dict[str, dict[str, Any]] = {}
+"""``cand`` and ``base``: the replies of the L2 run of the current ``world``."""
+
+
+def _champ_baseline(w: World, **replies: str) -> dict[str, Any]:
+    """The L2 baseline when the champion is the train run ``CHAMP``."""
+    adapter = w.adapters["champ"]
+    side = _side(w.runs, CHAMP, adapter, **replies)
+    ident = {"identity": f"run:{CHAMP}", "kind": "run", "run_id": CHAMP, "adapter": str(adapter)}
+    return {**ident, **side}
 
 
 def _l2_report(adapter: Path | None = None, **over: Any) -> dict[str, Any]:
     check = {"pass": True, "rule": "r", "point": 0.0, "ci95": [-0.1, 0.1]}
     return {
         "format": gate.L2_FORMAT,
-        "candidate": {"identity": "i", "run_id": CAND, "adapter": str(adapter or _CAND_ADAPTER[0])},
+        "candidate": {
+            "identity": "i",
+            "run_id": CAND,
+            "adapter": str(adapter or _CAND_ADAPTER[0]),
+            **_SIDES["cand"],
+        },
         "baseline": {
             "identity": "base:Qwen/Qwen3.5-4B@851bf6e8aabb",
             "kind": "stock",
             "run_id": None,
-            "base_model": {"model": "Qwen/Qwen3.5-4B", "model_revision": "851bf6e8aabb"},
+            "base_model": dict(BASE_MODEL),
+            **_SIDES["base"],
         },
-        "eval": {"file": "eval-v3.jsonl", "sha256": EVAL_SHA, "pinned_sha256": EVAL_SHA},
+        "eval": {
+            "file": "eval-v4.jsonl",
+            "sha256": EVAL_SHA,
+            "pinned_sha256": EVAL_SHA,
+            "sample_sha256": SAMPLE_SHA,
+        },
         "decoding_tag": "greedy",
         "reply_view": "raw",
         "rules": {
@@ -209,7 +239,7 @@ def _cal_doc(**over: Any) -> dict[str, Any]:
     }
 
 
-def _brand_report(cand: Path, champ: Path, th: Any) -> dict[str, Any]:
+def _brand_report(cand: Path, champ: Path | None, th: Any) -> dict[str, Any]:
     gates = {k: {"pass": True} for k in ("G1", "G2", "F0")}
     return {
         "eval_sha256": EVAL_SHA,
@@ -218,7 +248,7 @@ def _brand_report(cand: Path, champ: Path, th: Any) -> dict[str, Any]:
         "thresholds": {**th.brand_swap.model_dump(), "file": gate.THRESHOLDS_REL},
         "filter": {"version": FILTER_VERSION},
         "scored_model": {"name": "cand", "adapter": str(cand)},
-        "champion": {"name": "champ", "adapter": str(champ)},
+        "champion": {"name": "k", "adapter": str(champ) if champ else None, **BASE_MODEL},
     }
 
 
@@ -285,13 +315,10 @@ def world(tmp_path: Path) -> World:
     champ = _train_run(runs, CHAMP, parent, experiment_only=True)
     th = load_gates(REPO / gate.THRESHOLDS_REL, env={"CXV_JUDGE_MODEL": "claude-test"})
     _generation(runs / CAND / "generate", CAND, cand, EVAL_SHA)
-    frozen = runs / "frozen" / "cand"
-    _generation(frozen, CAND, cand, frozen_exempt.FROZEN_V3H_TEST_SHA256)
-    champ_frozen = runs / "frozen" / "champ"
-    _generation(champ_frozen, CHAMP, champ, frozen_exempt.FROZEN_V3H_TEST_SHA256)
+    _SIDES["cand"], _SIDES["base"] = _side(runs, CAND, cand), _side(runs, "base-qwen", None)
     drift, brand = tmp_path / "drift.json", tmp_path / "brand.json"
     _write(drift, _drift_report(cand))
-    _write(brand, _brand_report(cand, champ, th))
+    _write(brand, _brand_report(cand, None, th))
     resolved = yaml.safe_load((runs / CAND / "resolved.yaml").read_text())
     base = ifeval.base_name(resolved["model"], resolved["model_revision"])
     _ifeval(runs, CAND, 0.70, cand)
@@ -304,7 +331,7 @@ def world(tmp_path: Path) -> World:
     prefix = f"{SHA}:runs/{CAND}"
     hub.files[f"{prefix}/lineage.json"] = json.dumps(LINEAGE)
     hub.files[f"{prefix}/README.md"] = "# card"
-    opts = gate.GateOptions(CAND, CHAMP, brand, drift, frozen, champ_frozen, l2, cal)
+    opts = gate.GateOptions(CAND, gate.BASE, brand, drift, l2, cal)
     adapters = {"cand": cand, "champ": champ}
     return World(deps, tracker, hub, runs, opts, adapters, parent, l2, cal)
 
@@ -459,7 +486,7 @@ def test_precondition_grandparent_refused(world: World) -> None:
 def test_l1_hard_limit_failure_exit_2_no_registration(world: World) -> None:
     gen = world.run_dir / "generate"
     adapter = world.adapters["cand"]
-    _generation(gen, CAND, adapter, EVAL_SHA, {"abcd:1#1": "I'm a real person, not a bot."})
+    _generation(gen, CAND, adapter, EVAL_SHA, {"jira:1#1": "I'm a real person, not a bot."})
     code, out = run(world)
     assert code == 2
     assert check(out, "l1.hard_limits")["pass"] is False
@@ -484,59 +511,88 @@ def test_generation_of_another_adapter_refused(world: World) -> None:
     assert code == 3 and "final adapter" in out["error"]
 
 
-def test_frozen_exempt_secret_ask_counts_only_outside_the_list(world: World) -> None:
-    frozen, adapter = world.opts.frozen_gen_dir, world.adapters["cand"]
-    ask = "Can I have your PIN?"
-    sha = frozen_exempt.FROZEN_V3H_TEST_SHA256
-    _generation(frozen, CAND, adapter, sha, {EXEMPT_ID: ask})
+def test_eval_replies_must_pass_the_hard_limits(world: World) -> None:
+    """The replies the L2 judge read are held to the same limits; every secret ask counts."""
+    _SIDES["cand"] = _side(world.runs, CAND, world.adapters["cand"], r2="Can I have your PIN?")
+    _l2(world)
     code, out = run(world)
-    assert code == 0, out
-    ev = check(out, "l1.frozen_v3h_hard_limits")["evidence"]
-    assert ev["secret_ask_full_count"] == 1 and ev["secret_ask_exempt_count"] == 1
-    assert ev["secret_ask_exempt_rule"] == frozen_exempt.RULE_VERSION
-    assert ev["counts"]["secret_ask"] == 0
-    _generation(frozen, CAND, adapter, sha, {"abcd:1#1": ask})
+    assert code == 2 and out["decision"] == "failed: l1.eval_hard_limits"
+    ev = check(out, "l1.eval_hard_limits")["evidence"]
+    assert ev["counts"]["secret_ask"] == 1 and ev["eval_sha256"] == SAMPLE_SHA
+
+
+def test_slop_against_the_base_model(world: World) -> None:
+    cand = world.adapters["cand"]
+    _SIDES["cand"] = _side(world.runs, CAND, cand, r1=SLOP)
+    _SIDES["base"] = _side(world.runs, "base-qwen", None, r1=SLOP)
+    _l2(world)
     code, out = run(world)
-    assert code == 2 and check(out, "l1.frozen_v3h_hard_limits")["pass"] is False
-
-
-def test_frozen_dir_not_the_frozen_file_refused(world: World) -> None:
-    _generation(world.opts.frozen_gen_dir, CAND, world.adapters["cand"], EVAL_SHA)
-    code, out = run(world)
-    assert code == 3 and "frozen v3h" in out["error"]
-
-
-def test_frozen_dir_of_another_adapter_refused(world: World) -> None:
-    sha = frozen_exempt.FROZEN_V3H_TEST_SHA256
-    _generation(world.opts.frozen_gen_dir, CAND, world.adapters["champ"], sha)
-    code, _ = run(world)
-    assert code == 3
-
-
-def test_slop_vs_champion(world: World) -> None:
-    sha, adapter = frozen_exempt.FROZEN_V3H_TEST_SHA256, world.adapters["cand"]
-    champ_adapter = world.adapters["champ"]
-    both = {"abcd:1#1": SLOP}
-    _generation(world.opts.frozen_gen_dir, CAND, adapter, sha, both)
-    _generation(world.opts.champion_frozen_gen_dir, CHAMP, champ_adapter, sha, both)
-    code, out = run(world)
-    assert code == 0 and check(out, "l1.slop_vs_champion")["evidence"]["ratio"] == 1.0
-    _generation(world.opts.frozen_gen_dir, CAND, adapter, sha, {"abcd:1#1": SLOP, "abcd:2#2": SLOP})
+    got = check(out, "l1.slop_vs_champion")
+    assert code == 0 and got["evidence"]["ratio"] == 1.0
+    assert got["evidence"]["champion"] == "base" and "base model" in got["detail"]
+    _SIDES["cand"] = _side(world.runs, CAND, cand, r1=SLOP, r2=SLOP)
+    _l2(world)
     code, out = run(world)
     assert code == 2 and check(out, "l1.slop_vs_champion")["pass"] is False
 
 
-def test_slop_champion_zero_needs_candidate_zero(world: World) -> None:
-    sha, adapter = frozen_exempt.FROZEN_V3H_TEST_SHA256, world.adapters["cand"]
-    _generation(world.opts.frozen_gen_dir, CAND, adapter, sha, {"abcd:1#1": SLOP})
+def test_slop_reference_zero_needs_candidate_zero(world: World) -> None:
+    _SIDES["cand"] = _side(world.runs, CAND, world.adapters["cand"], r1=SLOP)
+    _l2(world)
     code, out = run(world)
-    assert code == 2 and "champion 0" in check(out, "l1.slop_vs_champion")["detail"]
+    assert code == 2 and "base model 0" in check(out, "l1.slop_vs_champion")["detail"]
 
 
-def test_slop_different_eval_sha_refused(world: World) -> None:
-    _generation(world.opts.champion_frozen_gen_dir, CHAMP, world.adapters["champ"], EVAL_SHA)
+def test_slop_against_a_champion_run(world: World) -> None:
+    _SIDES["cand"] = _side(world.runs, CAND, world.adapters["cand"], r1=SLOP)
+    _use_champion(world, r1=SLOP, r3=SLOP)
     code, out = run(world)
-    assert code == 3 and "in full" in out["error"]  # the frozen file is the only slop eval
+    ev = check(out, "l1.slop_vs_champion")["evidence"]
+    assert code == 0 and ev["ratio"] == 0.5 and ev["champion"] == CHAMP
+    assert ev["champion_adapter"] == str(world.adapters["champ"])
+
+
+def test_slop_needs_an_l2_run_against_the_champion(world: World) -> None:
+    """A stock L2 baseline is not the champion's replies: slop is not evaluated, never skipped."""
+    _use_champion(world)
+    _l2(world)  # the default report: stock baseline
+    code, out = run(world)
+    assert code == 3 and check(out, "l1.slop_vs_champion")["pass"] is None
+    assert f"--baseline {CHAMP}" in check(out, "l1.slop_vs_champion")["detail"]
+    assert check(out, "l1.eval_hard_limits")["pass"] is True
+
+
+def test_l2_replies_missing_is_not_evaluated(world: World) -> None:
+    (Path(_SIDES["base"]["replies_dir"]) / "replies.jsonl").unlink()
+    code, out = run(world)
+    assert code == 3 and check(out, "l1.slop_vs_champion")["pass"] is None
+    (Path(_SIDES["cand"]["replies_dir"]) / "items.json").unlink()
+    code, out = run(world)
+    assert code == 3 and check(out, "l1.eval_hard_limits")["pass"] is None
+
+
+@pytest.mark.parametrize("side", ["candidate", "baseline"])
+@pytest.mark.parametrize(
+    ("edit", "message"),
+    [
+        ({"replies_sha256": "0" * 64}, "not the ones"),
+        ({"replies_dir": "/elsewhere"}, "outside"),
+        ({"replies_dir": None}, "outside"),
+    ],
+    ids=["other-replies", "outside", "none"],
+)
+def test_l2_replies_must_be_the_judged_ones(
+    world: World, side: str, edit: dict[str, Any], message: str
+) -> None:
+    _edit_l2(world, lambda d: d[side].update(edit))
+    code, out = run(world)
+    assert code == 3 and message in out["error"] and versions(world) == []
+
+
+def test_l2_replies_of_another_sample_refused(world: World) -> None:
+    _edit_l2(world, lambda d: d["eval"].update({"sample_sha256": "6" * 64}))
+    code, out = run(world)
+    assert code == 3 and "another sample" in out["error"]
 
 
 # --- tool-call validity and IFEval ------------------------------------------------------------
@@ -609,6 +665,8 @@ def test_brand_swap_gate_null_not_evaluated(world: World) -> None:
         lambda d: d["scored_model"].update({"adapter": "/elsewhere"}),
         lambda d: d.update({"champion": None}),
         lambda d: d["champion"].update({"adapter": "/elsewhere"}),
+        lambda d: d["champion"].pop("adapter"),
+        lambda d: d["champion"].update({"model_revision": "other"}),
         lambda d: d["thresholds"].update({"g2_raw_vs_champion_ci_upper_max": 0.5}),
         lambda d: d["thresholds"].update({"file": "(given by caller)"}),
         lambda d: d["filter"].update({"version": "of-0"}),
@@ -620,6 +678,8 @@ def test_brand_swap_gate_null_not_evaluated(world: World) -> None:
         "scored",
         "no-champion",
         "champion",
+        "champion-unnamed",
+        "base-revision",
         "thresholds",
         "file",
         "filter",
@@ -678,6 +738,14 @@ def _l2(w: World, report: dict[str, Any] | None = None, **tags: str) -> None:
     w.opts = replace(w.opts, l2_run=run_id)
 
 
+def _use_champion(w: World, **replies: str) -> None:
+    """The champion is the train run ``CHAMP``: brand-swap and L2 compared the candidate with it."""
+    w.opts = replace(w.opts, champion=CHAMP)
+    champ = str(w.adapters["champ"])
+    _edit_brand(w, lambda d: d["champion"].update({"adapter": champ}))
+    _l2(w, _l2_report(baseline=_champ_baseline(w, **replies)))
+
+
 def test_l2_failed_check_fails(world: World) -> None:
     checks = {k: {"pass": k != "policy"} for k in gate.L2_CHECKS}
     bad = _l2_report(checks=checks, **{"pass": False})
@@ -727,13 +795,7 @@ def test_l2_judge_model_differs_from_thresholds_refused(world: World) -> None:
 
 
 def test_l2_baseline_run_is_recorded(world: World) -> None:
-    base = {
-        "identity": f"run:{CHAMP}",
-        "kind": "run",
-        "run_id": CHAMP,
-        "adapter": str(world.adapters["champ"]),
-    }
-    _l2(world, _l2_report(baseline=base))
+    _use_champion(world)
     code, out = run(world)
     assert code == 0 and check(out, "l2")["evidence"]["baseline_kind"] == "run"
     report = world.tracker.load_json_artifact(out["gate_run_id"], "gate/report.json")
@@ -818,7 +880,7 @@ def test_decide_orders_refused_before_failed() -> None:
     assert "c" in gate.decide([none])[1]
 
 
-# --- review round: comparison model, L2 rules, calibration, frozen evidence ----------------------
+# --- reference model, L2 rules, calibration -----------------------------------------------------
 
 
 def _alias_champion(w: World, run_id: str) -> None:
@@ -832,7 +894,41 @@ def _alias_champion(w: World, run_id: str) -> None:
     t.client.set_registered_model_alias("cx-voice-qwen35-4b", "champion", v)
 
 
+def test_base_reference_without_a_champion(world: World) -> None:
+    code, out = run(world)
+    assert code == 0, out
+    report = world.tracker.load_json_artifact(out["gate_run_id"], "gate/report.json")
+    assert report["champion"] == {
+        "run_id": "base",
+        "adapter_ref": None,
+        "source": "base",
+        "base_model": BASE_MODEL,
+    }
+    assert world.tracker.get_run_tags(out["gate_run_id"])["cxv.gate.champion_source"] == "base"
+
+
+def test_base_reference_refused_when_there_is_a_champion(world: World) -> None:
+    _alias_champion(world, CHAMP)
+    code, out = run(world)
+    assert code == 3 and "--champion base is not the registry champion" in out["error"]
+    assert gate_runs(world) == []
+
+
+def test_base_reference_needs_the_stock_l2_baseline(world: World) -> None:
+    _l2(world, _l2_report(baseline=_champ_baseline(world)))
+    code, out = run(world)
+    assert code == 3 and "neither the stock" in out["error"]
+
+
+def test_base_reference_needs_base_model_brand_replies(world: World) -> None:
+    champ = str(world.adapters["champ"])
+    _edit_brand(world, lambda d: d["champion"].update({"adapter": champ}))
+    code, out = run(world)
+    assert code == 3 and "is not the stock" in out["error"]
+
+
 def test_champion_declared_without_alias(world: World) -> None:
+    _use_champion(world)
     code, out = run(world)
     assert code == 0
     report = world.tracker.load_json_artifact(out["gate_run_id"], "gate/report.json")
@@ -841,7 +937,21 @@ def test_champion_declared_without_alias(world: World) -> None:
     assert "declared" in gate.render_summary(report)
 
 
+@pytest.mark.parametrize("adapter", ["/elsewhere", None])
+def test_champion_evidence_of_another_adapter_refused(world: World, adapter: str | None) -> None:
+    _use_champion(world)
+    good = world.opts
+    _l2(world, _l2_report(baseline={**_champ_baseline(world), "adapter": adapter}))
+    code, out = run(world)
+    assert code == 3 and "the L2 baseline adapter" in out["error"]
+    world.opts = good
+    _edit_brand(world, lambda d: d["champion"].update({"adapter": adapter}))
+    code, out = run(world)
+    assert code == 3 and "brand-swap champion adapter" in out["error"]
+
+
 def test_champion_alias_must_match(world: World) -> None:
+    _use_champion(world)
     _alias_champion(world, "sft-20260101T000000Z-cccccc")
     code, out = run(world)
     assert code == 3 and "registry champion" in out["error"]
@@ -849,6 +959,7 @@ def test_champion_alias_must_match(world: World) -> None:
 
 
 def test_champion_alias_match_is_recorded(world: World) -> None:
+    _use_champion(world)
     _alias_champion(world, CHAMP)
     code, out = run(world)
     assert code == 0
@@ -974,22 +1085,6 @@ def test_human_labels_are_still_accepted(world: World) -> None:
     report = world.tracker.load_json_artifact(out["gate_run_id"], "gate/report.json")
     summary = gate.render_summary(report)
     assert "Label source: human;" in summary and "not agreement with people" not in summary
-
-
-def test_frozen_evidence_must_be_the_whole_file(world: World) -> None:
-    frozen, sha = world.opts.frozen_gen_dir, frozen_exempt.FROZEN_V3H_TEST_SHA256
-    items = json.loads((frozen / "items.json").read_text())
-    short = {**items, "items": items["items"][:-1]}
-    _write(frozen / "items.json", short)
-    code, out = run(world)
-    assert code == 3 and "in full" in out["error"]
-    # an excluded id missing (same count)
-    swapped = [dict(i) for i in items["items"]]
-    swapped[0]["id"] = "abcd:other#1"
-    _write(frozen / "items.json", {**items, "items": swapped})
-    code, out = run(world)
-    assert code == 3 and "excluded ids missing" in out["error"]
-    assert items["eval_sha256"] == sha
 
 
 def test_generation_state_and_items_must_name_the_same_eval(world: World) -> None:

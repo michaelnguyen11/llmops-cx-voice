@@ -10,7 +10,7 @@ Rules (deterministic, standard library only):
 * A row is usable when its last message is a non-empty ``assistant`` turn (the reference) with at
   least one ``user`` turn before it.
 * **One turn per conversation**: ``sft/test`` holds several prefixes of one conversation
-  (``abcd:1000#3``, ``abcd:1000#11``); turns of one conversation are correlated, so one is kept,
+  (``jira:1000#3``, ``jira:1000#11``); turns of one conversation are correlated, so one is kept,
   the one with the smallest ``sha256("<seed>:<id>")``. The conversation key is the id up to ``#``.
 * **Stratified by source**, proportional allocation (largest remainder, ties by source name) with
   at least one item per source that has any; a source with fewer conversations than its share gives

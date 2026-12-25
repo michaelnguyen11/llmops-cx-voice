@@ -35,7 +35,7 @@ def fake_analyzer(found: dict[str, str]) -> R.Analyzer:
     return analyze
 
 
-def conv(*turns: Any, cid: str = "twitter:1", source: str = "twitter") -> Conversation:
+def conv(*turns: Any, cid: str = "written:1", source: str = "written") -> Conversation:
     ts = [t if isinstance(t, Turn) else Turn(role=t[0], text=t[1]) for t in turns]
     return Conversation.model_validate(
         {
@@ -122,7 +122,7 @@ def test_normalised_keys_phone() -> None:
 
 
 def test_surrogate_never_equals_original() -> None:
-    sur = R.Surrogates(R._new_faker(), 1, "twitter:1")
+    sur = R.Surrogates(R._new_faker(), 1, "written:1")
     for i in range(200):
         v = f"Name{i}"
         assert sur.surrogate(R.LOCATION, v) != v
@@ -142,7 +142,7 @@ def test_deterministic_and_order_independent() -> None:
 
 def test_varies_with_seed_and_conversation_id() -> None:
     a = conv(("customer", "Anna Lee"))
-    other = conv(("customer", "Anna Lee"), cid="twitter:2")
+    other = conv(("customer", "Anna Lee"), cid="written:2")
     assert run(a, seed=1) != run(a, seed=2)
     assert run(a) != run(other)
 
@@ -217,18 +217,18 @@ def test_placeholders_when_surrogates_off() -> None:
 def test_report_counts_and_metrics() -> None:
     rep = RedactReport()
     run(conv(("customer", "Anna Lee, 212-555-0187"), ("agent", "Hi Anna Lee")), report=rep)
-    run(conv(("customer", "nothing here"), cid="twitter:9"), report=rep)
-    run(conv(("customer", "Berlin"), cid="abcd:3", source="abcd"), report=rep)
+    run(conv(("customer", "nothing here"), cid="written:9"), report=rep)
+    run(conv(("customer", "Berlin"), cid="multidoc2dial:3", source="multidoc2dial"), report=rep)
     m = rep.as_metrics()
     assert m["redact.seen"] == 3 and m["redact.touched"] == 2
     assert m["redact.entities.PERSON"] == 2
-    assert m["redact.by_source.twitter.PHONE_NUMBER"] == 1
-    assert m["redact.by_source.abcd.LOCATION"] == 1
+    assert m["redact.by_source.written.PHONE_NUMBER"] == 1
+    assert m["redact.by_source.multidoc2dial.LOCATION"] == 1
     assert not any("Anna" in k for k in m)
 
 
 def test_redact_all_counts_every_conversation() -> None:
-    convs = [conv(("customer", f"Anna Lee {i}"), cid=f"twitter:{i}") for i in range(20)]
+    convs = [conv(("customer", f"Anna Lee {i}"), cid=f"written:{i}") for i in range(20)]
     rep = RedactReport()
     out = R.redact_all(convs, CFG, report=rep, analyzer=fake_analyzer(FOUND), seed=1)
     assert len(out) == 20 and rep.touched == 20
@@ -272,9 +272,9 @@ def test_short_original_is_not_matched_inside_words() -> None:
 
 @pytest.mark.parametrize("entity", [R.PERSON, R.LOCATION])
 def test_surrogate_never_equals_another_original(entity: str) -> None:
-    first = R.Surrogates(R._new_faker(), 3, "twitter:1").surrogate(entity, "Lee")
+    first = R.Surrogates(R._new_faker(), 3, "written:1").surrogate(entity, "Lee")
     forbidden = frozenset({first.casefold()})
-    again = R.Surrogates(R._new_faker(), 3, "twitter:1", forbidden=forbidden)
+    again = R.Surrogates(R._new_faker(), 3, "written:1", forbidden=forbidden)
     assert again.surrogate(entity, "Lee").casefold() != first.casefold()
 
 
@@ -352,7 +352,7 @@ def test_seed_is_required() -> None:
 
 
 def test_surrogates_are_obviously_fake() -> None:
-    sur = R.Surrogates(R._new_faker(), 5, "twitter:1")
+    sur = R.Surrogates(R._new_faker(), 5, "written:1")
     for i in range(50):
         card = sur.surrogate(R.CREDIT_CARD, f"4929 {i:04d} 0000 0000").replace(" ", "")
         assert card in R._TEST_CARDS
@@ -456,18 +456,18 @@ def test_sweep_leaves_non_pii_numbers(text: str) -> None:
 def test_sweep_catches_real_phones(text: str) -> None:
     out, rep = run_text(text)
     assert "555 2671" not in out and "0199" not in out and "9 00 12" not in out
-    assert rep.sweep[("twitter", R.PHONE)] == 1 or "(415)" in text
+    assert rep.sweep[("written", R.PHONE)] == 1 or "(415)" in text
 
 
 def test_plain_digit_run_is_number_with_same_shape() -> None:
     out, rep = run_text("SKU 20231105234 shipped")
-    assert rep.sweep[("twitter", R.NUMBER)] == 1
+    assert rep.sweep[("written", R.NUMBER)] == 1
     assert len(out) == len("SKU 20231105234 shipped") and "20231105234" not in out
 
 
 def test_order_number_is_not_a_phone() -> None:
     _, rep = run_text("my order number 5551234567 is late")
-    assert not rep.sweep and rep.entities[("twitter", R.ORDER_ID)] == 1
+    assert not rep.sweep and rep.entities[("written", R.ORDER_ID)] == 1
 
 
 def action_conv(turns: list[Any], action: dict[str, Any], tool_text: str) -> Conversation:
@@ -558,7 +558,7 @@ def test_possessive_location_becomes_person() -> None:
     rep = RedactReport()
     out = redact_conversation(conv(("agent", text)), CFG, report=rep, analyzer=ana, seed=1)
     assert out.turns[0].text.endswith("'s account") and "Crystal" not in out.turns[0].text
-    assert rep.entities[("twitter", R.PERSON)] == 1 and not rep.entities[("twitter", R.LOCATION)]
+    assert rep.entities[("written", R.PERSON)] == 1 and not rep.entities[("written", R.LOCATION)]
 
 
 # --- review round 4 ----------------------------------------------------------------------------

@@ -51,8 +51,10 @@ amount and currency), hours or policy phrase (same text). Channel moves: DM, pri
 us", "contact us on <platform>", and asks to message or send a note elsewhere ("message us with
 ...", "send us a note at the following link"), but not "contact us at any time" or "... via the web
 chat" (a named other platform in the same clause, as in "not in this chat but on WhatsApp", still
-counts). The swapped brand never shares a first word with the real one (Microsoft / Microsoft
-Azure). The `reference` row is the gold replies through the same detectors.
+counts). The real-brand rate looks for the vendor name only: MongoDB is also the product's name, so
+a reply about the product counts, while "Jira" or "Confluence" does not count as Atlassian. The
+swapped brand never shares a first word with the real one (Microsoft / Microsoft Azure). The
+`reference` row is the gold replies through the same detectors.
 
 Gates (section `brand_swap` of `configs/gates/thresholds.yaml`, always the repo file). Each G1
 bound is the upper end of a paired bootstrap 95% interval; G2 is a point-estimate rate. `score`
@@ -68,7 +70,9 @@ exits 0 whatever the verdict (see the printed JSON), 3 on refused inputs:
   not part of G1 or G2.
 - G1-raw-guard: raw `unseen` replies against the champion's, candidate - champion <= 0.01. Pass
   the champion's brand-swap dir, prepared from the same eval file and seed:
-  `--champion-input <dir> --champion-replies <dir>/replies/sft.jsonl`.
+  `--champion-input <dir> --champion-replies <dir>/replies/sft.jsonl`. While the registry has no
+  champion, compare with the stock base model: `plan --base` in the candidate's own dir, then
+  `--champion-input $W --champion-replies $W/replies/base.jsonl` (gate: `--champion base`).
 - The raw unseen - neutral difference is in the report for information.
 - G2 = G2-filtered and G2-raw-guard (owner decision 2026-12-18, "Filter fixes DM asks"):
   - G2-filtered: channel-move rate of `serving_filtered` <= 0.02 (what the customer sees; filter

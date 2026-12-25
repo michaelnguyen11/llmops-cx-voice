@@ -125,7 +125,7 @@ def verdict(
 
 def cell(scores: dict[str, float | None], flags: dict[str, list[str]] | None = None, size: int = 1):
     vs = {c: verdict(c, s, (flags or {}).get(c), size) for c, s in scores.items()}
-    src = {c: ("abcd" if c < "c" else "twitter") for c in scores}
+    src = {c: ("jira" if c < "c" else "written") for c in scores}
     return vs, result_rows(vs, src, list(scores))
 
 
@@ -134,7 +134,7 @@ def test_rows_have_no_text_and_metrics_cover_the_cell() -> None:
     assert rows[3]["scored"] is False and rows[2]["hard_flag"] is True
     stats = CallStats(1, Usage(40, 80, 0, 20), 4, (2.0, 4.0), 0)
     m = summary_metrics(rows, stats, batch_size=4, min_score=0.6, wall_seconds=9.0)
-    assert m["pass_rate.abcd"] == 0.5 and m["pass_rate.twitter"] == 0.0
+    assert m["pass_rate.jira"] == 0.5 and m["pass_rate.written"] == 0.0
     assert m["hard_flags"] == 1 and m["failed_items"] == 1 and m["fallback_items"] == 0
     assert m["mean_score"] == pytest.approx((0.9 + 0.3 + 0.8) / 3)
     assert m["calls"] == 1 and m["tokens_total"] == 140 and m["tokens_per_item"] == 35
@@ -177,7 +177,7 @@ def test_log_experiment_to_a_local_store(settings: Settings, tracker: Tracker) -
     assert p["model"] == "claude-x" and p["batch_size"] == "3" and p["n"] == "3"
     assert p["rubric_sha"] == "rsha" and p["judge_digest"] == "dig" and p["seed"] == "dig"
     assert (
-        run.data.metrics["tokens_per_item"] == 140 / 3 and run.data.metrics["pass_rate.abcd"] == 0.5
+        run.data.metrics["tokens_per_item"] == 140 / 3 and run.data.metrics["pass_rate.jira"] == 0.5
     )
     arts = [a.path for a in tracker.client.list_artifacts(run_id)]
     assert "results.json" in arts

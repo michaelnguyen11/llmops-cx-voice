@@ -37,7 +37,8 @@ customer to another channel ("DM us") under the serving prompt (OPSWAT, web chat
     counts are 0 on every ``_filtered`` variant (a failure blocks the filter version, not the
     model). Every variant also reports its ``secret_ask`` rate and the replies each filter rule
     changed (counts, never text). G1-raw-guard: the raw ``unseen`` replies paired per item
-    against the champion's (``--champion-*``, a brand-swap dir prepared from the same items), the
+    against the champion's (``--champion-*``, a brand-swap dir prepared from the same items; the
+    stock base model's ``base.jsonl`` while there is no champion), the
     upper bound of (candidate - champion) invented-detail rate <=
     ``g1_raw_vs_champion_ci_upper_max``; not evaluated without a champion. G1 passes only when
     both are evaluated and pass, fails when one fails, else is not evaluated. The raw

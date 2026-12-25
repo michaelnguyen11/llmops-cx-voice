@@ -17,13 +17,17 @@ refuses (exit 3) before any job or MLflow run.
   are queued `swift infer` jobs); the MLflow server up.
 - The calibration precondition (task 4.3, enforced by `cxv gate run` in 4.4) is not checked here:
   a result before calibration is not a gate of record.
-- Pick the eval of record and note its sha256 (owner question Q1); pass it with `--eval-sha256`
+- Pick the eval of record (`eval-v4` or later; earlier files hold rows of removed sources and are
+  refused) and note its sha256; pass it with `--eval-sha256`
   so a different file is refused.
+
+- `cxv gate run` needs the baseline to be the model it compares with: `base` while the registry
+  has no champion, afterwards the champion's train run id.
 
 ## Commands
 
 ```bash
-EVAL=$CXV_CACHE_DIR/data/<build>/eval/eval-v3.jsonl
+EVAL=$CXV_CACHE_DIR/data/<build>/eval/eval-v4.jsonl
 SHA=$(sha256sum "$EVAL" | cut -d' ' -f1)
 
 # 1. Sample and call estimate only: no jobs, no calls, no MLflow run.

@@ -1,11 +1,12 @@
 """``cxv gate run`` (task 4.4, FR-E4/E5): collect evidence, check it, decide, register.
 
-The gate never runs GPU jobs or judge calls. Each piece of evidence is named on the command line,
-verified to belong to the candidate (its adapter or train run id) and checked against
-``configs/gates/thresholds.yaml`` (loaded here; there is no override: gates are code). Every check
-is ``pass`` true, false or ``None`` (not evaluated). Decision: all true is a pass; a missing
-evidence or a ``None`` is refused (exit 3); an evaluated failure fails (exit 2) and nothing is
-registered. On a pass the version is registered (idempotent per Hub commit sha) and the
+The candidate is compared with the registry's champion or, while there is none, with the stock base
+model (``--champion base``). The gate never runs GPU jobs or judge calls. Each piece of evidence is
+named on the command line, verified to belong to the candidate (its adapter or train run id) and
+checked against ``configs/gates/thresholds.yaml`` (loaded here; there is no override: gates are
+code). Every check is ``pass`` true, false or ``None`` (not evaluated). Decision: all true is a
+pass; a missing evidence or a ``None`` is refused (exit 3); an evaluated failure fails (exit 2) and
+nothing is registered. On a pass the version is registered (idempotent per Hub commit sha) and the
 ``candidate`` alias set, through ``Tracker`` only.
 
 Host code only: nothing here imports ``swift`` or ``vllm``.
@@ -17,7 +18,7 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -37,7 +38,8 @@ from cx_voice.common.tracking import (
     TrackingServerError,
 )
 from cx_voice.data.cli_ops import config_env
-from cx_voice.eval import brand_swap, calibrate, frozen_exempt, ifeval, select, select_l2
+from cx_voice.eval import brand_swap, calibrate, ifeval, select, select_l2
+from cx_voice.eval.gate_l2 import replies_digest
 from cx_voice.eval.output_filter import FILTER_VERSION, MIN_CERTIFIED_FILTER_VERSION
 from cx_voice.eval.select_l1 import l1_report
 from cx_voice.train.generate import ITEMS_FILE, REPLIES_FILE, STATE_FILE, find_adapter, read_replies
@@ -53,6 +55,9 @@ THRESHOLDS_REL: Final = "configs/gates/thresholds.yaml"
 ADAPTER_TAG: Final = "cxv.adapter_path"
 CALIBRATE_SCOPES: Final = frozenset({"pairwise"})
 L2_CHECKS: Final = ("human_likeness", "correctness", "policy")
+BASE: Final = "base"
+"""``--champion base``: the reference is the stock base model of the candidate. Only while the
+registry has no ``champion`` alias (the first release has no earlier model to compare with)."""
 
 
 class Missing(Exception):  # noqa: N818 - evidence that is absent: the check is not evaluated
@@ -63,10 +68,9 @@ class Missing(Exception):  # noqa: N818 - evidence that is absent: the check is 
 class GateOptions:
     candidate: str
     champion: str
+    """Train run id of the reference model, or ``base`` (:data:`BASE`)."""
     brand_swap_report: Path
     drift_report: Path
-    frozen_gen_dir: Path
-    champion_frozen_gen_dir: Path
     l2_run: str
     calibration_run: str
 
@@ -95,6 +99,24 @@ class Subject:
     run_dir: Path
     state: dict[str, Any]
     adapter: Path
+
+
+@dataclass(frozen=True)
+class Reference:
+    """The model the candidate is compared with: a train run, or the stock base model."""
+
+    run_id: str
+    adapter: Path | None
+    """``None`` for the stock base model."""
+    adapter_ref: str | None
+    base_model: dict[str, str]
+    """The candidate's own base ``model`` and ``model_revision``."""
+    source: str
+    """``alias`` (the registry champion), ``declared`` (no alias yet) or ``base``."""
+
+    @property
+    def is_base(self) -> bool:
+        return self.adapter is None
 
 
 def _sha256(path: Path) -> str:
@@ -181,14 +203,12 @@ def load_generation(gen_dir: Path, subject: Subject) -> tuple[dict[str, Any], di
 
 
 def generation_l1(gen_dir: Path, subject: Subject) -> dict[str, Any]:
-    """The ``l1_report`` of the generate dir, with frozen-v3h exclusions when it is that file."""
+    """The ``l1_report`` of the subject's generate dir."""
     doc, _ = load_generation(gen_dir, subject)
     items = doc["items"]
     replies = read_replies(gen_dir / REPLIES_FILE, items)
-    exempt = frozen_exempt.secret_ask_exempt(str(doc.get("eval_sha256", "")))
-    report = l1_report(items, replies, secret_ask_exempt=exempt)
+    report = l1_report(items, replies)
     report["eval_sha256"] = doc.get("eval_sha256")
-    report["secret_ask_exempt_rule"] = frozen_exempt.RULE_VERSION if exempt else None
     report["replies_sha256"] = _sha256(gen_dir / REPLIES_FILE)
     return report
 
@@ -210,11 +230,6 @@ def hard_limit_check(name: str, report: Mapping[str, Any], th: GateThresholds) -
         "replies_sha256": report.get("replies_sha256"),
         "examples": {k: report["hard"][k]["examples"] for k in HARD_NAMES if counts[k]},
     }
-    sa = report["hard"]["secret_ask"]
-    if "full_count" in sa:
-        ev["secret_ask_full_count"] = sa["full_count"]
-        ev["secret_ask_exempt_count"] = sa["exempt_count"]
-        ev["secret_ask_exempt_rule"] = report.get("secret_ask_exempt_rule")
     detail = "over the hard limit: " + ", ".join(over) if over else "all hard limits at 0"
     return Check(name, not over, detail, ev)
 
@@ -227,49 +242,64 @@ def check_l1(subject: Subject, th: GateThresholds) -> Check:
     return hard_limit_check("l1.hard_limits", report, th)
 
 
-def frozen_reports(
-    opts: GateOptions, cand: Subject, champ: Subject
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    return (
-        _frozen_l1(opts.frozen_gen_dir, cand),
-        _frozen_l1(opts.champion_frozen_gen_dir, champ),
-    )
+def _eval_l1(deps: RunDeps, side: Mapping[str, Any], sample_sha256: object) -> dict[str, Any]:
+    """The ``l1_report`` of one side's replies of the L2 run: the exact replies the report names
+    (``replies_sha256``), to the exact sample it judged."""
+    gen_dir = Path(str(side.get("replies_dir") or ""))
+    root = deps.settings.cxv_runs_dir.resolve() / "eval-gate"
+    if not gen_dir.resolve().is_relative_to(root):
+        raise Refused(f"the L2 report names replies outside {root}: {str(gen_dir)!r}")
+    doc = _read_json(gen_dir / ITEMS_FILE)
+    if not (gen_dir / REPLIES_FILE).is_file():
+        raise Missing(f"{gen_dir / REPLIES_FILE} not found")
+    if not sample_sha256 or doc.get("eval_sha256") != sample_sha256:
+        raise Refused(f"{gen_dir} holds another sample than the L2 report judged")
+    replies = read_replies(gen_dir / REPLIES_FILE, doc["items"])
+    digest = replies_digest(replies)
+    if digest != side.get("replies_sha256"):
+        raise Refused(f"{gen_dir}: the replies are not the ones the L2 report judged")
+    return {
+        **l1_report(doc["items"], replies),
+        "eval_sha256": sample_sha256,
+        "replies_sha256": digest,
+    }
 
 
-def _frozen_l1(gen_dir: Path, subject: Subject) -> dict[str, Any]:
-    """L1 of a dir that must be the frozen v3h test file in full (sha256, item count, and every
-    excluded id among the items), so the exclusion can only apply to that file."""
-    doc, _ = load_generation(gen_dir, subject)
-    items = doc["items"]
-    ids = {str(i["id"]) for i in items}
-    missing = set(frozen_exempt.load()[1]) - ids
-    if (
-        doc.get("eval_sha256") != frozen_exempt.FROZEN_V3H_TEST_SHA256
-        or len(items) != frozen_exempt.FROZEN_V3H_TEST_ITEMS
-        or missing
-    ):
-        raise Refused(
-            f"{gen_dir} is not the frozen v3h test file in full (eval sha256 "
-            f"{doc.get('eval_sha256')}, {len(items)} items, want "
-            f"{frozen_exempt.FROZEN_V3H_TEST_ITEMS}; {len(missing)} excluded ids missing)"
-        )
-    return generation_l1(gen_dir, subject)
+def check_eval_replies(
+    deps: RunDeps, l2: Mapping[str, Any] | None, ref: Reference, th: GateThresholds
+) -> list[Check]:
+    """Hard limits of the candidate, and its slop rate against the reference's, on the replies
+    both gave to the L2 sample of the pinned eval file (identity checked by :func:`check_l2`)."""
+    names = ("l1.eval_hard_limits", "l1.slop_vs_champion")
+    if l2 is None:
+        return [Check(n, None, "no L2 report to take the replies from") for n in names]
+    sample = (l2.get("eval") or {}).get("sample_sha256")
+    try:
+        cand = _eval_l1(deps, l2["candidate"], sample)
+    except Missing as exc:
+        return [Check(n, None, str(exc)) for n in names]
+    hard = hard_limit_check(names[0], cand, th)
+    base = l2["baseline"]
+    if (base.get("kind") == "stock") != ref.is_base:
+        why = f"the L2 baseline is not the reference model {ref.run_id}: re-run `cxv eval l2`"
+        return [hard, Check(names[1], None, f"{why} --baseline {ref.run_id}")]
+    try:
+        other = _eval_l1(deps, base, sample)
+    except Missing as exc:
+        return [hard, Check(names[1], None, str(exc))]
+    return [hard, slop_check(cand, other, th, ref)]
 
 
 def slop_check(
-    cand: Mapping[str, Any], champ: Mapping[str, Any], th: GateThresholds, champ_adapter: str
+    cand: Mapping[str, Any], champ: Mapping[str, Any], th: GateThresholds, ref: Reference
 ) -> Check:
-    if cand["eval_sha256"] != champ["eval_sha256"]:
-        raise Refused(
-            f"slop vs champion: eval sha256 differs ({cand['eval_sha256']} vs "
-            f"{champ['eval_sha256']}); both generations must use the same eval file"
-        )
     c, b = float(cand["rates"]["slop_rate"]), float(champ["rates"]["slop_rate"])
     limit = th.l1.slop_rate_max_vs_champion
     ok = c == 0 if b == 0 else c / b <= limit
     ratio = None if b == 0 else c / b
-    detail = f"slop_rate {c:.4f} vs champion {b:.4f}" + (
-        f" (ratio {ratio:.3f} <= {limit})" if ratio is not None else " (champion 0: need 0)"
+    name = "base model" if ref.is_base else "champion"
+    detail = f"slop_rate {c:.4f} vs {name} {b:.4f}" + (
+        f" (ratio {ratio:.3f}, at most {limit})" if ratio is not None else f" ({name} 0: need 0)"
     )
     ev = {
         "candidate_slop_rate": c,
@@ -277,7 +307,10 @@ def slop_check(
         "ratio": ratio,
         "max_ratio": limit,
         "eval_sha256": cand["eval_sha256"],
-        "champion_adapter": champ_adapter,
+        "n": cand["n"],
+        "champion": ref.run_id,
+        "champion_adapter": str(ref.adapter) if ref.adapter else None,
+        "champion_replies_sha256": champ["replies_sha256"],
     }
     return Check("l1.slop_vs_champion", ok, detail, ev)
 
@@ -342,7 +375,7 @@ def check_ifeval(deps: RunDeps, subject: Subject, th: GateThresholds) -> Check:
 # --- brand-swap -------------------------------------------------------------------------------
 
 
-def _brand_identity(report: Mapping[str, Any], cand: Subject, champ: Subject) -> None:
+def _brand_identity(report: Mapping[str, Any], cand: Subject, ref: Reference) -> None:
     scored, champion = report.get("scored_model") or {}, report.get("champion")
     if not _same_path(scored.get("adapter"), cand.adapter):
         raise Refused(
@@ -350,9 +383,17 @@ def _brand_identity(report: Mapping[str, Any], cand: Subject, champ: Subject) ->
         )
     if not champion:
         raise Refused("brand-swap report has no champion: the raw guards were not evaluated")
-    if not _same_path(champion.get("adapter"), champ.adapter):
+    if ref.adapter is not None:
+        if not _same_path(champion.get("adapter"), ref.adapter):
+            raise Refused(
+                f"brand-swap champion adapter {champion.get('adapter')!r} is not {ref.adapter}"
+            )
+        return
+    found = {k: str(champion.get(k)) for k in ref.base_model}
+    if champion.get("adapter", "missing") is not None or found != ref.base_model:
         raise Refused(
-            f"brand-swap champion adapter {champion.get('adapter')!r} is not {champ.adapter}"
+            f"brand-swap champion (adapter {champion.get('adapter')!r}, {found}) is not the stock "
+            f"base model {ref.base_model}"
         )
 
 
@@ -390,12 +431,12 @@ def _brand_rules(report: Mapping[str, Any], th: GateThresholds) -> None:
 
 
 def check_brand_swap(
-    opts: GateOptions, cand: Subject, champ: Subject, th: GateThresholds
+    opts: GateOptions, cand: Subject, ref: Reference, th: GateThresholds
 ) -> tuple[list[Check], str | None]:
     if not opts.brand_swap_report.is_file():
         return [Check("brand_swap", None, f"{opts.brand_swap_report} not found")], None
     report = json.loads(opts.brand_swap_report.read_text(encoding="utf-8"))
-    _brand_identity(report, cand, champ)
+    _brand_identity(report, cand, ref)
     _brand_rules(report, th)
     ev = {
         "report_sha256": _sha256(opts.brand_swap_report),
@@ -458,24 +499,23 @@ def _l2_rules(report: Mapping[str, Any], th: GateThresholds) -> None:
         raise Refused("the L2 run did not pin the eval file (eval.pinned_sha256 = eval.sha256)")
 
 
-def _l2_baseline(report: Mapping[str, Any], cand: Subject, champ: Subject) -> None:
+def _l2_baseline(report: Mapping[str, Any], ref: Reference) -> None:
     """Stock at the candidate's own base model and revision, or the champion (run id, adapter)."""
     base = report.get("baseline") or {}
-    champion = champ.run_id
-    if base.get("kind") == "run" and base.get("run_id") == champion:
-        if not _same_path(base.get("adapter"), champ.adapter):
-            raise Refused(f"the L2 baseline adapter {base.get('adapter')!r} is not {champ.adapter}")
+    if base.get("kind") == "run" and not ref.is_base and base.get("run_id") == ref.run_id:
+        if not _same_path(base.get("adapter"), cast(Path, ref.adapter)):
+            raise Refused(f"the L2 baseline adapter {base.get('adapter')!r} is not {ref.adapter}")
         return
     if base.get("kind") == "stock":
-        resolved = yaml.safe_load((cand.run_dir / "resolved.yaml").read_text(encoding="utf-8"))
-        want = {"model": str(resolved["model"]), "model_revision": str(resolved["model_revision"])}
         got = base.get("base_model") or {}
-        if {k: str(got.get(k)) for k in want} == want:
+        if {k: str(got.get(k)) for k in ref.base_model} == ref.base_model:
             return
-        raise Refused(f"the L2 stock baseline {got} is not the candidate's base model {want}")
+        raise Refused(
+            f"the L2 stock baseline {got} is not the candidate's base model {ref.base_model}"
+        )
     raise Refused(
         f"the L2 baseline ({base.get('kind')}, run {base.get('run_id')}) is neither the stock "
-        f"base model nor the champion {champion}"
+        f"base model nor the champion {ref.run_id}"
     )
 
 
@@ -513,7 +553,7 @@ def _l2_verdict(
 
 
 def check_l2(
-    tracker: Any, opts: GateOptions, cand: Subject, champ: Subject, th: GateThresholds
+    tracker: Any, opts: GateOptions, cand: Subject, ref: Reference, th: GateThresholds
 ) -> tuple[Check, dict[str, str], Mapping[str, Any] | None]:
     tags = tracker.get_run_tags(opts.l2_run)
     try:
@@ -522,7 +562,7 @@ def check_l2(
         return Check("l2", None, str(exc)), tags, None
     _l2_identity(tags, report, cand)
     _l2_rules(report, th)
-    _l2_baseline(report, cand, champ)
+    _l2_baseline(report, ref)
     _judge_checks(report.get("judge") or {}, tags, th)
     passed, detail = _l2_verdict(tags, report, th)
     base = report.get("baseline")
@@ -651,13 +691,12 @@ def decide(checks: list[Check]) -> tuple[int, str]:
 def build_report(
     opts: GateOptions,
     cand: Subject,
-    champ: Subject,
+    ref: Reference,
     th: GateThresholds,
-    checks: list[Check],
+    checks: Sequence[Check],
     verdict: str,
     filter_version: str | None,
     l2: Mapping[str, Any] | None,
-    champion_source: str,
 ) -> dict[str, Any]:
     base = (l2 or {}).get("baseline")
     cal = next((c for c in checks if c.name == "calibration"), None)
@@ -665,9 +704,10 @@ def build_report(
         "format": REPORT_FORMAT,
         "candidate": {"run_id": cand.run_id, "adapter_ref": cand.state.get("adapter_ref")},
         "champion": {
-            "run_id": champ.run_id,
-            "adapter_ref": champ.state.get("adapter_ref"),
-            "source": champion_source,
+            "run_id": ref.run_id,
+            "adapter_ref": ref.adapter_ref,
+            "source": ref.source,
+            **({"base_model": ref.base_model} if ref.is_base else {}),
         },
         "calibration": cal.evidence if cal else None,
         "decision": verdict,
@@ -683,8 +723,6 @@ def build_report(
             "calibration_run": opts.calibration_run,
             "brand_swap_report": str(opts.brand_swap_report),
             "drift_report": str(opts.drift_report),
-            "frozen_gen_dir": str(opts.frozen_gen_dir),
-            "champion_frozen_gen_dir": str(opts.champion_frozen_gen_dir),
         },
         "checks": [c.doc() for c in checks],
     }
@@ -877,40 +915,43 @@ def _gates(deps: RunDeps) -> GateThresholds:
 
 
 def collect(
-    deps: RunDeps, opts: GateOptions, cand: Subject, champ: Subject, th: GateThresholds
+    deps: RunDeps, opts: GateOptions, cand: Subject, ref: Reference, th: GateThresholds
 ) -> tuple[list[Check], str | None, Mapping[str, Any] | None]:
     tracker = cast(Any, deps.tracker)
-    checks = [check_l1(cand, th)]
-    try:
-        frozen, champ_frozen = frozen_reports(opts, cand, champ)
-        checks.append(hard_limit_check("l1.frozen_v3h_hard_limits", frozen, th))
-        checks.append(slop_check(frozen, champ_frozen, th, str(champ.adapter)))
-    except Missing as exc:
-        checks += [
-            Check(n, None, str(exc)) for n in ("l1.frozen_v3h_hard_limits", "l1.slop_vs_champion")
-        ]
-    checks += [check_tool_validity(opts, cand, th), check_ifeval(deps, cand, th)]
-    bs, filter_version = check_brand_swap(opts, cand, champ, th)
-    checks += bs
-    l2_check, l2_tags, l2_report = check_l2(tracker, opts, cand, champ, th)
-    checks += [l2_check, check_calibration(tracker, opts, l2_tags)]
+    l2_check, l2_tags, l2_report = check_l2(tracker, opts, cand, ref, th)
+    bs, filter_version = check_brand_swap(opts, cand, ref, th)
+    checks = [
+        check_l1(cand, th),
+        *check_eval_replies(deps, l2_report, ref, th),
+        check_tool_validity(opts, cand, th),
+        check_ifeval(deps, cand, th),
+        *bs,
+        l2_check,
+        check_calibration(tracker, opts, l2_tags),
+    ]
     return checks, filter_version, l2_report
 
 
-def champion_source(deps: RunDeps, champion: str) -> str:
-    """``alias`` when the registry's ``champion`` is this run, ``declared`` when there is no
-    champion alias yet; refuses a ``--champion`` that is not the aliased one."""
+def load_reference(deps: RunDeps, champion: str, cand: Subject) -> Reference:
+    """The registry's ``champion`` (source ``alias``); with no alias, the declared train run
+    (``declared``) or the stock base model (``base``). Refuses a ``--champion`` that is not the
+    aliased one, ``base`` included."""
     tracker = cast(Any, deps.tracker)
     version = tracker.get_alias(deps.base_name, "champion")
-    if version is None:
-        return "declared"
-    found = tracker.get_version(deps.base_name, version).tags.get("cxv.train.run_id")
-    if found != champion:
-        raise Refused(
-            f"--champion {champion} is not the registry champion (version {version}, "
-            f"train run {found})"
-        )
-    return "alias"
+    if version is not None:
+        found = tracker.get_version(deps.base_name, version).tags.get("cxv.train.run_id")
+        if found != champion:
+            raise Refused(
+                f"--champion {champion} is not the registry champion (version {version}, "
+                f"train run {found})"
+            )
+    resolved = yaml.safe_load((cand.run_dir / "resolved.yaml").read_text(encoding="utf-8"))
+    base_model = {k: str(resolved[k]) for k in ("model", "model_revision")}
+    if champion == BASE:
+        return Reference(BASE, None, None, base_model, BASE)
+    run = load_subject(deps, champion)
+    source = "declared" if version is None else "alias"
+    return Reference(run.run_id, run.adapter, run.state.get("adapter_ref"), base_model, source)
 
 
 def _run_gate(deps: RunDeps, opts: GateOptions, log: Callable[[str], None]) -> Result:
@@ -918,11 +959,10 @@ def _run_gate(deps: RunDeps, opts: GateOptions, log: Callable[[str], None]) -> R
     cast(Any, deps.tracker).check_server()
     cand = load_subject(deps, opts.candidate)
     precondition(deps, cand)  # early and clear, before any evidence is read
-    champ = load_subject(deps, opts.champion)
-    source = champion_source(deps, opts.champion)
-    checks, filter_version, l2_report = collect(deps, opts, cand, champ, th)
+    ref = load_reference(deps, opts.champion, cand)
+    checks, filter_version, l2_report = collect(deps, opts, cand, ref, th)
     code, verdict = decide(checks)
-    report = build_report(opts, cand, champ, th, checks, verdict, filter_version, l2_report, source)
+    report = build_report(opts, cand, ref, th, checks, verdict, filter_version, l2_report)
     log(f"gate {cand.run_id}: {verdict}")
     out: dict[str, Any] = {
         "status": verdict.split(":")[0],

@@ -26,6 +26,7 @@ from cx_voice.data.redact import RedactReport, redact_all
 
 CFG = RedactConfig()
 HERE = Path(__file__).parent
+CHILD_PATH = f"{HERE}{os.pathsep}{HERE.parents[1] / 'src'}"  # this checkout, not an installed one
 
 
 def make_convs(n: int) -> list[Conversation]:
@@ -37,7 +38,7 @@ def make_convs(n: int) -> list[Conversation]:
             ("agent", "Thanks. This is Sarah from support. Is that Berlin?"),
             ("customer", "Yes, card 4111 1111 1111 1111 from 10.1.2.3, ref 123456789"),
         ]
-        source = "twitter" if i % 2 else "abcd"
+        source = "written" if i % 2 else "jira"
         out.append(
             Conversation.model_validate(
                 {
@@ -190,7 +191,7 @@ def test_signal_stops_workers(sig: signal.Signals, tmp_path: Path) -> None:
     script = tmp_path / "run.py"
     script.write_text(SCRIPT)
     marker = uuid.uuid4().hex
-    env = {**os.environ, "PYTHONPATH": str(HERE), MARKER_VAR: marker}
+    env = {**os.environ, "PYTHONPATH": CHILD_PATH, MARKER_VAR: marker}
     proc = subprocess.Popen([sys.executable, str(script)], env=env, stdout=subprocess.PIPE)
     try:
         assert proc.stdout is not None and proc.stdout.readline().strip() == b"started"
@@ -221,7 +222,7 @@ def test_worker_exits_when_reparented_even_without_prctl(tmp_path: Path) -> None
         )
     )
     marker = uuid.uuid4().hex
-    env = {**os.environ, "PYTHONPATH": str(HERE), MARKER_VAR: marker}
+    env = {**os.environ, "PYTHONPATH": CHILD_PATH, MARKER_VAR: marker}
     proc = subprocess.Popen([sys.executable, str(script)], env=env, stdout=subprocess.PIPE)
     try:
         assert proc.stdout is not None and proc.stdout.readline().strip() == b"started"
@@ -288,8 +289,8 @@ def test_real_presidio_parallel_equals_serial() -> None:
     convs = [
         Conversation.model_validate(
             {
-                "conversation_id": f"abcd:{i}",
-                "source": "abcd",
+                "conversation_id": f"jira:{i}",
+                "source": "jira",
                 "license": "MIT",
                 "language": "en",
                 "turns": [

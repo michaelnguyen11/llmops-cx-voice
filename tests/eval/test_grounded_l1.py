@@ -619,23 +619,23 @@ def test_caveat_retention_on_advisory_items_only() -> None:
 def test_domain_from_product_hint_or_source() -> None:
     assert domain_of(item("a", domain="ssa")) == "ssa"
     assert domain_of(item("a", domain="va")) == "va"
-    assert domain_of(item("a", "abstain", domain="abcd")) == "abcd"
+    assert domain_of(item("a", "abstain", domain="jira")) == "jira"
     assert domain_of(item("a", "small_talk", domain="dmv")) == UNKNOWN_DOMAIN  # no retrieval
 
 
 def test_abstention_by_domain_shows_a_domain_shortcut() -> None:
-    """A model that abstains on ABCD and answers on MultiDoc2Dial: overall 50%, by domain 100/0."""
-    items = [item(f"a{i}", "abstain", domain="abcd") for i in range(2)] + [
+    """A model that abstains on Jira and answers on MultiDoc2Dial: overall 50%, by domain 100/0."""
+    items = [item(f"a{i}", "abstain", domain="jira") for i in range(2)] + [
         item(f"m{i}", "abstain", domain="dmv") for i in range(2)
     ]
     replies = {
-        i.id: ("One moment please." if i.source == "abcd" else "You can renew online [1].")
+        i.id: ("One moment please." if i.source == "jira" else "You can renew online [1].")
         for i in items
     }
     rep = l1_report(run_l1(items, replies))
     assert rep["rates"]["abstention_accuracy"]["rate"] == 0.5
     by = rep["by_domain"]["abstention_accuracy"]
-    assert _krate(by["abcd"]) == {"k": 2, "n": 2, "rate": 1.0}
+    assert _krate(by["jira"]) == {"k": 2, "n": 2, "rate": 1.0}
     assert _krate(by["dmv"]) == {"k": 0, "n": 2, "rate": 0.0}
     assert by["dmv"]["lo"] == 0.0 and 0.6 < by["dmv"]["hi"] < 0.7  # Wilson, n = 2
 

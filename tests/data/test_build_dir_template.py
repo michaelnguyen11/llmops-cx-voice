@@ -71,7 +71,7 @@ def test_golden_hashes_do_not_read_the_template(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(rag_prompt, "TEMPLATE_ID", "other")
     cfg = load_data_config(ROOT / "configs/data/b2b-support.yaml", env=ENV)
     assert data_config_hash(cfg) == B2B_SUPPORT_HASH
-    assert _golden("GOLDEN_HASH") == "9ae8b013bbfb"  # run_config_hash golden, test_config.py
+    assert _golden("GOLDEN_HASH") == "3594dbef0b63"  # run_config_hash golden, test_config.py
 
 
 def test_out_dir_skips_the_token() -> None:

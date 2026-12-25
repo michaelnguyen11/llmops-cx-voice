@@ -65,7 +65,7 @@ def _loaders(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_score_limit_sends_only_first_n_and_reports_cli_usage() -> None:
-    convs = [conv(f"twitter:{i}") for i in range(4)]  # two eligible agent turns each
+    convs = [conv(f"written:{i}") for i in range(4)]  # two eligible agent turns each
     stub, rep, plans = CliStub(), ScoreReport(), []
     out = score_conversations(
         convs, CFG, stub, roles=ROLES, report=rep, score_limit=3, on_plan=plans.append

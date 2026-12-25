@@ -22,7 +22,7 @@ def _cfg() -> DataConfig:
         {
             "output_repo": "org/data",
             "sources": {
-                "abcd": {"role": "voice", "url": "https://example.com/abcd", "license": "MIT"},
+                "jira": {"role": "voice", "url": "https://example.com/jira", "license": "MIT"},
                 "multidoc2dial": {
                     "role": "grounded",
                     "url": "https://example.com/md2d",
@@ -66,21 +66,21 @@ def test_load_all_skips_grounded_sources(monkeypatch: pytest.MonkeyPatch) -> Non
 
     monkeypatch.setattr(build_mod, "load_source", fake_load)
     out = build_mod.load_all(_cfg(), None)
-    assert called == ["abcd"]
-    assert [c.source for c in out] == ["abcd"]
+    assert called == ["jira"]
+    assert [c.source for c in out] == ["jira"]
 
 
 def test_format_excludes_grounded_conversations() -> None:
     rep = FormatReport()
     ds = format_dataset(
-        [_conv("abcd", "1"), _conv("multidoc2dial", "1")],
+        [_conv("jira", "1"), _conv("multidoc2dial", "1")],
         _cfg(),
         eval_version=1,
         persona=PERSONA,
         report=rep,
     )
     assert rep.excluded["grounded_source"] == 1
-    assert all(r.source == "abcd" for r in ds.sft_train)
+    assert all(r.source == "jira" for r in ds.sft_train)
     assert not [i for i in ds.eval_items if i.source == "multidoc2dial"]
 
 
@@ -91,7 +91,7 @@ def test_demacro_passes_grounded_through() -> None:
 
 
 def test_plain_card_does_not_list_grounded_sources() -> None:
-    result = SimpleNamespace(manifest={"licenses": {"abcd": ["MIT"]}}, source_revisions={})
+    result = SimpleNamespace(manifest={"licenses": {"jira": ["MIT"]}}, source_revisions={})
     rows = _source_rows(_cfg(), result)  # type: ignore[arg-type]
-    assert any(r.startswith("| abcd |") for r in rows)
+    assert any(r.startswith("| jira |") for r in rows)
     assert not any("multidoc2dial" in r for r in rows)

@@ -38,10 +38,10 @@ def item(
     distractors: Sequence[int] = (),
     retrieved: Sequence[int] | None = None,
 ) -> EvalItem:
-    """A valid grounded eval item; ``domain`` ``abcd`` makes an ABCD item. A chunk is linkable
+    """A valid grounded eval item; ``domain`` ``jira`` makes a Jira item. A chunk is linkable
     when it has a url (``urls``) or is in ``public``; ``distractors`` are 1-based positions of
     shown non-supporting chunks, ``retrieved`` the positions in retrieval order."""
-    source = "abcd" if domain == "abcd" else "multidoc2dial"
+    source = "jira" if domain == "jira" else "multidoc2dial"
     docs = behavior != "small_talk"
     urls = urls or {}
     chunks = (
@@ -52,7 +52,7 @@ def item(
         "abstain": "Let me check that for you, one moment.",
         "small_talk": "You're welcome, have a great day!",
     }[behavior]
-    query = customer if domain == "abcd" else f"{customer} (product: {PRODUCT[domain]})"
+    query = customer if domain == "jira" else f"{customer} (product: {PRODUCT[domain]})"
     retrieval = (
         {
             "backend": "multidoc2dial",

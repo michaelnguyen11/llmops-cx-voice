@@ -93,7 +93,7 @@ def pair(
     return {
         "task": "pairwise",
         "pair_id": pair_id,
-        "item_id": item or f"abcd:{pair_id}#1",
+        "item_id": item or f"jira:{pair_id}#1",
         "set": "sel-test",
         "context": CTX,
         "candidate": cand or f"CAND reply for {pair_id}",
@@ -111,7 +111,7 @@ def score_row(score_id: str = "s1") -> dict[str, Any]:
     return {
         "task": "score",
         "score_id": score_id,
-        "item_id": "abcd:9#1",
+        "item_id": "jira:9#1",
         "context": CTX,
         "reference": "gold",
         "reply": "reply",
@@ -1045,15 +1045,15 @@ def test_duplicate_primary_pairs_are_refused(
     settings: Settings, tracker: Tracker, tmp_path: Path
 ) -> None:
     """The review probe: the same pair under a new pair_id would inflate n_pairs."""
-    a = pair("p0", three(["cand"] * 3), item="abcd:1#1", cand="CAND same")
-    b = pair("p1", three(["ref"] * 3), item="abcd:2#1")
-    dup = pair("p9", three(["cand"] * 3), item="abcd:1#1", cand="CAND same")
+    a = pair("p0", three(["cand"] * 3), item="jira:1#1", cand="CAND same")
+    b = pair("p1", three(["ref"] * 3), item="jira:2#1")
+    dup = pair("p9", three(["cand"] * 3), item="jira:1#1", cand="CAND same")
     labels = write(tmp_path / "dup.jsonl", [a, b, dup])
     with pytest.raises(cal.LabelError, match="line 3: pair 'p9' duplicates the pair on line 1"):
         cal.load_labels(labels)
     code, out = run(settings, tracker, labels)
     assert code == 3 and "line 3" in out["error"] and "line 1" in out["error"]
-    other_version = pair("p9", three(["cand"] * 3), item="abcd:1#1", cand="CAND same", version=1)
+    other_version = pair("p9", three(["cand"] * 3), item="jira:1#1", cand="CAND same", version=1)
     assert len(cal.load_labels(write(tmp_path / "v.jsonl", [a, other_version])).primary) == 2
 
 

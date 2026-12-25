@@ -34,8 +34,8 @@ def _wire(deps: RunDeps, tracker: Tracker, monkeypatch: pytest.MonkeyPatch) -> N
 
 @pytest.fixture
 def eval_file(tmp_path: Path) -> Path:
-    path = tmp_path / "eval-v3.jsonl"
-    path.write_text("".join(json.dumps(voice("abcd", i)) + "\n" for i in range(8)))
+    path = tmp_path / "eval-v4.jsonl"
+    path.write_text("".join(json.dumps(voice("jira", i)) + "\n" for i in range(8)))
     return path
 
 

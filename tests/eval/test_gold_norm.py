@@ -8,60 +8,32 @@ from cx_voice.eval import gold_norm as g
 
 
 @pytest.mark.parametrize(
-    ("raw", "source", "want", "rules"),
+    ("raw", "want", "rules"),
     [
-        ("More card &amp; full address?", "twitter", "More card & full address?", ["unescape"]),
-        ("@513562 Thanks for the DM!", "twitter", "Thanks for the DM!", ["handle"]),
-        ("@1 Hi there\n@1 Seat C is yours.", "twitter", "Hi there\nSeat C is yours.", ["handle"]),
-        ("linked to your account-Rachel", "twitter", "linked to your account", ["signoff"]),
-        ("I'll meet you there. *HollyAdams", "twitter", "I'll meet you there.", ["signoff"]),
-        ("the ref details.\n^Dawn", "twitter", "the ref details.", ["signoff"]),
-        (
-            "remove the F&amp;F number. TT",
-            "twitter",
-            "remove the F&F number.",
-            ["unescape", "signoff"],
-        ),
-        (
-            "send via DM please ? Thanks- Russell",
-            "twitter",
-            "send via DM please ? Thanks",
-            ["signoff"],
-        ),
-        ("as proof of purchase. Kaitlyn", "twitter", "as proof of purchase.", ["signoff"]),
-        ("Hope this helps! Take care, Frank", "twitter", "Hope this helps! Take care", ["signoff"]),
-        ("5 business days.\\", "abcd", "5 business days.", ["junk"]),
+        ("Set host &amp; port in the config?", "Set host & port in the config?", ["unescape"]),
+        ("@513562 Thanks for the logs!", "Thanks for the logs!", ["handle"]),
+        ("@1 Hi there\n@1 The fix is in 7.2.", "Hi there\nThe fix is in 7.2.", ["handle"]),
+        ("restart the agent service.\\", "restart the agent service.", ["junk"]),
+        ("@7 Use &lt;id&gt; here. |", "Use <id> here.", ["unescape", "handle", "junk"]),
     ],
 )
-def test_rules(raw: str, source: str, want: str, rules: list[str]) -> None:
-    assert g.normalise(raw, source) == (want, rules)
+def test_rules(raw: str, want: str, rules: list[str]) -> None:
+    assert g.normalise(raw) == (want, rules)
 
 
 @pytest.mark.parametrize(
-    ("raw", "source"),
+    "raw",
     [
-        ("We just got back to you via DM, Walter.", "twitter"),  # addressing the customer
-        ("Let me know when you can. Thanks", "twitter"),
-        ("in the app store soon. Thx", "twitter"),
-        ("ok so try this. Dan", "abcd"),  # sign-offs are a Twitter rule only
-        ("proces\nprocess refunds, out website", "abcd"),  # typos and self-corrections stay
-        ("i've also heard that, its fine :P", "ubuntu"),  # casing, punctuation, emoticons stay
-        ("Seat C, 26A to Wadefurt.", "twitter"),  # redaction place surrogates stay
-        ("Thanks for choosing T-Mobile", "twitter"),  # hyphenated words are not signatures
-        ("Connect it on Wi-Fi", "twitter"),
-        ("We are here to help. Anytime", "twitter"),
-        ("Cheers Mate", "twitter"),
+        "Let me know when you can. Thanks",
+        "ok so try this. Dan",  # a name at the end stays: the build strips signatures
+        "proces\nprocess exits, with code 1",  # typos and self-corrections stay
+        "i've also seen that, its fine :P",  # casing, punctuation, emoticons stay
+        "The cluster in Wadefurt is back.",  # redaction place surrogates stay
+        "Connect it on Wi-Fi",
     ],
 )
-def test_kept_as_written(raw: str, source: str) -> None:
-    assert g.normalise(raw, source) == (raw, [])
-
-
-def test_a_name_the_customer_used_is_theirs_not_a_signature() -> None:
-    assert g.normalise("Thanks, Sarah", "twitter", "hi it's Sarah here") == ("Thanks, Sarah", [])
-    assert g.normalise("Thanks, Sarah", "twitter", "hello") == ("Thanks", ["signoff"])
-    item = {"id": "twitter:x#1", "context": [{"role": "user", "content": "I'm Sarah"}]}
-    assert g.apply([item], ["Done. Sarah"], "v1").replies == ["Done. Sarah"]
+def test_kept_as_written(raw: str) -> None:
+    assert g.normalise(raw) == (raw, [])
 
 
 @pytest.mark.parametrize("raw", ["Happy New Year!", "Happy Black Friday!", "Happy Cyber Monday"])
@@ -89,23 +61,17 @@ def test_link_with_a_url_is_kept() -> None:
 
 
 def test_apply_counts_and_keeps_raw_for_excluded() -> None:
-    items = [
-        {"id": "twitter:a#1"},
-        {"id": "twitter:b#1"},
-        {"id": "abcd:c#1"},
-        {"id": "twitter:d#1", "source": "twitter"},
-        {"id": "abcd:e#1"},
-    ]
-    gold = ["Hi &amp; bye. Rita", "chat here:.", "plain", "@1 @2", "Happy Angela Edwards"]
+    items = [{"id": f"jira:{k}#1"} for k in "abcde"]
+    gold = ["Hi &amp; bye. |", "docs here:.", "plain", "@1 @2", "Happy Angela Edwards"]
     res = g.apply(items, gold, "v1")
-    assert res.replies == ["Hi & bye.", "chat here:.", "plain", "@1 @2", "Happy Angela Edwards"]
+    assert res.replies == ["Hi & bye.", "docs here:.", "plain", "@1 @2", "Happy Angela Edwards"]
     assert res.excluded == {
-        "twitter:b#1": "stripped_link",
-        "twitter:d#1": "empty",
-        "abcd:e#1": "redaction_false_positive",
+        "jira:b#1": "stripped_link",
+        "jira:d#1": "empty",
+        "jira:e#1": "redaction_false_positive",
     }
     doc = res.doc()
-    assert doc["changed"] == 1 and doc["changed_by_rule"] == {"signoff": 1, "unescape": 1}
+    assert doc["changed"] == 1 and doc["changed_by_rule"] == {"junk": 1, "unescape": 1}
     assert doc["excluded"] == 3 and doc["excluded_by_reason"] == {
         "empty": 1,
         "redaction_false_positive": 1,

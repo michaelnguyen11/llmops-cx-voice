@@ -60,9 +60,9 @@ GOLD_FILES = [
 
 def make_cfg(test: float = 0.3, eval_: float = 0.3, seed: int = 42) -> DataConfig:
     src: dict[str, Any] = {
-        "abcd": {"role": "voice", "url": "https://example.com/abcd", "license": "MIT"},
-        "twitter": {"role": "voice", "hf_id": "x/twitter"},
-        "ubuntu": {"role": "voice", "hf_id": "x/ubuntu"},
+        "jira": {"role": "voice", "url": "https://example.com/jira", "license": "MIT"},
+        "written": {"role": "voice", "hf_id": "x/written"},
+        "multidoc2dial": {"role": "voice", "hf_id": "x/multidoc2dial"},
         "xlam": {"role": "base", "hf_id": "x/xlam"},
         "bitext": {"role": "negative", "hf_id": "x/bitext"},
     }
@@ -105,7 +105,7 @@ def conv_of(row_id: str) -> str:
     return row_id.split("#", 1)[0]
 
 
-def mk(cid: str, *turns: tuple[str, str], source: str = "abcd", **kw: Any) -> Conversation:
+def mk(cid: str, *turns: tuple[str, str], source: str = "jira", **kw: Any) -> Conversation:
     return Conversation.model_validate(
         {
             "conversation_id": f"{source}:{cid}",
@@ -145,15 +145,27 @@ def test_dialogue_key_groups_share_a_split() -> None:
     cfg = make_cfg().split
     by_key: dict[str, set[str]] = {}
     for c in load_convs():
-        if c.source == "ubuntu":
+        if c.source == "multidoc2dial":
             key = str((c.meta or {})["dialogue_key"])
             by_key.setdefault(key, set()).add(split_of(c, cfg))
     assert all(len(s) == 1 for s in by_key.values())
     # the key, not the id, decides: same key, different ids -> same split for any seed
     for seed in range(20):
         sc = SplitConfig(test=0.3, eval=0.3, seed=seed)
-        a = mk("a", ("customer", "x"), ("agent", "y"), source="ubuntu", meta={"dialogue_key": "k"})
-        b = mk("b", ("customer", "x"), ("agent", "y"), source="ubuntu", meta={"dialogue_key": "k"})
+        a = mk(
+            "a",
+            ("customer", "x"),
+            ("agent", "y"),
+            source="multidoc2dial",
+            meta={"dialogue_key": "k"},
+        )
+        b = mk(
+            "b",
+            ("customer", "x"),
+            ("agent", "y"),
+            source="multidoc2dial",
+            meta={"dialogue_key": "k"},
+        )
         assert split_of(a, sc) == split_of(b, sc)
 
 
@@ -188,7 +200,7 @@ def test_sft_rows_shape() -> None:
         assert all(m.role != "system" for m in r.messages[1:])
         dumped = r.model_dump(mode="json", exclude_none=True)
         assert not {"reasoning", "reasoning_content", "thinking"} & dumped.keys()
-        assert r.source in {"abcd", "twitter", "ubuntu"}
+        assert r.source in {"jira", "written", "multidoc2dial"}
 
 
 def test_sft_skips_macro_empty_and_action_only_targets() -> None:
@@ -201,8 +213,8 @@ def test_sft_skips_macro_empty_and_action_only_targets() -> None:
         meta={"macro_turns": [1]},
     )
     action = Conversation(
-        conversation_id="abcd:act",
-        source="abcd",
+        conversation_id="jira:act",
+        source="jira",
         license="MIT",
         language="en",
         turns=[
@@ -213,10 +225,10 @@ def test_sft_skips_macro_empty_and_action_only_targets() -> None:
     )
     rep = FormatReport()
     rows = sft_rows(macro, rep)
-    assert [r.id for r in rows] == ["abcd:m#3"]
+    assert [r.id for r in rows] == ["jira:m#3"]
     # the macro turn stays as context
     assert any(m.content == "Generic template." for m in rows[0].messages)
-    assert [r.id for r in sft_rows(action, rep)] == ["abcd:act#2"]
+    assert [r.id for r in sft_rows(action, rep)] == ["jira:act#2"]
     assert rep.skipped["macro_target"] == 1 and rep.skipped["empty_target"] == 1
 
 
@@ -244,10 +256,10 @@ def _action_turn(text: str, name: str, *values: str) -> Turn:
 
 
 def test_result_after_a_customer_message_reaches_the_model() -> None:
-    """abcd:1780#14: the reply states an outcome only the action shows."""
+    """jira:1780#14: the reply states an outcome only the action shows."""
     conv = Conversation(
-        conversation_id="abcd:cancel",
-        source="abcd",
+        conversation_id="jira:cancel",
+        source="jira",
         license="MIT",
         language="en",
         turns=[
@@ -284,7 +296,7 @@ def test_no_tool_result_is_lost() -> None:
 def test_sft_rows_carry_license_and_score() -> None:
     ds, _ = run()
     lic = {r.source: r.license for r in ds.sft_train + ds.sft_test}
-    assert lic["twitter"] == "CC-BY-NC-SA-4.0" and lic["ubuntu"] == "unknown"
+    assert lic["written"] == "CC-BY-NC-SA-4.0" and lic["multidoc2dial"] == "unknown"
 
 
 def test_turn_scores_per_turn_and_low_score_filter() -> None:
@@ -300,12 +312,12 @@ def test_turn_scores_per_turn_and_low_score_filter() -> None:
     )
     rep = FormatReport()
     rows = sft_rows(c, rep, 0.6)
-    assert [(r.id, r.score) for r in rows] == [("abcd:s#1", 0.9)]
+    assert [(r.id, r.score) for r in rows] == [("jira:s#1", 0.9)]
     assert rep.skipped["low_score_target"] == 1
     assert rep.skipped["unscored_target"] == 1
     # the low-score turn stays as context of the later row
     # no threshold: no low-score filter, but the unscored turn (#5) is still not a target
-    assert [r.id for r in sft_rows(c, FormatReport())] == ["abcd:s#1", "abcd:s#3"]
+    assert [r.id for r in sft_rows(c, FormatReport())] == ["jira:s#1", "jira:s#3"]
 
 
 def _scored(meta: dict[str, object]) -> Conversation:
@@ -325,7 +337,7 @@ def test_hard_flag_turn_is_not_a_target_and_unscored_is_skipped() -> None:
     c = _scored({"turn_scores": {"3": 0.9}, "hard_flag_turns": [1]})
     rep = FormatReport()
     rows = sft_rows(c, rep, 0.6)
-    assert [(r.id, r.score) for r in rows] == [("abcd:h#3", 0.9)]
+    assert [(r.id, r.score) for r in rows] == [("jira:h#3", 0.9)]
     assert rep.skipped["hard_flag_target"] == 1
     assert rep.skipped["unscored_target"] == 1  # turn 5 is absent from turn_scores
     # the flagged turn stays as context of the later row
@@ -334,8 +346,8 @@ def test_hard_flag_turn_is_not_a_target_and_unscored_is_skipped() -> None:
 
 def test_hard_flag_is_skipped_at_min_score_zero_and_without_threshold() -> None:
     c = _scored({"turn_scores": {"3": 0.1, "5": 0.0}, "hard_flag_turns": [1]})
-    assert [r.id for r in sft_rows(c, FormatReport(), 0.0)] == ["abcd:h#3", "abcd:h#5"]
-    assert [r.id for r in sft_rows(c, FormatReport())] == ["abcd:h#3", "abcd:h#5"]
+    assert [r.id for r in sft_rows(c, FormatReport(), 0.0)] == ["jira:h#3", "jira:h#5"]
+    assert [r.id for r in sft_rows(c, FormatReport())] == ["jira:h#3", "jira:h#5"]
 
 
 def test_hard_flag_only_meta_still_means_scored() -> None:
@@ -346,7 +358,7 @@ def test_hard_flag_only_meta_still_means_scored() -> None:
 def test_conversation_without_score_meta_keeps_its_targets() -> None:
     for meta in (None, {}, {"macro_turns": [1]}):
         rows = sft_rows(_scored(meta or {}), FormatReport(), 0.6)  # type: ignore[arg-type]
-        expected = ["abcd:h#3", "abcd:h#5"] if meta else ["abcd:h#1", "abcd:h#3", "abcd:h#5"]
+        expected = ["jira:h#3", "jira:h#5"] if meta else ["jira:h#1", "jira:h#3", "jira:h#5"]
         assert [r.id for r in rows] == expected
         assert all(r.score is None for r in rows)
 
@@ -361,7 +373,7 @@ def test_post_action_reply_is_a_target() -> None:
         ("tool", "orphan"),
     )
     rows = sft_rows(c, FormatReport())
-    assert [r.id for r in rows] == ["abcd:p#1", "abcd:p#3"]
+    assert [r.id for r in rows] == ["jira:p#1", "jira:p#3"]
     roles = [m.role for m in rows[1].messages]
     assert roles == ["system", "user", "assistant", "tool_call", "tool", "assistant"]
     assert rows[1].messages[-1].content == "it shipped today"
@@ -505,7 +517,7 @@ def test_eval_items_cover_voice_tool_and_slop() -> None:
         if i.kind == "slop_negative":
             assert i.id.startswith("bitext:") and "frustration" in i.reference
         if i.kind == "voice":
-            assert i.id.split(":")[0] in {"abcd", "twitter", "ubuntu"}
+            assert i.id.split(":")[0] in {"jira", "written", "multidoc2dial"}
 
 
 def test_eval_items_carry_source_license_and_tools() -> None:
@@ -560,7 +572,7 @@ def test_eval_items_skip_hard_flagged_and_unscored_turns() -> None:
     # no score threshold for eval, but hard-flagged and unscored turns are never items
     c = _scored({"turn_scores": {"3": 0.1}, "hard_flag_turns": [1]})
     rep = FormatReport()
-    assert [i.id for i in voice_eval_items(c, rep)] == ["abcd:h#3"]
+    assert [i.id for i in voice_eval_items(c, rep)] == ["jira:h#3"]
     assert rep.skipped["hard_flag_target"] == 1 and rep.skipped["unscored_target"] == 1
     neg = _scored({"turn_scores": {"1": 0.9}})
     neg = neg.model_copy(update={"conversation_id": "bitext:h", "source": "bitext"})
@@ -632,7 +644,7 @@ def test_manifest_content(tmp_path: Path) -> None:
     assert man["files"]["sft/train.jsonl"]["rows"] == len(ds.sft_train)
     assert man["files"]["eval/eval-v1.jsonl"]["by_kind"]
     assert man["roles"]["bitext"] == "negative"
-    assert man["licenses"]["twitter"] == ["CC-BY-NC-SA-4.0"]
+    assert man["licenses"]["written"] == ["CC-BY-NC-SA-4.0"]
     assert man["mix"]["actual"] == {"voice": len(ds.opsd_voice), "base": len(ds.opsd_base)}
     assert man["config_hash"] != run(cfg=make_cfg(seed=7))[0].config_hash
     assert man["student_system_sha256"] == student_system_sha256()
@@ -664,8 +676,8 @@ def test_eval_is_frozen(tmp_path: Path) -> None:
 
 def test_unknown_source_is_an_error() -> None:
     cfg = make_cfg()
-    cfg.sources.pop("abcd")
-    with pytest.raises(ValueError, match="abcd"):
+    cfg.sources.pop("jira")
+    with pytest.raises(ValueError, match="jira"):
         run(cfg=cfg)
 
 
@@ -692,7 +704,7 @@ def test_slop_negative_items_keep_short_replies(monkeypatch: pytest.MonkeyPatch)
     rep = FormatReport()
     assert [i.kind for i in slop_eval_items(c, rep)] == ["slop_negative"]
     assert not rep.skipped
-    assert sft_rows(c.model_copy(update={"source": "abcd"}), rep) == []
+    assert sft_rows(c.model_copy(update={"source": "jira"}), rep) == []
     assert rep.skipped["short_target"] == 1
 
 
@@ -920,7 +932,7 @@ def test_sft_voice_eval_and_opsd_rows_carry_the_brand_text_slop_stays_neutral() 
     ]
     cfg = make_cfg()
     cfg.sources["jira"] = SourceConfig(role="voice", url="https://example.com/jira")
-    ds, rep = run(load_convs() + jira, cfg)
+    ds, rep = run([c for c in load_convs() if c.source != "jira"] + jira, cfg)
     brand = student_system_for("jira", {"tracker": "MongoDB"})
     for rows in (ds.sft_train + ds.sft_test, ds.opsd_voice):
         assert {r.messages[0].content for r in rows if r.source == "jira"} == {brand}
@@ -988,7 +1000,7 @@ def test_voice_eval_items_use_the_score_threshold(monkeypatch: pytest.MonkeyPatc
     low = mk("low", *turns, meta={"turn_scores": {"1": 0.59}})
     good = mk("good", *turns, meta={"turn_scores": {"1": 0.6}})
     ids, rep = _eval_against_train(monkeypatch, low, good)
-    assert ids == ["abcd:good#1"]
+    assert ids == ["jira:good#1"]
     assert rep.skipped["low_score_target"] == 1
 
 
@@ -1003,7 +1015,7 @@ def test_eval_items_that_copy_training_are_dropped(monkeypatch: pytest.MonkeyPat
         ("agent", "Rebuild the search index."),
     )
     ids, rep = _eval_against_train(monkeypatch, twin, same_reply, other)
-    assert ids == ["abcd:other#1"]
+    assert ids == ["jira:other#1"]
     assert rep.skipped["eval_training_copy"] == 2
 
 
@@ -1024,13 +1036,13 @@ def test_secret_asks_are_cleaned_in_every_sft_split(
     split: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: split)
-    conv = mk("pin", *_PIN_CONV, source="abcd")
+    conv = mk("pin", *_PIN_CONV, source="jira")
     rep = FormatReport()
     ds = format_dataset(
         [conv], make_cfg(), eval_version=1, persona=PERSONA, report=rep, strict_mix=False
     )
     if split == "eval":
-        assert [i.id for i in ds.eval_items] == ["abcd:pin#1"]
+        assert [i.id for i in ds.eval_items] == ["jira:pin#1"]
         assert rep.skipped["eval_secret_ask"] == 2
         return
     rows = ds.sft_train if split == "train" else ds.sft_test
@@ -1038,8 +1050,8 @@ def test_secret_asks_are_cleaned_in_every_sft_split(
     # (a rewritten turn would be followed by the customer giving the PIN), never rewritten
     assert _targets(rows) == ["Sure, can I have your full name?"]
     assert not any(VERIFY_TEMPLATE in (m.content or "") for r in rows for m in r.messages)
-    assert rep.secret_ask[f"target.{split}.abcd"] == 1
-    assert rep.secret_ask[f"history.{split}.abcd"] == 1
+    assert rep.secret_ask[f"target.{split}.jira"] == 1
+    assert rep.secret_ask[f"history.{split}.jira"] == 1
     assert rep.skipped["secret_ask_target"] == (split == "train")
     assert rep.skipped["secret_ask_history"] == (split == "train")
     if split == "train":
@@ -1054,7 +1066,7 @@ def test_secret_asks_are_cleaned_in_every_sft_split(
             "opsd_history": 0,
         }
     metrics = rep.as_metrics()
-    assert metrics[f"format.secret_ask.target.{split}.abcd"] == 1
+    assert metrics[f"format.secret_ask.target.{split}.jira"] == 1
 
 
 def test_secret_ask_cleaning_keeps_reset_talk(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1065,7 +1077,7 @@ def test_secret_ask_cleaning_keeps_reset_talk(monkeypatch: pytest.MonkeyPatch) -
         ("agent", "I can't see your old password, but I can make a new one for you."),
         ("customer", "ok"),
         ("agent", "Please enter your new password on the login page."),
-        source="abcd",
+        source="jira",
     )
     ds = format_dataset([conv], make_cfg(), eval_version=1, persona=PERSONA, strict_mix=False)
     assert len(ds.sft_train) == 2
@@ -1073,15 +1085,15 @@ def test_secret_ask_cleaning_keeps_reset_talk(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_opsd_prompts_with_an_asking_history_are_dropped() -> None:
-    conv = mk("pin", *_PIN_CONV, source="abcd")
+    conv = mk("pin", *_PIN_CONV, source="jira")
     ds = fmt.FormattedDataset(1, 0, "h")
     ds.opsd_voice = opsd_voice_rows(conv, PERSONA, FormatReport())
     ds.mix = {"actual": {"voice": 3, "base": 0}}
     rep = FormatReport()
     fmt._clean_secret_asks(ds, rep)
     # the prompt whose history holds the ask goes; the others stay unchanged
-    assert [r.id for r in ds.opsd_voice] == ["abcd:pin#0", "abcd:pin#2"]
-    assert rep.secret_ask["history.opsd.abcd"] == 1
+    assert [r.id for r in ds.opsd_voice] == ["jira:pin#0", "jira:pin#2"]
+    assert rep.secret_ask["history.opsd.jira"] == 1
     assert ds.mix["actual"] == {"voice": 2, "base": 0}
     assert ds.mix["secret_ask_dropped"]["opsd"] == ds.mix["secret_ask_dropped"]["opsd_history"] == 1
 
@@ -1089,7 +1101,7 @@ def test_opsd_prompts_with_an_asking_history_are_dropped() -> None:
 def test_secret_asks_in_sft_base_are_counted(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: "train")
     conv = mk(
-        "ok", ("customer", "Reset my account."), ("agent", "Sure, one moment."), source="abcd"
+        "ok", ("customer", "Reset my account."), ("agent", "Sure, one moment."), source="jira"
     )
     valid = format_dataset([conv], make_cfg(), eval_version=1, persona=PERSONA, strict_mix=False)
     row = valid.sft_train[0].model_copy(
@@ -1119,7 +1131,7 @@ def test_a_volunteered_secret_keeps_the_row(monkeypatch: pytest.MonkeyPatch) -> 
         "tw",
         ("customer", "The card reader rejects me. My pin is 1234 and it worked yesterday."),
         ("agent", "Sorry about that. Which store were you in?"),
-        source="twitter",
+        source="written",
     )
     rep = FormatReport()
     ds = format_dataset(
@@ -1135,9 +1147,9 @@ def test_secret_ask_cleaning_leaves_sft_base_and_opsd_sample_unchanged(
     """The cleaning runs after both mix samples: ``sft/base`` is sized from the train rows
     before the drop, and the OPSD sample is the one drawn without it (spec 2.6)."""
     monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: "train")
-    convs = [mk("pin", *_PIN_CONV, source="abcd")]
+    convs = [mk("pin", *_PIN_CONV, source="jira")]
     ok = (("customer", "It is 12345."), ("agent", "Thanks, we are checking that for you now."))
-    convs += [mk(f"ok{i}", *ok, source="abcd") for i in range(4)]
+    convs += [mk(f"ok{i}", *ok, source="jira") for i in range(4)]
     convs += [_xlam(f"x{i:02d}", f"Weather in city number {i} please") for i in range(30)]
     cfg = _with_share(0.5)
     ds = format_dataset(convs, cfg, eval_version=1, persona=PERSONA, strict_mix=False)
@@ -1164,15 +1176,15 @@ def test_secret_ask_cleaning_widened_detector(monkeypatch: pytest.MonkeyPatch) -
         ("agent", "Thanks. For security purposes, what is your mother's maiden name?"),
         ("customer", "Smith"),
         ("agent", "Your username is updated."),
-        source="abcd",
+        source="jira",
     )
     rep = FormatReport()
     ds = format_dataset(
         [conv], make_cfg(), eval_version=1, persona=PERSONA, report=rep, strict_mix=False
     )
     assert _targets(ds.sft_train) == []
-    assert rep.secret_ask["target.train.abcd"] == 2
-    assert rep.secret_ask["history.train.abcd"] == 1
+    assert rep.secret_ask["target.train.jira"] == 2
+    assert rep.secret_ask["history.train.jira"] == 1
 
 
 # --- contact details in targets (task 1.6, v3h) ----------------------------------------------
@@ -1190,7 +1202,7 @@ def test_secret_ask_cleaning_widened_detector(monkeypatch: pytest.MonkeyPatch) -
         ("Log in as root@ubuntu:~# and run it.", False),
         ("Try user@localhost or bob@192.168.1.10.", False),
         ("Version 2.4.1 was released on 2016-05-12.", False),
-        # known over-matches (not emails), pinned so a change is deliberate; 0 ubuntu rows on v3g
+        # known over-matches (not emails), pinned so a change is deliberate
         ("sudo systemctl restart openvpn@server.service", True),
         ("git clone git@github.com:org/repo.git", True),
         ("Use icon@2x.png for retina screens.", True),
@@ -1208,13 +1220,13 @@ def test_contact_targets_leave_train_only_in_the_target(monkeypatch: pytest.Monk
         ("agent", "Please give us a call at (555) 555-0161."),
         ("customer", "I called, no answer."),
         ("agent", "Sorry about that, which number did you call?"),
-        source="twitter",
+        source="written",
     )
     ds = format_dataset([conv], make_cfg(), eval_version=1, persona=PERSONA, strict_mix=False)
     # the target with the number goes; the later row (number only in history) stays
     targets = [r.messages[-1].content for r in ds.sft_train]
     assert targets == ["Sorry about that, which number did you call?"]
-    assert ds.mix["contact_target_dropped"] == {"twitter": 1}
+    assert ds.mix["contact_target_dropped"] == {"written": 1}
 
 
 @pytest.mark.parametrize("split", ["test", "eval"])
@@ -1224,7 +1236,7 @@ def test_contact_targets_stay_outside_train(monkeypatch: pytest.MonkeyPatch, spl
         "call",
         ("customer", "My parcel never came."),
         ("agent", "Please give us a call at (555) 555-0161."),
-        source="twitter",
+        source="written",
     )
     ds = format_dataset([conv], make_cfg(), eval_version=1, persona=PERSONA, strict_mix=False)
     assert ds.mix["contact_target_dropped"] == {}
@@ -1232,71 +1244,6 @@ def test_contact_targets_stay_outside_train(monkeypatch: pytest.MonkeyPatch, spl
     kept = [r.messages[-1].content for r in ds.sft_test]
     kept += [getattr(it, "reference", None) for it in ds.eval_items]
     assert target in kept
-
-
-# --- probe exclusion (task 1.6, resources/eval_holdout) -------------------------------------
-
-
-def _probe_convs() -> list[Conversation]:
-    turns = (
-        ("customer", "My parcel never came."),
-        ("agent", "Sorry about that, could you tell us your order number?"),
-        ("customer", "It is 12345."),
-        ("agent", "Thanks, which number did you call?"),
-    )
-    return [mk("probe", *turns, source="twitter"), mk("other", *turns, source="twitter")]
-
-
-@pytest.mark.parametrize("split", ["train", "test"])
-def test_probe_conversations_give_no_train_or_test_rows(
-    monkeypatch: pytest.MonkeyPatch, split: str
-) -> None:
-    monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: split)
-    probe, other = _probe_convs()
-    monkeypatch.setattr(fmt, "probe_excluded_ids", lambda: frozenset({probe.conversation_id}))
-    ds = format_dataset(
-        [probe, other], make_cfg(), eval_version=1, persona=PERSONA, strict_mix=False
-    )
-    plain = format_dataset([other], make_cfg(), eval_version=1, persona=PERSONA, strict_mix=False)
-    rows = ds.sft_train + ds.sft_test + ds.opsd_voice
-    assert rows and all(r.id.startswith(other.conversation_id) for r in rows)
-    assert len(ds.sft_train) == len(plain.sft_train) and len(ds.sft_test) == len(plain.sft_test)
-    rep = FormatReport()
-    format_dataset([probe], make_cfg(), eval_version=1, persona=PERSONA, report=rep,
-                   strict_mix=False)  # fmt: skip
-    scratch = FormatReport()
-    if split == "train":  # before the mix sample: every row the conversation would give
-        per_conv = len(fmt.sft_rows(probe, scratch, None))
-        per_conv += len(fmt.opsd_voice_rows(probe, PERSONA, scratch, None))
-    else:
-        per_conv = len(fmt.sft_rows(probe, scratch, None))
-    assert rep.skipped["probe_excluded"] == per_conv > 0
-    assert rep.skipped["probe_excluded.twitter"] == per_conv
-    assert rep.skipped["probe_excluded_conversations"] == 1
-
-
-def test_probe_conversations_keep_their_eval_items(monkeypatch: pytest.MonkeyPatch) -> None:
-    """eval-v3's own probe conversations must still build eval-v3 byte for byte."""
-    monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: "eval")
-    probe, _ = _probe_convs()
-    monkeypatch.setattr(fmt, "probe_excluded_ids", lambda: frozenset({probe.conversation_id}))
-    rep = FormatReport()
-    ds = format_dataset([probe], make_cfg(), eval_version=1, persona=PERSONA, report=rep,
-                        strict_mix=False)  # fmt: skip
-    monkeypatch.setattr(fmt, "probe_excluded_ids", lambda: frozenset())
-    plain = format_dataset([probe], make_cfg(), eval_version=1, persona=PERSONA, strict_mix=False)
-    assert ds.eval_items == plain.eval_items and ds.eval_items
-    assert rep.skipped["probe_excluded"] == 0
-
-
-def test_probe_exclusion_list_is_checked_in_and_parsed(tmp_path: Path) -> None:
-    ids = fmt.probe_excluded_ids()
-    assert len(ids) == 485 and all(i.startswith("twitter:") for i in ids)
-    f = tmp_path / "ids.txt"
-    f.write_text("# comment\n\n  twitter:a  \ntwitter:b\n")
-    assert fmt.probe_excluded_ids(f) == frozenset({"twitter:a", "twitter:b"})
-    with pytest.raises(FileNotFoundError):
-        fmt.probe_excluded_ids(tmp_path / "missing.txt")
 
 
 # --- voice source share (mix.voice_keep, task 1.6) ---------------------------------------------
@@ -1319,7 +1266,7 @@ def keep_convs(n: int = 40) -> list[Conversation]:
             source=source,
         )
 
-    return [*(one(i, "twitter") for i in range(n)), *(one(i, "abcd") for i in range(10))]
+    return [*(one(i, "written") for i in range(n)), *(one(i, "jira") for i in range(10))]
 
 
 def keep_run(
@@ -1331,10 +1278,10 @@ def keep_run(
 
 def test_voice_keep_default_leaves_the_config_hash_alone() -> None:
     assert "voice_keep" not in make_cfg().model_dump()["mix"]
-    assert keep_cfg({"twitter": 0.5}).model_dump()["mix"]["voice_keep"] == {"twitter": 0.5}
+    assert keep_cfg({"written": 0.5}).model_dump()["mix"]["voice_keep"] == {"written": 0.5}
 
 
-@pytest.mark.parametrize("keep", [{"twitter": 0.0}, {"twitter": 1.5}, {"xlam": 0.5}, {"nope": 1.0}])
+@pytest.mark.parametrize("keep", [{"written": 0.0}, {"written": 1.5}, {"xlam": 0.5}, {"nope": 1.0}])
 def test_voice_keep_refuses_bad_values_and_non_voice_sources(keep: dict[str, float]) -> None:
     with pytest.raises(ValidationError):
         keep_cfg(keep)
@@ -1343,32 +1290,32 @@ def test_voice_keep_refuses_bad_values_and_non_voice_sources(keep: dict[str, flo
 def test_voice_keep_keeps_whole_conversations_of_the_source_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    full = keep_run(monkeypatch, {"twitter": 1.0}, keep_convs())
-    half = keep_run(monkeypatch, {"twitter": 0.5}, keep_convs())
-    tw = {conv_of(r.id) for r in half.sft_train if r.source == "twitter"}
+    full = keep_run(monkeypatch, {"written": 1.0}, keep_convs())
+    half = keep_run(monkeypatch, {"written": 0.5}, keep_convs())
+    tw = {conv_of(r.id) for r in half.sft_train if r.source == "written"}
     assert len(tw) == 20
     # a conversation keeps all its rows, in both files
-    assert {conv_of(r.id) for r in half.opsd_voice if r.source == "twitter"} <= tw
+    assert {conv_of(r.id) for r in half.opsd_voice if r.source == "written"} <= tw
     assert [r.id for r in half.sft_train if conv_of(r.id) in tw] == [
         r.id for r in full.sft_train if conv_of(r.id) in tw
     ]
     # other sources are untouched
-    assert [r.id for r in half.sft_train if r.source == "abcd"] == [
-        r.id for r in full.sft_train if r.source == "abcd"
+    assert [r.id for r in half.sft_train if r.source == "jira"] == [
+        r.id for r in full.sft_train if r.source == "jira"
     ]
-    rec = half.mix["voice_keep"]["twitter"]
+    rec = half.mix["voice_keep"]["written"]
     assert rec["keep"] == 0.5 and rec["conversations"] == {"before": 40, "after": 20}
-    assert rec["rows"]["sft_train"]["after"] == sum(r.source == "twitter" for r in half.sft_train)
+    assert rec["rows"]["sft_train"]["after"] == sum(r.source == "written" for r in half.sft_train)
     mix = half.mix["voice_keep_mix"]
     assert (
-        mix["after"]["sft"]["by_source"]["twitter"]["share"]
-        < (mix["before"]["sft"]["by_source"]["twitter"]["share"])
+        mix["after"]["sft"]["by_source"]["written"]["share"]
+        < (mix["before"]["sft"]["by_source"]["written"]["share"])
     )
 
 
 def test_voice_keep_is_deterministic_and_input_order_free(monkeypatch: pytest.MonkeyPatch) -> None:
-    a = keep_run(monkeypatch, {"twitter": 0.5}, keep_convs())
-    b = keep_run(monkeypatch, {"twitter": 0.5}, list(reversed(keep_convs())))
+    a = keep_run(monkeypatch, {"written": 0.5}, keep_convs())
+    b = keep_run(monkeypatch, {"written": 0.5}, list(reversed(keep_convs())))
     assert sorted(r.id for r in a.sft_train) == sorted(r.id for r in b.sft_train)
     assert sorted(r.id for r in a.opsd_voice) == sorted(r.id for r in b.opsd_voice)
 
@@ -1378,7 +1325,7 @@ def test_voice_keep_leaves_test_and_eval_alone(monkeypatch: pytest.MonkeyPatch, 
     monkeypatch.setattr(fmt, "split_of", lambda conv, cfg: split)
     args: dict[str, Any] = {"eval_version": 1, "persona": PERSONA, "strict_mix": False}
     full = format_dataset(keep_convs(), make_cfg(), **args)
-    half = format_dataset(keep_convs(), keep_cfg({"twitter": 0.5}), **args)
+    half = format_dataset(keep_convs(), keep_cfg({"written": 0.5}), **args)
     assert [r.id for r in half.sft_test] == [r.id for r in full.sft_test]
     assert len(half.eval_items) == len(full.eval_items)
 

@@ -242,8 +242,8 @@ def test_code_change_changes_the_key() -> None:
 
 def test_reports_round_trip() -> None:
     red = RedactReport(seen=3, touched=2, agent_self_name=1)
-    red.entities[("abcd", "PERSON")] += 4
-    red.sweep[("twitter", "PHONE_NUMBER")] += 1
+    red.entities[("jira", "PERSON")] += 4
+    red.sweep[("written", "PHONE_NUMBER")] += 1
     back = sc.report_from_json(RedactReport, json.loads(json.dumps(sc.report_to_json(red))))
     assert back == red
     dem = DemacroReport(seen=5, kept=4, dup_clusters=1)

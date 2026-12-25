@@ -27,10 +27,6 @@ Hugging Face carry `meta.hf_id` and `meta.hf_revision` (the dataset's commit sha
 answers). A source with `hf_id` can set `revision: <40-hex commit>`; the loader then reads exactly
 that commit, and `meta.hf_revision` records it. Without it the loader reads the default branch.
 
-The ABCD, Twitter and Ubuntu loaders were removed (owner decision 2026-12-23: these sources do not
-fit B2B technical support). Published datasets and the frozen eval sets still hold their rows, so
-the `source` names stay in the data contract.
-
 ## Jira: which tickets, roles and names
 
 Public tickets of four software vendors (`jira.PROJECTS`): MongoDB, Atlassian, JFrog and Sonatype

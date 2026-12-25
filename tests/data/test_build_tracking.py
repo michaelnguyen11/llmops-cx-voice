@@ -109,7 +109,7 @@ def test_no_publish_build_has_a_run_with_params_metrics_and_artifacts(
     assert t["cxv.git_sha"] == GIT[0] and t["cxv.config_hash"] and t["cxv.status"] == "built_local"
     assert p["build.limit"] == "5" and p["build.no_score"] == "false"
     assert p["build.stage_cache"] == "true" and p["judge.model"] == "claude-test"
-    assert len(p["judge.rubric_sha"]) == 16 and "sources.abcd.role" in p
+    assert len(p["judge.rubric_sha"]) == 16 and "sources.jira.role" in p
     assert m["stage.load.out"] > 0 and "stage.redact.seconds" in m and "stage.clean.in" in m
     assert m["redact.progress"] == 1.0 and "redact.seen" in m and "score.scored" in m
     assert m["judge.calls"] > 0 and m["judge.thinking_tokens"] == 3 * m["judge.calls"]
@@ -362,7 +362,7 @@ def test_sample_and_pass_rate_metrics_reach_the_run(
     cfg_path = write_config(tmp_path)
     raw = yaml.safe_load(cfg_path.read_text())
     raw["data"]["score"]["max_turns"] = 50
-    for name in ("twitter", "ubuntu"):
+    for name in ("written", "multidoc2dial"):
         raw["data"]["sources"][name]["sample"] = True
         raw["data"]["sources"][name]["weight"] = 0.3
     cfg_path.write_text(yaml.safe_dump(raw))
@@ -388,7 +388,7 @@ def test_mix_error_ends_failed_with_only_the_class(
     from cx_voice.data.format import MixError
 
     def boom(*a: Any, **k: Any) -> Any:
-        raise MixError("source 'abcd' has 3 rows, below the minimum; row text lives here")
+        raise MixError("source 'jira' has 3 rows, below the minimum; row text lives here")
 
     monkeypatch.setattr(build_mod, "load_all", boom)
     code, out, _ = build(settings, tracker, opts(tmp_path, no_score=True), None)

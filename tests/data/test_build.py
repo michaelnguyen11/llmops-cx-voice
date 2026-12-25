@@ -63,7 +63,7 @@ def test_stages_run_in_order_with_counts_propagating(
         assert cur.n_in == prev.n_out  # each stage starts from what the last one produced
     assert res.stages[0].n_out == len(fixture_convs())
     assert res.stages[1].n_out <= res.stages[0].n_out
-    assert res.manifest["build"]["stages"][0]["by_source"]["abcd"] > 0
+    assert res.manifest["build"]["stages"][0]["by_source"]["jira"] > 0
 
 
 def test_reset_drops_at_start(tmp_path: Path) -> None:
@@ -92,26 +92,6 @@ def test_counts_in_manifest_and_metrics(tmp_path: Path) -> None:
     assert res.metrics["stage.load.out"] == len(fixture_convs())
     for key in ("clean.seen", "redact.seen", "demacro.seen", "format.seen", "score.scored"):
         assert key in res.metrics
-
-
-def test_probe_exclusion_reaches_build_drops_and_metrics(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from cx_voice.data import format as format_mod
-
-    plain = run(tmp_path / "a")
-    # test-split voice conversations of the fixture (train rows must remain for the OPSD mix)
-    listed = {"abcd:3005", "abcd:3006", "ubuntu:test-0", "ubuntu:test-1"}
-    voice = [c for c in fixture_convs() if c.conversation_id in listed]
-    ids = frozenset(listed)
-    monkeypatch.setattr(format_mod, "probe_excluded_ids", lambda path=None: ids)
-    res = run(tmp_path / "b")
-    assert 0 < res.metrics["format.probe_listed_seen"] <= len(voice)  # clean may drop some
-    assert plain.metrics["format.probe_listed_seen"] == 0
-    excluded = res.metrics["format.skipped.probe_excluded_conversations"]
-    assert excluded == res.drops["format.skipped.probe_excluded_conversations"] > 0
-    assert res.drops["format.skipped.probe_excluded"] > 0
-    assert "format.skipped.probe_excluded" not in plain.drops
 
 
 def test_without_scores_keeps_all_targets_and_is_marked(tmp_path: Path) -> None:
@@ -161,7 +141,7 @@ def test_sample_build_with_an_empty_opd_source_warns_and_records_it(tmp_path: Pa
 def test_full_build_with_an_empty_opd_source_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _drop_sources(monkeypatch, "abcd", "twitter", "ubuntu")
+    _drop_sources(monkeypatch, "jira", "written", "multidoc2dial")
     with pytest.raises(MixError, match=r"\['voice'\]"):
         run(tmp_path)
 
@@ -211,12 +191,12 @@ def _context_yaml(tmp_path: Path, names: list[str]) -> Path:
 def test_unknown_context_source_warns_once_per_name(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    ctx = _context_yaml(tmp_path, ["abcd", "twiter", "multidoc2dial"])
+    ctx = _context_yaml(tmp_path, ["jira", "writen", "feedback"])
     with caplog.at_level("WARNING", logger="cx_voice.data.build"):
         unknown = build_mod.unknown_context_sources(make_cfg(), ctx)
-    assert unknown == ["multidoc2dial", "twiter"]
+    assert unknown == ["feedback", "writen"]
     msgs = [r.getMessage() for r in caplog.records if "source_context" in r.getMessage()]
-    assert len(msgs) == 2 and "'twiter'" in msgs[1]
+    assert len(msgs) == 2 and "'writen'" in msgs[1]
 
 
 def test_shipped_context_names_only_sources_of_the_configs() -> None:
@@ -232,11 +212,11 @@ def test_build_records_unknown_sources_and_leaves_rows_alone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     base = run(tmp_path / "a")
-    ctx = _context_yaml(tmp_path, ["abcd", "twiter"])
+    ctx = _context_yaml(tmp_path, ["jira", "writen"])
     real = build_mod.unknown_context_sources
     monkeypatch.setattr(build_mod, "unknown_context_sources", lambda cfg: real(cfg, ctx))
     other = run(tmp_path / "b")
-    assert other.unknown_context_sources == ["twiter"]
+    assert other.unknown_context_sources == ["writen"]
     a = (tmp_path / "a/out/sft/train.jsonl").read_bytes()
     assert a == (tmp_path / "b/out/sft/train.jsonl").read_bytes()
     assert base.manifest["student_system_sha256"] == other.manifest["student_system_sha256"]

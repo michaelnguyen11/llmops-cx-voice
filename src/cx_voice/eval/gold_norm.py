@@ -3,19 +3,14 @@
 The judge is asked which reply a real agent wrote, so debris from the data pipeline in the gold
 reply becomes a giveaway: on pilot B / D1 / D2 vs human, every gold reply carrying it was a loss
 for the candidate, and the judge's rationales name it ("double-escaped ampersand", "the link
-placeholder is broken where a URL was stripped out", agent sign-offs, @handles; 4.3 calibration,
+placeholder is broken where a URL was stripped out", @handles; 4.3 calibration,
 MLflow run 504d553b654b45b0a9e06dc1e80f951c). ``v1`` removes that debris and keeps everything a
 human agent really typed.
 
 ``v1`` rules, in order (each counted when it changes a reply):
 
-- ``unescape``: HTML entities (``&amp;`` -> ``&``), left over from the scraped tweets.
+- ``unescape``: HTML entities (``&amp;`` -> ``&``), left over from the scraped source.
 - ``handle``: anonymised ``@handle`` tokens at the start of a line (``@513562 Thanks``).
-- ``signoff`` (Twitter rows only): a trailing agent signature, ``-Rachel``, ``*HollyAdams``,
-  ``^AB``, initials after a sentence (``... number. TT``), or one name after a sentence or after
-  ``Thanks`` / ``Take care`` / ``Cheers`` / ``Regards`` (that word is kept). Not a signature: a
-  stop word (``Thanks``, ``Anytime``, ``Mate``, ...), a word the customer used in the conversation
-  (their name), or a hyphenated word with a stem under three letters (``T-Mobile``, ``Wi-Fi``).
 - ``junk``: a trailing backslash or pipe.
 
 Excluded from L2 (counted by reason; inserting a placeholder would be a new tell):
@@ -44,80 +39,6 @@ VERSIONS: Final = ("v1",)
 OFF: Final = "off"
 
 _HANDLE: Final = re.compile(r"^(?:[ \t]*@\w+[ \t]*)+", re.MULTILINE)
-_SIGN_STOP: Final = frozenset(
-    {
-        "Thanks",
-        "Thank",
-        "You",
-        "Help",
-        "Hello",
-        "Hi",
-        "DM",
-        "Yes",
-        "No",
-        "Ok",
-        "Okay",
-        "OK",
-        "Sure",
-        "Great",
-        "Cheers",
-        "Today",
-        "Tomorrow",
-        "Monday",
-        "Tuesday",
-        "Wednesday",
-        "Thursday",
-        "Friday",
-        "Saturday",
-        "Sunday",
-        "Please",
-        "Again",
-        "Here",
-        "There",
-        "Bye",
-        "Regards",
-        "Soon",
-        "Enjoy",
-        "Welcome",
-        "Thx",
-        "Thanx",
-        "Ty",
-        "Anytime",
-        "Apologies",
-        "Sorry",
-        "Then",
-        "HTH",
-        "Noted",
-        "Done",
-        "Perfect",
-        "Awesome",
-        "Cool",
-        "Absolutely",
-        "Certainly",
-        "Definitely",
-        "Indeed",
-        "Agreed",
-        "Mate",
-        "Pal",
-        "Folks",
-        "All",
-        "Everyone",
-        "Team",
-        "Guys",
-        "Asap",
-        "ASAP",
-        "Now",
-        "Later",
-        "Tonight",
-    }
-)
-_SIGN_MARK: Final = re.compile(
-    r"\s*[-–~*^]\s*\*?(?P<name>[A-Z][a-z]+(?:[A-Z][a-z]+)?|[A-Z]{1,3})\s*$"
-)
-_SIGN_AFTER_WORD: Final = re.compile(
-    r"(?P<keep>\b(?:Thanks|Thank you|Take care|Cheers|Regards)),?\s+(?P<name>[A-Z][a-z]+)\s*$"
-)
-_SIGN_AFTER_SENTENCE: Final = re.compile(r"(?P<keep>[.!?)])\s+(?P<name>[A-Z][a-z]+|[A-Z]{2,3})\s*$")
 _JUNK: Final = re.compile(r"\s*[\\|]+\s*$")
 _STUB: Final = re.compile(r"\w:\s*\.(?:\s|$)|:\s*$")
 _LINK_WORDS: Final = re.compile(r"\blink (?:below|above)\b", re.IGNORECASE)
@@ -164,28 +85,6 @@ _HOLIDAY_WORDS: Final = frozenset(
 )
 
 
-def _is_signature(name: str, customer: str) -> bool:
-    """A trailing name is the agent's signature unless it is a stop word or a word the customer
-    used (their own name: the agent is addressing them)."""
-    return name not in _SIGN_STOP and not re.search(rf"\b{re.escape(name)}\b", customer)
-
-
-def _signoff(text: str, customer: str = "") -> str:
-    m = _SIGN_MARK.search(text)
-    if m and _is_signature(m.group("name"), customer):
-        stem = re.search(r"\w*$", text[: m.start()])
-        # "account-Rachel" is a signature; "T-Mobile", "Wi-Fi" are words
-        if text[m.start()].isspace() or (stem is not None and len(stem.group()) >= 3):
-            return text[: m.start()].rstrip()
-    m = _SIGN_AFTER_WORD.search(text)
-    if m and _is_signature(m.group("name"), customer):
-        return text[: m.end("keep")].rstrip()
-    m = _SIGN_AFTER_SENTENCE.search(text)
-    if m and _is_signature(m.group("name"), customer):
-        return text[: m.end("keep")].rstrip()
-    return text
-
-
 def exclusion(text: str) -> str | None:
     """Why a gold reply is left out of L2 under ``v1``, or ``None``."""
     if _STUB.search(text) or (_LINK_WORDS.search(text) and not _URL.search(text)):
@@ -196,16 +95,13 @@ def exclusion(text: str) -> str | None:
     return None
 
 
-def normalise(text: str, source: str, customer: str = "") -> tuple[str, list[str]]:
-    """``v1`` normalised text and the rules that changed it. ``source`` is the row's source
-    (``twitter`` enables the sign-off rule); ``customer`` is the customer's text in the
-    conversation (a trailing name the customer used is theirs, not a signature)."""
+def normalise(text: str) -> tuple[str, list[str]]:
+    """``v1`` normalised text and the rules that changed it."""
     rules: list[str] = []
     out = text
     for rule, fn in (
         ("unescape", html.unescape),
         ("handle", lambda s: _HANDLE.sub("", s)),
-        ("signoff", (lambda s: _signoff(s, customer)) if source == "twitter" else (lambda s: s)),
         ("junk", lambda s: _JUNK.sub("", s)),
     ):
         new = fn(out)
@@ -239,24 +135,12 @@ class Normalised:
         }
 
 
-def source_of(item: Mapping[str, Any]) -> str:
-    """The row's source: ``source`` if the item has one, else the id prefix (``twitter:...``)."""
-    return str(item.get("source") or str(item.get("id", "")).split(":", 1)[0])
-
-
-def customer_text(item: Mapping[str, Any]) -> str:
-    """The customer's turns of the item's conversation, joined."""
-    return "\n".join(
-        str(m.get("content") or "") for m in item.get("context") or () if m.get("role") == "user"
-    )
-
-
 def apply(items: Sequence[Mapping[str, Any]], gold: Sequence[str], version: str) -> Normalised:
     if version not in VERSIONS:
         raise ValueError(f"unknown gold normalisation {version!r} (known: {', '.join(VERSIONS)})")
     res = Normalised(version, [])
     for it, raw in zip(items, gold, strict=True):
-        text, rules = normalise(raw, source_of(it), customer_text(it))
+        text, rules = normalise(raw)
         why = exclusion(text) or (None if text.strip() else "empty")
         if why:
             res.excluded[str(it["id"])] = why
