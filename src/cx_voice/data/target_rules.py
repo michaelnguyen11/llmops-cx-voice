@@ -324,7 +324,7 @@ _HANDS_ON = re.compile(
     # "I was able to run it", "I wasn't able to see this behaviour", "we don't see this locally"
     rf"|{_SUBJ}(?:'m| am|'re| are| was| were)(?:n't| not)? {_ADVERBS}able to "
     r"(?:successfully )?(?:run|install|connect|compile|build|clone|get|scroll|toggle|use|start|"
-    r"execute|observe|verify|confirm|upload|download|log ?in|create|trigger)\b"
+    r"execute|observe|upload|download|log ?in|create|trigger)\b"
     rf"|{_SUBJ}(?:'m| am|'re| are| was| were)(?:n't| not)? {_ADVERBS}(?:un)?able to "
     r"see (?:this|the|that|your|any) (?:same )?(?:behaviou?r|issue|problem|error)"
     rf"|{_SUBJ_REPRO}\b(?! (?:need|want))(?:(?!\b(?:you|your|recommend|suggest)\b)"

@@ -274,6 +274,7 @@ def test_hands_on_claims(text: str) -> None:
         "If you are unable to reproduce it, upgrade first.",
         "Drop the index and recreate it.",
         "Glad we were able to work through it.",
+        "I'm not able to confirm that here.",
         "I'd recommend running the command locally.",
         "I was able to process the cancellation.",
         "Can you run this test locally?",
