@@ -381,3 +381,29 @@ On the GB10, a job container's cgroup `memory.current` showed 4.3 GB while nvidi
 same job at 46,061 MiB and host used was about 69 GiB: CUDA allocations on unified memory are not
 charged to the container's cgroup. The NFR-4 `--memory` / `--memory-swap` cap therefore does not
 bound GPU allocations, and the MemAvailable watchdog is the real guard.
+
+## SFT batch size and loss memory (2026-12-25)
+
+Plain SFT on the Jira data (v4) was killed twice by the memory watchdog (floor 18 GiB available):
+
+| MLflow run | Train batch × accumulation | Eval batch | Killed | GPU peak |
+|---|---|---|---|---|
+| 0c71a40d... | 8 × 2 | 8 | during the val eval | 84.7 GiB |
+| 5bd33c7e... | 8 × 2 | 2 | first train steps after the step-500 checkpoint | 89.4 GiB |
+
+The second run used about 60 GiB until then, so a run that starts well proves little. ms-swift keeps
+logits from the earliest reply start in the batch to the batch's longest row
+(`swift/trainers/mixin.py:1339`), for every row, over the 248,320-token vocabulary. One row with a long
+reply, grouped with other long rows, decides the peak.
+
+Estimate from the token lengths of the 12,616 v4 rows that fit 4,096 tokens, with length-grouped
+batches simulated for 40 seeds of a 2-epoch run; loss memory only (6 to 10 bytes per logit):
+
+| Train batch | Loss positions, worst batch | Loss memory |
+|---|---|---|
+| 8 | about 27,400 | 38–63 GiB |
+| 4 | about 13,600 | 19–31 GiB |
+
+So SFT trains at 4 × 4 (still 16 rows per optimizer step) and evaluates at 2. The longest batch comes
+first with `group_by_length`, but it is not the batch with the most loss positions: the first steps do
+not show the peak.

@@ -182,9 +182,9 @@ Arithmetic in `gb10-notes.md` ("Grounded OPSD memory plan"). Summary: `vllm_gpu_
 ~44 GiB in the rollout phase (up to ~53 GiB if the pinned-host weight backup of vLLM's sleep mode
 stays allocated, unmeasured) and ~32 GiB in the training phase, against ~74–83 GiB at 0.5.
 OPSD keeps `per_device_train_batch_size: 4` and `gradient_accumulation_steps: 4` (effective
-batch 16). Grounded SFT follows plain SFT at 8 × 2 (task 2.3), also 16 rows per step: worst case
-(8 × 3072 tokens) is roughly twice the old 4 × 3072 estimate of ~48 GiB, so measure the first
-grounded SFT run; plain SFT on v1 peaked at 42.2 GiB with group_by_length (longest batch first).
+batch 16). Grounded SFT follows plain SFT at 4 × 4 (task 2.3), also 16 rows per step: worst case
+(4 × 3072 tokens) is estimated at ~48 GiB, so measure the first grounded SFT run. Plain SFT at 8 × 2
+ran out of memory (`gb10-notes.md`, "SFT batch size and loss memory").
 
 ## Expected rows
 

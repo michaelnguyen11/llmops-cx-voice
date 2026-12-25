@@ -457,9 +457,9 @@ loss_scale: last_round
 max_length: 4096
 num_train_epochs: 2
 learning_rate: 1.0e-4
-per_device_train_batch_size: 8              # 2.3: 8x2 (16 rows per step); probes in the YAML comments
-gradient_accumulation_steps: 2
-per_device_eval_batch_size: 8
+per_device_train_batch_size: 4              # 2.3: 4x4 (16 rows per step); 8x2 ran out of memory (YAML comments)
+gradient_accumulation_steps: 4
+per_device_eval_batch_size: 2
 group_by_length: true                       # ms-swift field; turns lazy_tokenize off (tokenized up front)
 gradient_checkpointing: true
 save_steps: 500

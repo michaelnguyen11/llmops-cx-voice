@@ -252,3 +252,13 @@ def test_single_process_dist_plugin_is_tiny_and_host_free() -> None:
     text = (CONFIG_DIR.parents[1] / "plugins" / "single_process_dist.py").read_text()
     assert "import cx_voice" not in text and "from cx_voice" not in text
     assert text.count("set_default_ddp_config()") == 2  # docstring mention + the call
+
+
+@pytest.mark.parametrize("name", ["sft-qwen35-4b.yaml", "sft-qwen35-4b-grounded.yaml"])
+def test_sft_batches_fit_gb10_memory(name: str) -> None:
+    """Train batch 8 and eval batch 8 were both killed by the memory watchdog (gb10-notes.md,
+    "SFT batch size and loss memory"); 16 rows per optimizer step stay."""
+    cfg = _load(CONFIG_DIR / name)
+    assert cfg["per_device_train_batch_size"] <= 4
+    assert cfg["per_device_train_batch_size"] * cfg["gradient_accumulation_steps"] == 16
+    assert cfg["per_device_eval_batch_size"] <= 2
