@@ -8,6 +8,7 @@ from cx_voice.common.schemas import Conversation, Turn
 from cx_voice.data.format import FormatReport, opsd_voice_rows, sft_rows, voice_eval_items
 from cx_voice.data.target_rules import (
     claims_change,
+    claims_hands_on,
     promises_action,
     strip_signature,
     strip_signatures,
@@ -212,6 +213,58 @@ def test_not_promised_actions(text: str) -> None:
     assert not promises_action(text)
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "I can't reproduce this, which browser are you using?",
+        "Hi, we haven't been able to reproduce the error.",
+        "Unable to replicate this on 5.1.4.",
+        "I'm having a few problems reproducing this issue locally.",
+        "It's the same problem that I reproduced this morning.",
+        "I followed your steps, but could not reproduce the crash.",
+        "So I am able to reproduce the behaviour on Ubuntu.",
+        "This doesn't reproduce for me.",
+        "Works fine for me with your exact specs.",
+        "I just tested this against 2.11 and it passes.",
+        "I've attached a replacement for the jar.",
+        "The driver recovers in my tests.",
+        "We're looking into this.",
+        "We are actively working to fix it.",
+        "I'm still investigating.",
+        "Thanks, I'll take a look.",
+        "We will fix this in the next release.",
+        "I'll look into this issue and let you know.",
+        "I'll get to investigating this tomorrow.",
+        "That might be by design. Let me check.",
+    ],
+)
+def test_hands_on_claims(text: str) -> None:
+    assert claims_hands_on(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "We fixed this in 3.4, please upgrade.",
+        "Please send the steps so we can reproduce this.",
+        "Could you explain how we could replicate this problem?",
+        "Can you reproduce it with the latest version?",
+        "I need the exact steps to reproduce this.",
+        "I looked at your log: the disk is full.",
+        "Let me know if that works for you.",
+        "Let me provide the steps.",
+        "If you run this, we'll run into the same limit.",
+        "We will not add this option.",
+        "Have you tested this on 3.6?",
+        "I think you should try the new driver.",
+        "> I can't reproduce this\n\nWhich version is that?",
+        "Run this:\n```\n# I tested this\n./run.sh\n```",
+    ],
+)
+def test_not_hands_on_claims(text: str) -> None:
+    assert not claims_hands_on(text)
+
+
 def _conv(source: str = "jira") -> Conversation:
     return Conversation(
         conversation_id=f"{source}:X-1",
@@ -258,3 +311,11 @@ def test_a_promised_action_is_never_a_target() -> None:
     rep = FormatReport()
     assert sft_rows(conv.model_copy(update={"turns": turns}), rep) == []
     assert rep.skipped["action_promise_target"] == 1
+
+
+def test_a_hands_on_claim_is_never_a_target() -> None:
+    conv = _conv()
+    turns = [*conv.turns[:3], Turn(role="agent", text="I can't reproduce this on 3.4.")]
+    rep = FormatReport()
+    assert sft_rows(conv.model_copy(update={"turns": turns}), rep) == []
+    assert rep.skipped["hands_on_target"] == 1

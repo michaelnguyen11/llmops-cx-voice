@@ -47,16 +47,15 @@
       "by_kind": {
         "slop_negative": 3,
         "tool": 5,
-        "voice": 7
+        "voice": 3
       },
       "by_source": {
-        "abcd": 5,
+        "abcd": 3,
         "bitext": 3,
-        "twitter": 2,
         "xlam": 5
       },
-      "rows": 15,
-      "sha256": "270d518b029a53e17ac24385d16258f8d05418e166f82cb97aa128c5273d3e79"
+      "rows": 11,
+      "sha256": "210b8930bf0e5f936cac4ffad40cdfcf5ce23ab9522912210255e1293d0d60bb"
     },
     "opsd/base.jsonl": {
       "by_source": {
@@ -76,12 +75,12 @@
     },
     "sft/test.jsonl": {
       "by_source": {
-        "abcd": 3,
+        "abcd": 2,
         "twitter": 2,
         "ubuntu": 4
       },
-      "rows": 9,
-      "sha256": "7e3c897200c2f3b523daef5b5529b7b2bc4ef4514f2ade6f13a0b42c9b94e7ea"
+      "rows": 8,
+      "sha256": "e95f311d9fd58e34abd707a3cfd1104a4d66553ce0d13015d7e9e11d8d321fbd"
     },
     "sft/train.jsonl": {
       "by_source": {

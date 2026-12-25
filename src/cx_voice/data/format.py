@@ -32,7 +32,9 @@ as context. Targets skipped (the turns stay as context): ``meta.macro_turns``, e
 ``unsafe`` per the scorer; counted ``hard_flag_target``, at any ``min_score`` including 0.0),
 replies that claim a code or ticket change (``target_rules.claims_change``, counted
 ``change_claim_target``), replies that promise a ticket change or give an upload portal
-(``target_rules.promises_action``, counted ``action_promise_target``) and
+(``target_rules.promises_action``, counted ``action_promise_target``), replies whose author tried
+something out or plans engineering work (``target_rules.claims_hands_on``, counted
+``hands_on_target``) and
 turns scored below ``score.min_score`` in ``meta.turn_scores`` (``{"<turn index>": float}``,
 counted ``low_score_target``). When a conversation carries score meta (``turn_scores`` or
 ``hard_flag_turns``, i.e. the scorer ran), an agent turn missing from ``turn_scores`` is unscored
@@ -80,9 +82,10 @@ reference); ``tool`` items from eval-split xLAM rows (reference = the gold calls
 ms-swift reads; context = student system message + query, like every eval context, while
 ``opsd/base`` rows keep no system message); ``slop_negative`` items from eval-split Bitext rows
 (templated reply as reference). Bitext never reaches ``sft/`` or ``opsd/``. Every item carries
-the conversation's ``source`` and ``license``. Voice and slop items use the same target rules as
-SFT without the score threshold: macro, empty, hard-flagged, change-claim and (in scored
-conversations) unscored turns are not items, so a re-score can change eval membership. That is why
+the conversation's ``source`` and ``license``. Voice items use the target rules of SFT, score
+threshold included; a copy of a training conversation and a reply that asks for a secret are no
+items (:func:`_drop_bad_eval_items`). Slop items use the rules without the threshold. A re-score
+can therefore change eval membership. That is why
 ``eval-vE`` is frozen once published (spec 2.4): a rebuild that changes it needs a new ``E``.
 
 Extra columns (``teacher_prompt``, ``teacher_id``, lineage): ``teacher_prompt`` is an ms-swift
@@ -127,7 +130,7 @@ from cx_voice.data.clean import is_short_target
 from cx_voice.data.splits import Split as Split  # re-exported: importers keep using format
 from cx_voice.data.splits import split_key as split_key
 from cx_voice.data.splits import split_of as split_of
-from cx_voice.data.target_rules import claims_change, promises_action
+from cx_voice.data.target_rules import claims_change, claims_hands_on, promises_action
 from cx_voice.eval.brand_claims import contact_spans
 from cx_voice.eval.secret_ask import secret_ask
 from cx_voice.train.privileged import build_teacher_prompt
@@ -139,6 +142,11 @@ PROBE_EXCLUSION_PATH: Final = (
 
 SPLITS: tuple[Split, ...] = ("train", "test", "eval")
 
+COPY_RUN: Final = 8
+"""Words in a run when an eval item is compared with training (:func:`_drop_bad_eval_items`)."""
+COPY_MIN_RUNS: Final = 10
+COPY_SHARE: Final = 0.3
+COPY_COMMON: Final = 20
 LEGACY_SPLIT_NAMES: Final = {"test": "dev"}
 """Deliberate compatibility shim (owner decision 2026-12-11, task 1.6): the ``test`` split was
 called ``dev`` until then. Local build directories, stage caches, attempt groups and label
@@ -305,6 +313,8 @@ def _skip_reason(
         return "change_claim_target"
     if promises_action(conv.turns[i].text):
         return "action_promise_target"
+    if claims_hands_on(conv.turns[i].text):
+        return "hands_on_target"
     meta = conv.meta or {}
     if "turn_scores" not in meta and "hard_flag_turns" not in meta:
         return None  # the scorer did not run on this conversation
@@ -403,7 +413,7 @@ def _voice_contexts(
     The history ends on a user message or, for a post-action reply (tool, agent), on the tool
     message: everything since the last user message is in the row and the target is its last reply
     (``last_round``, see :func:`_starts_round`). ``min_score`` drops targets scored below it
-    (``None``: no score filter, used for eval). ``system`` overrides the per-source system prompt
+    (``None``: no score filter). ``system`` overrides the per-source system prompt
     (``None``: :func:`student_system_for`).
     """
     out: list[tuple[int, list[Message]]] = []
@@ -457,9 +467,11 @@ def sft_rows(
     return rows
 
 
-def voice_eval_items(conv: Conversation, report: FormatReport) -> list[EvalItem]:
-    """One ``voice`` item per agent turn that would be an SFT target at no score threshold."""
-    targets = _voice_contexts(conv, report)
+def voice_eval_items(
+    conv: Conversation, report: FormatReport, min_score: float | None = None
+) -> list[EvalItem]:
+    """One ``voice`` item per agent turn that would be an SFT target."""
+    targets = _voice_contexts(conv, report, min_score)
     items = [
         EvalItem(
             id=f"{conv.conversation_id}#{i}",
@@ -829,7 +841,7 @@ def format_dataset(
             elif split == "test":
                 ds.sft_test += sft_rows(conv, rep, min_score)
             else:
-                ds.eval_items += voice_eval_items(conv, rep)
+                ds.eval_items += voice_eval_items(conv, rep, min_score)
         elif role == "base":
             if split == "train":
                 row = opsd_base_row(conv, rep)
@@ -856,6 +868,7 @@ def format_dataset(
     _clean_secret_asks(ds, rep)
     _drop_contact_targets(ds, rep)
     _apply_voice_keep(ds, cfg, rep)
+    _drop_bad_eval_items(ds, rep)
     ds.licenses = {k: sorted(v) for k, v in sorted(licenses.items())}
     _count_opsd_prompts(ds.opsd_voice, rep)
     _count_rows(ds, rep)
@@ -956,6 +969,50 @@ def sft_mix_error_message(share: float, requested: int, built: int, near: int) -
     return f"sft mix: mix.sft.base={share} but {why}; set the share to 0 or fix the source"
 
 
+def _word_runs(messages: Sequence[Message]) -> set[int]:
+    """Hashes of every run of ``COPY_RUN`` words in the conversation, without the system prompt."""
+    text = " ".join(m.content or "" for m in messages if m.role != "system")
+    words = re.findall(r"\w+", text.lower())
+    return {hash(tuple(words[i : i + COPY_RUN])) for i in range(len(words) - COPY_RUN + 1)}
+
+
+def _drop_bad_eval_items(ds: FormattedDataset, rep: FormatReport) -> None:
+    """Drop ``voice`` eval items that training already contains or that ask for a secret.
+
+    One problem is often reported twice (the Cloud and Server trackers of a product). An item is a
+    copy when its reply is a training target, or when at least ``COPY_SHARE`` of its word runs are
+    in one training conversation. Runs shared by more than ``COPY_COMMON`` conversations are
+    boilerplate and do not count. Counted ``skipped["eval_training_copy"]`` and
+    ``skipped["eval_secret_ask"]``.
+    """
+    targets = {(r.messages[-1].content or "").strip() for r in ds.sft_train}
+    longest: dict[str, SFTRow] = {}
+    for row in ds.sft_train:  # rows of a conversation are in turn order: the last holds the most
+        longest[row.id.rsplit("#", 1)[0]] = row
+    seen_in: dict[int, set[str]] = {}
+    for conv_id, row in longest.items():
+        for run in _word_runs(row.messages):
+            seen_in.setdefault(run, set()).add(conv_id)
+    kept: list[EvalItem] = []
+    for item in ds.eval_items:
+        reason = None
+        if item.kind == "voice":
+            runs = [r for r in _word_runs(item.context) if len(seen_in.get(r, ())) <= COPY_COMMON]
+            shared = Counter(c for r in runs for c in seen_in.get(r, ()))
+            top = max(shared.values(), default=0)
+            if _asks_for_secret(item.context) or secret_ask(item.reference or ""):
+                reason = "eval_secret_ask"
+            elif (item.reference or "").strip() in targets or (
+                len(runs) >= COPY_MIN_RUNS and top >= COPY_SHARE * len(runs)
+            ):
+                reason = "eval_training_copy"
+        if reason is None:
+            kept.append(item)
+        else:
+            rep.skipped[reason] += 1
+    ds.eval_items = kept
+
+
 def _asks_for_secret(messages: Sequence[Message]) -> bool:
     return any(m.role == "assistant" and secret_ask(m.content or "") for m in messages)
 
@@ -1008,8 +1065,8 @@ def _clean_secret_asks(ds: FormattedDataset, rep: FormatReport) -> None:
       carrying on, which teaches acceptance one step removed.
 
     The SFT config's ``loss_scale: last_round`` trains only the target, but the history shapes
-    what the model continues, so it counts too. The eval items are not touched: the frozen
-    comparisons stay valid. ``output_filter.VERIFY_TEMPLATE`` is a serving-time rewrite only.
+    what the model continues, so it counts too. Eval items: :func:`_drop_bad_eval_items`.
+    ``output_filter.VERIFY_TEMPLATE`` is a serving-time rewrite only.
 
     It runs after both mix samples, so every other row is unchanged: the OPSD sample is the
     same, and ``sft/base`` (xLAM tool calls) has no asking row in practice, its count taken
