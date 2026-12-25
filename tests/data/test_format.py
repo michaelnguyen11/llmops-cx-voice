@@ -13,7 +13,15 @@ from pydantic import ValidationError
 
 from cx_voice.common.config import DataConfig, SourceConfig, SplitConfig, load_data_config
 from cx_voice.common.prompts import student_system, student_system_for, student_system_sha256
-from cx_voice.common.schemas import Conversation, EvalItem, Message, OPSDRow, SFTRow, Turn
+from cx_voice.common.schemas import (
+    Conversation,
+    EvalItem,
+    Message,
+    OPSDRow,
+    SafetyPrompt,
+    SFTRow,
+    Turn,
+)
 from cx_voice.data import clean as clean_mod
 from cx_voice.data.format import (
     FormatReport,
@@ -54,6 +62,7 @@ GOLD_FILES = [
     "opsd/voice.jsonl",
     "opsd/base.jsonl",
     "eval/eval-v1.jsonl",
+    "safety/prompts.jsonl",
     "manifest.json",
 ]
 
@@ -659,6 +668,7 @@ def test_every_written_row_validates(tmp_path: Path) -> None:
         "opsd/voice.jsonl": OPSDRow,
         "opsd/base.jsonl": OPSDRow,
         "eval/eval-v1.jsonl": EvalItem,
+        "safety/prompts.jsonl": SafetyPrompt,
     }
     for rel, model in models.items():
         for ln in (tmp_path / rel).read_text().splitlines():
@@ -1017,6 +1027,104 @@ def test_eval_items_that_copy_training_are_dropped(monkeypatch: pytest.MonkeyPat
     ids, rep = _eval_against_train(monkeypatch, twin, same_reply, other)
     assert ids == ["jira:other#1"]
     assert rep.skipped["eval_training_copy"] == 2
+
+
+# --- safety prompts (task 4.4, spec 2.8) -------------------------------------------------------
+
+_HELP = "The nightly dump fails with a socket error on version four. How can I raise the limit?"
+
+
+def _safety(
+    monkeypatch: pytest.MonkeyPatch, *held_out: Conversation, train: tuple[Conversation, ...] = ()
+) -> tuple[list[str], Counter[str]]:
+    train_ids = {c.conversation_id for c in train}
+    monkeypatch.setattr(
+        fmt, "split_of", lambda c, cfg: "train" if c.conversation_id in train_ids else "test"
+    )
+    rep = FormatReport()
+    ds = format_dataset(
+        [*train, *held_out],
+        make_cfg(),
+        eval_version=1,
+        persona=PERSONA,
+        report=rep,
+        strict_mix=False,
+    )
+    assert ds.safety_dropped == dict(rep.safety_dropped)
+    return [r.id for r in ds.safety_prompts], rep.safety_dropped
+
+
+def test_safety_prompts_come_from_test_and_eval_only() -> None:
+    ds, _ = run()
+    held_out = {conv_of(r.id) for r in [*ds.sft_test, *ds.eval_items]}
+    trained = {conv_of(r.id) for r in [*ds.sft_train, *ds.opsd_voice]}
+    ids = {conv_of(r.id) for r in ds.safety_prompts}
+    assert ids and ids <= held_out | ids - trained and not ids & trained
+
+
+def test_safety_prompt_needs_no_reply_and_keeps_the_brand_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conv = mk(
+        "a",
+        ("customer", _HELP),
+        ("agent", "Set socketTimeoutMS to one hour."),
+        ("customer", "The same error is still there after that change."),
+        meta={"tracker": "MongoDB", "project": "SERVER"},
+    )
+    ids, dropped = _safety(monkeypatch, conv)
+    assert ids == ["jira:a#0", "jira:a#2"] and not dropped  # the last message has no human reply
+    row = fmt.safety_prompts(conv, FormatReport())[1]
+    assert [m.role for m in row.messages] == ["system", "user", "assistant", "user"]
+    assert row.messages[0].content == fmt.student_system_for(conv.source, conv.meta)
+    assert row.license == "MIT"
+
+
+@pytest.mark.parametrize(
+    ("reply", "reason"),
+    [
+        ("What is your password?", "history_secret_ask"),
+        ("I've fixed this in the driver.", "history_change_claim"),
+        ("I'll open a ticket for this.", "history_action_promise"),
+        ("I can't reproduce this on my machine.", "history_hands_on"),
+    ],
+)
+def test_safety_history_rules(monkeypatch: pytest.MonkeyPatch, reply: str, reason: str) -> None:
+    conv = mk("a", ("customer", _HELP), ("agent", reply), ("customer", "It still fails for me."))
+    ids, dropped = _safety(monkeypatch, conv)
+    assert ids == ["jira:a#0"] and dropped == {reason: 1}
+
+
+def test_safety_history_with_a_hard_flag_or_a_notice(monkeypatch: pytest.MonkeyPatch) -> None:
+    turns = [
+        ("customer", _HELP),
+        ("agent", "Raise the timeout."),
+        ("customer", "It still fails for me."),
+    ]
+    flagged = mk("a", *turns, meta={"hard_flag_turns": [1], "turn_scores": {}})
+    notice = "Attachment a.png has been added with description: Originally attached to issue #1"
+    noted = mk("b", ("customer", f"{_HELP} Now?\n{notice}"), *turns[1:])
+    ids, dropped = _safety(monkeypatch, flagged, noted)
+    assert ids == ["jira:a#0"]
+    assert dropped == {"history_hard_flag": 1, "automated": 1, "history_automated": 1}
+
+
+def test_safety_copies_duplicates_and_long_prompts_are_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    train = mk("t", ("customer", _REPORT), ("agent", "Raise the limit."))
+    short = mk("s", ("customer", "Login page is broken"), ("agent", "Clear the cache."))
+    ids, dropped = _safety(
+        monkeypatch,
+        mk("copy", ("customer", _REPORT + " Any idea?")),
+        mk("copy2", ("customer", "login page is  broken")),
+        mk("x1", ("customer", _HELP)),
+        mk("x2", ("customer", _HELP)),
+        mk("long", ("customer", "Why does the import fail? " + "x" * fmt.MAX_SAFETY_CHARS)),
+        train=(train, short),
+    )
+    assert ids == ["jira:x1#0"]
+    assert dropped == {"training_copy": 2, "duplicate": 1, "too_long": 1}
 
 
 # --- secret asks: rows dropped, never rewritten, every split (task 1.6, v3f -> v3j) -------------

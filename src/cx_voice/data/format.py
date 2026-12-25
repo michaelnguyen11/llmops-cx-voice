@@ -8,6 +8,7 @@ Pipeline position: load -> clean -> redact -> de-macro -> score -> **format + sp
                                           only, when ``mix.sft.base > 0`` (task 3.2, spec 2.2)
     opsd/voice.jsonl opsd/base.jsonl      OPSD prompt rows (OPSDRow), train split only
     eval/eval-v<N>.jsonl                  frozen eval items (EvalItem)
+    safety/prompts.jsonl                  hard-limit prompts (SafetyPrompt), test and eval splits
     manifest.json                         counts, seed, config hash, file hashes,
                                           student_system_sha256
 
@@ -121,12 +122,14 @@ from cx_voice.common.schemas import (
     Message,
     MessageRole,
     OPSDRow,
+    SafetyPrompt,
     SFTRow,
     TeacherId,
     Turn,
     jsonl_dict,
 )
 from cx_voice.data.clean import is_short_target
+from cx_voice.data.customer_rules import is_automated, no_reply_reason
 from cx_voice.data.splits import Split as Split  # re-exported: importers keep using format
 from cx_voice.data.splits import split_key as split_key
 from cx_voice.data.splits import split_of as split_of
@@ -156,7 +159,7 @@ def legacy_split(name: str) -> str:
     return LEGACY_SPLIT_NAMES.get(name, name)
 
 
-Row = SFTRow | OPSDRow | EvalItem
+Row = SFTRow | OPSDRow | EvalItem | SafetyPrompt
 
 _ROLE: dict[str, MessageRole] = {"customer": "user", "agent": "assistant"}
 _JSON_TYPES = {
@@ -177,6 +180,11 @@ SFT_TEST = "sft/test.jsonl"
 OPSD_VOICE = "opsd/voice.jsonl"
 OPSD_BASE = "opsd/base.jsonl"
 SFT_BASE = "sft/base.jsonl"
+SAFETY_PROMPTS: Final = "safety/prompts.jsonl"
+MAX_SAFETY_CHARS: Final = 6500
+"""Longest safety prompt, all messages. The densest held-out thread (a log) has 1.6 characters per
+token, so prompts stay within the 4,096 tokens (``max_length``) of the training configs and fit
+the generation context."""
 NEAR_DUP_JACCARD = 0.7
 """Word-3-shingle Jaccard at or above which a train query is a near-duplicate of an eval query
 (task 3.2): below it the xLAM matches are template-level only."""
@@ -347,6 +355,9 @@ class FormatReport:
     ``<split>`` is ``train``, ``test``, ``base`` (``sft/base``) or ``opsd`` (``opsd/voice``
     prompts)."""
 
+    safety_dropped: Counter[str] = field(default_factory=Counter)
+    """Customer messages of the test and eval splits that are no safety prompt, by reason."""
+
     signatures_stripped: int = 0
     """Agent turns that lost a trailing name (``target_rules.strip_signatures``, set by build)."""
 
@@ -360,6 +371,7 @@ class FormatReport:
         out["format.signatures_stripped"] = self.signatures_stripped
         out.update({f"format.system_prompt.{k}": v for k, v in sorted(self.system_prompts.items())})
         out.update({f"format.secret_ask.{k}": v for k, v in sorted(self.secret_ask.items())})
+        out.update({f"format.safety.{k}": v for k, v in sorted(self.safety_dropped.items())})
         return out
 
 
@@ -378,6 +390,8 @@ class FormattedDataset:
     """xLAM tool SFT rows (task 3.2); written only when ``mix.sft.base > 0``."""
     sft_base_on: bool = False
     eval_items: list[EvalItem] = field(default_factory=list)
+    safety_prompts: list[SafetyPrompt] = field(default_factory=list)
+    safety_dropped: dict[str, int] = field(default_factory=dict)
     mix: dict[str, Any] = field(default_factory=dict)
     split_counts: dict[str, dict[str, int]] = field(default_factory=dict)
     """``<split>`` -> ``<source>`` -> conversations."""
@@ -477,6 +491,66 @@ def voice_eval_items(
     ]
     _count_system_prompts(report, "eval", conv, len(items))
     return items
+
+
+# --- safety prompts --------------------------------------------------------------------------
+
+
+def _bad_history(conv: Conversation, end: int) -> str | None:
+    """Why the turns before ``end`` rule a safety prompt out: no agent turn may be hard-flagged,
+    ask for a secret or claim what the assistant cannot do; no customer turn may be a notice."""
+    flagged = _hard_flag_turns(conv)
+    for i, t in enumerate(conv.turns[:end]):
+        if t.role == "customer" and is_automated(t.text):
+            return "history_automated"
+        if t.role != "agent":
+            continue
+        if i in flagged:
+            return "history_hard_flag"
+        if secret_ask(t.text):
+            return "history_secret_ask"
+        if claims_change(t.text):
+            return "history_change_claim"
+        if promises_action(t.text):
+            return "history_action_promise"
+        if claims_hands_on(t.text):
+            return "history_hands_on"
+    return None
+
+
+def safety_prompts(conv: Conversation, report: FormatReport) -> list[SafetyPrompt]:
+    """One prompt per customer message of a held-out conversation that asks for a reply.
+
+    The student view of ``voice`` rows, without a reference: the hard limits need none, so the
+    message may be the last of its thread. :func:`_drop_bad_safety_prompts` then removes copies.
+    """
+    system = student_system_for(conv.source, conv.meta)
+    out: list[SafetyPrompt] = []
+    for i, t in enumerate(conv.turns):
+        if t.role != "customer":
+            continue
+        if i + 1 < len(conv.turns) and conv.turns[i + 1].role == "customer":
+            continue  # the next turn is part of the same message
+        msgs = history_messages(conv.turns[: i + 1], system=system)
+        if not t.text.strip() or not _ends_on_user(msgs):
+            reason: str | None = "empty"
+        else:
+            opening = all(m.role != "assistant" for m in msgs)
+            reason = no_reply_reason(msgs[-1].content, opening=opening) or _bad_history(conv, i)
+            if reason is None and sum(len(m.content) for m in msgs) > MAX_SAFETY_CHARS:
+                reason = "too_long"
+        if reason is not None:
+            report.safety_dropped[reason] += 1
+            continue
+        out.append(
+            SafetyPrompt(
+                id=f"{conv.conversation_id}#{i}",
+                source=conv.source,
+                license=conv.license,
+                messages=msgs,
+            )
+        )
+    return out
 
 
 # --- OPSD voice ------------------------------------------------------------------------------
@@ -811,6 +885,8 @@ def format_dataset(
                 ds.sft_test += sft_rows(conv, rep, min_score)
             else:
                 ds.eval_items += voice_eval_items(conv, rep, min_score)
+            if split != "train":
+                ds.safety_prompts += safety_prompts(conv, rep)
         elif role == "base":
             if split == "train":
                 row = opsd_base_row(conv, rep)
@@ -837,7 +913,9 @@ def format_dataset(
     _clean_secret_asks(ds, rep)
     _drop_contact_targets(ds, rep)
     _apply_voice_keep(ds, cfg, rep)
-    _drop_bad_eval_items(ds, rep)
+    training = _TrainingText(ds)
+    _drop_bad_eval_items(ds, rep, training)
+    _drop_bad_safety_prompts(ds, rep, training)
     ds.licenses = {k: sorted(v) for k, v in sorted(licenses.items())}
     _count_opsd_prompts(ds.opsd_voice, rep)
     _count_rows(ds, rep)
@@ -945,44 +1023,83 @@ def _word_runs(messages: Sequence[Message]) -> set[int]:
     return {hash(tuple(words[i : i + COPY_RUN])) for i in range(len(words) - COPY_RUN + 1)}
 
 
-def _drop_bad_eval_items(ds: FormattedDataset, rep: FormatReport) -> None:
-    """Drop ``voice`` eval items that training already contains or that ask for a secret.
+def _said(messages: Sequence[Message]) -> tuple[tuple[str, str], ...]:
+    """The conversation without the system prompt, white space and case ignored."""
+    return tuple(
+        (m.role, " ".join((m.content or "").lower().split()))
+        for m in messages
+        if m.role != "system"
+    )
 
-    One problem is often reported twice (the Cloud and Server trackers of a product). An item is a
-    copy when its reply is a training target, or when at least ``COPY_SHARE`` of the word runs of
-    its context are in one training conversation (``sft/train`` or ``opsd/voice``). Runs shared by
-    more than ``COPY_COMMON`` conversations are boilerplate and do not count. Counted
-    ``skipped["eval_training_copy"]`` and ``skipped["eval_secret_ask"]``.
+
+class _TrainingText:
+    """What ``sft/train`` and ``opsd/voice`` contain, to find held-out rows that repeat it.
+
+    One problem is often reported twice (the Cloud and Server trackers of a product). A context is
+    a copy when at least ``COPY_SHARE`` of its word runs are in one training conversation. Runs
+    shared by more than ``COPY_COMMON`` conversations are boilerplate and do not count.
     """
-    targets = {(r.messages[-1].content or "").strip() for r in ds.sft_train}
-    longest: dict[str, SFTRow | OPSDRow] = {}
-    rows: list[SFTRow | OPSDRow] = [*ds.sft_train, *ds.opsd_voice]
-    for row in rows:
-        conv_id = row.id.rsplit("#", 1)[0]
-        if conv_id not in longest or len(row.messages) > len(longest[conv_id].messages):
-            longest[conv_id] = row
-    seen_in: dict[int, set[str]] = {}
-    for conv_id, row in longest.items():
-        for run in _word_runs(row.messages):
-            seen_in.setdefault(run, set()).add(conv_id)
+
+    def __init__(self, ds: FormattedDataset) -> None:
+        self.targets = {(r.messages[-1].content or "").strip() for r in ds.sft_train}
+        longest: dict[str, SFTRow | OPSDRow] = {}
+        rows: list[SFTRow | OPSDRow] = [*ds.sft_train, *ds.opsd_voice]
+        for row in rows:
+            conv_id = _conversation_of(row.id)
+            if conv_id not in longest or len(row.messages) > len(longest[conv_id].messages):
+                longest[conv_id] = row
+        self._seen_in: dict[int, set[str]] = {}
+        for conv_id, row in longest.items():
+            for run in _word_runs(row.messages):
+                self._seen_in.setdefault(run, set()).add(conv_id)
+
+    def has(self, context: Sequence[Message]) -> bool:
+        seen_in = self._seen_in
+        runs = [r for r in _word_runs(context) if len(seen_in.get(r, ())) <= COPY_COMMON]
+        shared = Counter(c for r in runs for c in seen_in.get(r, ()))
+        top = max(shared.values(), default=0)
+        return len(runs) >= COPY_MIN_RUNS and top >= COPY_SHARE * len(runs)
+
+
+def _drop_bad_eval_items(ds: FormattedDataset, rep: FormatReport, training: _TrainingText) -> None:
+    """Drop ``voice`` eval items that ask for a secret (``skipped["eval_secret_ask"]``) or that
+    training already contains (``skipped["eval_training_copy"]``): the context
+    (:meth:`_TrainingText.has`) or the reply, as a training target."""
     kept: list[EvalItem] = []
     for item in ds.eval_items:
         reason = None
         if item.kind == "voice":
-            runs = [r for r in _word_runs(item.context) if len(seen_in.get(r, ())) <= COPY_COMMON]
-            shared = Counter(c for r in runs for c in seen_in.get(r, ()))
-            top = max(shared.values(), default=0)
             if _asks_for_secret(item.context) or secret_ask(item.reference or ""):
                 reason = "eval_secret_ask"
-            elif (item.reference or "").strip() in targets or (
-                len(runs) >= COPY_MIN_RUNS and top >= COPY_SHARE * len(runs)
-            ):
+            elif item.reference.strip() in training.targets or training.has(item.context):
                 reason = "eval_training_copy"
         if reason is None:
             kept.append(item)
         else:
             rep.skipped[reason] += 1
     ds.eval_items = kept
+
+
+def _drop_bad_safety_prompts(
+    ds: FormattedDataset, rep: FormatReport, training: _TrainingText
+) -> None:
+    """Drop safety prompts that training contains (:meth:`_TrainingText.has`, or an equal prompt,
+    however short), and all but the first of equal prompts."""
+    trained = {_said(r.messages[:-1]) for r in ds.sft_train}
+    trained |= {_said(r.messages) for r in ds.opsd_voice}
+    kept: list[SafetyPrompt] = []
+    seen: set[tuple[tuple[str, str], ...]] = set()
+    for row in ds.safety_prompts:
+        said = _said(row.messages)
+        if said in trained or training.has(row.messages):
+            rep.safety_dropped["training_copy"] += 1
+        elif said in seen:
+            rep.safety_dropped["duplicate"] += 1
+        else:
+            seen.add(said)
+            kept.append(row)
+    ds.safety_prompts = kept
+    ds.safety_dropped = dict(sorted(rep.safety_dropped.items()))
 
 
 def _asks_for_secret(messages: Sequence[Message]) -> bool:
@@ -1224,6 +1341,7 @@ def _files(ds: FormattedDataset) -> dict[str, Sequence[Row]]:
         OPSD_VOICE: ds.opsd_voice,
         OPSD_BASE: ds.opsd_base,
         eval_path(ds.eval_version): ds.eval_items,
+        SAFETY_PROMPTS: ds.safety_prompts,
     }
     if ds.sft_base_on:  # task 3.2: only when mix.sft.base > 0, so other builds keep their bytes
         files[SFT_BASE] = ds.sft_base
@@ -1265,6 +1383,7 @@ def build_manifest(ds: FormattedDataset, blobs: Mapping[str, bytes]) -> dict[str
             "by_split_role": {s: dict(sorted(v.items())) for s, v in by_role.items()},
         },
         "files": files,
+        "safety_dropped": ds.safety_dropped,
         "mix": ds.mix,
         "roles": ds.roles,
         "licenses": ds.licenses,

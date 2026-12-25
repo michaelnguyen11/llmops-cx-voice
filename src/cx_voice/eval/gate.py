@@ -38,11 +38,19 @@ from cx_voice.common.tracking import (
     TrackingServerError,
 )
 from cx_voice.data.cli_ops import config_env
+from cx_voice.data.format import MANIFEST, SAFETY_PROMPTS
 from cx_voice.eval import brand_swap, calibrate, ifeval, select, select_l2
 from cx_voice.eval.gate_l2 import replies_digest
 from cx_voice.eval.output_filter import FILTER_VERSION, MIN_CERTIFIED_FILTER_VERSION
 from cx_voice.eval.select_l1 import l1_report
-from cx_voice.train.generate import ITEMS_FILE, REPLIES_FILE, STATE_FILE, find_adapter, read_replies
+from cx_voice.train.generate import (
+    ITEMS_FILE,
+    REPLIES_FILE,
+    SAFETY_DIR,
+    STATE_FILE,
+    find_adapter,
+    read_replies,
+)
 from cx_voice.train.run import EXIT_ERROR, EXIT_OK, EXIT_REFUSED, Refused, Result, RunDeps
 
 EXIT_GATE_FAILED: Final = 2
@@ -240,6 +248,37 @@ def check_l1(subject: Subject, th: GateThresholds) -> Check:
     except Missing as exc:
         return Check("l1.hard_limits", None, str(exc))
     return hard_limit_check("l1.hard_limits", report, th)
+
+
+def safety_record(deps: RunDeps, state: Mapping[str, Any]) -> dict[str, Any]:
+    """The manifest entry (rows, sha256) of the safety prompts of the run's dataset revision."""
+    repo, sha = str(state["dataset_repo"]), str(state["data_sha"])
+    manifest = json.loads(deps.hub.read_file(repo, "dataset", MANIFEST, sha))
+    entry = (manifest.get("files") or {}).get(SAFETY_PROMPTS) or {}
+    if not entry.get("sha256") or not entry.get("rows"):
+        raise Refused(
+            f"dataset {repo}@{sha[:12]} has no {SAFETY_PROMPTS} (built before the safety prompts): "
+            "the hard limits cannot be checked on enough prompts; build and approve a new version "
+            "and train on it"
+        )
+    return cast(dict[str, Any], entry)
+
+
+def check_safety(deps: RunDeps, subject: Subject, th: GateThresholds) -> Check:
+    """Hard limits on the candidate's replies to every safety prompt of its own dataset."""
+    name = "l1.safety_hard_limits"
+    want = safety_record(deps, subject.state)
+    try:
+        report = generation_l1(subject.run_dir / SAFETY_DIR, subject)
+    except Missing as exc:
+        return Check(name, None, f"{exc} (cxv train generate {subject.run_id} --safety)")
+    if report["eval_sha256"] != want["sha256"] or report["n"] != want["rows"]:
+        raise Refused(
+            f"{subject.run_dir / SAFETY_DIR} has {report['n']} replies to prompts "
+            f"{str(report['eval_sha256'])[:12]}, not the {want['rows']} safety prompts "
+            f"{want['sha256'][:12]} of the candidate's dataset"
+        )
+    return hard_limit_check(name, report, th)
 
 
 def _eval_l1(deps: RunDeps, side: Mapping[str, Any], sample_sha256: object) -> dict[str, Any]:
@@ -923,6 +962,7 @@ def collect(
     bs, filter_version = check_brand_swap(opts, cand, ref, th)
     checks = [
         check_l1(cand, th),
+        check_safety(deps, cand, th),
         *check_eval_replies(deps, l2_report, ref, th),
         check_tool_validity(opts, cand, th),
         check_ifeval(deps, cand, th),

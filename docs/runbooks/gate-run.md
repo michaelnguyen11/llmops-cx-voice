@@ -7,7 +7,7 @@ The gate collects evidence and decides; it runs no GPU job and no judge call. Pr
 C is a finished train run id. K is the registry champion's train run id. While the registry has no `champion` alias (the first release), K is `base`, the stock base model of C: `--champion base`, `--baseline base` for `cxv eval l2`, and the `base.jsonl` replies of the brand-swap plan (`plan --base`). The thresholds are the same. `base` is refused once a champion exists.
 
 1. `cxv train finish C` (pushes the adapter; the gate refuses an unpushed run, `--allow-unapproved-dataset` runs, and partial data).
-2. `cxv train generate C` for the final adapter (`$CXV_RUNS_DIR/C/generate/`).
+2. `cxv train generate C` for the final adapter (`$CXV_RUNS_DIR/C/generate/`), then `cxv train generate C --safety` (`$CXV_RUNS_DIR/C/safety/`): the replies to the safety prompts of C's dataset, for the hard limits. A dataset built before the safety prompts has none and C cannot be gated: build and approve a new version, then train on it.
 3. `drift.py plan --base` / `score` (baseline `base`); the report names C's adapter.
 4. `eval ifeval --run C` and `eval ifeval --run C --base`.
 5. `brand_swap score ... --champion-*` with K's replies (`--brand-swap-report`).

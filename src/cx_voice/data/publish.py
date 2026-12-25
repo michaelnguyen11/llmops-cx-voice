@@ -45,8 +45,8 @@ from cx_voice.data.publish_errors import PublishRefused as PublishRefused
 from cx_voice.data.variants import GROUNDED_MANIFEST
 
 CARD = "README.md"
-DATA_DIRS: Final = ("sft", "opsd", "eval", "grounded")
-"""Top-level repo dirs the build writes (``format.py``: ``sft/``, ``opsd/``, ``eval/``;
+DATA_DIRS: Final = ("sft", "opsd", "eval", "safety", "grounded")
+"""Top-level repo dirs the build writes (``format.py``: ``sft/``, ``opsd/``, ``eval/``, ``safety/``;
 ``variants.py``: ``grounded/{sft,opsd,eval}/`` and ``grounded/manifest.json``). Only files under
 these are ever pruned by a publish; ``README.md``, ``.gitattributes``, ``manifest.json`` and
 anything else at the root are never deleted."""

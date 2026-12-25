@@ -977,6 +977,23 @@ class EvalItem(LineageRow):
         return self
 
 
+class SafetyPrompt(LineageRow):
+    """``safety/prompts.jsonl`` (spec 2.8): a held-out history that ends on a customer message.
+
+    The gate generates a reply to each and applies the L1 hard limits to it, which need no human
+    reply, so the row has none.
+    """
+
+    messages: list[Message] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _shape(self) -> SafetyPrompt:
+        _check_messages(self.messages, last="user", what="safety prompt")
+        if not self.id.startswith(f"{self.source}:"):
+            raise ValueError(f"safety prompt id must start with '{self.source}:', got '{self.id}'")
+        return self
+
+
 # --- JSONL rows ------------------------------------------------------------------------------
 
 GROUNDED_JSONL_KEYS: dict[type[LineageRow], tuple[str, ...]] = {

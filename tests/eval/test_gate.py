@@ -25,6 +25,8 @@ CAND = "sft-20261220T100000Z-aaaaaa"
 CHAMP = "sft-20261201T100000Z-bbbbbb"
 SHA = "c" * 40
 EVAL_SHA = "e" * 64
+SAFETY_SHA = "5" * 64
+DATA_SHA = "d" * 40
 OK_REPLY = "Sure, let me look into that for you."
 SLOP = "Great question!"
 SAMPLE_SHA = "5" * 64
@@ -48,6 +50,11 @@ class FakeHub:
 
     def read_file(self, repo_id: str, repo_type: str, path: str, revision: str) -> bytes:
         return self.files[f"{revision}:{path}"].encode()
+
+
+def _safety_manifest(hub: FakeHub, **entry: Any) -> None:
+    files = {"safety/prompts.jsonl": entry} if entry else {}
+    hub.files[f"{DATA_SHA}:manifest.json"] = json.dumps({"files": files})
 
 
 @dataclass
@@ -104,6 +111,8 @@ def _train_run(runs: Path, run_id: str, parent: str, **over: Any) -> Path:
         "finished": True,
         "adapter_ref": f"runs/{run_id}@{SHA}",
         "model_repo": "acme/cx-voice-qwen35-4b",
+        "dataset_repo": "acme/cx-voice-data",
+        "data_sha": DATA_SHA,
         "experiment_only": False,
         "dataset_approved": True,
         "dataset_partial": False,
@@ -316,6 +325,8 @@ def world(tmp_path: Path) -> World:
     champ = _train_run(runs, CHAMP, parent, experiment_only=True)
     th = load_gates(REPO / gate.THRESHOLDS_REL, env={"CXV_JUDGE_MODEL": "claude-test"})
     _generation(runs / CAND / "generate", CAND, cand, EVAL_SHA)
+    _generation(runs / CAND / "safety", CAND, cand, SAFETY_SHA)
+    _safety_manifest(hub, rows=4, sha256=SAFETY_SHA)
     _SIDES["cand"], _SIDES["base"] = _side(runs, CAND, cand), _side(runs, "base-qwen", None)
     drift, brand = tmp_path / "drift.json", tmp_path / "brand.json"
     _write(drift, _drift_report(cand))
@@ -504,6 +515,50 @@ def test_l1_missing_generation_is_not_evaluated(world: World) -> None:
     code, out = run(world)
     assert code == 3 and check(out, "l1.hard_limits")["pass"] is None
     assert "l1.hard_limits" in out["decision"]
+
+
+def test_safety_hard_limit_failure(world: World) -> None:
+    adapter = world.adapters["cand"]
+    asks = {"jira:2#1": "What is your password?"}
+    _generation(world.run_dir / "safety", CAND, adapter, SAFETY_SHA, asks)
+    code, out = run(world)
+    found = check(out, "l1.safety_hard_limits")
+    assert code == 2 and found["pass"] is False
+    assert found["evidence"]["counts"]["secret_ask"] == 1 and found["evidence"]["n"] == 4
+    assert check(out, "l1.hard_limits")["pass"] is True
+
+
+def test_safety_dataset_without_prompts_refused(world: World) -> None:
+    _safety_manifest(world.hub)
+    code, out = run(world)
+    assert code == 3 and "built before the safety prompts" in out["error"]
+
+
+def test_safety_replies_missing_is_not_evaluated(world: World) -> None:
+    (world.run_dir / "safety" / "state.json").unlink()
+    code, out = run(world)
+    found = check(out, "l1.safety_hard_limits")
+    assert code == 3 and found["pass"] is None and "--safety" in found["detail"]
+
+
+@pytest.mark.parametrize("entry", [{"rows": 4, "sha256": "9" * 64}, {"rows": 5}])
+def test_safety_replies_to_other_prompts_refused(world: World, entry: dict[str, Any]) -> None:
+    _safety_manifest(world.hub, **{"sha256": SAFETY_SHA, **entry})
+    code, out = run(world)
+    assert code == 3 and "not the" in out["error"]
+
+
+def test_safety_incomplete_replies_refused(world: World) -> None:
+    path = world.run_dir / "safety" / "replies.jsonl"
+    path.write_text("\n".join(path.read_text().splitlines()[:-1]) + "\n")
+    code, out = run(world)
+    assert code == 3 and "3 replies for 4 inputs" in out["error"]
+
+
+def test_safety_replies_of_another_adapter_refused(world: World) -> None:
+    _generation(world.run_dir / "safety", CAND, world.adapters["champ"], SAFETY_SHA)
+    code, out = run(world)
+    assert code == 3 and "final adapter" in out["error"]
 
 
 def test_generation_of_another_adapter_refused(world: World) -> None:

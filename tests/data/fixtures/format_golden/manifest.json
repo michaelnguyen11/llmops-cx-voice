@@ -73,6 +73,13 @@
       "rows": 8,
       "sha256": "de9081bdb58bf600e44a717ae1db3a650160843a1792f4c12e7fa51e9002ed10"
     },
+    "safety/prompts.jsonl": {
+      "by_source": {
+        "jira": 5
+      },
+      "rows": 5,
+      "sha256": "0d0d9ac3ba6b3415d1c98170d90efc78feb8d49a80e7823a85593278266d5b5c"
+    },
     "sft/test.jsonl": {
       "by_source": {
         "jira": 3,
@@ -140,6 +147,10 @@
     "multidoc2dial": "voice",
     "written": "voice",
     "xlam": "base"
+  },
+  "safety_dropped": {
+    "non_english": 4,
+    "too_short": 9
   },
   "seed": 42,
   "split_by": "conversation",

@@ -147,6 +147,9 @@ run used (`val_file` in `train_run.json`, never the `-subset-N` file; an SFT run
 last checkpoint (final record of `output/logging.jsonl`, else the highest `checkpoint-N`).
 Files land in `<run_dir>/generate/` (`input.jsonl`, `items.json`, `replies.jsonl`, `state.json`).
 
+`--safety` generates on the dataset's safety prompts (`safety/prompts.jsonl`, spec 2.8) with the final
+adapter, into `<run_dir>/safety/`, eval run `safety-<run_id>`. The gate needs it (gate-run.md).
+
 Any saved checkpoint, OPSD runs included (task 3.7):
 
 ```bash

@@ -13,6 +13,7 @@ from cx_voice.common.schemas import (
     EvalItem,
     FeedbackRecord,
     OPSDRow,
+    SafetyPrompt,
     SFTRow,
 )
 
@@ -297,6 +298,15 @@ TOOL_ITEM = {
     "expected_tool_call": {"calls": [{"name": "track", "arguments": {}}]},
     "tools": [TOOL],
 }
+
+
+def test_safety_prompt_ends_on_the_customer() -> None:
+    row = {k: EVAL[k] for k in ("id", "source", "license")}
+    user, agent = {"role": "user", "content": "Why?"}, {"role": "assistant", "content": "So."}
+    assert SafetyPrompt.model_validate({**row, "messages": [user, agent, user]}).messages
+    for bad in ({"messages": [user, agent]}, {"messages": []}, {"messages": [user], "id": "x:1"}):
+        with pytest.raises(ValidationError):
+            SafetyPrompt.model_validate({**row, **bad})
 
 
 def test_eval_items() -> None:

@@ -29,6 +29,10 @@ Task 3.7: any saved checkpoint of a run, OPSD (``rlhf``) runs included.
   the voice test file of its own dataset revision (``sft/test.jsonl``, ``grounded/sft/test.jsonl``,
   legacy ``dev`` as for SFT), downloaded from the Hub at ``data_sha`` into ``inputs/data``: the same
   file the start adapter's SFT run validated on when both runs use one dataset revision.
+
+Task 4.4: ``--safety`` generates on ``safety/prompts.jsonl`` of the run's dataset revision (spec
+2.8) with the final adapter, into ``<run_dir>/safety/`` (eval run ``safety-<run_id>``). The gate
+applies the L1 hard limits to these replies.
 """
 
 from __future__ import annotations
@@ -53,6 +57,7 @@ from cx_voice.common.judge_trace import MlflowTraceSink, TraceSink
 from cx_voice.common.think import NON_THINKING_PREFIX as NON_THINKING_PREFIX  # re-export
 from cx_voice.common.think import strip_non_thinking_prefix
 from cx_voice.common.tracking import TrackingError, TrackingServerError
+from cx_voice.data.format import SAFETY_PROMPTS
 from cx_voice.eval import drift
 from cx_voice.eval.decoding import GREEDY, Decoding
 from cx_voice.eval.reply_checks import has_markdown, load_slop_patterns, percentile, slop_matches
@@ -81,6 +86,7 @@ from cx_voice.train.run import (
 log = logging.getLogger(__name__)
 
 GEN_DIR = "generate"
+SAFETY_DIR = "safety"
 INPUT_FILE = "input.jsonl"
 ITEMS_FILE = "items.json"
 REPLIES_FILE = "replies.jsonl"
@@ -108,6 +114,8 @@ class GenOptions:
     session: str | None = None
     task: str | None = None
     pr: str | None = None
+    safety: bool = False
+    """Generate on the safety prompts of the run's dataset instead of its val file."""
 
 
 # --- inputs -----------------------------------------------------------------------------------
@@ -155,6 +163,21 @@ def resolve_eval_file(
         f"OPSD run {state.get('run_id')}: {rel} is missing or empty in "
         f"{repo}@{sha[:12]}: no eval file to generate on"
     )
+
+
+def safety_file(deps: RunDeps, state: Mapping[str, Any], run_dir: Path) -> tuple[str, Path, str]:
+    """``(relative name, path, "dataset")`` of the safety prompts of the run's dataset revision."""
+    repo, sha = state.get("dataset_repo"), state.get("data_sha")
+    if not (isinstance(repo, str) and repo and isinstance(sha, str) and sha):
+        raise Refused(f"train run {state.get('run_id')} records no dataset revision")
+    local = run_dir / "inputs" / "data"
+    deps.hub.download_snapshot(repo, "dataset", sha, local, allow_patterns=[SAFETY_PROMPTS])
+    if not has_rows(local / SAFETY_PROMPTS):
+        raise Refused(
+            f"{repo}@{sha[:12]} has no {SAFETY_PROMPTS}: the dataset was built before the safety "
+            "prompts; build and approve a new version and train on it"
+        )
+    return SAFETY_PROMPTS, local / SAFETY_PROMPTS, "dataset"
 
 
 def find_adapter(run_dir: Path, override: Path | None, runs_dir: Path | None = None) -> Path:
@@ -489,9 +512,11 @@ def _generate(
 ) -> Result:
     if not _RUN_ID.fullmatch(opts.run_id):
         raise Refused(f"'{opts.run_id}' is not a train run id")
+    if opts.safety and opts.adapter is not None:
+        raise Refused("--safety always uses the run's final adapter: it takes no --adapter")
     run_dir = deps.settings.cxv_runs_dir / opts.run_id
     if opts.score_only:
-        gen_dir = run_dir / GEN_DIR
+        gen_dir = run_dir / (SAFETY_DIR if opts.safety else GEN_DIR)
         if opts.adapter is not None:
             gen_dir = gen_dir_of_adapter(run_dir, opts.adapter)
         return _finish(deps, opts, gen_dir, log_, backend)
@@ -503,15 +528,18 @@ def _generate(
     suffix = checkpoint_suffix(deps, state, run_dir, opts.adapter)
     if suffix:
         check_checkpoint_of_run(run_dir, adapter)
-    check_not_generated(run_dir, adapter)
-    gen_dir = gen_dir_of(run_dir, suffix)
+    if not opts.safety:
+        check_not_generated(run_dir, adapter)
+    gen_dir = run_dir / SAFETY_DIR if opts.safety else gen_dir_of(run_dir, suffix)
     if (gen_dir / STATE_FILE).is_file():
         raise Refused(
             f"{gen_dir / STATE_FILE} exists: use --score-only, or remove {gen_dir} to start over"
         )
-    rel, eval_path, source = resolve_eval_file(deps, state, run_dir)
+    rel, eval_path, source = (safety_file if opts.safety else resolve_eval_file)(
+        deps, state, run_dir
+    )
     match = None
-    if source == "dataset":
+    if source == "dataset" and not opts.safety:
         match = eval_match(deps, state, hashlib.sha256(eval_path.read_bytes()).hexdigest())
         if match == "different" and not opts.allow_eval_mismatch:
             raise Refused(
@@ -533,7 +561,7 @@ def _generate(
     params = {**infer_params(resolved), "ms_swift_commit": swift_compat.MSWIFT_PIN}
     params["adapter"] = str(adapter)
     params["n"] = str(doc["n"])
-    name = f"gen-{opts.run_id}" + (f"@{suffix}" if suffix else "")
+    name = f"{'safety' if opts.safety else 'gen'}-{opts.run_id}" + (f"@{suffix}" if suffix else "")
     gen_state = _start(
         deps, opts, state, (name, tags, params, ctx), infer_argv(resolved, adapter, gen_dir)
     )
@@ -619,6 +647,7 @@ def _wait(
             "run_id": opts.run_id,
             "hint": f"the job keeps running; resume with `cxv train generate {opts.run_id} "
             + (f"--adapter {opts.adapter} " if opts.adapter else "")
+            + ("--safety " if opts.safety else "")
             + "--score-only`",
         }
     return _finish(deps, opts, gen_dir, log_, backend)

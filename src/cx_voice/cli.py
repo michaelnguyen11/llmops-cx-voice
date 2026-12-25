@@ -405,6 +405,14 @@ def train_generate(
             "adapter's SFT run used (tagged cxv.eval_match=different)",
         ),
     ] = False,
+    safety: Annotated[
+        bool,
+        typer.Option(
+            "--safety",
+            help="Generate on safety/prompts.jsonl of the run's dataset (hard-limit prompts of "
+            "the gate) with the final adapter, into <run_dir>/safety/",
+        ),
+    ] = False,
     session: Annotated[
         str | None, typer.Option(help="Tag cxv.session (default: env CXV_SESSION)")
     ] = None,
@@ -418,11 +426,13 @@ def train_generate(
     One eval run `gen-<run_id>` (`@<checkpoint>` for a non-final checkpoint) under the training
     run, one trace per reply, a replies artifact and metrics. An OPSD run generates on the voice
     test file of its dataset revision. A queue worker must be running. Ctrl-C leaves the job
-    alone; resume with `--score-only` (and the same `--adapter`).
+    alone; resume with `--score-only` (and the same `--adapter` or `--safety`).
     """
     from cx_voice.train import generate as gen
 
-    opts = gen.GenOptions(run_id, adapter, wait, score_only, allow_eval_mismatch, session, task, pr)
+    opts = gen.GenOptions(
+        run_id, adapter, wait, score_only, allow_eval_mismatch, session, task, pr, safety
+    )
     code, payload = gen.generate(_train_deps(_settings()), opts, _err)
     _emit(payload, code)
 
