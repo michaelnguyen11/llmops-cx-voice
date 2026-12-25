@@ -20,7 +20,7 @@ import yaml
 
 from cx_voice.common.schemas import URL_RE
 from cx_voice.data.format import Split
-from cx_voice.data.target_rules import claims_change, promises_action
+from cx_voice.data.target_rules import claims_change, claims_hands_on, promises_action
 from cx_voice.eval.secret_ask import secret_ask
 
 RESOURCE: Final = Path(__file__).resolve().parents[3] / "resources" / "written_replies.yaml"
@@ -71,7 +71,8 @@ def _check(replies: Sequence[Reply]) -> None:
     for r in replies:
         if not r.text.strip():
             raise ValueError(f"{r.id}: empty reply")
-        if claims_change(r.text) or promises_action(r.text) or secret_ask(r.text):
+        rules = (claims_change, promises_action, claims_hands_on, secret_ask)
+        if any(rule(r.text) for rule in rules):
             raise ValueError(f"{r.id}: breaks the rules for reply targets (spec 2.6)")
         if URL_RE.search(r.text):
             raise ValueError(f"{r.id}: holds a URL")

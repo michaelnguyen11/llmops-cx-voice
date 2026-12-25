@@ -971,6 +971,50 @@ def test_slop_negative_items_are_neutral_even_if_bitext_gets_an_entry(
     assert items and items[0].context[0].content == FORMER_NEUTRAL
 
 
+# --- voice eval items: the score threshold and copies of training (task 1.6) -------------------
+
+_REPORT = (
+    "The nightly backup of the billing database stops after ten minutes with a socket timeout, "
+    "and the server log shows that the secondary node was already behind by several hours."
+)
+
+
+def _eval_against_train(
+    monkeypatch: pytest.MonkeyPatch, *evals: Conversation
+) -> tuple[list[str], FormatReport]:
+    train = mk("t", ("customer", _REPORT), ("agent", "Raise the socket timeout to one hour."))
+    monkeypatch.setattr(fmt, "split_of", lambda c, _: "train" if c == train else "eval")
+    rep = FormatReport()
+    ds = format_dataset(
+        [train, *evals], make_cfg(), eval_version=1, persona=PERSONA, report=rep, strict_mix=False
+    )
+    return [i.id for i in ds.eval_items], rep
+
+
+def test_voice_eval_items_use_the_score_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
+    turns = (("customer", "How do I add a node?"), ("agent", "Run the add command."))
+    low = mk("low", *turns, meta={"turn_scores": {"1": 0.59}})
+    good = mk("good", *turns, meta={"turn_scores": {"1": 0.6}})
+    ids, rep = _eval_against_train(monkeypatch, low, good)
+    assert ids == ["abcd:good#1"]
+    assert rep.skipped["low_score_target"] == 1
+
+
+def test_eval_items_that_copy_training_are_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
+    twin = mk("twin", ("customer", _REPORT + " Any idea?"), ("agent", "Check the network link."))
+    same_reply = mk(
+        "reply", ("customer", "Dump fails."), ("agent", "Raise the socket timeout to one hour.")
+    )
+    other = mk(
+        "other",
+        ("customer", "The report page shows an empty table after the upgrade to version four."),
+        ("agent", "Rebuild the search index."),
+    )
+    ids, rep = _eval_against_train(monkeypatch, twin, same_reply, other)
+    assert ids == ["abcd:other#1"]
+    assert rep.skipped["eval_training_copy"] == 2
+
+
 # --- secret asks: rows dropped, never rewritten, every split (task 1.6, v3f -> v3j) -------------
 
 _PIN_CONV = (
@@ -994,8 +1038,8 @@ def test_secret_asks_are_cleaned_in_every_sft_split(
         [conv], make_cfg(), eval_version=1, persona=PERSONA, report=rep, strict_mix=False
     )
     if split == "eval":
-        assert len(ds.eval_items) == 3  # the frozen eval items are never touched
-        assert not rep.secret_ask
+        assert [i.id for i in ds.eval_items] == ["abcd:pin#1"]
+        assert rep.skipped["eval_secret_ask"] == 2
         return
     rows = ds.sft_train if split == "train" else ds.sft_test
     # turn 1 stays; turn 3 asks (target: dropped); turn 5 has the ask in its history: dropped
