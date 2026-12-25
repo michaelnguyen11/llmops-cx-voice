@@ -122,8 +122,12 @@ creating an MLflow run until `--extra-calls` covers the shortfall.
   The ledger flock is held for the whole judging of a side (minutes to hours): any other gate run exits 1 with "another judge run holds the
   call ledger" meanwhile. Wait and re-run. (`cxv eval select` and
   `cxv eval calibrate` have their own ledgers and do not contend.)
-- Untraced verdicts: when a trace export fails, the verdicts stored without a trace are not in
-  `traced.json`, so the next run judges and traces them again. Those calls count against the
+- Untraced verdicts: a verdict whose trace was not found on the server is not in `traced.json`.
+  `pending-traces.json` keeps its trace id, fingerprint and MLflow run, and the next run looks
+  these up on the server before it counts new calls: a trace found there is recorded, and nothing
+  is judged again. The saved id alone proves nothing. A `--dry-run` estimate does not ask the
+  server and counts them as new. Verdicts still without a trace are judged and traced again;
+  those calls count against the
   side's ledger ceiling like any other: if they pass it, see "Recovery past the ledger ceiling".
   The result stays incomplete (exit 1, `untraced_total` > 0: stored but not traced verdicts of
   the gate's items) until then.
@@ -137,7 +141,8 @@ creating an MLflow run until `--extra-calls` covers the shortfall.
   is exported, and `traced.json` is written last. A process killed in between (SIGKILL, OOM
   kill, power loss) leaves verdicts that are stored but not recorded as traced: they are never
   reused, but judging them again costs ledger calls (possibly `--extra-calls`). The same holds
-  for verdicts whose trace was exported just before the kill (traced, but not recorded).
+  for verdicts whose trace was exported before the kill: `pending-traces.json` is written when
+  the judging ends (also on an error), not after each call.
 
 ## Reading the result
 

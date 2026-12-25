@@ -37,7 +37,13 @@ CXV_SESSION=<session> CXV_TASK=4.3 uv run cxv eval calibrate-labels \
 - The labellers see the judge's rubric and prompt, in a seeded slot order per annotator, and never a judge verdict. Their answers are kept in `$CXV_RUNS_DIR/calibration/labeller-<digest>/`.
 - A usage limit stops the command (exit 1, `paused_usage_limit`). Re-run it after the reset: finished labels are reused, and the file is written only when it is complete.
 - The output JSON gives the file (`labels`), its sha256 and the label source.
-- A pair that a labeller refuses, or that another model answers in 3 runs (`wrong_model`), is left out with its repeat. The file keeps an `excluded` row with the reason, and the calibration report shows the count.
+- A pair that a labeller refuses, or that another model answers in 3 runs (`wrong_model`), is left out with its repeat. The file keeps an `excluded` row with the reason; the calibration report and the gate report show how many rows were excluded and why.
+- **`labeller_fault` (exit 1, no label file).** The 3-run exclusion is allowed for at most 2% of the pairs (`MAX_FAILED_PROMPT_SHARE`; 2 of 100). More than that means the labeller is broken, not the pairs, for example because the CLI serves another model. The command then stops before any call until you reset it:
+  1. Find out which model answered (the traces of the labels run) and repair it, or choose another `--label-model`.
+  2. Delete the counters the error names: `$CXV_RUNS_DIR/calibration/labeller-<digest>/failed-runs.json`. Delete only that file; the finished labels beside it are reused.
+  3. Re-run the same command. The pairs that failed are asked again.
+
+  Reset the same way when a fault was repaired but had excluded no more than 2%: those pairs stay excluded until the counters are deleted.
 
 ### Human labels
 
@@ -87,7 +93,7 @@ uv run cxv eval calibrate --labels $CXV_RUNS_DIR/calibration/labels-ai-<sha8>.js
 
 - `CXV_JUDGE_MODEL` must be the model the verdicts were made with. The store's spec digest has to match, otherwise the run is refused.
 - Without `--store` the calibration's own store `$CXV_RUNS_DIR/calibration/judge-<digest>/` is read. The gate never reads it.
-- **Only traced verdicts count.** The store's `traced.json` must record the verdict; it is written only for traces found on the MLflow server after the run. A stored verdict without that record is missing (`untraced`), and the run is incomplete (exit 1, never a pass), even when it makes no call.
+- **Only traced verdicts count.** The store's `traced.json` must record the verdict; it is written only for traces found on the MLflow server. When the look-up after a run fails, the trace ids are kept in `pending-traces.json` and the next run looks them up again before it counts missing verdicts, so no call is repeated for a trace the server has. A saved id alone never counts. A stored verdict without that record is missing (`untraced`), and the run is incomplete (exit 1, never a pass), even when it makes no call.
   - The gate's store keeps the record, so `--store $CXV_RUNS_DIR/eval-gate/judge-<digest>/` works for pairs the gate has judged.
   - An `eval-select` store keeps none, so it cannot give a passing calibration. Judge those pairs again (section 3).
 - A stored verdict of another backend than `l2.judge` is refused (exit 3).
@@ -115,8 +121,13 @@ uv run cxv eval calibrate --labels $CXV_RUNS_DIR/calibration/labels-ai-<sha8>.js
   - Re-running reuses every stored verdict and only calls for the rest.
 - Calls run on the Claude subscription (`claude` logged in) and write only to the calibration store. Any other `--store` with calls is refused. The gate never reuses these verdicts: it judges and traces its own.
 - The ledger is `$CXV_RUNS_DIR/calibration/calls.json`, with key `calibrate:<labels sha16>`.
-- Every call is an MLflow trace on the calibrate run. A retryable failure or an untraced call makes the run incomplete (exit 1, pass false). Re-run with `--allow-judge-calls` to finish it: untraced verdicts are judged again.
+- Every call is an MLflow trace on the calibrate run. A retryable failure or an untraced call makes the run incomplete (exit 1, pass false). Re-run with `--allow-judge-calls` to finish it: untraced verdicts whose trace is still not on the server are judged again.
 - An answer from another model than `CXV_JUDGE_MODEL`, or one that names no model, is a retryable failure (`wrong_model`, `model_unknown`) and is not stored.
+- **The judge gets `wrong_model` on the same pair in every run.** Nothing is stored, so the pair stays missing and the calibration never completes. Never lower the pass rule.
+  1. The report's `missing_pairs` names the pairs; the failed traces of the calibrate run give the reason. If they are more than 2% of the pairs, the judge itself is broken (model id, CLI version, subscription): repair that and exclude nothing.
+  2. Otherwise make sure that at least 100 pairs remain: re-run `calibrate-labels` with a larger `--n` (for example 102). It keeps the earlier pairs, reuses their labels and only asks for the new ones.
+  3. In a copy of the label file, replace the row of the pair, and the row of its repeat if it has one, by an excluded row. The reports then count it: `{"task": "excluded", "pair_id": "<same>", "item_id": "<same>", "repeat_of": null, "reason": "judge_wrong_model"}` (for the repeat row, keep its `repeat_of`).
+  4. Run `cxv eval calibrate` on the copy. Verdicts already stored are reused.
 - A usage limit stops the run (exit 1, `paused_usage_limit`, never a pass). Re-run it after the reset.
 
 ## 4. Read the result
