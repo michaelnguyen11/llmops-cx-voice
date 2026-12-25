@@ -16,7 +16,6 @@ from cx_voice.common.judge import (
     Usage,
     Verdict,
     build_params,
-    estimate_cost,
 )
 from cx_voice.common.schemas import Conversation, Turn
 from cx_voice.data.score import (
@@ -375,9 +374,6 @@ def test_report_has_no_cost_for_unknown_model() -> None:
 
 
 def test_shipped_rubric_is_long_enough_to_be_cached() -> None:
-    system_tokens = round(len(load_rubric()) / 4)
-    est = estimate_cost(2, 100, model=MODEL, system_tokens=system_tokens)
-    assert est.usage.cache_read_tokens > 0
     assert len(load_rubric()) / 4 >= 4096
     assert "{{" in load_rubric()  # placeholder guidance is present
     assert "DM us" in load_rubric()

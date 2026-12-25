@@ -26,6 +26,7 @@ from typing import Any, Final, cast
 import yaml
 
 from cx_voice.common.config import GateThresholds, load_gates
+from cx_voice.common.judge_cli import model_key
 from cx_voice.common.lineage import LineageRecord
 from cx_voice.common.tracking import (
     EXPERIMENT_BLOCKERS,
@@ -560,9 +561,9 @@ def _label_source_problems(doc: Mapping[str, Any], tags: Mapping[str, str]) -> l
         return ["the report has no label source"]
     if tags.get("cxv.calibrate.label_source") != ",".join(sorted(set(sources))):
         return ["cxv.calibrate.label_source disagrees with the report"]
-    judge = calibrate.model_key(str(tags.get("cxv.judge.model")))
+    judge = model_key(str(tags.get("cxv.judge.model")))
     models = [m for s in sources if (m := calibrate.source_model(s))]
-    if judge in [calibrate.model_key(m) for m in models]:
+    if judge in [model_key(m) for m in models]:
         return ["the judge model made the labels"]
     return []
 
@@ -576,6 +577,8 @@ def _calibration_doc_problems(doc: Mapping[str, Any], tags: Mapping[str, str]) -
         why.append(f"the calibration used verdicts of {backends}")
     if doc.get("n_missing") != 0:
         why.append(f"n_missing is {doc.get('n_missing')!r}, it must be present and 0")
+    if doc.get("n_untraced") != 0:
+        why.append(f"n_untraced is {doc.get('n_untraced')!r}, it must be present and 0")
     n_pairs = doc.get("n_pairs")
     if not isinstance(n_pairs, int) or n_pairs < calibrate.MIN_CALIBRATION_PAIRS:
         why.append(
@@ -617,6 +620,7 @@ def check_calibration(tracker: Any, opts: GateOptions, l2_tags: Mapping[str, str
         "cp_calibrated": False,
         "label_source": tags["cxv.calibrate.label_source"],
         "label_meaning": labels.get("meaning"),
+        "label_excluded_rows": labels.get("excluded_rows"),
         "label_alpha": agreement.get("alpha"),
         "label_ceiling_limited": agreement.get("ceiling_limited"),
     }

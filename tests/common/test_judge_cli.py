@@ -52,8 +52,11 @@ class Out(BaseModel):
     flags: list[str]
 
 
+MODEL = "claude-opus-5-5"
+
+
 def spec() -> JudgeSpec:
-    return JudgeSpec("claude-opus-5-5", "RUBRIC TEXT", SCHEMA, Out)
+    return JudgeSpec(MODEL, "RUBRIC TEXT", SCHEMA, Out)
 
 
 def items(n: int = 3) -> list[JudgeItem]:
@@ -238,14 +241,14 @@ def test_default_runner_uses_list_argv_no_shell_own_process_group(
 
 
 def test_parse_structured_output_and_usage() -> None:
-    out = parse_envelope(envelope(), Out)
+    out = parse_envelope(envelope(), Out, MODEL)
     assert out.kind == "ok" and out.payload == GOOD
     assert out.usage == Usage(10, 4, 2, 30) and out.thinking_tokens == 7
 
 
 def test_parse_result_text_fallback_with_code_fence() -> None:
     text = "```json\n" + json.dumps(GOOD) + "\n```"
-    out = parse_envelope(envelope(structured_output=None, result=text), Out)
+    out = parse_envelope(envelope(structured_output=None, result=text), Out, MODEL)
     assert out.kind == "ok" and out.payload == GOOD
 
 
@@ -260,7 +263,7 @@ def test_parse_result_text_fallback_with_code_fence() -> None:
     ],
 )
 def test_parse_malformed(stdout: str) -> None:
-    assert parse_envelope(stdout, Out).kind == "malformed"
+    assert parse_envelope(stdout, Out, MODEL).kind == "malformed"
 
 
 @pytest.mark.parametrize(
@@ -274,19 +277,91 @@ def test_parse_malformed(stdout: str) -> None:
     ],
 )
 def test_unscored_reasons_match_the_api_path(stdout: str, reason: str) -> None:
-    assert parse_envelope(stdout, Out).detail == reason
+    assert parse_envelope(stdout, Out, MODEL).detail == reason
 
 
 def test_parse_error_states() -> None:
     login = envelope(is_error=True, api_error="no_credential", result="Not logged in")
-    assert parse_envelope(login, Out).kind == "auth"
+    assert parse_envelope(login, Out, MODEL).kind == "auth"
     limit = envelope(is_error=True, result="You've hit your limit · resets 3:00pm (UTC)")
-    out = parse_envelope(limit, Out)
+    out = parse_envelope(limit, Out, MODEL)
     assert out.kind == "limit" and out.reset is not None and "3:00pm" in out.reset
     rate = envelope(is_error=True, api_error="rate_limit", result="")
-    assert parse_envelope(rate, Out).kind == "limit"
+    assert parse_envelope(rate, Out, MODEL).kind == "limit"
     other = envelope(is_error=True, api_error="server", result="boom")
-    assert parse_envelope(other, Out).kind == "error"
+    assert parse_envelope(other, Out, MODEL).kind == "error"
+
+
+# --- the model that answered ------------------------------------------------------------------
+
+
+def used(*models: str, **kw: Any) -> str:
+    """An envelope whose ``modelUsage`` names ``models`` (CLI 2.1.357 has one key, the full id)."""
+    return envelope(modelUsage={m: {"inputTokens": 1} for m in models}, **kw)
+
+
+@pytest.mark.parametrize("name", [MODEL, MODEL + "-20260301", MODEL + "[1m]", "claude-opus-5.5"])
+def test_the_requested_model_is_accepted(name: str) -> None:
+    assert parse_envelope(used(name), Out, MODEL, require_model=True).kind == "ok"
+    assert parse_envelope(used(MODEL), Out, name, require_model=True).kind == "ok"
+
+
+@pytest.mark.parametrize(
+    "names", [("claude-sonnet-5-6",), (MODEL, "claude-haiku-5"), ("claude-opus-5",)]
+)
+@pytest.mark.parametrize("strict", [False, True])
+def test_another_model_is_no_verdict(names: tuple[str, ...], strict: bool) -> None:
+    good = parse_envelope(used(*names), Out, MODEL, require_model=strict)
+    assert (good.kind, good.detail, good.payload) == ("error", "wrong_model", None)
+    assert good.usage.output_tokens == 30  # the call is still counted
+    bad_schema = used(*names, structured_output={"score": 3})
+    assert parse_envelope(bad_schema, Out, MODEL, require_model=strict).detail == "wrong_model"
+    refusal = used(*names, stop_reason="refusal")
+    assert parse_envelope(refusal, Out, MODEL, require_model=strict).detail == "wrong_model"
+
+
+@pytest.mark.parametrize("extra", [{}, {"modelUsage": {}}, {"modelUsage": None}])
+def test_an_answer_that_names_no_model(extra: dict[str, Any]) -> None:
+    strict = parse_envelope(envelope(**extra), Out, MODEL, require_model=True)
+    assert (strict.kind, strict.detail) == ("error", "model_unknown")
+    assert parse_envelope(envelope(**extra), Out, MODEL).kind == "ok"  # the data scorer
+    refusal = envelope(stop_reason="refusal", **extra)
+    assert parse_envelope(refusal, Out, MODEL, require_model=True).kind == "refused"
+
+
+def test_an_alias_is_not_compared_and_strict_judges_refuse_it() -> None:
+    assert parse_envelope(used(MODEL), Out, "opus").kind == "ok"
+    alias = JudgeSpec("opus", "RUBRIC TEXT", SCHEMA, Out)
+    ClaudeCliJudge(alias, runner=FakeRunner(), environ={})
+    with pytest.raises(JudgeError, match="full model id"):
+        ClaudeCliJudge(alias, runner=FakeRunner(), environ={}, require_model=True)
+
+
+def test_wrong_model_is_retried_once_and_never_stored(tmp_path: Path) -> None:
+    store = JudgeStore(tmp_path / "run", spec())
+    other = used("claude-sonnet-5-6")
+    runner = FakeRunner([other, other, other, used(MODEL)])
+    v = make(runner, store, require_model=True).run(items(2))
+    assert v["t0"].reason == "wrong_model" and v["t0"].retryable and v["t0"].payload is None
+    assert v["t1"].scored and runner.scoring_calls == 4
+    assert store.get(items(2)[0]) is None and store.get(items(2)[1]) is not None
+
+
+def test_gate_and_label_judges_require_the_model_and_the_data_scorer_does_not(
+    tmp_path: Path,
+) -> None:
+    from cx_voice.common.config import JudgeConfig, ScoreConfig
+    from cx_voice.data import score
+    from cx_voice.eval import grounded_l2, select_l2
+
+    cfg = JudgeConfig(backend=CLI_BACKEND, model=MODEL)
+    for judge in (
+        select_l2.make_judge(cfg, tmp_path),
+        grounded_l2.make_grounded_judge(cfg, tmp_path),
+    ):
+        assert isinstance(judge, ClaudeCliJudge) and judge.require_model
+    data = score.make_judge(ScoreConfig(judge=cfg), tmp_path / "score")
+    assert isinstance(data, ClaudeCliJudge) and not data.require_model
 
 
 # --- run: retries, unscored, stop states ------------------------------------------------------

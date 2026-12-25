@@ -73,8 +73,6 @@ class Price:
     output: float
     cache_read: float
     cache_write: float
-    min_cache_tokens: int = 4096
-    """Shortest prompt prefix that is cached; below it ``cache_control`` is silently ignored."""
 
 
 PRICES: dict[str, Price] = {
@@ -164,50 +162,6 @@ def cost_usd(usage: Usage, model: str, *, batch: bool) -> float | None:
         + usage.output_tokens * p.output
     ) / _MTOK
     return total * (BATCH_DISCOUNT if batch else 1.0)
-
-
-@dataclass(frozen=True)
-class CostEstimate:
-    n_items: int
-    usage: Usage
-    usd: float | None
-    batch: bool
-
-
-def estimate_cost(
-    n_items: int,
-    avg_tokens: int,
-    *,
-    model: str,
-    system_tokens: int = 1500,
-    avg_output_tokens: int = 400,
-    cache_hit_rate: float = 0.95,
-    batch: bool = True,
-) -> CostEstimate:
-    """Dry-run cost before spending (no API call).
-
-    ``avg_tokens`` is the average per-item user-message size. The system prompt is assumed to be
-    a cache read for ``cache_hit_rate`` of the items and a cache write for the rest, unless it
-    is below the model's minimum cacheable prefix (then nothing is cached).
-    ``avg_output_tokens`` includes thinking tokens, which are billed as output.
-    """
-    price = PRICES.get(model)
-    if price is not None and system_tokens < price.min_cache_tokens:
-        cache_hit_rate = 0.0  # prefix too short to be cached: every request pays full input
-        uncached = n_items * system_tokens
-        usage = Usage(
-            input_tokens=n_items * avg_tokens + uncached,
-            output_tokens=n_items * avg_output_tokens,
-        )
-        return CostEstimate(n_items, usage, cost_usd(usage, model, batch=batch), batch)
-    hits = round(n_items * cache_hit_rate)
-    usage = Usage(
-        input_tokens=n_items * avg_tokens,
-        cache_read_tokens=hits * system_tokens,
-        cache_creation_tokens=(n_items - hits) * system_tokens,
-        output_tokens=n_items * avg_output_tokens,
-    )
-    return CostEstimate(n_items, usage, cost_usd(usage, model, batch=batch), batch)
 
 
 # --- data types ------------------------------------------------------------------------------

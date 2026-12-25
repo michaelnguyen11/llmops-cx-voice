@@ -20,7 +20,7 @@ from cx_voice.common.judge import JudgeItem, JudgeSpec, JudgeStore, Verdict
 from cx_voice.common.judge_cli import JudgeLimitReached
 from cx_voice.common.judge_trace import JudgeObserver
 from cx_voice.common.tracking import Tracker
-from cx_voice.eval import calibrate, select, select_l2
+from cx_voice.eval import calibrate, gate_l2, select, select_l2
 from cx_voice.eval import calibrate_labels as cl
 from cx_voice.ops.queue import JobQueue
 from cx_voice.train.run import RunDeps
@@ -196,6 +196,7 @@ def test_labellers_never_touch_a_judge_store(deps: RunDeps) -> None:
         ((MODELS[0], JUDGE), "is the judge model"),
         ((MODELS[0], JUDGE + "-20260301"), "is the judge model"),
         ((MODELS[0], JUDGE + "[1m]"), "is the judge model"),
+        ((MODELS[0], "claude-opus-5.5"), "is the judge model"),
         ((MODELS[0], MODELS[0]), "different model"),
         (("opus", MODELS[1]), "not an alias"),
     ],
@@ -243,9 +244,41 @@ def test_untraced_labels_write_no_file_and_are_asked_again(deps: RunDeps) -> Non
     code, out = run(deps, path, sink=Sink(fail=True))
     assert code == 1 and out["status"] == "incomplete" and "labels" not in out, out
     assert not list((deps.settings.cxv_runs_dir / "calibration").glob("*.jsonl"))
+    code, out = run(deps, path, factory=Factory(), max_calls=0)  # stored, but not proven traced
+    assert code == 3 and "220 new calls" in out["error"], out
     factory = Factory()
     code, out = run(deps, path, factory=factory)
     assert code == 0 and len(factory.calls) == 2 * ROWS, out
+
+
+def test_refused_pairs_are_named_in_the_file(deps: RunDeps) -> None:
+    """The first pair (it has a repeat) and one more are refused by a labeller."""
+    path = replies_dir(deps)
+    drafts = cl.draw([cl.load_pairs(path)], 102, 10, cl.DEFAULT_SEED)
+    first, other = drafts[0], drafts[50]
+
+    class Refusing(Labeller):
+        def run(self, items: Sequence[JudgeItem], *, mode: str = "batch") -> dict[str, Verdict]:
+            hit = [it for it in items if any(d.candidate in it.user_text for d in (first, other))]
+            for it in hit:
+                v = Verdict(it.custom_id, None, "refused", backend=self.backend)
+                self.store.put(it.content_sha, v)
+                if self.observer is not None:
+                    self.observer.record(it, v, start_ns=0)
+            return super().run([it for it in items if it not in hit], mode=mode)
+
+    class RefusingFactory(Factory):
+        def __call__(self, spec: JudgeSpec, store: JudgeStore) -> Any:
+            return Refusing(spec, store, self.calls, None)
+
+    code, out = run(deps, path, factory=RefusingFactory(), n=102)
+    assert code == 0 and out["pairs"] == 100 and out["excluded"] == 3, out
+    labels = calibrate.load_labels(Path(out["labels"]))
+    assert len(labels.primary) == 100 and len(labels.repeats) == 9
+    assert {x.pair_id for x in labels.excluded} == {
+        first.pair_id, first.pair_id + "-r", other.pair_id
+    }  # fmt: skip
+    assert {x.reason for x in labels.excluded} == {"refused"}
 
 
 def test_pairs_come_from_every_replies_dir_in_turn(deps: RunDeps) -> None:
@@ -263,7 +296,8 @@ def test_the_file_calibrates_the_judge(deps: RunDeps) -> None:
     assert code == 0
     labels = calibrate.load_labels(Path(out["labels"]))
     spec = select_l2.build_spec(calibrate.gate_judge(deps.settings, REPO))
-    store = JudgeStore(calibrate.gate_store_dir(deps.settings.cxv_runs_dir, spec), spec)
+    root = calibrate.store_dir(deps.settings.cxv_runs_dir, spec)
+    store = gate_l2.GateJudgeStore(root, spec, "claude_cli")
     for p in labels.primary:
         items = calibrate.judge_items(p)
         assert items is not None
@@ -271,6 +305,7 @@ def test_the_file_calibrates_the_judge(deps: RunDeps) -> None:
             winner = "A" if order == "ab" else "B"
             verdict = Verdict(it.custom_id, {"winner": winner, "reason": "r"}, backend="claude_cli")
             store.put(it.content_sha, verdict)
+            store.save_traced([it.custom_id])
     code, res = calibrate.run_calibrate(
         deps.settings,
         calibrate.CalibrateOptions(labels.path),

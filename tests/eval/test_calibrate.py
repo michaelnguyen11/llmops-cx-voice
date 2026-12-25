@@ -8,6 +8,7 @@ import re
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -22,7 +23,7 @@ from cx_voice.common.judge_cli import JudgeLimitReached
 from cx_voice.common.judge_trace import JudgeObserver
 from cx_voice.common.tracking import Tracker, TrackingServerError
 from cx_voice.eval import calibrate as cal
-from cx_voice.eval import select_l2
+from cx_voice.eval import gate, gate_l2, select_l2
 from cx_voice.eval.select_l2 import Answer, PairResult
 
 CTX = [{"role": "user", "content": "my scan <is> stuck & slow"}]
@@ -153,7 +154,8 @@ def put(
     ba: str | None,
     backend: str = "claude_cli",
 ) -> None:
-    """Store the judge's slot answers for both orders (``None``: a stored refusal)."""
+    """Store the judge's slot answers for both orders (``None``: a stored refusal), recorded as
+    traced when the store keeps that record."""
     items = cal.judge_items(cal.PairRow.model_validate(row))
     assert items is not None
     for order, winner in (("ab", ab), ("ba", ba)):
@@ -163,6 +165,8 @@ def put(
             it.content_sha,
             Verdict(it.custom_id, payload, None if winner else "refusal:x", backend=backend),
         )
+        if isinstance(store, gate_l2.GateJudgeStore):
+            store.save_traced([it.custom_id])
 
 
 class RaisingScorer:
@@ -180,8 +184,9 @@ class CliScorer:
 
     backend = "claude_cli"
 
-    def __init__(self, store: JudgeStore) -> None:
+    def __init__(self, store: JudgeStore, perfect_answers: bool = False) -> None:
         self.store, self.calls = store, 0
+        self.perfect_answers = perfect_answers  # agree with the labels of ``perfect``
         self.observer: JudgeObserver | None = None
         self.spec = spec()
 
@@ -195,6 +200,11 @@ class CliScorer:
             a = re.search(r"<a>\n(.*)\n</a>", it.user_text, re.S)
             assert a
             winner = "A" if "CAND" in a.group(1) else "B"
+            if self.perfect_answers:
+                n = re.search(r"CAND reply for p(\d+)", it.user_text)
+                assert n
+                if int(n.group(1)) % 2 == 0:
+                    winner = "B" if winner == "A" else "A"
             v = Verdict(it.custom_id, {"winner": winner, "reason": "r"}, backend=self.backend)
             self.store.put(it.content_sha, v)
             if self.observer is not None:
@@ -232,9 +242,15 @@ def run(
     **kw: Any,
 ) -> tuple[int, dict[str, Any]]:
     opts = cal.CalibrateOptions(labels, **kw)
+    judge = scorer or RaisingScorer()
+
+    def factory(_spec: JudgeSpec, store: JudgeStore) -> Any:
+        judge.store = store  # calls always go to the run's own store
+        return judge
+
     return cal.run_calibrate(
         settings, opts, lambda _m: None, repo=REPO, tracker=tracker,
-        scorer=scorer or RaisingScorer(), trace_backend=backend_of(sink or Sink()),
+        scorer_factory=factory, trace_backend=backend_of(sink or Sink()),
         resamples=resamples,
     )  # fmt: skip
 
@@ -263,8 +279,9 @@ def agreeing(tmp_path: Path, store: JudgeStore | None = None) -> tuple[Path, lis
     return write(tmp_path / "labels.jsonl", rows), rows
 
 
-def gate_store(settings: Settings) -> JudgeStore:
-    return JudgeStore(cal.gate_store_dir(settings.cxv_runs_dir, spec()), spec())
+def own_store(settings: Settings) -> gate_l2.GateJudgeStore:
+    path = cal.store_dir(settings.cxv_runs_dir, spec())
+    return gate_l2.GateJudgeStore(path, spec(), "claude_cli")
 
 
 # --- 1. kappa and alpha --------------------------------------------------------------------
@@ -341,7 +358,7 @@ def test_swapped_slot_orders_give_identical_frame_labels(
     settings: Settings, tmp_path: Path
 ) -> None:
     """The same judgements written in the other slot order give the same analysis."""
-    store = gate_store(settings)
+    store = own_store(settings)
     rows = [pair(f"p{i}", three(h)) for i, (h, _) in enumerate(FRAMES)]
     for r, (_, (ab, ba)) in zip(rows, FRAMES, strict=True):
         put(store, r, ab, ba)
@@ -354,7 +371,7 @@ def test_swapped_slot_orders_give_identical_frame_labels(
     b = cal.load_labels(write(tmp_path / "b.jsonl", swapped))
     for la, lb in zip(a.primary, b.primary, strict=True):
         assert [cal.label_value(x) for x in la.labels] == [cal.label_value(x) for x in lb.labels]
-    read = cal.read_verdicts(a.primary, store, "claude_cli")
+    read = cal.read_verdicts(a.primary, store)
     ra = cal.analyse(a, read.results, seed="s", resamples=50)
     rb = cal.analyse(b, read.results, seed="s", resamples=50)
     assert ra["judge_vs_labels"]["kappa_w"] == rb["judge_vs_labels"]["kappa_w"]
@@ -459,7 +476,7 @@ def test_zero_cost_full_store_makes_no_call_and_writes_the_contract(
     settings: Settings, tracker: Tracker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("CXV_PARENT_RUN_ID", "should-not-nest")
-    store = gate_store(settings)
+    store = own_store(settings)
     labels, _ = agreeing(tmp_path, store)
     with labels.open("a") as fh:
         fh.write(json.dumps(score_row()) + "\n")
@@ -504,7 +521,7 @@ def test_zero_cost_full_store_makes_no_call_and_writes_the_contract(
 
 
 def test_sha_mismatched_verdict_is_a_miss(settings: Settings, tmp_path: Path) -> None:
-    store = gate_store(settings)
+    store = own_store(settings)
     row = pair("p0", three(["cand", "cand", "cand"]))
     items = cal.judge_items(cal.PairRow.model_validate(row))
     assert items is not None
@@ -512,7 +529,7 @@ def test_sha_mismatched_verdict_is_a_miss(settings: Settings, tmp_path: Path) ->
         store.put(
             "0" * 16, Verdict(it.custom_id, {"winner": "A", "reason": "r"}, backend="claude_cli")
         )
-    read = cal.read_verdicts([cal.PairRow.model_validate(row)], store, "claude_cli")
+    read = cal.read_verdicts([cal.PairRow.model_validate(row)], store)
     assert read.results["p0"].failed and read.missing == {"not_stored": 2}
     assert not read.backends
 
@@ -520,7 +537,7 @@ def test_sha_mismatched_verdict_is_a_miss(settings: Settings, tmp_path: Path) ->
 def test_missing_verdicts_are_reported_never_judged(
     settings: Settings, tracker: Tracker, tmp_path: Path
 ) -> None:
-    store = gate_store(settings)
+    store = own_store(settings)
     labels, rows = agreeing(tmp_path)
     put(store, rows[0], "A", "B")
     put(store, rows[1], None, "A")  # a stored refusal: permanent, missing
@@ -542,7 +559,7 @@ def test_absent_default_store_reports_all_missing(
     rep = report_of(out)
     assert rep["n_pairs"] == 0 and rep["n_missing"] == 6 and rep["judge"]["backend"] == "none"
     assert rep["pass"] is False and any("does not exist" in n for n in rep["notes"])
-    assert not (settings.cxv_runs_dir / "eval-gate").exists()  # read-only: nothing created
+    assert not list(settings.cxv_runs_dir.glob("**/judge-*"))  # read-only: nothing created
 
 
 def test_explicit_missing_store_or_other_spec_is_refused(
@@ -560,38 +577,52 @@ def test_explicit_missing_store_or_other_spec_is_refused(
 # --- 8. backends -----------------------------------------------------------------------------
 
 
-def test_an_eval_select_store_calibrates_the_gate_judge_at_no_cost(
+def test_a_gate_store_calibrates_at_no_cost_with_its_own_trace_record(
     settings: Settings, tracker: Tracker, tmp_path: Path
 ) -> None:
-    """Same judge spec and backend: its verdicts are read, never written."""
-    path = select_l2.store_dir(settings.cxv_runs_dir, spec())
-    labels, _ = agreeing(tmp_path, JudgeStore(path, spec()))
+    path = gate_l2.store_dir(settings.cxv_runs_dir, spec())
+    labels, _ = agreeing(tmp_path, gate_l2.GateJudgeStore(path, spec(), "claude_cli"))
     code, out = run(settings, tracker, labels, store=path)
-    assert code == 0, out
-    judge = report_of(out)["judge"]
-    assert judge["backends"] == {"claude_cli": 12} and judge["gate_store"] is False
+    assert code == 0 and out["n_missing"] == 0, out
+    assert report_of(out)["judge"]["backends"] == {"claude_cli": 12}
+
+
+def test_an_eval_select_store_cannot_prove_its_traces(
+    settings: Settings, tracker: Tracker, tmp_path: Path
+) -> None:
+    """100 perfect pairs in a store with no trace record: not complete, no pass, and it says so."""
+    path = select_l2.store_dir(settings.cxv_runs_dir, spec())
+    labels = perfect(100, tmp_path, JudgeStore(path, spec()))
+    code, out = run(settings, tracker, labels, store=path)
+    assert code == 1 and out["status"] == "incomplete" and out["pass"] is False, out
+    rep = report_of(out)
+    assert rep["n_untraced"] == 200 and rep["missing_by_reason"] == {"untraced": 200}
+    assert any("not proven to be traced" in r for r in rep["fail_reasons"])
+    assert "without --store" in Path(out["summary"]).read_text()
+    assert refused_by_gate(tracker, out)
+    assert not (path / gate_l2.TRACED_FILE).exists()  # read-only
 
 
 @pytest.mark.parametrize("select_store", [False, True])
 def test_a_verdict_of_another_backend_is_refused(
     settings: Settings, tracker: Tracker, tmp_path: Path, select_store: bool
 ) -> None:
-    path = select_l2.store_dir(settings.cxv_runs_dir, spec())
-    store = JudgeStore(path, spec()) if select_store else gate_store(settings)
-    labels, rows = agreeing(tmp_path, store)
-    put(store, rows[3], "A", "A", backend="anthropic")
+    root = select_l2.store_dir if select_store else cal.store_dir
+    path = root(settings.cxv_runs_dir, spec())
+    labels, rows = agreeing(tmp_path)
+    put(JudgeStore(path, spec()), rows[3], "A", "A", backend="anthropic")
     code, out = run(settings, tracker, labels, store=path if select_store else None)
-    assert code == 3 and "holds a verdict of anthropic" in out["error"], out
+    assert code == 3 and "another backend" in out["error"], out
 
 
-def test_calls_go_only_to_the_gate_store(
+def test_calls_go_only_to_the_calibration_store(
     settings: Settings, tracker: Tracker, tmp_path: Path
 ) -> None:
     labels, _ = agreeing(tmp_path)
     other = tmp_path / "elsewhere"
     JudgeStore(other, spec())
     code, out = run(settings, tracker, labels, store=other, allow_judge_calls=5)
-    assert code == 3 and "gate store" in out["error"]
+    assert code == 3 and "calibration store" in out["error"]
 
 
 # --- label source ------------------------------------------------------------------------------
@@ -605,7 +636,7 @@ def two(rows: Sequence[dict[str, Any]]) -> None:
 def test_ai_labels_are_named_everywhere_and_never_called_human(
     settings: Settings, tracker: Tracker, tmp_path: Path
 ) -> None:
-    store = gate_store(settings)
+    store = own_store(settings)
     _, rows = agreeing(tmp_path, store)
     two(rows)
     ai_made(rows)
@@ -629,7 +660,7 @@ def test_ai_labels_are_named_everywhere_and_never_called_human(
 def test_human_labels_are_still_accepted(
     settings: Settings, tracker: Tracker, tmp_path: Path
 ) -> None:
-    labels, _ = agreeing(tmp_path, gate_store(settings))
+    labels, _ = agreeing(tmp_path, own_store(settings))
     code, out = run(settings, tracker, labels)
     assert code == 0 and out["label_source"] == "human"
     rep = report_of(out)
@@ -643,6 +674,7 @@ def test_human_labels_are_still_accepted(
         (("ai:claude_cli:claude-opus-5-5", "human"), "judge would agree with itself"),
         (("human", "ai:claude_cli:claude-opus-5-5-20260301"), "judge would agree with itself"),
         (("ai:claude_cli:claude-opus-5-5[1m]", "human"), "judge would agree with itself"),
+        (("ai:claude_cli:claude-opus-5.5", "human"), "judge would agree with itself"),
         (("ai:claude_cli:claude-sonnet-5", "ai:claude_cli:claude-sonnet-5[1m]"), "the same model"),
         (("ai:claude_cli:opus", "human"), "not an alias"),
         (("ai:claude_cli:claude-opus-latest", "human"), "not an alias"),
@@ -653,7 +685,7 @@ def test_human_labels_are_still_accepted(
 def test_label_sources_that_are_refused(
     settings: Settings, tracker: Tracker, tmp_path: Path, sources: tuple[Any, Any], why: str
 ) -> None:
-    _, rows = agreeing(tmp_path, gate_store(settings))
+    _, rows = agreeing(tmp_path, own_store(settings))
     two(rows)
     for r in rows:
         for x, s in zip(r["labels"], sources, strict=True):
@@ -677,7 +709,7 @@ def test_one_source_per_annotator(tmp_path: Path) -> None:
 def test_allowed_calls_are_capped_traced_and_ledgered(
     settings: Settings, tracker: Tracker, tmp_path: Path
 ) -> None:
-    store = gate_store(settings)
+    store = own_store(settings)
     labels, rows = agreeing(tmp_path)
     put(store, rows[0], "A", "B")  # 10 orders missing
     scorer, sink = CliScorer(store), Sink()
@@ -691,29 +723,97 @@ def test_allowed_calls_are_capped_traced_and_ledgered(
     assert scorer.calls == 4 and sink.n == 4 and sink.runs == [out["mlflow_run_id"]]
     assert rep["usage"]["calls"] == 4 and rep["usage"]["traced"] == 4
     assert rep["n_pairs"] == 3 and rep["n_missing"] == 3
-    ledger = json.loads((settings.cxv_runs_dir / "eval-gate" / "calls.json").read_text())
+    ledger = json.loads((settings.cxv_runs_dir / "calibration" / "calls.json").read_text())
     assert list(ledger.values())[0]["calls"] == 4
-    assert not (settings.cxv_runs_dir / "eval-select" / "calls.json").exists()
+    for other in ("eval-select", "eval-gate"):
+        assert not (settings.cxv_runs_dir / other).exists()
     code, out = run(settings, tracker, labels, scorer=scorer, sink=sink, allow_judge_calls=100)
     assert code == 0 and scorer.calls == 10  # stored verdicts are reused, only the rest is called
     assert report_of(out)["n_missing"] == 0 and report_of(out)["judge"]["backend"] == "claude_cli"
 
 
-def test_untraced_calls_make_the_run_incomplete(
-    settings: Settings, tracker: Tracker, tmp_path: Path
-) -> None:
-    class Lossy(Sink):
-        def emit(self, name: str, **kw: object) -> None:
-            raise RuntimeError("export failed")  # the observer disables tracing
+class Lossy(Sink):
+    """Accepts ``good`` traces, then every export fails (the observer stops tracing)."""
 
-    store = gate_store(settings)
-    labels, _ = agreeing(tmp_path)
+    def __init__(self, good: int = 0) -> None:
+        super().__init__()
+        self.good = good
+
+    def emit(self, name: str, **kw: object) -> None:
+        if self.n >= self.good:
+            raise RuntimeError("export failed")
+        super().emit(name, **kw)
+
+
+def refused_by_gate(tracker: Tracker, out: dict[str, Any]) -> bool:
+    """``cxv gate run`` refuses this calibration (its L2 run used the same judge)."""
+    keys = ("cxv.judge.model", "cxv.judge.hl_system_sha256", "cxv.judge.backend")
+    l2_tags = {k: v for k, v in tracker.get_run_tags(out["mlflow_run_id"]).items() if k in keys}
+    l2_tags["cxv.judge.backend"] = "claude_cli"
+    opts: Any = SimpleNamespace(calibration_run=out["mlflow_run_id"])
+    try:
+        return gate.check_calibration(tracker, opts, l2_tags).passed is not True
+    except gate.Refused:
+        return True
+
+
+@pytest.mark.parametrize("good", [0, 150])
+def test_untraced_verdicts_never_pass_and_are_judged_again(
+    settings: Settings, tracker: Tracker, tmp_path: Path, good: int
+) -> None:
+    """The review's reproduction: the trace export fails, the verdicts stay stored, and a re-run
+    without calls must not turn them into a passing calibration."""
+    labels = perfect(100, tmp_path, None)
+    first = CliScorer(own_store(settings), perfect_answers=True)
     code, out = run(
-        settings, tracker, labels, scorer=CliScorer(store), sink=Lossy(), allow_judge_calls=20
+        settings, tracker, labels, scorer=first, sink=Lossy(good), allow_judge_calls=300
     )
     assert code == 1 and out["status"] == "incomplete" and out["pass"] is False
-    assert tracker.get_run_tags(out["mlflow_run_id"])["cxv.calibrate.pass"] == "false"
+    assert first.calls == 200 and out["n_untraced"] == 200 - good
     assert tracker.client.get_run(out["mlflow_run_id"]).info.status == "FAILED"
+    assert refused_by_gate(tracker, out)
+
+    code, out = run(settings, tracker, labels)  # RaisingScorer: no call
+    assert code == 1 and out["status"] == "incomplete" and out["pass"] is False, out
+    rep = report_of(out)
+    assert rep["usage"] is None and rep["n_untraced"] == 200 - good
+    assert rep["missing_by_reason"] == {"untraced": 200 - good}
+    assert not any("run complete" in r for r in rep["pass_reasons"])
+    assert tracker.get_run_tags(out["mlflow_run_id"])["cxv.calibrate.complete"] == "false"
+    assert refused_by_gate(tracker, out)
+
+    again, sink = CliScorer(own_store(settings), perfect_answers=True), Sink()
+    code, out = run(settings, tracker, labels, scorer=again, sink=sink, allow_judge_calls=300)
+    assert code == 0 and out["pass"] is True and out["n_untraced"] == 0, out
+    assert again.calls == sink.n == 200 - good
+    assert not refused_by_gate(tracker, out)
+    code, out = run(settings, tracker, labels)  # traced verdicts are reused at no cost
+    assert code == 0 and out["pass"] is True
+
+
+def test_the_gate_never_reads_calibration_verdicts(settings: Settings, tmp_path: Path) -> None:
+    gate_dir = gate_l2.store_dir(settings.cxv_runs_dir, spec())
+    assert cal.store_dir(settings.cxv_runs_dir, spec()) != gate_dir
+    agreeing(tmp_path, own_store(settings))
+    assert not gate_dir.exists()
+
+
+def test_excluded_pairs_are_counted_in_the_report(
+    settings: Settings, tracker: Tracker, tmp_path: Path
+) -> None:
+    _, rows = agreeing(tmp_path, own_store(settings))
+    left_out = {"task": "excluded", "pair_id": "x1", "item_id": "abcd:x#1", "reason": "refused"}
+    labels = write(tmp_path / "ex.jsonl", [*rows, left_out])
+    code, out = run(settings, tracker, labels)
+    assert code == 0, out
+    lab_ = report_of(out)["labels"]
+    assert lab_["excluded_rows"] == 1 and lab_["excluded_by_reason"] == {"refused": 1}
+    assert "gave no answer: 1 (refused 1)" in Path(out["summary"]).read_text()
+    metrics = tracker.client.get_run(out["mlflow_run_id"]).data.metrics
+    assert metrics["calibrate.labels.excluded_rows"] == 1.0
+    left_out["pair_id"] = "p0"  # a pair is labelled or excluded, never both
+    with pytest.raises(cal.LabelError, match="repeats line 1"):
+        cal.load_labels(write(tmp_path / "both.jsonl", [*rows, left_out]))
 
 
 def test_judge_error_mid_run_fails_the_run_and_never_passes(
@@ -725,7 +825,7 @@ def test_judge_error_mid_run_fails_the_run_and_never_passes(
 
     labels, _ = agreeing(tmp_path)
     code, out = run(
-        settings, tracker, labels, scorer=Broken(gate_store(settings)), allow_judge_calls=5
+        settings, tracker, labels, scorer=Broken(own_store(settings)), allow_judge_calls=5
     )
     assert code == 1 and out["status"] == "error" and "rejected" in out["error"]
     runs = tracker.client.search_runs([tracker.experiment_id()])
@@ -835,7 +935,7 @@ def test_low_annotator_alpha_is_reported_as_ceiling_limited(tmp_path: Path) -> N
 def perfect(
     n: int,
     tmp_path: Path,
-    store: JudgeStore,
+    store: JudgeStore | None,
     *,
     skip: int = 0,
     annotators: int = 3,
@@ -851,7 +951,8 @@ def perfect(
         )
         for i in range(n)
     ]
-    for i, r in enumerate(rows[: n - skip]):
+    for i, r in enumerate(rows[: n - skip] if store is not None else []):
+        assert store is not None
         put(store, r, *(("A", "B") if i % 2 else ("B", "A")))
     return write(tmp_path / f"perfect-{n}-{skip}-{annotators}.jsonl", rows)
 
@@ -887,7 +988,7 @@ def test_pass_boundary_on_pairs_and_missing(
     passed: bool,
     reason: str | None,
 ) -> None:
-    labels = perfect(n, tmp_path, gate_store(settings), skip=skip)
+    labels = perfect(n, tmp_path, own_store(settings), skip=skip)
     code, out = run(settings, tracker, labels, resamples=50)
     assert code == 0, out
     rep = report_of(out)
@@ -917,7 +1018,7 @@ def test_pass_needs_two_annotators_per_pair_and_alpha(
     passed: bool,
     reason: str | None,
 ) -> None:
-    labels = perfect(100, tmp_path, gate_store(settings), annotators=annotators)
+    labels = perfect(100, tmp_path, own_store(settings), annotators=annotators)
     code, out = run(settings, tracker, labels, resamples=50)
     assert code == 0, out
     rep = report_of(out)
@@ -932,7 +1033,7 @@ def test_pass_needs_two_annotators_per_pair_and_alpha(
 
 
 def test_pass_needs_human_references(settings: Settings, tracker: Tracker, tmp_path: Path) -> None:
-    labels = perfect(100, tmp_path, gate_store(settings), reference_ref="run:other@greedy")
+    labels = perfect(100, tmp_path, own_store(settings), reference_ref="run:other@greedy")
     code, out = run(settings, tracker, labels, resamples=50)
     assert code == 0, out
     rep = report_of(out)
@@ -963,7 +1064,7 @@ def test_unreachable_mlflow_is_refused(
         raise TrackingServerError("tracking server not usable (ConnectionError)")
 
     monkeypatch.setattr(tracker, "check_server", down)
-    labels, _ = agreeing(tmp_path, gate_store(settings))
+    labels, _ = agreeing(tmp_path, own_store(settings))
     code, out = run(settings, tracker, labels)
     assert code == 3 and out["status"] == "refused"
 
@@ -977,7 +1078,7 @@ def test_a_usage_limit_pauses_and_never_passes(
             raise JudgeLimitReached("usage limit", reset="3pm")
 
     labels, _ = agreeing(tmp_path)
-    store = gate_store(settings)
+    store = own_store(settings)
     first = Limited(store)
     code, out = run(settings, tracker, labels, scorer=first, allow_judge_calls=50)
     assert code == 1 and out["status"] == "paused_usage_limit" and out["reset"] == "3pm", out
@@ -999,7 +1100,7 @@ def test_cli_zero_cost_report_and_refusals(
     settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(cli, "_settings", lambda: settings)
-    store = gate_store(settings)
+    store = own_store(settings)
     labels, _ = agreeing(tmp_path, store)
     out_dir = tmp_path / "out"
     res = runner.invoke(

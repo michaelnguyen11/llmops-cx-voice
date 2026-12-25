@@ -32,11 +32,12 @@ CXV_SESSION=<session> CXV_TASK=4.3 uv run cxv eval calibrate-labels \
 ```
 
 - `--replies-dir` is a replies dir of `cxv eval l2` (`eval-gate/sample-<sha12>/<model>/`) or `cxv eval select` (`eval-select/sel-<sha12>/<run>/`). Repeat it to draw pairs from several models in turn; that gives the labels more spread than one model does.
-- To calibrate at no judge cost, use a dir the judge has already scored against the gold.
+- To calibrate at no judge cost, use a `cxv eval l2` dir that the gate has already judged, then pass the gate's store to `cxv eval calibrate --store` (section 2).
 - Both labellers must differ from `CXV_JUDGE_MODEL` and from each other. The judge labelling itself would only agree with itself, so it is refused. Give full ids: an alias such as `opus` can resolve to the judge.
 - The labellers see the judge's rubric and prompt, in a seeded slot order per annotator, and never a judge verdict. Their answers are kept in `$CXV_RUNS_DIR/calibration/labeller-<digest>/`.
 - A usage limit stops the command (exit 1, `paused_usage_limit`). Re-run it after the reset: finished labels are reused, and the file is written only when it is complete.
 - The output JSON gives the file (`labels`), its sha256 and the label source.
+- A pair that a labeller refuses is left out with its repeat. The file keeps an `excluded` row with the reason, and the calibration report shows the count.
 
 ### Human labels
 
@@ -81,11 +82,14 @@ A bad file is refused (exit 3), and the error names the line. Refused cases:
 ```bash
 CXV_SESSION=<session> CXV_TASK=4.3 \
 uv run cxv eval calibrate --labels $CXV_RUNS_DIR/calibration/labels-ai-<sha8>.jsonl \
-  [--store $CXV_RUNS_DIR/eval-select/judge-<digest>/] [--out-dir <dir>]
+  [--store $CXV_RUNS_DIR/eval-gate/judge-<digest>/] [--out-dir <dir>]
 ```
 
 - `CXV_JUDGE_MODEL` must be the model the verdicts were made with. The store's spec digest has to match, otherwise the run is refused.
-- Without `--store` the gate store `$CXV_RUNS_DIR/eval-gate/judge-<digest>/` is read. Labels made from a `cxv eval select` dir need `--store` with the `eval-select` store of the same digest: it holds verdicts of the same judge.
+- Without `--store` the calibration's own store `$CXV_RUNS_DIR/calibration/judge-<digest>/` is read. The gate never reads it.
+- **Only traced verdicts count.** The store's `traced.json` must record the verdict. A stored verdict without that record is missing (`untraced`), and the run is incomplete (exit 1, never a pass), even when it makes no call.
+  - The gate's store keeps the record, so `--store $CXV_RUNS_DIR/eval-gate/judge-<digest>/` works for pairs the gate has judged.
+  - An `eval-select` store keeps none, so it cannot give a passing calibration. Judge those pairs again (section 3).
 - A stored verdict of another backend than `l2.judge` is refused (exit 3).
 - The store is opened **read-only**: nothing is written to it and no judge is called.
   - A verdict the store lacks is listed under `missing_by_reason` and lowers `n_pairs`.
@@ -98,7 +102,7 @@ uv run cxv eval calibrate --labels $CXV_RUNS_DIR/calibration/labels-ai-<sha8>.js
 
 ## 3. Judge the missing verdicts
 
-About 100 pairs x 2 orders = 200 calls when nothing is stored:
+About 100 pairs x 2 orders = 200 calls when nothing is stored. Missing and untraced verdicts are judged:
 
 ```bash
 CXV_SESSION=<session> CXV_TASK=4.3 \
@@ -109,9 +113,10 @@ uv run cxv eval calibrate --labels $CXV_RUNS_DIR/calibration/labels-ai-<sha8>.js
 - `--allow-judge-calls N` caps the real calls **this run**.
   - Orders beyond the cap stay unjudged and the run is **incomplete** (exit 1, `cxv.calibrate.complete=false`, pass false), as in 4.2. Nothing is refused.
   - Re-running reuses every stored verdict and only calls for the rest.
-- Calls run on the Claude subscription (`claude` logged in) and write only to the gate store. Any other `--store` with calls is refused. The gate never reuses these verdicts: it judges and traces its own.
-- The ledger is `$CXV_RUNS_DIR/eval-gate/calls.json`, with key `calibrate:<labels sha16>`.
-- Every call is an MLflow trace on the calibrate run. A retryable failure or an untraced call makes the run incomplete (exit 1, pass false). Re-run to finish it.
+- Calls run on the Claude subscription (`claude` logged in) and write only to the calibration store. Any other `--store` with calls is refused. The gate never reuses these verdicts: it judges and traces its own.
+- The ledger is `$CXV_RUNS_DIR/calibration/calls.json`, with key `calibrate:<labels sha16>`.
+- Every call is an MLflow trace on the calibrate run. A retryable failure or an untraced call makes the run incomplete (exit 1, pass false). Re-run with `--allow-judge-calls` to finish it: untraced verdicts are judged again.
+- An answer from another model than `CXV_JUDGE_MODEL`, or one that names no model, is a retryable failure (`wrong_model`, `model_unknown`) and is not stored.
 - A usage limit stops the run (exit 1, `paused_usage_limit`, never a pass). Re-run it after the reset.
 
 ## 4. Read the result
@@ -126,7 +131,7 @@ uv run cxv eval calibrate --labels $CXV_RUNS_DIR/calibration/labels-ai-<sha8>.js
   - `n_pairs` (judged non-repeat pairs) is at least 100 (`MIN_CALIBRATION_PAIRS`). Repeat rows do not count, so label at least 100 distinct pairs plus the repeats.
   - Every non-repeat pair has at least 2 annotators and annotator alpha is defined (`rule.min_labels_per_pair: 2`). One annotator gives no agreement to compare the judge with.
   - Every non-repeat pair's `reference_ref` starts with `human:`.
-  - The run is complete: no retryable failure, every call traced, no stop at the call ceiling.
+  - The run is complete: no retryable failure, every verdict used was traced, no stop at the call ceiling.
 - **Below 0.61.** Iterate on the rubric (spec §5), then re-run. A rubric change changes the HL system sha256, which means new verdicts and new calls.
 - **Win-rate bias** is judge minus label win rate. The gate consumes win rates, so a large bias matters even when kappa passes.
 - **Position bias** is reported, never failed: the both-orders rule is order-symmetric. Compare the judge's flip rate with the annotators' flip rate from the repeats. The position stats cover the labelled pairs only, not the whole stored comparisons they were drawn from.

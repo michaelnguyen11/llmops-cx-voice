@@ -37,7 +37,12 @@ from typing import Any, Final, cast
 from cx_voice.common.config import JudgeConfig
 from cx_voice.common.env import context_tags
 from cx_voice.common.judge import JudgeError, JudgeItem
-from cx_voice.common.judge_cli import JudgeAuthError, JudgeLimitReached
+from cx_voice.common.judge_cli import (
+    JudgeAuthError,
+    JudgeLimitReached,
+    is_full_model_id,
+    model_key,
+)
 from cx_voice.common.judge_trace import JudgeObserver
 from cx_voice.common.tracking import TrackingError, TrackingServerError
 from cx_voice.eval import calibrate, gate_l2, gold_norm, select, select_l2
@@ -46,7 +51,6 @@ from cx_voice.train.generate import real_backend as default_backend
 from cx_voice.train.run import EXIT_ERROR, EXIT_OK, EXIT_REFUSED, Refused, Result, RunDeps
 
 FORMAT: Final = "cx-voice/calibration-labels/v1"
-DIR: Final = "calibration"
 DEFAULT_REPEATS: Final = 10
 DEFAULT_SEED: Final = 42
 
@@ -112,6 +116,15 @@ class Draft:
             "labels": [dict(lab) for lab in labels],
         }
 
+    def excluded_row(self, reason: str) -> dict[str, Any]:
+        return {
+            "task": "excluded",
+            "pair_id": self.pair_id,
+            "item_id": self.item_id,
+            "repeat_of": self.repeat_of,
+            "reason": reason,
+        }
+
 
 def _h(seed: int, key: str) -> str:
     return hashlib.sha256(f"{seed}|{key}".encode()).hexdigest()
@@ -174,18 +187,18 @@ def draw(pools: Sequence[Mapping[str, Draft]], n: int, repeats: int, seed: int) 
 def check_models(models: Sequence[str], judge: JudgeConfig) -> None:
     """At least two labellers, distinct and none the judge. Full model ids only: an alias
     (``opus``, ``...-latest``) can resolve to the judge's own model."""
-    if not calibrate.is_full_model_id(judge.model):
+    if not is_full_model_id(judge.model):
         raise Refused(f"judge model {judge.model!r} is an alias: set the full id (CXV_JUDGE_MODEL)")
     if len(models) < calibrate.MIN_LABELS_PER_PAIR:
         raise Refused(f"give --label-model at least {calibrate.MIN_LABELS_PER_PAIR} times")
     for m in models:
-        if not calibrate.is_full_model_id(m):
+        if not is_full_model_id(m):
             raise Refused(f"--label-model {m!r}: give the full model id, not an alias")
-        if calibrate.model_key(m) == calibrate.model_key(judge.model):
+        if model_key(m) == model_key(judge.model):
             raise Refused(
                 f"--label-model {m} is the judge model: the judge would agree with itself"
             )
-    if len({calibrate.model_key(m) for m in models}) != len(models):
+    if len({model_key(m) for m in models}) != len(models):
         raise Refused("each --label-model must be a different model")
 
 
@@ -260,7 +273,7 @@ def _run(
     if opts.max_calls is None:
         raise Refused(f"pass --max-calls N, the hard cap on Claude calls ({need} is enough)")
 
-    root = deps.settings.cxv_runs_dir / DIR
+    root = deps.settings.cxv_runs_dir / calibrate.DIR
     factory = scorer_factory or gate_l2.default_scorer(deps, judge)
     labellers: list[_Labeller] = []
     for i, model in enumerate(opts.label_models, start=1):
@@ -339,7 +352,7 @@ def _ask(
 ) -> dict[str, int]:
     """Fill the label stores: at most ``max_calls`` real calls over all labellers."""
     assert opts.max_calls is not None
-    ledger = select_l2.CallLedger(deps.settings.cxv_runs_dir, DIR)
+    ledger = select_l2.CallLedger(deps.settings.cxv_runs_dir, calibrate.DIR)
     calls = 0
     with backend(run_id) as raw:
         sink = gate_l2.RecordingSink(raw)
@@ -372,7 +385,8 @@ def _write(
     root: Path, opts: LabelOptions, drafts: Sequence[Draft], labellers: Sequence[_Labeller]
 ) -> dict[str, Any]:
     """The label file, once every row has a final answer from every labeller. A pair one of them
-    can never label (refused, bad answer) is left out with its repeat."""
+    can never label (refused, bad answer) is left out with its repeat; an ``excluded`` row of the
+    file names it and the reason."""
     labels: dict[str, list[dict[str, str]]] = {d.pair_id: [] for d in drafts}
     excluded: dict[str, str] = {}
     open_rows = 0
@@ -394,7 +408,10 @@ def _write(
                     "answer": answer.winner,
                 }
             )
-    kept = [d for d in drafts if d.pair_id not in excluded and (d.repeat_of or "") not in excluded]
+    for d in drafts:
+        if d.repeat_of in excluded:
+            excluded.setdefault(d.pair_id, "original_excluded")
+    kept = [d for d in drafts if d.pair_id not in excluded]
     pairs = sum(d.repeat_of is None for d in kept)
     out: dict[str, Any] = {
         "status": "finished",
@@ -415,10 +432,9 @@ def _write(
             "error": f"{pairs} labelled pairs, {calibrate.MIN_CALIBRATION_PAIRS} needed: re-run "
             "with a larger --n (finished labels are reused)",
         }
-    body = "".join(
-        json.dumps(d.row(labels[d.pair_id]), ensure_ascii=False, sort_keys=True) + "\n"
-        for d in kept
-    )
+    rows = [d.row(labels[d.pair_id]) for d in kept]
+    rows += [d.excluded_row(excluded[d.pair_id]) for d in drafts if d.pair_id in excluded]
+    body = "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n" for r in rows)
     sha = hashlib.sha256(body.encode()).hexdigest()
     path = opts.out or root / f"labels-ai-{sha[:8]}.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)

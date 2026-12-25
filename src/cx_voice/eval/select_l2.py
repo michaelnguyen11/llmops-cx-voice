@@ -265,13 +265,15 @@ def make_judge(
     claude: str = "claude",
 ) -> Scorer:
     """The judge with its resumable store (``scorer.store``). Default: the pairwise spec and its
-    store under ``eval-select/``; the gate and the calibration pass their own."""
+    store under ``eval-select/``; the gate, the calibration and its labels pass their own. An
+    answer that does not name its model is never a verdict (``require_model``)."""
     spec = spec or build_spec(judge)
     if store is None:
         store = JudgeStore(store_dir(runs_dir, spec), spec)
     return ClaudeCliJudge(
-        spec, store=store, concurrency=concurrency, timeout_s=timeout_s, claude=claude
-    )
+        spec, store=store, concurrency=concurrency, timeout_s=timeout_s, claude=claude,
+        require_model=True,
+    )  # fmt: skip
 
 
 class CallLedger:

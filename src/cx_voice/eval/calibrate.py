@@ -42,15 +42,18 @@ agreement with people. Two AI annotators are two different models, and none is t
 - Annotator alpha below 0.61 makes the judge criterion ceiling-limited: the report says so; the
   fallback is the owner's decision.
 
-**Verdicts** cost nothing by default: both ``JudgeItem`` s of a pair are rebuilt
-(``select_l2.build_user_text`` with the row's ``judge_prompt_version``, ``select_l2.custom_id``)
-and read from a ``JudgeStore`` opened read-only (``JudgeStore.get`` checks the rendered text's
-sha256, so a stale rendering is a miss). A missing verdict is reported ``missing`` and lowers n;
-it is never judged silently. The judge is ``l2.judge`` of ``configs/gates/thresholds.yaml``; a
-stored verdict of another backend is refused. New calls need ``--allow-judge-calls N`` (at most N
-real calls this run, every call an MLflow trace, ledger under ``$CXV_RUNS_DIR/eval-gate/``) and go
-only to the gate store ``$CXV_RUNS_DIR/eval-gate/judge-<spec digest>/``. A usage-limit pause
-leaves the run incomplete (never a pass); the same command resumes it.
+**Verdicts.** Both ``JudgeItem`` s of a pair are rebuilt (``select_l2.build_user_text`` with the
+row's ``judge_prompt_version``, ``select_l2.custom_id``) and looked up in the calibration's own
+store ``$CXV_RUNS_DIR/calibration/judge-<spec digest>/`` (the gate never reads it). It is a
+``gate_l2.GateJudgeStore``: only a verdict its ``traced.json`` proves was traced in MLflow counts.
+A stored verdict without that proof is missing (reason ``untraced``) and leaves the run incomplete.
+The same holds for ``--store <dir>`` (read-only): the gate's store keeps the record, an
+``eval-select`` store does not. A missing verdict lowers n and is never judged silently. The judge
+is ``l2.judge`` of ``configs/gates/thresholds.yaml``; a stored verdict of another backend is
+refused. New calls need ``--allow-judge-calls N`` (at most N real calls this run, every call an
+MLflow trace, ledger ``$CXV_RUNS_DIR/calibration/calls.json``) and go only to the calibration
+store; they judge missing and untraced verdicts. A usage-limit pause leaves the run incomplete
+(never a pass); the same command resumes it.
 
 **Report**: one top-level MLflow eval run ``calibrate-<labels sha8>`` with the tags and the
 ``calibrate/report.json`` (``format: cx-voice/calibrate/v2``) and ``calibrate/summary.md``
@@ -66,7 +69,6 @@ import json
 import math
 import os
 import random
-import re
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
@@ -82,14 +84,18 @@ from cx_voice.common.judge import (
     JudgeError,
     JudgeItem,
     JudgeSpec,
-    JudgeStore,
     Scorer,
     Verdict,
 )
-from cx_voice.common.judge_cli import JudgeAuthError, JudgeLimitReached
+from cx_voice.common.judge_cli import (
+    JudgeAuthError,
+    JudgeLimitReached,
+    is_full_model_id,
+    model_key,
+)
 from cx_voice.common.judge_trace import JudgeObserver
 from cx_voice.common.tracking import PARENT_RUN_ENV, TrackingError, TrackingServerError
-from cx_voice.eval import select_l2
+from cx_voice.eval import gate_l2, select_l2
 from cx_voice.eval.select_l2 import Answer, Order, PairResult
 
 TASK: Final = "4.3"
@@ -116,7 +122,9 @@ FRAME: Final = (REF, TIE, CAND)
 """The candidate frame: three ordered categories, reference < tie < candidate."""
 FRAME_NAMES: Final = ("ref", "tie", "cand")
 DECISIVE: Final = (REF, CAND)
-GATE_DIR: Final = "eval-gate"
+DIR: Final = "calibration"
+"""Labels, the calibration's judge store and call ledger, under ``$CXV_RUNS_DIR``."""
+UNTRACED: Final = "untraced"
 LEDGER_PREFIX: Final = "calibrate:"
 _MAPPED = {"cand": CAND, "tie": TIE, "ref": REF}
 _KIND = {"win": CAND, "loss": REF, "judge_tie": TIE, "disagree": TIE, "identical": TIE}
@@ -145,7 +153,6 @@ AI_MEANING: Final = (
     "the labels were made by AI models, not people: this shows consistency between models, "
     "not agreement with people"
 )
-_MODEL_ID = re.compile(r"claude-[a-z0-9]+(?:[-.][a-z0-9]+)*(?:\[[a-z0-9]+\])?")
 
 
 def ai_source(backend: str, model: str) -> str:
@@ -155,21 +162,6 @@ def ai_source(backend: str, model: str) -> str:
 def source_model(source: str) -> str | None:
     """The model of an AI label source; ``None`` for a human one."""
     return None if source == HUMAN else source.split(":", 2)[2]
-
-
-def is_full_model_id(model: str) -> bool:
-    """A versioned id (``claude-opus-5-5``), not an alias (``opus``, ``claude-opus-latest``)
-    that can resolve to any model."""
-    return (
-        _MODEL_ID.fullmatch(model) is not None
-        and any(c.isdigit() for c in model.split("[")[0])
-        and "latest" not in model
-    )
-
-
-def model_key(model: str) -> str:
-    """The model behind an id: without a context suffix (``[1m]``) or a ``-YYYYMMDD`` date."""
-    return re.sub(r"-\d{8}$", "", re.sub(r"\[[^\]]*\]$", "", model.strip().lower()))
 
 
 def gate_judge(settings: Settings, repo: Path) -> JudgeConfig:
@@ -296,8 +288,18 @@ class ScoreRow(_Strict):
         return self
 
 
-_ROW: TypeAdapter[PairRow | ScoreRow] = TypeAdapter(
-    Annotated[PairRow | ScoreRow, Field(discriminator="task")]
+class ExcludedRow(_Strict):
+    """A pair that was drawn but has no labels: a labeller refused it or gave a bad answer."""
+
+    task: Literal["excluded"]
+    pair_id: str = Field(min_length=1, max_length=128)
+    item_id: str = Field(min_length=1)
+    repeat_of: str | None = None
+    reason: str = Field(min_length=1)
+
+
+_ROW: TypeAdapter[PairRow | ScoreRow | ExcludedRow] = TypeAdapter(
+    Annotated[PairRow | ScoreRow | ExcludedRow, Field(discriminator="task")]
 )
 
 
@@ -308,6 +310,7 @@ class Labels:
     pairs: list[PairRow]
     """Every pairwise row, repeats included, in file order."""
     scores: list[ScoreRow]
+    excluded: list[ExcludedRow]
     sources: dict[str, str]
     """Annotator -> label source, over every row."""
 
@@ -345,6 +348,7 @@ def load_labels(path: Path) -> Labels:
         raise LabelError(f"cannot read labels {path}: {type(exc).__name__}") from None
     pairs: list[PairRow] = []
     scores: list[ScoreRow] = []
+    excluded: list[ExcludedRow] = []
     seen_pair: dict[str, int] = {}
     seen_score: dict[str, int] = {}
     for n, line in enumerate(raw.decode("utf-8", errors="strict").splitlines(), start=1):
@@ -360,13 +364,16 @@ def load_labels(path: Path) -> Labels:
             row = _ROW.validate_python(obj)
         except ValidationError as exc:
             raise LabelError(f"line {n}: {_first_error(exc)}") from None
-        if isinstance(row, PairRow):
+        if isinstance(row, PairRow | ExcludedRow):
             if row.pair_id in seen_pair:
                 raise LabelError(
                     f"line {n}: pair_id {row.pair_id!r} repeats line {seen_pair[row.pair_id]}"
                 )
             seen_pair[row.pair_id] = n
-            pairs.append(row)
+            if isinstance(row, PairRow):
+                pairs.append(row)
+            else:
+                excluded.append(row)
         else:
             if row.score_id in seen_score:
                 raise LabelError(
@@ -404,7 +411,8 @@ def load_labels(path: Path) -> Labels:
             )
     if not any(p.repeat_of is None for p in pairs):
         raise LabelError("no pairwise rows to calibrate (score rows alone are deferred)")
-    return Labels(path, hashlib.sha256(raw).hexdigest(), pairs, scores, _sources(pairs, scores))
+    sha = hashlib.sha256(raw).hexdigest()
+    return Labels(path, sha, pairs, scores, excluded, _sources(pairs, scores))
 
 
 def _sources(pairs: Sequence[PairRow], scores: Sequence[ScoreRow]) -> dict[str, str]:
@@ -1006,12 +1014,14 @@ class Read:
     backends: Counter[str]
     """Backends of the verdicts that answered (one count per order)."""
     missing: Counter[str]
-    """Unanswered orders by reason (``not_stored``, a stored failure's reason, ``bad_verdict``)."""
+    """Unanswered orders by reason (``not_stored``, ``untraced``, a stored failure's reason,
+    ``bad_verdict``)."""
 
 
-def read_verdicts(rows: Sequence[PairRow], store: JudgeStore | None, backend: str) -> Read:
+def read_verdicts(rows: Sequence[PairRow], store: gate_l2.GateJudgeStore | None) -> Read:
     """Look every order up in ``store`` (never a call). A verdict of another backend than the
-    gate judge's is refused: it would calibrate another judge."""
+    gate judge's is refused: it would calibrate another judge. A verdict that ``traced.json``
+    does not vouch for is missing (``untraced``)."""
     results: dict[str, PairResult] = {}
     backends: Counter[str] = Counter()
     missing: Counter[str] = Counter()
@@ -1026,12 +1036,15 @@ def read_verdicts(rows: Sequence[PairRow], store: JudgeStore | None, backend: st
         answers: dict[str, Answer] = {}
         for order, item in items.items():
             v = store.get(item) if store is not None else None
-            if v is not None and v.backend != backend:
-                raise Refused(
-                    f"judge store {store.root if store else ''} holds a verdict of {v.backend} "
-                    f"({item.custom_id}); the gate judge runs on {backend}"
-                )
             ans = _answer(v)
+            if store is not None and v is None:
+                if store.foreign_backend(item):
+                    raise Refused(
+                        f"judge store {store.root} holds a verdict of another backend "
+                        f"({item.custom_id}); the gate judge runs on {store.backend}"
+                    )
+                if store.stored_untraced(item):
+                    ans = Answer(reason=UNTRACED)
             answers[order] = ans
             if ans.winner is not None and v is not None:
                 backends[v.backend] += 1
@@ -1043,23 +1056,9 @@ def read_verdicts(rows: Sequence[PairRow], store: JudgeStore | None, backend: st
     return Read(results, backends, missing)
 
 
-def gate_store_dir(runs_dir: Path, spec: JudgeSpec) -> Path:
-    """The gate's HL judge store (R-A4.6): never ``eval-select/`` or a data scoring store."""
-    return runs_dir / GATE_DIR / ("judge-" + spec.digest())
-
-
-def is_gate_store(path: Path, runs_dir: Path) -> bool:
-    return path.resolve().is_relative_to((runs_dir / GATE_DIR).resolve())
-
-
-class GateLedger(select_l2.CallLedger):
-    """``select_l2.CallLedger`` under ``$CXV_RUNS_DIR/eval-gate/`` (its own file and lock)."""
-
-    def __init__(self, runs_dir: Path) -> None:
-        super().__init__(runs_dir)
-        self.root = runs_dir / GATE_DIR
-        self.path = self.root / select_l2.LEDGER_FILE
-        self._lock_path = self.root / "calls.lock"
+def store_dir(runs_dir: Path, spec: JudgeSpec) -> Path:
+    """The calibration's judge store: never the gate's, ``eval-select``'s or the data scorer's."""
+    return runs_dir / DIR / ("judge-" + spec.digest())
 
 
 def _partitions(rows: Sequence[PairRow]) -> list[tuple[int, list[select_l2.Pair]]]:
@@ -1100,7 +1099,7 @@ class CallUsage:
 def call_judge(
     rows: Sequence[PairRow],
     scorer: Scorer,
-    ledger: GateLedger,
+    ledger: select_l2.CallLedger,
     key: str,
     allowed: int,
     observer: JudgeObserver,
@@ -1114,6 +1113,8 @@ def call_judge(
     with ledger.hold():
         ceiling = ledger.made(key) + allowed
     for version, pairs in _partitions(rows):
+        if observer.sink is None:
+            break  # tracing lost: ask nothing more, the rest stays missing
         try:
             got = select_l2.judge_pairs(
                 pairs, scorer, ledger, key, observer=observer,
@@ -1158,11 +1159,11 @@ TraceBackend = Callable[[str], Any]
 class CalibrateOptions:
     labels: Path
     store: Path | None = None
-    """Judge store to read (read-only), e.g. the ``eval-select`` store of the same judge spec.
-    Default: the gate store."""
+    """Judge store to read (read-only), e.g. the gate's store of the same judge spec. Default:
+    the calibration store."""
     allow_judge_calls: int = 0
-    """Real judge calls this run may make for missing verdicts (gate store only). 0: no call,
-    missing verdicts are reported."""
+    """Real judge calls this run may make for missing verdicts (calibration store only). 0: no
+    call, missing verdicts are reported."""
     out_dir: Path | None = None
 
 
@@ -1203,18 +1204,18 @@ def summary_md(report: Mapping[str, Any]) -> str:
     h, jv = report["label_agreement"], report["judge_vs_labels"]
     pos, j, lab = report["position"], report["judge"], report["labels"]
     who = {HUMAN: "human", AI: "AI"}.get(lab["kind"], "human and AI")
-    store_kind = "gate store" if j["gate_store"] else "not the gate store"
     lines = [
         f"# Judge calibration: pairwise human-likeness ({'PASS' if report['pass'] else 'FAIL'})",
         "",
         f"- Labels: `{lab['file']}` sha256 `{lab['sha256'][:16]}`, {lab['pairwise_rows']} "
         f"pairwise rows ({lab['repeat_rows']} repeats), {lab['score_rows']} score rows "
-        "(deferred).",
+        f"(deferred). Pairs left out because a labeller gave no answer: {lab['excluded_rows']} "
+        f"({_counts(lab['excluded_by_reason']) or 'none'}).",
         f"- **Label source: {_counts(lab['sources'])}.**"
         + (f" Read this as: {lab['meaning']}." if lab["meaning"] else ""),
         f"- Judge: backend **{j['backend']}** ({_counts(j['backends']) or 'no verdicts'}), "
         f"model `{j['model']}`, HL system sha256 `{j['hl_system_sha256'][:16]}`, prompt version "
-        f"{j['prompt_version']}. Store `{j['store']}` ({store_kind}).",
+        f"{j['prompt_version']}. Store `{j['store']}`.",
         f"- Pairs scored {report['n_pairs']}, missing {report['n_missing']} "
         f"({_counts(report['missing_by_reason']) or 'none'}).",
         f"- Status: {report['status']}.",
@@ -1277,6 +1278,8 @@ def metrics_of(report: Mapping[str, Any]) -> dict[str, float]:
         "calibrate.pass": float(bool(report["pass"])),
         "calibrate.n_pairs": float(report["n_pairs"]),
         "calibrate.n_missing": float(report["n_missing"]),
+        "calibrate.n_untraced": float(report["n_untraced"]),
+        "calibrate.labels.excluded_rows": float(report["labels"]["excluded_rows"]),
     }
     h, jv, pos = report["label_agreement"], report["judge_vs_labels"], report["position"]
     flat = {
@@ -1312,27 +1315,16 @@ def metrics_of(report: Mapping[str, Any]) -> dict[str, float]:
     return out
 
 
-def _make_scorer(
-    settings: Settings, judge: JudgeConfig, spec: JudgeSpec, store: JudgeStore
-) -> Scorer:
-    return select_l2.make_judge(
-        judge,
-        settings.cxv_runs_dir,
-        spec=spec,
-        store=store,
-        concurrency=settings.cxv_judge_concurrency,
-        timeout_s=settings.cxv_claude_timeout_s,
-        claude=settings.cxv_claude_bin,
-    )
+@dataclass(frozen=True)
+class _Deps:
+    """The two ``RunDeps`` fields the default judge and trace backend read."""
+
+    settings: Settings
+    tracker: CalibrateTracker
 
 
 def _default_backend(settings: Settings, tracker: CalibrateTracker) -> TraceBackend:
     from cx_voice.train.generate import real_backend
-
-    @dataclass(frozen=True)
-    class _Deps:
-        settings: Settings
-        tracker: CalibrateTracker
 
     return real_backend(_Deps(settings, tracker))  # type: ignore[arg-type]
 
@@ -1344,7 +1336,7 @@ def run_calibrate(
     *,
     repo: Path,
     tracker: CalibrateTracker | None = None,
-    scorer: Scorer | None = None,
+    scorer_factory: gate_l2.ScorerFactory | None = None,
     trace_backend: TraceBackend | None = None,
     resamples: int = RESAMPLES,
 ) -> Result:
@@ -1352,7 +1344,7 @@ def run_calibrate(
     holds ``configs/gates/thresholds.yaml``, which names the judge."""
     try:
         judge = gate_judge(settings, repo)
-        return _run(settings, opts, log, judge, tracker, scorer, trace_backend, resamples)
+        return _run(settings, opts, log, judge, tracker, scorer_factory, trace_backend, resamples)
     except JudgeLimitReached as exc:
         return EXIT_ERROR, {**select_l2.paused(exc), "pass": None}
     except (Refused, JudgeAuthError, TrackingServerError) as exc:
@@ -1362,27 +1354,22 @@ def run_calibrate(
 
 
 def _open_store(
-    opts: CalibrateOptions, settings: Settings, spec: JudgeSpec
-) -> tuple[Path, bool, JudgeStore | None]:
-    runs = settings.cxv_runs_dir
-    path = opts.store if opts.store is not None else gate_store_dir(runs, spec)
-    gate = is_gate_store(path, runs)
-    if opts.allow_judge_calls > 0:
-        if not gate:
-            raise Refused(
-                f"new judge calls go only to the gate store ({gate_store_dir(runs, spec)}); "
-                "drop --store, or use --allow-judge-calls 0 to read this store"
-            )
-        try:
-            return path, gate, JudgeStore(path, spec)
-        except JudgeError as exc:
-            raise Refused(f"judge store {path}: {exc}") from None
-    if not path.is_dir():
+    opts: CalibrateOptions, settings: Settings, spec: JudgeSpec, backend: str
+) -> tuple[Path, gate_l2.GateJudgeStore | None]:
+    own = store_dir(settings.cxv_runs_dir, spec)
+    path = opts.store if opts.store is not None else own
+    calls = opts.allow_judge_calls > 0
+    if calls and path.resolve() != own.resolve():
+        raise Refused(
+            f"new judge calls go only to the calibration store ({own}); drop --store, or use "
+            "--allow-judge-calls 0 to read this store"
+        )
+    if not calls and not path.is_dir():
         if opts.store is not None:
             raise Refused(f"judge store {path} does not exist")
-        return path, gate, None
+        return path, None
     try:
-        return path, gate, JudgeStore(path, spec, read_only=True)
+        return path, gate_l2.GateJudgeStore(path, spec, backend, read_only=not calls)
     except JudgeError as exc:
         raise Refused(f"judge store {path}: {exc}") from None
 
@@ -1393,7 +1380,7 @@ def _run(
     log: Log,
     judge: JudgeConfig,
     tracker: CalibrateTracker | None,
-    scorer: Scorer | None,
+    scorer_factory: gate_l2.ScorerFactory | None,
     trace_backend: TraceBackend | None,
     resamples: int,
 ) -> Result:
@@ -1403,9 +1390,9 @@ def _run(
     check_independent(labels, judge.model)
     spec = select_l2.build_spec(judge)
     hl_sha = select_l2.system_sha256(spec.system)
-    store_path, gate, store = _open_store(opts, settings, spec)
+    store_path, store = _open_store(opts, settings, spec, judge.backend)
     primary = labels.primary
-    first = read_verdicts(primary, store, judge.backend)
+    first = read_verdicts(primary, store)
     needed = sum(first.missing.values())
     log(
         f"calibrate: {len(primary)} pairs, {sum(first.backends.values())} stored verdicts, "
@@ -1439,8 +1426,8 @@ def _run(
         run_id = tracker.create_child_run(f"calibrate-{sha8}", None, tags)
     try:
         return _finish(
-            settings, opts, log, judge, tracker, run_id, labels, spec, hl_sha, store_path, gate,
-            store, first, needed, scorer, trace_backend, resamples, versions, version_tag,
+            settings, opts, log, judge, tracker, run_id, labels, spec, hl_sha, store_path,
+            store, first, needed, scorer_factory, trace_backend, resamples, versions, version_tag,
         )  # fmt: skip
     except BaseException:
         with suppress(Exception):  # never mask the original error
@@ -1467,11 +1454,10 @@ def _finish(
     spec: JudgeSpec,
     hl_sha: str,
     store_path: Path,
-    gate: bool,
-    store: JudgeStore | None,
+    store: gate_l2.GateJudgeStore | None,
     first: Read,
     needed: int,
-    scorer: Scorer | None,
+    scorer_factory: gate_l2.ScorerFactory | None,
     trace_backend: TraceBackend | None,
     resamples: int,
     versions: Mapping[str, int],
@@ -1494,21 +1480,32 @@ def _finish(
     read, usage = first, None
     if needed and opts.allow_judge_calls > 0:
         assert store is not None  # opened writable for calls
-        if scorer is None:
-            scorer = _make_scorer(settings, judge, spec, store)
+        factory = scorer_factory or gate_l2.default_scorer(
+            _Deps(settings, tracker),  # type: ignore[arg-type]
+            judge,
+        )
         backend = trace_backend or _default_backend(settings, tracker)
         log(f"calibrate: up to {opts.allow_judge_calls} judge calls for {needed} missing orders")
-        with backend(run_id) as sink:
+        with backend(run_id) as raw:
+            sink = gate_l2.RecordingSink(raw)
+            store.confirmed = sink.ids
             observer = JudgeObserver(
                 model=spec.model, backend=judge.backend, rubric_sha=hl_sha, sample=1.0,
                 sink=sink, prefix="calibrate.judge",
             )  # fmt: skip
-            usage = call_judge(
-                primary, scorer, GateLedger(settings.cxv_runs_dir),
-                LEDGER_PREFIX + labels.sha256[:16], opts.allow_judge_calls, observer, needed, log,
-            )  # fmt: skip
-        # Re-read from disk: what the calls persisted, whichever handle the scorer wrote with.
-        read = read_verdicts(primary, JudgeStore(store_path, spec, read_only=True), judge.backend)
+            try:
+                usage = call_judge(
+                    primary, factory(spec, store),
+                    select_l2.CallLedger(settings.cxv_runs_dir, DIR),
+                    LEDGER_PREFIX + labels.sha256[:16], opts.allow_judge_calls, observer, needed,
+                    log,
+                )  # fmt: skip
+            finally:
+                store.save_traced(sink.ids)
+        # Re-read from disk: what the next run will find.
+        read = read_verdicts(
+            primary, gate_l2.GateJudgeStore(store_path, spec, judge.backend, read_only=True)
+        )
     elif needed:
         log(
             f"calibrate: {needed} judge orders missing and not judged (--allow-judge-calls "
@@ -1516,21 +1513,27 @@ def _finish(
         )
     seed = f"calibrate|{labels.sha256}"
     stats = analyse(labels, read.results, seed=seed, resamples=resamples)
-    untraced = usage.verdicts_seen - usage.traced if usage else 0
-    complete = usage is None or (
-        usage.retryable == 0 and untraced == 0 and usage.stopped_at_ceiling == 0
-    )
+    lost = usage.verdicts_seen - usage.traced if usage else 0
+    untraced = read.missing[UNTRACED]
+    problems: list[str] = []
+    if untraced:
+        problems.append(f"{untraced} stored verdicts are not proven to be traced")
+    if lost:
+        problems.append(f"{lost} judge calls were not traced")
+    if usage and usage.retryable:
+        problems.append(f"{usage.retryable} retryable failures")
+    if usage and usage.stopped_at_ceiling:
+        problems.append(f"{usage.stopped_at_ceiling} orders stopped at the call ceiling")
+    complete = not problems
     passed = bool(stats["pass"]) and complete
     pass_reasons = list(stats["pass_reasons"])
     fail_reasons = list(stats["fail_reasons"])
     if complete:
         pass_reasons.append(
-            "run complete (no retryable failure, every call traced, no ceiling stop)"
+            "run complete (every verdict used was traced, no retryable failure, no ceiling stop)"
         )
     else:
-        fail_reasons.append(
-            "run incomplete (retryable failure, untraced call or stopped at the call ceiling)"
-        )
+        fail_reasons.append("run incomplete: " + "; ".join(problems))
     notes: list[str] = []
     backends = dict(sorted(read.backends.items()))
     if labels.kind != HUMAN:
@@ -1538,7 +1541,12 @@ def _finish(
     if store is None:
         notes.append(f"judge store {store_path} does not exist: every verdict is missing")
     if untraced:
-        notes.append(f"{untraced} judge calls were not traced in MLflow: result unusable")
+        notes.append(
+            f"{untraced} verdicts in {store_path} have no matching entry in its "
+            f"{gate_l2.TRACED_FILE}, so nothing shows that they were traced: they count as "
+            "missing. Judge them again in the calibration store with --allow-judge-calls"
+            + (" and without --store" if opts.store is not None else "")
+        )
     report: dict[str, Any] = {
         "format": FORMAT,
         "task": TASK,
@@ -1566,6 +1574,8 @@ def _finish(
             "primary_rows": len(primary),
             "repeat_rows": len(labels.repeats),
             "score_rows": len(labels.scores),
+            "excluded_rows": len(labels.excluded),
+            "excluded_by_reason": dict(sorted(Counter(x.reason for x in labels.excluded).items())),
         },
         "judge": {
             "backend": judge.backend if backends else "none",
@@ -1576,9 +1586,9 @@ def _finish(
             "prompt_versions": dict(versions),
             "spec_digest": spec.digest(),
             "store": str(store_path),
-            "gate_store": gate,
         },
         **{k: stats[k] for k in ("n_pairs", "n_missing")},
+        "n_untraced": untraced,
         "missing_by_reason": dict(sorted(read.missing.items())),
         "label_agreement": stats["label_agreement"],
         "judge_vs_labels": stats["judge_vs_labels"],
@@ -1593,9 +1603,7 @@ def _finish(
         "notes": notes,
     }
     md = summary_md(report)
-    out_dir = (
-        opts.out_dir or settings.cxv_runs_dir / "calibration" / f"calibrate-{labels.sha256[:8]}"
-    )
+    out_dir = opts.out_dir or settings.cxv_runs_dir / DIR / f"calibrate-{labels.sha256[:8]}"
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     (out_dir / "summary.md").write_text(md, encoding="utf-8")
@@ -1621,6 +1629,7 @@ def _finish(
         "kappa_w": stats["judge_vs_labels"]["kappa_w"],
         "n_pairs": stats["n_pairs"],
         "n_missing": stats["n_missing"],
+        "n_untraced": untraced,
         "judge_backend": report["judge"]["backend"],
         "label_source": labels.source_tag,
         "mlflow_run_id": run_id,
@@ -1637,7 +1646,7 @@ __all__ = [
     "MIN_CALIBRATION_PAIRS",
     "MIN_LABELS_PER_PAIR",
     "CalibrateOptions",
-    "GateLedger",
+    "ExcludedRow",
     "LabelError",
     "Labels",
     "PairLabel",
@@ -1650,7 +1659,6 @@ __all__ = [
     "cohen_kappa",
     "consensus",
     "decide",
-    "gate_store_dir",
     "label_value",
     "item_bootstrap",
     "judge_items",
@@ -1663,5 +1671,6 @@ __all__ = [
     "position_stats",
     "read_verdicts",
     "run_calibrate",
+    "store_dir",
     "summary_md",
 ]

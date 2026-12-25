@@ -47,6 +47,10 @@ Outcomes of one call (:func:`parse_envelope`)
   toward the ten-in-a-row stop. A refused batch call falls back to single calls, so only the
   items that refuse on their own end up ``refused``. The prompt and rubric are never changed to
   avoid it.
+* wrong model: every answer names the models that wrote it (``modelUsage``). One that names any
+  other model than the spec's (:func:`model_key`) is an ``error`` with reason ``wrong_model``: one
+  retry, never stored. With ``require_model`` (gates, calibration and its labels) an answer that
+  names none is the same with reason ``model_unknown``; the data scorer accepts it.
 * ``error`` / timeout: one retry, then an unscored *retryable* verdict (not stored, so the next
   run tries again). Ten failures in a row stop the run (``JudgeError``).
 
@@ -160,6 +164,8 @@ _RESET_TEXT = re.compile(r"resets?\s*(?:at|in|on)?\s*([^\n.]{1,60})", re.I)
 _FORGES_ITEM = re.compile(r"</?item\b", re.I)
 _REFUSAL_TEXT = re.compile(r"safeguards flagged this message", re.I)
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$")
+
+_MODEL_ID = re.compile(r"claude-[a-z0-9]+(?:[-.][a-z0-9]+)*(?:\[[a-z0-9]+\])?")
 
 OutcomeKind = Literal["ok", "limit", "auth", "malformed", "error", "refused"]
 
@@ -428,10 +434,14 @@ def _structured(envelope: Mapping[str, Any]) -> Any:
     return json.loads(_FENCE.sub("", text.strip()))
 
 
-def parse_envelope(stdout: str, output_model: type[BaseModel]) -> CliOutcome:
+def parse_envelope(
+    stdout: str, output_model: type[BaseModel], model: str, *, require_model: bool = False
+) -> CliOutcome:
     """Map the ``--output-format json`` result object to a :class:`CliOutcome`.
 
     Unscored reasons match the API path: ``invalid_json``, ``schema_invalid``, ``no_text_block``.
+    An answer of another model than ``model`` is an ``error`` (retried, never stored); a refusal
+    that names no model stays a refusal, because it is not a verdict anyway.
     """
     try:
         envelope = json.loads(stdout)
@@ -441,7 +451,12 @@ def parse_envelope(stdout: str, output_model: type[BaseModel]) -> CliOutcome:
         return CliOutcome("malformed", detail="invalid_json")
     usage, thinking = usage_from_envelope(envelope)
     if envelope.get("is_error") or envelope.get("stop_reason") == "refusal":
-        return _classify_error(envelope, usage)
+        out = _classify_error(envelope, usage)
+        if out.kind == "refused" and (why := _model_problem(envelope, model, False)):
+            return CliOutcome("error", usage=usage, detail=why)
+        return out
+    if why := _model_problem(envelope, model, require_model):
+        return CliOutcome("error", usage=usage, thinking_tokens=thinking, detail=why)
 
     def bad(reason: str) -> CliOutcome:
         return CliOutcome("malformed", usage=usage, thinking_tokens=thinking, detail=reason)
@@ -459,6 +474,38 @@ def parse_envelope(stdout: str, output_model: type[BaseModel]) -> CliOutcome:
     except ValidationError:
         return bad("schema_invalid")
     return CliOutcome("ok", parsed.model_dump(mode="json"), usage, thinking)
+
+
+# --- answering model -------------------------------------------------------------------------
+
+
+def is_full_model_id(model: str) -> bool:
+    """A versioned id (``claude-opus-5-5``), not an alias (``opus``, ``claude-opus-latest``)
+    that can resolve to any model."""
+    return (
+        _MODEL_ID.fullmatch(model) is not None
+        and any(c.isdigit() for c in model.split("[")[0])
+        and "latest" not in model
+    )
+
+
+def model_key(model: str) -> str:
+    """The model behind an id: ``.`` read as ``-``, without a context suffix (``[1m]``) or a
+    ``-YYYYMMDD`` date."""
+    base = re.sub(r"\[[^\]]*\]$", "", model.strip().lower()).replace(".", "-")
+    return re.sub(r"-\d{8}$", "", base)
+
+
+def _model_problem(envelope: Mapping[str, Any], model: str, required: bool) -> str | None:
+    """Why the answer does not count as ``model``'s, or ``None``. An alias in the data scorer's
+    config cannot be compared with the full id the CLI reports, so it is not checked."""
+    used = envelope.get("modelUsage")
+    names = [str(n) for n in used] if isinstance(used, Mapping) else []
+    if not names:
+        return "model_unknown" if required else None
+    if not is_full_model_id(model):
+        return None
+    return "wrong_model" if any(model_key(n) != model_key(model) for n in names) else None
 
 
 # --- readiness and estimate ------------------------------------------------------------------
@@ -529,11 +576,17 @@ class ClaudeCliJudge:
         claude: str = CLAUDE_BIN,
         runner: Runner | None = None,
         environ: Mapping[str, str] | None = None,
+        require_model: bool = False,
     ) -> None:
+        """``require_model``: an answer that does not name its model is not a verdict; the spec
+        then needs a full model id."""
         if concurrency < 1:
             raise JudgeError("concurrency must be >= 1")
+        if require_model and not is_full_model_id(spec.model):
+            raise JudgeError(f"judge model {spec.model!r} is an alias: give the full model id")
         self.spec = spec
         self.store = store
+        self.require_model = require_model
         self.concurrency = concurrency
         self.timeout_s = timeout_s
         self.claude = claude
@@ -718,7 +771,9 @@ class ClaudeCliJudge:
             return CliOutcome("auth", detail="claude_missing")
         except OSError as exc:  # permissions, resource limits: not worth retrying
             raise JudgeError(f"cannot start `{self.claude}`: {type(exc).__name__}") from None
-        out = parse_envelope(proc.stdout or "", model)
+        out = parse_envelope(
+            proc.stdout or "", model, self.spec.model, require_model=self.require_model
+        )
         if out.kind == "malformed" and proc.returncode != 0 and not (proc.stdout or "").strip():
             return CliOutcome("error", detail=f"exit_{proc.returncode}")
         return out
