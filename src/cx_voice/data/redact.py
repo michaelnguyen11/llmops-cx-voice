@@ -1182,7 +1182,12 @@ _SECRETS = (
     ),
     re.compile(r"Authorization[\"']?\s*[:=]\s*[\"']?(?:Basic|Bearer) +(?P<id>[\w+/=.-]{6,})", re.I),
     re.compile(  # curl -u name:password
-        r"\s(?:-u|--user)[ =]*[\"']?[A-Za-z][\w.@-]*:(?P<id>(?=[^\s\"']*\d)[^\s\"'*<>${}]{4,})"
+        r"\s(?:-u|--user)[ =]*[\"']?[A-Za-z][\w.@-]+:(?P<id>(?=[^\s\"']*\d)[^\s\"'*<>${}]{4,})"
+    ),
+    re.compile(  # <password>value</password>
+        r"<[\w:.-]*(?:password|passwd|pwd|secret(?:[_-]?key)?|api[_-]?key|token)>\s*"
+        r"(?P<id>(?=[^\s<]*\d)[^\s<]{4,})\s*</",
+        re.I,
     ),
     re.compile(r"\b(?P<id>eyJ[\w-]{10,}\.eyJ[\w-]{10,}(?:\.[\w-]+)?)"),  # a JSON web token
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?P<id>.+?)(?:-----END|\Z)", re.S),
