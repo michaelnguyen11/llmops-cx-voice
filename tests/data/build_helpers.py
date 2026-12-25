@@ -98,7 +98,9 @@ def patch_loaders(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def build_result(out_dir: Path, scorer: Any, **kw: Any) -> BuildResult:
-    """Run the pipeline on the fixture (loaders are patched by the caller or autouse)."""
+    """Run the pipeline on the fixture (loaders are patched by the caller or autouse). As in
+    ``run_build``, a scored build is reviewed; ``reviewer=None`` leaves the review out."""
+    kw.setdefault("reviewer", pass_all_reviewer() if scorer is not None else None)
     return build_dataset(
         make_cfg(),
         out_dir,

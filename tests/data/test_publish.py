@@ -392,6 +392,16 @@ def test_approve_refuses_unscored_without_flag(tracker: Tracker, unscored: Build
     assert tags["approved"] == "true" and tags["approved_unscored"] == "true"
 
 
+def test_approve_refuses_a_scored_build_without_the_strict_review(
+    tracker: Tracker, tmp_path: Path
+) -> None:
+    hub = FakeHub()
+    run_publish(hub, tracker, build_result(tmp_path / "old", StubJudge(), reviewer=None))
+    with pytest.raises(PublishRefused, match="strict review"):
+        pub.approve(hub, tracker, REPO, "v1")  # type: ignore[arg-type]
+    assert "v1-approved" not in hub.tags
+
+
 def test_approve_unscored_manifest_wins_over_a_scored_mlflow_tag(
     tracker: Tracker, unscored: BuildResult
 ) -> None:
