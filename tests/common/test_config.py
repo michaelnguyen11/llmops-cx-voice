@@ -425,10 +425,10 @@ def test_b2b_grounded_config_is_b2b_support_plus_grounded() -> None:
         0.05,
         42,
     )
-    # everything else is b2b-support unchanged, plus the SFT tool share (task 3.2)
+    # everything else is b2b-support unchanged
     assert {k: v for k, v in data.sources.items() if k != "multidoc2dial"} == plain.sources
-    assert data.mix.sft.base == 0.10 and plain.mix.sft.base == 0.0
-    exclude = {"sources": True, "grounded": True, "mix": {"sft": True}}
+    assert data.mix.sft.base == plain.mix.sft.base == 0.10
+    exclude = {"sources", "grounded"}
     assert data.model_dump(exclude=exclude) == plain.model_dump(exclude=exclude)
 
 
@@ -625,8 +625,8 @@ def test_b2b_support_config_hashes_and_store_keys_are_pinned() -> None:
     from cx_voice.data.format import data_config_hash
 
     cfg = load_data_config(ROOT / "configs/data/b2b-support.yaml", env=_GOLDEN_ENV)
-    assert data_config_hash(cfg) == "b0d7c7e71c64"
-    assert config_hash(cfg) == "7fba229119f6"
+    assert data_config_hash(cfg) == "f41e0f2a0cfd"
+    assert config_hash(cfg) == "8bc77a9a5292"
     assert _sample_key("a" * 64, cfg) == (
         "c1e5fd6d311efbc1244cb3643429518f28721947b5e1a04580a9733a9ed9010b"
     )

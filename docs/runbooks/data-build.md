@@ -204,8 +204,8 @@ tag `eval-vE` (when new) and then `vN`. The commit is pinned to the `main` sha r
   `slop_negative` rows stay neutral. `student_system_sha256` hashes `student_system.md`,
   `student_system_brand.md` and `source_context.yaml` together, so editing any of them needs a new
   `vN` and a new eval version `E`. The format report counts rows per prompt
-  (`format.system_prompt.<sft|eval>.<source>.<brand|neutral>`); check `twitter_unknown_brand` after a
-  build to see how many twitter rows fell back to neutral because their handle is not in the map.
+  (`format.system_prompt.<sft|eval>.<source>.<brand|neutral>`); a `jira` row
+  counted `neutral` means its tracker is not in the map.
 - MLflow run `data-build-vN` (experiment `cx-voice`): params `hf_id`, `hf_revision`, `git_commit`,
   `student_system_sha256`, `scored`, the lineage record, config, metrics, the dataset as an input,
   artifacts `manifest.json`, `README.md`, `lineage.json`. Tags `dataset_version`, `scored`,

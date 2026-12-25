@@ -163,7 +163,7 @@ def source_context(path: Path = SOURCE_CONTEXT_PATH) -> dict[str, Any]:
 
 
 def _lookup_brand(entry: Mapping[str, Any], meta: Mapping[str, Any] | None) -> str | None:
-    """Brand of ``entry`` for a conversation, or None (twitter handle empty or not in the map)."""
+    """Brand of ``entry`` for a conversation, or None (``brand_from`` value not in the map)."""
     if "brands" not in entry:
         return str(entry["brand"])
     handle = (meta or {}).get(entry["brand_from"])
@@ -198,7 +198,7 @@ def student_system_for(
     """System message of a plain SFT row or ``voice`` eval item from ``source`` (spec 2.6).
 
     The brand template filled from ``source_context.yaml``; the neutral prompt for a source with
-    no entry and for a map-based source (twitter) whose handle is empty or unlisted.
+    no entry and for a map-based source (jira) whose ``brand_from`` value is empty or unlisted.
     """
     entry = source_context(context_path)["sources"].get(source)
     brand = None if entry is None else _lookup_brand(entry, meta)

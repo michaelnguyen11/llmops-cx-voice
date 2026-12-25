@@ -16,7 +16,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from cx_voice.common.config import DataConfig, SFTMixConfig, SplitConfig, load_data_config
+from cx_voice.common.config import DataConfig, SplitConfig, load_data_config
 from cx_voice.common.env import Settings
 from cx_voice.data import cli_ops
 from cx_voice.data import label as lb
@@ -32,10 +32,9 @@ from cx_voice.data.format import (
 ROOT = Path(__file__).resolve().parents[2]
 ENV = {"HF_ORG": "acme", "CXV_JUDGE_MODEL": "claude-judge"}
 
-# data_config_hash of the repository configs (env above); the grounded one without its
-# mix.sft.base share.
-B2B_SUPPORT_HASH = "c32779bfcb36"
-B2B_GROUNDED_HASH = "1a308c708772"
+# data_config_hash of the repository configs (env above).
+B2B_SUPPORT_HASH = "ecdb6e25e744"
+B2B_GROUNDED_HASH = "65846a2e42c8"
 
 # sha256 of repr([(conv, turn, split initial), ...]) of ordered_pool(targets(), 42), computed
 # with the pre-rename code (the middle split was called "dev", shown as "d").
@@ -104,14 +103,8 @@ def test_repo_config_hashes_are_pinned() -> None:
         ("b2b-grounded", B2B_GROUNDED_HASH),
     ):
         cfg = load_data_config(ROOT / f"configs/data/{name}.yaml", env=ENV)
-        base = cfg.model_copy(update={"mix": cfg.mix.model_copy(update={"sft": SFTMixConfig()})})
-        assert data_config_hash(base) == want, name
-
-
-def test_grounded_hash_with_the_sft_tool_share() -> None:
-    cfg = load_data_config(ROOT / "configs/data/b2b-grounded.yaml", env=ENV)
-    assert cfg.mix.sft.base == 0.10
-    assert data_config_hash(cfg) == "65846a2e42c8" != B2B_GROUNDED_HASH
+        assert cfg.mix.sft.base == 0.10
+        assert data_config_hash(cfg) == want, name
 
 
 def test_hash_dumps_the_legacy_keys() -> None:
