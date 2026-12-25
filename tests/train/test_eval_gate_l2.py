@@ -181,6 +181,9 @@ class Sink:
             raise RuntimeError("trace export failed")
         self.n += 1
 
+    def on_server(self, trace_ids: dict[str, str]) -> set[str]:
+        return set(trace_ids)
+
 
 def backend_of(sink: Sink) -> Any:
     @contextmanager
@@ -415,6 +418,32 @@ def test_max_calls_below_the_need_is_refused_before_any_call(
     code, out = run(deps, opts(eval_file, max_calls=5), factory)
     assert code == 3 and "72 new judge calls need --max-calls 73" in out["error"]
     assert factory.calls == [] and out["estimate"]["known"] is True
+
+
+def test_traces_the_server_lacks_keep_the_gate_incomplete(
+    deps: RunDeps, runs: dict[str, str], eval_file: Path
+) -> None:
+    """Every ``emit`` succeeds, but the server has all traces except one."""
+
+    class OneLost(Sink):
+        def on_server(self, trace_ids: dict[str, str]) -> set[str]:
+            return set(sorted(trace_ids)[1:])
+
+    run(deps, opts(eval_file, wait=False, max_calls=200))
+    finish(deps)
+    code, res = run(deps, opts(eval_file, max_calls=200), sink=OneLost())
+    assert code == 1 and res["status"] == "incomplete" and res["pass"] is None, res
+    root = deps.settings.cxv_runs_dir / "eval-gate"
+    traced = sum(len(json.loads(f.read_text())) for f in root.glob("judge-*/traced.json"))
+    stored = {
+        json.loads(line)["id"]
+        for f in root.glob("judge-*/verdicts.jsonl")
+        for line in f.read_text().splitlines()
+    }
+    assert traced == len(stored) - 1
+    factory = Factory()
+    code, res = run(deps, opts(eval_file, max_calls=200), factory)
+    assert code != 1 and len(factory.calls) == 1, res  # only the lost one is judged again
 
 
 def test_untraced_calls_keep_the_gate_incomplete(

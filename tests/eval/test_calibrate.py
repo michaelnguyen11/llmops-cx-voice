@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import random
 import re
+import socket
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -16,12 +17,13 @@ from typer.testing import CliRunner
 
 from cx_voice import cli
 from cx_voice.cli import app
+from cx_voice.common import judge_trace
 from cx_voice.common.config import JudgeConfig
 from cx_voice.common.env import Settings
 from cx_voice.common.judge import JudgeError, JudgeItem, JudgeSpec, JudgeStore, Verdict
 from cx_voice.common.judge_cli import JudgeLimitReached
 from cx_voice.common.judge_trace import JudgeObserver
-from cx_voice.common.tracking import Tracker, TrackingServerError
+from cx_voice.common.tracking import FAST_FAIL_ENV, Tracker, TrackingServerError
 from cx_voice.eval import calibrate as cal
 from cx_voice.eval import gate, gate_l2, select_l2
 from cx_voice.eval.select_l2 import Answer, PairResult
@@ -220,6 +222,9 @@ class Sink:
 
     def emit(self, name: str, **kw: object) -> None:
         self.n += 1
+
+    def on_server(self, trace_ids: dict[str, str]) -> set[str]:
+        return set(trace_ids)
 
 
 def backend_of(sink: Sink) -> Any:
@@ -597,7 +602,7 @@ def test_an_eval_select_store_cannot_prove_its_traces(
     assert code == 1 and out["status"] == "incomplete" and out["pass"] is False, out
     rep = report_of(out)
     assert rep["n_untraced"] == 200 and rep["missing_by_reason"] == {"untraced": 200}
-    assert any("not proven to be traced" in r for r in rep["fail_reasons"])
+    assert any("no record of a trace" in r for r in rep["fail_reasons"])
     assert "without --store" in Path(out["summary"]).read_text()
     assert refused_by_gate(tracker, out)
     assert not (path / gate_l2.TRACED_FILE).exists()  # read-only
@@ -791,6 +796,69 @@ def test_untraced_verdicts_never_pass_and_are_judged_again(
     assert code == 0 and out["pass"] is True
 
 
+@pytest.mark.parametrize("server", ["closed port", "real"])
+def test_a_trace_counts_only_when_the_server_has_it(
+    settings: Settings,
+    tracker: Tracker,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    server: str,
+) -> None:
+    """The real sink: MLflow exports in the background and only logs a failure, so against a
+    closed port every ``emit`` succeeds. No verdict may count as traced then."""
+    import mlflow
+
+    monkeypatch.setattr(judge_trace, "LOOKUP_DELAYS_S", (0.0, 0.0))
+    for k, v in FAST_FAIL_ENV.items():
+        monkeypatch.setenv(k, v)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        closed = f"http://127.0.0.1:{s.getsockname()[1]}"
+    uri = settings.mlflow_tracking_uri if server == "real" else closed
+    sinks: list[_Counting] = []
+
+    @contextmanager
+    def backend(run_id: str) -> Iterator[Any]:
+        previous = mlflow.get_tracking_uri()
+        mlflow.set_tracking_uri(uri)
+        try:
+            sinks.append(_Counting(judge_trace.MlflowTraceSink(tracker.experiment_id(), run_id)))
+            yield sinks[-1]
+        finally:
+            mlflow.set_tracking_uri(previous)
+
+    labels = perfect(100, tmp_path, None)
+
+    def go(calls: int) -> tuple[int, dict[str, Any]]:
+        opts = cal.CalibrateOptions(labels, allow_judge_calls=calls)
+        return cal.run_calibrate(
+            settings, opts, lambda _m: None, repo=REPO, tracker=tracker,
+            scorer_factory=lambda _s, store: CliScorer(store, perfect_answers=True),
+            trace_backend=backend, resamples=20,
+        )  # fmt: skip
+
+    code, out = go(300)
+    assert sinks[0].accepted == 200  # the sink raised nothing either way
+    if server == "real":
+        assert code == 0 and out["pass"] is True and not refused_by_gate(tracker, out), out
+        return
+    assert code == 1 and out["pass"] is False and out["n_untraced"] == 200, out
+    assert refused_by_gate(tracker, out)
+    code, out = go(0)
+    assert code == 1 and out["pass"] is False and refused_by_gate(tracker, out), out
+
+
+class _Counting:
+    def __init__(self, inner: judge_trace.MlflowTraceSink) -> None:
+        self.inner, self.accepted = inner, 0
+        self.on_server = inner.on_server
+
+    def emit(self, name: str, **kw: Any) -> str:
+        trace_id = self.inner.emit(name, **kw)
+        self.accepted += 1
+        return trace_id
+
+
 def test_the_gate_never_reads_calibration_verdicts(settings: Settings, tmp_path: Path) -> None:
     gate_dir = gate_l2.store_dir(settings.cxv_runs_dir, spec())
     assert cal.store_dir(settings.cxv_runs_dir, spec()) != gate_dir
@@ -802,7 +870,7 @@ def test_excluded_pairs_are_counted_in_the_report(
     settings: Settings, tracker: Tracker, tmp_path: Path
 ) -> None:
     _, rows = agreeing(tmp_path, own_store(settings))
-    left_out = {"task": "excluded", "pair_id": "x1", "item_id": "abcd:x#1", "reason": "refused"}
+    left_out = {"task": "excluded", "pair_id": "x1", "item_id": "jira:x#1", "reason": "refused"}
     labels = write(tmp_path / "ex.jsonl", [*rows, left_out])
     code, out = run(settings, tracker, labels)
     assert code == 0, out

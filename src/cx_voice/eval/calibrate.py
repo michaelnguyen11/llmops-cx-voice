@@ -1501,6 +1501,7 @@ def _finish(
                     log,
                 )  # fmt: skip
             finally:
+                sink.confirm()
                 store.save_traced(sink.ids)
         # Re-read from disk: what the next run will find.
         read = read_verdicts(
@@ -1517,9 +1518,9 @@ def _finish(
     untraced = read.missing[UNTRACED]
     problems: list[str] = []
     if untraced:
-        problems.append(f"{untraced} stored verdicts are not proven to be traced")
+        problems.append(f"{untraced} stored verdicts have no record of a trace in MLflow")
     if lost:
-        problems.append(f"{lost} judge calls were not traced")
+        problems.append(f"{lost} judge calls could not send a trace")
     if usage and usage.retryable:
         problems.append(f"{usage.retryable} retryable failures")
     if usage and usage.stopped_at_ceiling:
@@ -1530,7 +1531,8 @@ def _finish(
     fail_reasons = list(stats["fail_reasons"])
     if complete:
         pass_reasons.append(
-            "run complete (every verdict used was traced, no retryable failure, no ceiling stop)"
+            "run complete (every stored verdict used has a record that MLflow holds its trace, no "
+            "retryable failure, no ceiling stop)"
         )
     else:
         fail_reasons.append("run incomplete: " + "; ".join(problems))
@@ -1543,8 +1545,8 @@ def _finish(
     if untraced:
         notes.append(
             f"{untraced} verdicts in {store_path} have no matching entry in its "
-            f"{gate_l2.TRACED_FILE}, so nothing shows that they were traced: they count as "
-            "missing. Judge them again in the calibration store with --allow-judge-calls"
+            f"{gate_l2.TRACED_FILE}, so it is not known whether MLflow holds their traces: they "
+            "count as missing. Judge them again in the calibration store with --allow-judge-calls"
             + (" and without --store" if opts.store is not None else "")
         )
     report: dict[str, Any] = {

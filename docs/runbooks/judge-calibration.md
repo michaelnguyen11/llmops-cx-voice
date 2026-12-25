@@ -37,7 +37,7 @@ CXV_SESSION=<session> CXV_TASK=4.3 uv run cxv eval calibrate-labels \
 - The labellers see the judge's rubric and prompt, in a seeded slot order per annotator, and never a judge verdict. Their answers are kept in `$CXV_RUNS_DIR/calibration/labeller-<digest>/`.
 - A usage limit stops the command (exit 1, `paused_usage_limit`). Re-run it after the reset: finished labels are reused, and the file is written only when it is complete.
 - The output JSON gives the file (`labels`), its sha256 and the label source.
-- A pair that a labeller refuses is left out with its repeat. The file keeps an `excluded` row with the reason, and the calibration report shows the count.
+- A pair that a labeller refuses, or that another model answers in 3 runs (`wrong_model`), is left out with its repeat. The file keeps an `excluded` row with the reason, and the calibration report shows the count.
 
 ### Human labels
 
@@ -87,7 +87,7 @@ uv run cxv eval calibrate --labels $CXV_RUNS_DIR/calibration/labels-ai-<sha8>.js
 
 - `CXV_JUDGE_MODEL` must be the model the verdicts were made with. The store's spec digest has to match, otherwise the run is refused.
 - Without `--store` the calibration's own store `$CXV_RUNS_DIR/calibration/judge-<digest>/` is read. The gate never reads it.
-- **Only traced verdicts count.** The store's `traced.json` must record the verdict. A stored verdict without that record is missing (`untraced`), and the run is incomplete (exit 1, never a pass), even when it makes no call.
+- **Only traced verdicts count.** The store's `traced.json` must record the verdict; it is written only for traces found on the MLflow server after the run. A stored verdict without that record is missing (`untraced`), and the run is incomplete (exit 1, never a pass), even when it makes no call.
   - The gate's store keeps the record, so `--store $CXV_RUNS_DIR/eval-gate/judge-<digest>/` works for pairs the gate has judged.
   - An `eval-select` store keeps none, so it cannot give a passing calibration. Judge those pairs again (section 3).
 - A stored verdict of another backend than `l2.judge` is refused (exit 3).

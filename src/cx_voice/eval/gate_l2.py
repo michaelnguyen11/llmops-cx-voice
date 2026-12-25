@@ -260,8 +260,8 @@ class GateJudgeStore(JudgeStore):
     judged again, traced, and counted against the side's ledger ceiling like any other new call.
     :meth:`put` refuses another backend.
 
-    ``traced.json`` (``{custom_id: fingerprint}``) is written only after the trace sink
-    accepted the export (:class:`RecordingSink`), re-read and merged under an exclusive
+    ``traced.json`` (``{custom_id: fingerprint}``) is written only once the MLflow server has the
+    trace (:meth:`RecordingSink.confirm`), re-read and merged under an exclusive
     (blocking, short) ``flock`` on ``traced.json.lock``, so gate runs sharing the store keep
     each other's entries. Only verdicts **this instance wrote** can be recorded: :meth:`put`
     keeps ``written`` (``{custom_id: fingerprint of the verdict written}``), and an id counts as
@@ -288,7 +288,7 @@ class GateJudgeStore(JudgeStore):
         return None if row is None else verdict_fingerprint(*row)
 
     def save_traced(self, ids: Iterable[str]) -> None:
-        """Record ``ids`` (traces the sink accepted) with the fingerprint of the verdict this
+        """Record ``ids`` (traces found on the server) with the fingerprint of the verdict this
         instance wrote for each; any other id is skipped. Merged with the file under its lock."""
         new = {cid: self.written[cid] for cid in ids if cid in self.written}
         if self.read_only or not new:
@@ -351,17 +351,33 @@ def verdict_fingerprint(item_sha: str, v: Verdict) -> str:
 
 
 class RecordingSink:
-    """Passes traces through and records the ``custom_id`` of every trace the sink accepted."""
+    """Passes traces through and knows, per ``custom_id``, the last trace emitted for it.
+
+    ``ids`` holds what the sink took; :meth:`confirm` cuts it to the traces the server has. Use
+    one per store: two labellers can share a ``custom_id``."""
 
     def __init__(self, inner: Any) -> None:
         self.inner = inner
         self.ids: set[str] = set()
+        self._trace_ids: dict[str, str] = {}
 
     def emit(self, name: str, **kw: Any) -> None:
-        self.inner.emit(name, **kw)
         cid = (kw.get("inputs") or {}).get("custom_id")
+        if cid:  # an older trace of this id does not vouch for the call being emitted
+            self.ids.discard(str(cid))
+            self._trace_ids.pop(str(cid), None)
+        trace_id = self.inner.emit(name, **kw)
         if cid:
+            self._trace_ids[str(cid)] = str(trace_id)
             self.ids.add(str(cid))
+
+    def confirm(self) -> int:
+        """Keep in ``ids`` (in place: stores hold it as ``confirmed``) only the traces the server
+        has (``MlflowTraceSink.on_server``); returns how many were lost."""
+        before = len(self.ids)
+        if before:
+            self.ids &= self.inner.on_server(self._trace_ids)
+        return before - len(self.ids)
 
 
 def judge_tag(hl_spec: JudgeSpec, cp_spec: JudgeSpec) -> str:
@@ -1918,7 +1934,7 @@ def _judge_sides(
     cp_todo: Sequence[JudgeItem],
 ) -> tuple[dict[str, SideScores], dict[str, Any], list[JudgeObserver], int]:
     """HL then CP for the candidate, then the baseline, each under the side's ledger key. On the
-    way out (also on an error) the verdicts whose trace the sink accepted are recorded in their
+    way out (also on an error) the verdicts whose trace the server has are recorded in their
     store (:meth:`GateJudgeStore.save_traced`) and the state is saved."""
     hl_store.confirmed = cp_store.confirmed = sink.ids
     usage: dict[str, Any] = {"per_side": {}}
@@ -1984,9 +2000,10 @@ def _judge_sides(
             scores[name] = SideScores(hl_res, cp_res)
             usage["per_side"][name] = side_usage
     finally:
+        lost = sink.confirm()
         for store, todo in ((hl_store, hl_todo), (cp_store, cp_todo)):
             store.save_traced(it.custom_id for it in todo if it.custom_id in sink.ids)
-        untraced = sum(max(0, o.calls - o.traces) for o in observers)
+        untraced = lost + sum(max(0, o.calls - o.traces) for o in observers)
         prior["untraced_calls"] = int(prior.get("untraced_calls", 0)) + untraced
         prior["judge"] = _pinned(meta)
         _save(state_path, prior)

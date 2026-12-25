@@ -108,7 +108,7 @@ creating an MLflow run until `--extra-calls` covers the shortfall.
 - Verdicts: `$CXV_RUNS_DIR/eval-gate/judge-<digest>/` (one store for the pairwise judge, one for
   the scores). The gate serves only verdicts **a gate run traced**: `judge-<digest>/traced.json`
   records each verdict the gate run itself wrote (id and the fingerprint of that verdict) once
-  the trace sink accepted its export, merged under `traced.json.lock`; a traced retryable
+  the MLflow server has its trace (looked up after the flush), merged under `traced.json.lock`; a traced retryable
   failure never vouches for an older row. Any other row is a miss and is judged again (counted
   against the ledger ceiling): a row of another backend or of none, or a verdict whose trace
   export failed. `cxv eval calibrate` has its own store and ledger under `$CXV_RUNS_DIR/calibration/`;
