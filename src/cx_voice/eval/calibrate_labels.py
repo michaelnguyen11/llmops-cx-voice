@@ -20,8 +20,10 @@ this module reads the replies dirs and its own label stores
 **Calls.** ``ClaudeCliJudge`` only, at most ``max_calls`` per run, counted in the ledger
 ``$CXV_RUNS_DIR/calibration/calls.json``, each one an MLflow trace. Labels whose trace the
 server does not have are asked again (``GateJudgeStore``). A pair that another model answers in
-``MAX_FAILED_RUNS`` runs is excluded. A usage-limit pause keeps the finished labels; no
-label file is written until every row is answered.
+``MAX_FAILED_RUNS`` runs is excluded, up to ``MAX_FAILED_PROMPT_SHARE`` of the pairs; more than
+that is a fault of the labeller, not of the pairs, and stops the command until the counters are
+reset. A usage-limit pause keeps the finished labels; no label file is written until every row
+is answered.
 """
 
 from __future__ import annotations
@@ -237,7 +239,7 @@ def run_labels(
         return EXIT_ERROR, {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
 
 
-@dataclass
+@dataclass(eq=False)
 class _Labeller:
     annotator: str
     source: str
@@ -246,11 +248,11 @@ class _Labeller:
     """``pair_id`` -> the prompt this annotator sees."""
 
     @property
-    def _failures_path(self) -> Path:
+    def failures_path(self) -> Path:
         return self.store.root / FAILURES_FILE
 
     def _failures(self) -> dict[str, dict[str, Any]]:
-        path = self._failures_path
+        path = self.failures_path
         return dict(json.loads(path.read_text())) if path.is_file() else {}
 
     def count_failures(self, items: Sequence[JudgeItem], got: Mapping[str, Verdict]) -> None:
@@ -261,9 +263,9 @@ class _Labeller:
             if v is not None and v.reason in MODEL_FAILURES:
                 runs = int(failures.get(it.custom_id, {}).get("runs", 0)) + 1
                 failures[it.custom_id] = {"runs": runs, "reason": v.reason}
-        tmp = self._failures_path.with_suffix(".tmp")
+        tmp = self.failures_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(failures, sort_keys=True) + "\n", encoding="utf-8")
-        tmp.replace(self._failures_path)
+        tmp.replace(self.failures_path)
 
     def given_up(self) -> dict[str, str]:
         """``custom_id`` -> reason of the items that failed that way in ``MAX_FAILED_RUNS`` runs."""
@@ -273,6 +275,15 @@ class _Labeller:
             if f["runs"] >= MAX_FAILED_RUNS
         }
 
+    def given_up_pairs(self, drafts: Sequence[Draft]) -> set[str]:
+        """The pairs of ``drafts`` (a repeat counts as its original) left without a label."""
+        done = self.given_up()
+        return {
+            d.repeat_of or d.pair_id
+            for d in drafts
+            if (it := self.items[d.pair_id]).custom_id in done and self.store.get(it) is None
+        }
+
     def new(self) -> list[JudgeItem]:
         done = self.given_up()
         return [
@@ -280,6 +291,24 @@ class _Labeller:
             for it in self.items.values()
             if self.store.get(it) is None and it.custom_id not in done
         ]
+
+
+def _labeller_fault(
+    opts: LabelOptions, drafts: Sequence[Draft], labellers: Sequence[_Labeller]
+) -> dict[str, Any] | None:
+    """The error when more pairs were given up than may be excluded automatically."""
+    given_up = {lb: pairs for lb in labellers if (pairs := lb.given_up_pairs(drafts))}
+    pairs = set().union(*given_up.values())
+    if len(pairs) <= select_l2.MAX_FAILED_PROMPT_SHARE * opts.n:
+        return None
+    who = ", ".join(f"{lb.source} {len(p)}" for lb, p in given_up.items())
+    files = " ".join(str(lb.failures_path) for lb in given_up)
+    return {
+        "status": "labeller_fault",
+        "error": f"another model answered {len(pairs)} of {opts.n} pairs in {MAX_FAILED_RUNS} runs "
+        f"({who}); at most {select_l2.MAX_FAILED_PROMPT_SHARE:.0%} may be excluded. Repair the "
+        f"labeller, then delete {files} and re-run",
+    }
 
 
 def _run(
@@ -313,6 +342,9 @@ def _run(
     if opts.max_calls is None:
         raise Refused(f"pass --max-calls N, the hard cap on Claude calls ({need} is enough)")
 
+    tracker = cast(gate_l2.GateTracker, deps.tracker)
+    tracker.check_server()
+    traces = backend or default_backend(deps)
     root = deps.settings.cxv_runs_dir / calibrate.DIR
     factory = scorer_factory or gate_l2.default_scorer(deps, judge)
     labellers: list[_Labeller] = []
@@ -328,14 +360,16 @@ def _run(
                 {d.pair_id: d.item(name, opts.seed) for d in drafts},
             )
         )
+    for lb in labellers:
+        lb.store.recover_traces(lb.items.values(), traces, log)
+    if fault := _labeller_fault(opts, drafts, labellers):
+        return EXIT_ERROR, {**plan, **fault}
     new = sum(len(lb.new()) for lb in labellers)
     need = gate_l2.calls_needed(new, judge.backend)
     if need > opts.max_calls:
         raise Refused(f"{new} new calls: --max-calls must be at least {need}")
 
     sources = ",".join(lb.source for lb in labellers)
-    tracker = cast(gate_l2.GateTracker, deps.tracker)
-    tracker.check_server()
     tracker.experiment_id()
     plan_sha = hashlib.sha256(json.dumps([d.pair_id for d in drafts]).encode()).hexdigest()
     tags = {
@@ -362,7 +396,7 @@ def _run(
                 "replies_dirs": ",".join(str(d) for d in opts.replies_dirs)[:5000],
             },
         )
-        usage = _ask(deps, labellers, factory, backend or default_backend(deps), run_id, opts)
+        usage = _ask(deps, labellers, factory, traces, run_id, opts)
         out = _write(root, opts, drafts, labellers)
     except BaseException:
         with suppress(Exception):
@@ -400,7 +434,7 @@ def _ask(
             if not items:
                 continue
             spec = lb.store.spec
-            sink = gate_l2.RecordingSink(raw)
+            sink = gate_l2.RecordingSink(raw, run_id)
             lb.store.confirmed = sink.ids
             observer = JudgeObserver(
                 model=spec.model, backend=lb.store.backend,
@@ -414,6 +448,7 @@ def _ask(
                     ceiling=ledger.made(key) + opts.max_calls - calls,
                 )  # fmt: skip
             finally:
+                lb.store.save_pending(sink)
                 sink.confirm()
                 lb.store.save_traced(sink.ids)
             calls += got.calls
@@ -466,6 +501,8 @@ def _write(
         "excluded": len(excluded),
         "excluded_by_reason": dict(sorted(Counter(excluded.values()).items())),
     }
+    if fault := _labeller_fault(opts, drafts, labellers):
+        return {**out, **fault}
     if open_rows:
         return {
             **out,

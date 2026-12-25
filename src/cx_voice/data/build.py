@@ -64,6 +64,7 @@ from cx_voice.data.loaders import load_source
 from cx_voice.data.loaders.base import drop_counts, reset_drops
 from cx_voice.data.progress import Progress
 from cx_voice.data.redact import Analyzer, AnalyzerFactory, RedactReport, redact_all
+from cx_voice.data.review import UNREVIEWED, Reviewer
 from cx_voice.data.sample import PassReport, SampleReport, sample_for_scoring, score_pass_rates
 from cx_voice.data.score import (
     ScoreReport,
@@ -469,6 +470,7 @@ def build_dataset(
     scorer: Scorer | None = None,
     score_limit: int | None = None,
     stored_only: bool = False,
+    reviewer: Reviewer | None = None,
     label_judge: Scorer | None = None,
     label_limit: int | None = None,
     label_all: bool = False,
@@ -487,6 +489,7 @@ def build_dataset(
     freeze: FreezeContext | None = None,
 ) -> BuildResult:
     """Run the stages in order and write ``out_dir``. ``scorer=None`` means no scores.
+    ``reviewer`` is the strict review of the final replies (:mod:`cx_voice.data.review`).
 
     ``stored_only`` (``--stored-only``) needs a :class:`~cx_voice.data.score.StoredOnlyJudge`: only
     verdicts already in the store are used and the rest stay unscored (``unscored.stored_only``).
@@ -647,12 +650,6 @@ def build_dataset(
     stages.append(
         _count("score" if scorer is not None else "score_skipped", len(to_score), scored_convs)
     )
-    is_partial = stored_only and score_rep.eligible_turns > score_rep.scored
-    # a partial build freezes no eval set, so a dir whose last build was partial (or that has no
-    # finished build, when this one is partial) holds a leftover eval file that is overwritten; a
-    # dir whose last build was complete keeps its check, also against a partial build
-    last = _last_build_state(out_dir)
-    check_frozen = last == "complete" or (last is None and not is_partial)
     pass_rep: PassReport | None = score_pass_rates(scored_convs, cfg) if scorer else None
     score_metrics = {**score_rep.as_metrics(), **(pass_rep.as_metrics() if pass_rep else {})}
     stage_done("score", len(to_score), len(scored_convs), score_metrics if scorer else None)
@@ -668,7 +665,15 @@ def build_dataset(
         persona=load_persona(persona_path),
         report=fmt_rep,
         strict_mix=not pilot,
+        reviewer=reviewer,
     )
+    unreviewed = sum(n for k, n in fmt_rep.review.items() if k.endswith(UNREVIEWED))
+    is_partial = stored_only and (score_rep.eligible_turns > score_rep.scored or unreviewed > 0)
+    # a partial build freezes no eval set, so a dir whose last build was partial (or that has no
+    # finished build, when this one is partial) holds a leftover eval file that is overwritten; a
+    # dir whose last build was complete keeps its check, also against a partial build
+    last = _last_build_state(out_dir)
+    check_frozen = last == "complete" or (last is None and not is_partial)
     ds.persona = persona_rec  # task 3.6: the persona in the teacher_prompt rows
     if ds.mix.get("empty_sources"):
         emit("WARNING: " + mix_error_message(ds.mix["empty_sources"], ds.mix["available"]))
@@ -754,6 +759,7 @@ def build_dataset(
         metrics[f"stage.{st.stage}.out"] = float(st.n_out)
     manifest["build"] = {
         "scored": scored,
+        "review": dict(sorted(fmt_rep.review.items())) if reviewer is not None else None,
         "score_model": cfg.score.judge.model if scored else None,
         "score_backend": score_rep.backend if scored else None,
         "score_cli_version": (score_rep.cli_version or None) if scored else None,

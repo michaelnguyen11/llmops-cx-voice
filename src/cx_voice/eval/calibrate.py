@@ -1392,18 +1392,21 @@ def _run(
     hl_sha = select_l2.system_sha256(spec.system)
     store_path, store = _open_store(opts, settings, spec, judge.backend)
     primary = labels.primary
+    if tracker is None:
+        from cx_voice.common.tracking import Tracker
+
+        tracker = Tracker(settings)
+    tracker.check_server()
+    backend = trace_backend or _default_backend(settings, tracker)
+    if store is not None:
+        items = [it for row in primary for it in (judge_items(row) or {}).values()]
+        store.recover_traces(items, backend, log)
     first = read_verdicts(primary, store)
     needed = sum(first.missing.values())
     log(
         f"calibrate: {len(primary)} pairs, {sum(first.backends.values())} stored verdicts, "
         f"{needed} missing in {store_path}" + (" (store absent)" if store is None else "")
     )
-
-    if tracker is None:
-        from cx_voice.common.tracking import Tracker
-
-        tracker = Tracker(settings)
-    tracker.check_server()
     sha8 = labels.sha256[:8]
     version_tag, versions = _version_tag(primary)
     tags = {
@@ -1427,7 +1430,7 @@ def _run(
     try:
         return _finish(
             settings, opts, log, judge, tracker, run_id, labels, spec, hl_sha, store_path,
-            store, first, needed, scorer_factory, trace_backend, resamples, versions, version_tag,
+            store, first, needed, scorer_factory, backend, resamples, versions, version_tag,
         )  # fmt: skip
     except BaseException:
         with suppress(Exception):  # never mask the original error
@@ -1458,7 +1461,7 @@ def _finish(
     first: Read,
     needed: int,
     scorer_factory: gate_l2.ScorerFactory | None,
-    trace_backend: TraceBackend | None,
+    backend: TraceBackend,
     resamples: int,
     versions: Mapping[str, int],
     version_tag: str,
@@ -1484,10 +1487,9 @@ def _finish(
             _Deps(settings, tracker),  # type: ignore[arg-type]
             judge,
         )
-        backend = trace_backend or _default_backend(settings, tracker)
         log(f"calibrate: up to {opts.allow_judge_calls} judge calls for {needed} missing orders")
         with backend(run_id) as raw:
-            sink = gate_l2.RecordingSink(raw)
+            sink = gate_l2.RecordingSink(raw, run_id)
             store.confirmed = sink.ids
             observer = JudgeObserver(
                 model=spec.model, backend=judge.backend, rubric_sha=hl_sha, sample=1.0,
@@ -1501,6 +1503,7 @@ def _finish(
                     log,
                 )  # fmt: skip
             finally:
+                store.save_pending(sink)
                 sink.confirm()
                 store.save_traced(sink.ids)
         # Re-read from disk: what the next run will find.
@@ -1592,6 +1595,7 @@ def _finish(
         **{k: stats[k] for k in ("n_pairs", "n_missing")},
         "n_untraced": untraced,
         "missing_by_reason": dict(sorted(read.missing.items())),
+        "missing_pairs": sorted(pid for pid, r in read.results.items() if r.failed),
         "label_agreement": stats["label_agreement"],
         "judge_vs_labels": stats["judge_vs_labels"],
         "position": stats["position"],

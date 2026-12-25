@@ -6,6 +6,7 @@ No network and no ``claude``: the labellers are fakes.
 from __future__ import annotations
 
 import json
+import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -119,14 +120,17 @@ class Factory:
 class Sink:
     def __init__(self, fail: bool = False) -> None:
         self.n, self.fail = 0, fail
+        self.server: set[str] = set()
 
-    def emit(self, name: str, **kw: object) -> None:
+    def emit(self, name: str, **kw: object) -> str:
         if self.fail:
             raise RuntimeError("trace export failed")
         self.n += 1
+        self.server.add(tid := uuid.uuid4().hex)
+        return tid
 
     def on_server(self, trace_ids: dict[str, str]) -> set[str]:
-        return set(trace_ids)
+        return {cid for cid, tid in trace_ids.items() if tid in self.server}
 
 
 def run(
@@ -269,6 +273,63 @@ def test_one_labeller_does_not_vouch_for_the_other(deps: RunDeps) -> None:
     code, out = run(deps, replies_dir(deps), sink=SecondLost())
     assert code == 1 and out["status"] == "incomplete", out
     assert f"{ROWS} labels" in out["error"]
+
+
+def test_labels_whose_look_up_failed_are_found_by_the_next_run(deps: RunDeps) -> None:
+    class Down(Sink):
+        def on_server(self, trace_ids: dict[str, str]) -> set[str]:
+            return set()
+
+    path, sink = replies_dir(deps), Down()
+    code, out = run(deps, path, sink=sink)
+    assert code == 1 and out["status"] == "incomplete", out
+    healthy, factory = Sink(), Factory()
+    healthy.server = sink.server
+    code, out = run(deps, path, sink=healthy, factory=factory, max_calls=0)
+    assert code == 0 and factory.calls == [] and out["pairs"] == 100, out
+
+
+def test_a_labeller_failing_on_a_third_of_the_pairs_writes_no_file(deps: RunDeps) -> None:
+    """A fault of the labeller, not of the pairs: stop, and ask them all again after the reset."""
+    path = replies_dir(deps, n=160)
+    drafts = cl.draw([cl.load_pairs(path)], 150, 10, cl.DEFAULT_SEED)
+    bad = {d.candidate for d in drafts[::3]}
+
+    class Failing(Labeller):
+        def run(self, items: Sequence[JudgeItem], *, mode: str = "batch") -> dict[str, Verdict]:
+            hit = [it for it in items if any(c + "\n" in it.user_text for c in bad)]
+            out = {}
+            for it in hit if self.spec.model == MODELS[0] else []:
+                self.log.append((self.spec.model, it.user_text))
+                v = Verdict(it.custom_id, None, "wrong_model", retryable=True, backend=self.backend)
+                if self.observer is not None:
+                    self.observer.record(it, v, start_ns=0)
+                out[it.custom_id] = v
+            return out | super().run([it for it in items if it.custom_id not in out], mode=mode)
+
+    class FailingFactory(Factory):
+        def __call__(self, spec: JudgeSpec, store: JudgeStore) -> Any:
+            return Failing(spec, store, self.calls, None)
+
+    root = deps.settings.cxv_runs_dir / "calibration"
+    statuses = []
+    for _ in range(cl.MAX_FAILED_RUNS):
+        code, out = run(deps, path, factory=FailingFactory(), n=150, max_calls=400)
+        assert code == 1 and "labels" not in out, out
+        statuses.append(out["status"])
+    assert statuses == ["incomplete", "incomplete", "labeller_fault"]
+    assert f"{len(bad)} of 150 pairs" in out["error"] and "2%" in out["error"]
+    # still stopped, before any call, until the counters are reset
+    factory = Factory()
+    code, out = run(deps, path, factory=factory, n=150, max_calls=400)
+    assert code == 1 and out["status"] == "labeller_fault" and factory.calls == [], out
+    assert not list(root.glob("*.jsonl"))
+    (counters,) = [p for p in root.glob(f"*/{cl.FAILURES_FILE}") if str(p) in out["error"]]
+    counters.unlink()
+    code, out = run(deps, path, factory=factory, n=150, max_calls=400)
+    assert code == 0 and out["pairs"] == 150 and out["excluded"] == 0, out
+    asked_again = sum((d.candidate in bad) for d in drafts)
+    assert len(factory.calls) == asked_again
 
 
 @pytest.mark.parametrize(("reason", "blocks"), [("wrong_model", False), ("timeout", True)])

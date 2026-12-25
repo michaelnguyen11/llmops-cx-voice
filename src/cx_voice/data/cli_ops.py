@@ -18,7 +18,14 @@ import psutil
 from cx_voice.common.config import DataConfig, JudgeBackend, JudgeConfig, load_data_config
 from cx_voice.common.env import Settings, default_redact_workers
 from cx_voice.common.hub import HubClient
-from cx_voice.common.judge import CLI_BACKEND, JudgeError, Scorer, make_client
+from cx_voice.common.judge import (
+    CLI_BACKEND,
+    Judge,
+    JudgeError,
+    JudgeStore,
+    Scorer,
+    make_client,
+)
 from cx_voice.common.judge_cli import (
     ClaudeCliJudge,
     JudgeAuthError,
@@ -45,6 +52,7 @@ from cx_voice.data.publish import PublishRefused, approve, publish
 from cx_voice.data.redact import Analyzer
 from cx_voice.data.resplit import EVAL, TEST
 from cx_voice.data.retrieve import RetrieverError
+from cx_voice.data.review import Reviewer, review_specs
 from cx_voice.data.score import (
     StoredOnlyJudge,
     build_spec,
@@ -224,6 +232,38 @@ def make_stored_scorer(cfg: DataConfig, settings: Settings) -> StoredOnlyJudge:
     The store must already exist under the current name (no legacy copy is made here).
     """
     return make_stored_only_judge(cfg.score, settings.cxv_runs_dir / "score" / score_run_name(cfg))
+
+
+def make_reviewer(
+    cfg: DataConfig,
+    settings: Settings,
+    concurrency: int | None = None,
+    *,
+    stored_only: bool = False,
+) -> Reviewer:
+    """Judges of the strict review; answers are stored under ``$CXV_RUNS_DIR/review/``."""
+    judges: list[Scorer] = []
+    for spec in review_specs(cfg.score):
+        run_dir = settings.cxv_runs_dir / "review" / (STORE_PREFIX + spec.digest())
+        if stored_only:
+            judges.append(StoredOnlyJudge(JudgeStore(run_dir, spec, read_only=True)))
+        elif cfg.score.judge.backend == CLI_BACKEND:
+            judges.append(
+                ClaudeCliJudge(
+                    spec,
+                    store=JudgeStore(run_dir, spec),
+                    concurrency=concurrency or settings.cxv_judge_concurrency,
+                    timeout_s=settings.cxv_claude_timeout_s,
+                    claude=settings.cxv_claude_bin,
+                    require_model=True,
+                )
+            )
+        else:
+            if settings.anthropic_api_key is None:
+                raise PublishRefused("ANTHROPIC_API_KEY is not set; use --judge-backend claude_cli")
+            client = make_client(settings.anthropic_api_key.get_secret_value())
+            judges.append(Judge(client, spec, store=JudgeStore(run_dir, spec)))
+    return Reviewer(*judges)
 
 
 def label_guard(cfg: DataConfig, opts: BuildOptions) -> str | None:
@@ -541,6 +581,11 @@ def _execute(
             if isinstance(scorer, ClaudeCliJudge):  # fail before the long pipeline
                 info = scorer.check_ready()
                 log(f"judge: claude_cli {info.version}, subscription login (no API key used)")
+        reviewer = (
+            None
+            if opts.no_score
+            else make_reviewer(cfg, settings, opts.judge_concurrency, stored_only=opts.stored_only)
+        )
         git = git_state(REPO_ROOT)
         refusal = extra_guard(cfg, analyzer_injected=analyzer is not None)
         if refusal:  # after the other preflight refusals, before the MLflow run and any stage
@@ -582,6 +627,7 @@ def _execute(
             eval_version=opts.eval_version,
             limit=opts.limit,
             scorer=None if opts.no_score else scorer,
+            reviewer=reviewer,
             score_limit=opts.score_limit,
             stored_only=opts.stored_only,
             label_judge=labeller,

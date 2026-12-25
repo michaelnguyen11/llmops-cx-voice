@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import json
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -586,6 +587,50 @@ def test_traced_ids_merge_across_stores_sharing_a_directory(tmp_path: Path) -> N
     fresh = _gate_store(tmp_path / "judge-cp", spec)
     assert fresh.get(JudgeItem("cx", "t")) is None  # content sha differs from "sha"
     assert set(fresh.traced) == {"cx", "cy"}
+
+
+def test_a_pending_trace_counts_only_with_the_server_and_the_same_row(tmp_path: Path) -> None:
+    item, rewritten = JudgeItem("c1", "text"), JudgeItem("c2", "text")
+    server: dict[str, set[str]] = {"run-1": set()}
+
+    class Server:
+        def __init__(self, run_id: str) -> None:
+            self.run_id = run_id
+
+        def emit(self, name: str, **kw: Any) -> str:
+            return "tr-" + str(kw["inputs"]["custom_id"])
+
+        def on_server(self, trace_ids: dict[str, str]) -> set[str]:
+            return {c for c, tid in trace_ids.items() if tid in server[self.run_id]}
+
+    @contextmanager
+    def backend(run_id: str) -> Iterator[Any]:
+        yield Server(run_id)
+
+    store = _store(tmp_path)
+    sink = g.RecordingSink(Server("run-1"), "run-1")
+    for it in (item, rewritten):
+        store.put(it.content_sha, Verdict(it.custom_id, cp()))
+        sink.emit("x", inputs={"custom_id": it.custom_id})
+    store.save_pending(sink)
+    assert sink.confirm() == 2
+    store.save_traced(sink.ids)
+    store.put(rewritten.content_sha, Verdict("c2", cp(correctness=2)))  # not the traced verdict
+
+    def recover(*, read_only: bool = False) -> g.GateJudgeStore:
+        spec = g.build_cp_spec("claude-test")
+        opened = g.GateJudgeStore(tmp_path / "judge-x", spec, BACKEND, read_only=read_only)
+        opened.recover_traces([item, rewritten], backend, lambda _m: None)
+        return opened
+
+    assert recover().get(item) is None  # a saved id alone proves nothing
+    server["run-1"] = {"tr-c1", "tr-c2"}
+    seen = recover(read_only=True)
+    assert seen.get(item) is not None and seen.get(rewritten) is None
+    assert not (tmp_path / "judge-x" / g.TRACED_FILE).exists()  # read-only: nothing written
+    assert recover().get(item) is not None
+    fresh = _store(tmp_path)
+    assert fresh.get(item) is not None and fresh.get(rewritten) is None
 
 
 def test_a_retryable_rejudge_never_vouches_for_a_stale_row(tmp_path: Path) -> None:

@@ -82,3 +82,21 @@ def test_late_traces_are_waited_for_and_errors_find_nothing(
     calls = 0
     monkeypatch.setattr(sink._client, "search_traces", down)
     assert sink.on_server(ids) == set() and calls == 3  # bounded
+
+
+def test_a_failing_page_keeps_the_pages_already_read(
+    sink: judge_trace.MlflowTraceSink, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(judge_trace, "LOOKUP_PAGE", 2)
+    ids = {f"c{i}": emit(sink, f"c{i}") for i in range(5)}
+    real = sink._client.search_traces
+
+    def page_two_fails(**kw: Any) -> Any:
+        if kw["page_token"]:
+            raise ConnectionError("down")
+        return real(**kw)
+
+    monkeypatch.setattr(sink._client, "search_traces", page_two_fails)
+    assert len(sink.on_server(ids)) == 2
+    monkeypatch.setattr(sink._client, "search_traces", real)
+    assert sink.on_server(ids) == set(ids)

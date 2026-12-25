@@ -54,3 +54,13 @@ def _restore_fast_fail_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in FAST_FAIL_ENV:
         monkeypatch.setenv(key, "placeholder")  # records the prior value for the undo
         monkeypatch.delenv(key)
+
+
+@pytest.fixture(autouse=True)
+def _review_passes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``run_build`` never starts ``claude`` for the strict review: every reply passes."""
+    from build_helpers import pass_all_reviewer
+
+    from cx_voice.data import cli_ops
+
+    monkeypatch.setattr(cli_ops, "make_reviewer", lambda *_a, **_k: pass_all_reviewer())
