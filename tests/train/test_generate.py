@@ -416,6 +416,17 @@ def test_misaligned_rows_are_refused(deps: RunDeps, train_run: Path) -> None:
     assert deps.tracker.client.get_run(out["eval_run_id"]).info.status == "FAILED"
 
 
+@pytest.mark.parametrize("bad", [None, 3, ["a"]])
+def test_a_row_without_a_string_response_is_refused(
+    deps: RunDeps, train_run: Path, bad: object
+) -> None:
+    out = submit(deps)
+    finish_job(deps, train_run, out["job_id"])
+    write_replies(train_run, ["a", bad, "c"])  # type: ignore[list-item]
+    code, res = gen.generate(deps, opts(score_only=True), lambda _m: None, fake_backend(FakeSink()))
+    assert code == 3 and "row 2" in res["error"] and "no string `response`" in res["error"]
+
+
 def test_score_only_checks_the_run_id_pattern(deps: RunDeps) -> None:
     code, out = gen.generate(deps, gen.GenOptions("../x", score_only=True), lambda _m: None)
     assert code == 3 and "not a train run id" in out["error"]

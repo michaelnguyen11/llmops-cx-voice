@@ -27,7 +27,7 @@ Set `CXV_SESSION`, `CXV_TASK`, `CXV_PR` so the gate run is tagged.
 
 - 0: all checks passed. The JSON has `version`, `gate_run_id` and `rerun_of` (the previous gate run when this was a rerun, else `null`). Alias `candidate` points at the version.
 - 2: a check failed (`decision` lists them). The gate run `gate-C` records it (`cxv.gate.pass=false`); nothing is registered.
-- 3: refused. A refusal from the decision (checks not evaluated, such as a missing IFEval result, an incomplete L2 or a `null` brand-swap gate) logs a gate run (`cxv.gate.status=refused`, reasons in `cxv.gate.reasons`). A refusal of the precondition or of evidence that belongs to another model or rule (the message names it) logs no gate run. Fix the input and re-run.
+- 3: refused. A refusal from the decision (checks not evaluated, such as empty replies in a hard-limit check, a missing IFEval result, an incomplete L2 or a `null` brand-swap gate) logs a gate run (`cxv.gate.status=refused`, reasons in `cxv.gate.reasons`). A refusal of the precondition or of evidence that belongs to another model or rule (the message names it) logs no gate run. Fix the input and re-run.
 - 1: error (unreadable file, tracking failure).
 
 Typer usage errors (a missing flag) also exit 2.

@@ -17,6 +17,11 @@ LOG = "```\n2024-01-02T10:11:12 E NETWORK connection refused on the primary node
         "I raised the timeout but the import still stops halfway.",
         "Thanks, that worked. But why does the second node need it too?",
         "I need a way to run this without the plugin.",
+        "I am not able to view the site at all once my browser points to that page.",
+        "We're not able to log in since the update.",
+        "We weren't able to log in with the new account.",
+        "I have tried to replace the internal version with the new one, but no luck.",
+        "Yes, and I also re-indexed and flushed all caches. It changed nothing.",
         f"We get the following error on every start:\n{LOG}\nWhat does it mean?",
     ],
 )

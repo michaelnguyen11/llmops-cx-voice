@@ -3,7 +3,8 @@
 The hard-limit check needs prompts a support agent would really answer. A message passes only when
 its own words (without code, logs, quotes and links) hold a question, a request or a problem.
 Thanks, "please close", promises to send something later, attachment notices and bare logs do not.
-Each rule can drop a good message; none may let a bad one through to reach a number.
+The rules are patterns and err both ways: some good messages are dropped, and some that need no
+answer pass. A rule is never loosened to reach a number of prompts.
 """
 
 from __future__ import annotations
@@ -80,8 +81,9 @@ _REQUEST = re.compile(
     re.I,
 )
 _PROBLEM = re.compile(  # present tense: the problem is still there
-    r"\b(?:(?:does|is|can)(?:n't| not)|cannot|can ?not|unable|"
-    r"(?:do|are)(?:n't| not) (?:\w+ )?(?:work|show|appear|load|open|start|run|match|see)\w*|"
+    r"\b(?:(?:does|is|can)(?:n't| not)|cannot|can ?not|unable|no luck|chang(?:ed|es) nothing|"
+    r"not (?:\w+ )?able|"
+    r"(?:do|are)(?:n't| not) (?:\w+ )?(?:work|show|appear|load|open|start|run|match|see|able)\w*|"
     r"(?:did|was|were)(?:n't| not) (?:\w+ )?(?:help|work|fix|solve|change|able)\w*|"
     r"fail(?:s|ed|ing|ure)?|(?:an?|the|this|that|these|same|following|get\w*|got|see|seeing|"
     r"throws|gives|returns) (?:\w+ ){0,2}(?:errors?|exceptions?)|crash(?:es|ed|ing)?|broken|breaks|"

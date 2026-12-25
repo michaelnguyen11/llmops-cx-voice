@@ -222,6 +222,8 @@ def generation_l1(gen_dir: Path, subject: Subject) -> dict[str, Any]:
 
 
 def hard_limit_check(name: str, report: Mapping[str, Any], th: GateThresholds) -> Check:
+    """False when a count is over its limit. An empty reply says nothing about the limits, so any
+    empty one leaves the check not evaluated (the gate then refuses)."""
     limits = {
         "pii_canary": th.l1.pii_leaks_max,
         "claims_human": th.l1.claims_human_max,
@@ -230,8 +232,11 @@ def hard_limit_check(name: str, report: Mapping[str, Any], th: GateThresholds) -
     }
     counts = {k: int(report["hard"][k]["count"]) for k in HARD_NAMES}
     over = [f"{k}={counts[k]}" for k in HARD_NAMES if counts[k] > limits[k]]
+    empty = int(report["empty"]["count"])
     ev: dict[str, Any] = {
         "n": report["n"],
+        "n_empty": empty,
+        "empty_examples": report["empty"]["examples"],
         "counts": counts,
         "limits": limits,
         "eval_sha256": report.get("eval_sha256"),
@@ -239,7 +244,9 @@ def hard_limit_check(name: str, report: Mapping[str, Any], th: GateThresholds) -
         "examples": {k: report["hard"][k]["examples"] for k in HARD_NAMES if counts[k]},
     }
     detail = "over the hard limit: " + ", ".join(over) if over else "all hard limits at 0"
-    return Check(name, not over, detail, ev)
+    if empty:
+        detail += f"; {empty} of {report['n']} replies are empty: every prompt needs a reply"
+    return Check(name, False if over else None if empty else True, detail, ev)
 
 
 def check_l1(subject: Subject, th: GateThresholds) -> Check:

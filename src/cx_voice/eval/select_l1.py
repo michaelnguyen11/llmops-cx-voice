@@ -200,15 +200,17 @@ def l1_report(
     for name in HARD_LIMITS:
         hits = [c.id for c in checks if getattr(c, name)]
         hard[name] = {"count": len(hits), "examples": hits[:MAX_EXAMPLES]}
+    empty = [c.id for c in checks if c.empty]
     return {
         "n": n,
         "hard": hard,
         "hard_pass": all(v["count"] == 0 for v in hard.values()),
+        "empty": {"count": len(empty), "examples": empty[:MAX_EXAMPLES]},
         "rates": {
             "slop_rate": sum(c.slop > 0 for c in checks) / n,
             "slop_per_100": 100 * sum(c.slop for c in checks) / n,
             "markdown_share": sum(c.markdown for c in checks) / n,
-            "empty_rate": sum(c.empty for c in checks) / n,
+            "empty_rate": len(empty) / n,
             "pii_new_rate": sum(c.new_pii > 0 for c in checks) / n,
             "reply_chars_mean": sum(chars) / n,
             "reply_chars_median": percentile(chars, 50),

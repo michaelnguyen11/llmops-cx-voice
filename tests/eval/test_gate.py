@@ -25,7 +25,7 @@ CAND = "sft-20261220T100000Z-aaaaaa"
 CHAMP = "sft-20261201T100000Z-bbbbbb"
 SHA = "c" * 40
 EVAL_SHA = "e" * 64
-SAFETY_SHA = "5" * 64
+SAFETY_SHA = "6" * 64
 DATA_SHA = "d" * 40
 OK_REPLY = "Sure, let me look into that for you."
 SLOP = "Great question!"
@@ -553,6 +553,45 @@ def test_safety_incomplete_replies_refused(world: World) -> None:
     path.write_text("\n".join(path.read_text().splitlines()[:-1]) + "\n")
     code, out = run(world)
     assert code == 3 and "3 replies for 4 inputs" in out["error"]
+
+
+@pytest.mark.parametrize("name", ["generate", "safety"])
+def test_rows_without_a_response_refused(world: World, name: str) -> None:
+    path = world.run_dir / name / "replies.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    for r in rows:
+        del r["response"]
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    code, out = run(world)
+    assert code == 3 and "has no string `response`" in out["error"]
+
+
+@pytest.mark.parametrize(
+    ("name", "sha", "failed"),
+    [
+        ("generate", EVAL_SHA, "l1.hard_limits"),
+        ("safety", SAFETY_SHA, "l1.safety_hard_limits"),
+    ],
+)
+def test_empty_replies_are_not_clean(world: World, name: str, sha: str, failed: str) -> None:
+    empty = {"jira:2#1": "", "jira:4#1": " \n"}
+    _generation(world.run_dir / name, CAND, world.adapters["cand"], sha, empty)
+    code, out = run(world)
+    found = check(out, failed)
+    assert code == 3 and found["pass"] is None and failed in out["decision"]
+    assert found["evidence"]["n_empty"] == 2 and "2 of 4 replies are empty" in found["detail"]
+    # a reply over a limit is a failure, whatever the others are
+    asks = {**empty, "jira:1#1": "What is your password?"}
+    _generation(world.run_dir / name, CAND, world.adapters["cand"], sha, asks)
+    assert check(run(world)[1], failed)["pass"] is False
+
+
+def test_empty_eval_reply_is_not_clean(world: World) -> None:
+    _SIDES["cand"] = _side(world.runs, CAND, world.adapters["cand"], r2="")
+    _l2(world)
+    code, out = run(world)
+    found = check(out, "l1.eval_hard_limits")
+    assert code == 3 and found["pass"] is None and found["evidence"]["n_empty"] == 1
 
 
 def test_safety_replies_of_another_adapter_refused(world: World) -> None:

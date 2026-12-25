@@ -718,7 +718,9 @@ def read_replies(path: Path, items: list[dict[str, Any]]) -> list[str]:
     """The ``response`` of every ``swift infer`` result row, in input order, without the echoed
     non-thinking prefix (``NON_THINKING_PREFIX``). Refuses unless there
     are exactly ``len(items)`` rows and each row's messages start with the item's context
-    (role and content), so a dropped or reordered row can never pair a reply with the wrong item."""
+    (role and content), so a dropped or reordered row can never pair a reply with the wrong item,
+    and a string ``response``. An empty string is a reply the model gave: it is returned, and
+    counted by the caller."""
     if not path.is_file():
         raise Refused(f"{path} not found: the job left no replies")
     out: list[str] = []
@@ -733,7 +735,9 @@ def read_replies(path: Path, items: list[dict[str, Any]]) -> list[str]:
         if not isinstance(msgs, list) or _pairs(msgs)[: len(want)] != want:
             raise Refused(f"{path} row {index + 1} does not match input {item['id']}: misaligned")
         resp = row.get("response")
-        out.append(strip_non_thinking_prefix(resp) if isinstance(resp, str) else "")
+        if not isinstance(resp, str):
+            raise Refused(f"{path} row {index + 1} ({item['id']}) has no string `response`")
+        out.append(strip_non_thinking_prefix(resp))
     return out
 
 
