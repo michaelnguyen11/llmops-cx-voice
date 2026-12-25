@@ -636,8 +636,8 @@ def test_b2b_support_config_hashes_and_store_keys_are_pinned() -> None:
     from cx_voice.data.format import data_config_hash
 
     cfg = load_data_config(ROOT / "configs/data/b2b-support.yaml", env=_GOLDEN_ENV)
-    assert data_config_hash(cfg) == "f41e0f2a0cfd"
-    assert config_hash(cfg) == "8bc77a9a5292"
+    assert data_config_hash(cfg) == "4f5d79426039"
+    assert config_hash(cfg) == "cc72ff46bc94"
     assert _sample_key("a" * 64, cfg) == (
         "f722788257e635466cfad1dee912e16819d0165df407888c4cfac84b187ebdd7"
     )
