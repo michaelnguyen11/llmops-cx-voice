@@ -257,7 +257,11 @@ _UPLOADS = re.compile(
     r"|\buploader\b|\bto the portal\b",
     re.I,
 )
-_REPRO = r"(?:reproduc(?:e|ed|ing|tion)|replicat(?:e|ed|ing)|repro(?:'d|ed)?)\b"
+_REPRO = (
+    r"(?:(?:reproduc(?:e|ed|ing|tion)|replicat(?:e|ed|ing)|repro(?:'d|ed)?)\b"
+    r"|recreat(?:e|ed|ing) (?:it|this|that|(?:the|your) (?:\w+ )?"
+    r"(?:issue|problem|bug|error|behaviou?r|situation|scenario|crash))\b)"
+)
 _SUBJ = r"\b(?:i|we)"
 _SUBJ_REPRO = (  # not "so we can reproduce it", "how we could replicate this", "if we can …"
     r"(?-i:(?<!\bso ))(?<!\bso that )(?<!\bhow )(?<!\bif )(?<!\bbefore )(?<!\buntil )(?<!\bonce )"
@@ -275,20 +279,29 @@ _ADVERBS = (
 )
 _TRY = (  # what staff do with the product or the customer's files
     r"(?:tested|tried|retested|attempted|verified|ran|re-?ran|installed|downloaded|attached|"
-    r"uploaded|investigated|debugged|looked into|set up|put together)"
+    r"uploaded|investigated|debugged|looked into|set up|put together|tracked (?:it |this )?down|"
+    r"double[- ]checked|confirmed|"
+    r"checked (?!(?:your|the (?:\w+ )?(?:logs?|files?|output|trace))\b)|"
+    r"identified (?:the|this|a|an) (?:\w+ )?(?:issue|problem|bug|cause)|"
+    r"asked (?:our|the|my|someone|one of))"
 )
 _WORK = (
     r"(?:investigating|looking into|working (?:on|to|towards?)|testing|debugging|fixing|"
-    r"trying to (?:find|fix|figure|get|track|trace)|running (?!into\b))"
+    r"trying to (?:find|fix|figure|get|track|trace)|running (?!into\b)|double[- ]checking|"
+    r"looking at (?:it|this|that)\b|looking to (?:\w+ly )?(?:add|do|release|fix|improve|make)|"
+    r"taking an?(?:other)? (?:\w+ )?look|continuing to (?:investigate|look|work)|attaching|"
+    r"pushing (?:a|the|this)|(?:planning|hoping) to (?:release|issue|add|fix|ship|roll|do|make)|"
+    r"getting (?:this|the same|that)|not seeing (?:this|the same|that|any such))"
 )
 _DO = (
     r"(?:investigate|look|(?:take|have) an?(?:other)? (?:\w+ )?look|"
     r"check|double[- ]check|test|try|see (?:if|what|whether)|debug|figure out|"
-    r"dig|run (?!into\b)|work on|fix|address|patch|backport|implement|release|ship|add|"
+    r"dig|create|pick (?:this|it) (?:\w+ )?up|have another go|reach out|"
+    r"discuss|run (?!into\b)|work on|fix|address|patch|backport|implement|release|ship|add|"
     r"update|improve|correct|provide|publish|post|attach|report back|follow up|get back to you|"
     r"let you know|keep you|give you an update|give (?:it|this) a look|"
     r"get to (?:fixing|investigating)|further investigate|(?:push|commit) a fix|ask to have|"
-    r"get (?:this|that|it|the \w+|these|those) (?:\w+ )?(?:fixed|updated)|"
+    r"get (?:this|that|it|the \w+|these|those) (?:\w+ )?(?:fixed|updated|sorted)|"
     r"make (?:a|the|this|that|sure|some)|have (?:a|an|the|this|that|it) (?:\w+ )?"
     r"(?:fix|fixed|update|release))\b"
 )
@@ -296,25 +309,46 @@ _HANDS_ON = re.compile(
     # "I can't reproduce this", "we've been able to replicate it", "I had trouble reproducing it"
     rf"{_SUBJ_REPRO}{_STATE} {_TO_REPRO}{_REPRO}"
     # "Cannot reproduce with 2.6", "unable to reproduce": the same without a subject
-    rf"|{_LINE}(?:(?:can ?not|can't|could ?n[o']t|unable to|not able to|was able to|still) )+"
-    rf"{_REPRO}"
+    rf"|{_LINE}(?:(?:can ?not|can't|could ?n[o']t|not able to|was able to|still) )+{_REPRO}"
+    rf"|(?<!\byou are )(?<!\byou're )(?<!\bare you )(?<!\byou were )\bunable to {_REPRO}"
+    # "Will take a look", "Looking into this", "Tested on 3.4"
+    rf"|{_LINE}(?:will (?:continue to )?(?:take a|have a|look|check|investigate|fix|test|try)\b|"
+    r"taking a (?:\w+ )?look(?! at)|looking into (?:it|this)|investigating|testing (?:this|it)|tested)\b"
     # "I tested this on 3.4", "we tried your script"
     rf"|{_SUBJ}(?:'ve| have)? {_ADVERBS}{_TRY}\b"
-    r"|\b(?:in|from|during) (?:my|our) (?:own |local |quick |initial |internal )*"
-    r"(?:tests?|testing|environment|investigations?)\b"
+    r"|\b(?:in|from|during|with) (?:(?:my|our) )?(?:(?:own|local|quick|initial|internal) )*"
+    r"(?:(?<=my )tests?|(?<=our )tests?|(?<=my )environment|(?<=our )environment|"
+    r"(?<=(?:.my|our|cal|ick|ial|nal) )testing)\b"
+    r"|\bfrom (?:my|our) (?:\w+ )?investigations?\b"
+    # "I was able to run it", "I wasn't able to see this behaviour", "we don't see this locally"
+    rf"|{_SUBJ}(?:'m| am|'re| are| was| were)(?:n't| not)? {_ADVERBS}able to "
+    r"(?:successfully )?(?:run|install|connect|compile|build|clone|get|scroll|toggle|use|start|"
+    r"execute|observe|verify|confirm|upload|download|log ?in|create|trigger)\b"
+    rf"|{_SUBJ}(?:'m| am|'re| are| was| were)(?:n't| not)? {_ADVERBS}(?:un)?able to "
+    r"see (?:this|the|that|your|any) (?:same )?(?:behaviou?r|issue|problem|error)"
+    rf"|{_SUBJ_REPRO}\b(?! (?:need|want))(?:(?!\b(?:you|your|recommend|suggest)\b)"
+    r"[^.!?\n]){0,60}\blocally\b(?! \w+ed\b)"
+    # "the dev team is investigating"
+    r"|(?<!\byour )(?<!\byour dev )\b(?:team|teams|engineers?|developers?|devs|"
+    r"colleagues?)(?: here)?"
+    rf"(?:'s| is| are| will| have been| has been) {_ADVERBS}(?:be )?(?:{_WORK}|"
+    r"(?:look|investigate|fix|review|check|get back|follow up|reach out)\b)"
     r"|\b(?:on|in) my (?:own |local )*(?:machine|laptop|computer|instance|system|setup|box)\b"
-    r"|\b(?:work(?:s|ed|ing)|(?:does ?n[o']t|not) reproduc(?:e|ible)) (?:\w+ ){0,2}"
-    r"(?:for me|here|on my end)\b"
+    r"|\b(?:work(?:s|ed|ing)|(?:does ?n[o']t|not) (?:reproduc(?:e|ible)|fail|happen)) (?:\w+ ){0,2}"
+    r"(?:for me|on my end)\b"
+    r"|\bwork(?:s|ed|ing) (?:just )?(?:fine|ok(?:ay)?|well|correctly|perfectly|as expected) here\b"
     # "we're looking into this"
     rf"|{_SUBJ}(?:'m| am|'re| are|'ve been| have been) {_ADVERBS}{_WORK}"
     # "I'll take a look", "we'll fix this in the next release"
     rf"|(?:{_SUBJ}(?:'ll| will|'m going to| am going to|'re going to| are going to))"
     rf" (?:(?:also|just|now|then|probably|definitely|certainly|likely|still|soon|be|go|and|"
-    rf"try and|try to|need to|have to|continue to|start) )*(?:{_DO}|{_WORK}|{_REPRO}"
+    rf"try and|try to|need to|have to|continue to|be happy to|be glad to|start) )*"
+    rf"(?:{_DO}|{_WORK}|{_REPRO}"
     r"|(?:adding|updating|releasing|addressing|implementing|providing)\b)"
     # "let me check", not "let me provide the steps" or "let me know"
     r"|\blet me (?:(?:also|just|first|go|try and|try to) )*(?:check|double[- ]check|test|try|look|"
-    rf"(?:take|have) an?(?:other)? (?:\w+ )?look|investigate|dig|figure out|see if|{_REPRO})",
+    rf"(?:take|have) an?(?:other)? (?:\w+ )?look|investigate|dig|figure out|"
+    rf"see if (?!i can help)|{_REPRO})",
     re.I,
 )
 _FENCE = re.compile(r"```.*?(?:```|\Z)|^>.*?$", re.S | re.M)

@@ -980,15 +980,18 @@ def _drop_bad_eval_items(ds: FormattedDataset, rep: FormatReport) -> None:
     """Drop ``voice`` eval items that training already contains or that ask for a secret.
 
     One problem is often reported twice (the Cloud and Server trackers of a product). An item is a
-    copy when its reply is a training target, or when at least ``COPY_SHARE`` of its word runs are
-    in one training conversation. Runs shared by more than ``COPY_COMMON`` conversations are
-    boilerplate and do not count. Counted ``skipped["eval_training_copy"]`` and
-    ``skipped["eval_secret_ask"]``.
+    copy when its reply is a training target, or when at least ``COPY_SHARE`` of the word runs of
+    its context are in one training conversation (``sft/train`` or ``opsd/voice``). Runs shared by
+    more than ``COPY_COMMON`` conversations are boilerplate and do not count. Counted
+    ``skipped["eval_training_copy"]`` and ``skipped["eval_secret_ask"]``.
     """
     targets = {(r.messages[-1].content or "").strip() for r in ds.sft_train}
-    longest: dict[str, SFTRow] = {}
-    for row in ds.sft_train:  # rows of a conversation are in turn order: the last holds the most
-        longest[row.id.rsplit("#", 1)[0]] = row
+    longest: dict[str, SFTRow | OPSDRow] = {}
+    rows: list[SFTRow | OPSDRow] = [*ds.sft_train, *ds.opsd_voice]
+    for row in rows:
+        conv_id = row.id.rsplit("#", 1)[0]
+        if conv_id not in longest or len(row.messages) > len(longest[conv_id].messages):
+            longest[conv_id] = row
     seen_in: dict[int, set[str]] = {}
     for conv_id, row in longest.items():
         for run in _word_runs(row.messages):
