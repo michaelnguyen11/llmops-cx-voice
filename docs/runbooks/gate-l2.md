@@ -110,11 +110,9 @@ creating an MLflow run until `--extra-calls` covers the shortfall.
   records each verdict the gate run itself wrote (id and the fingerprint of that verdict) once
   the trace sink accepted its export, merged under `traced.json.lock`; a traced retryable
   failure never vouches for an older row. Any other row is a miss and is judged again (counted
-  against the ledger ceiling): a row of another backend or of none, a verdict whose trace export
-  failed, and **every verdict `cxv eval calibrate` writes into the gate store** (it stores
-  through a plain `JudgeStore` and records no trace there). Calibrate verdicts are therefore
-  never reused by the gate; giving calibrate its own store path is a follow-up (dedupe with
-  `calibrate.py`'s gate-store helpers). Never copy verdicts in from `eval-select/` or a data
+  against the ledger ceiling): a row of another backend or of none, or a verdict whose trace
+  export failed. `cxv eval calibrate` has its own store and ledger under `$CXV_RUNS_DIR/calibration/`;
+  the gate never reads it. Never copy verdicts in from `eval-select/` or a data
   scoring store. A polluted store shows as a `WARNING` line and
   `usage.totals.skipped_foreign_backend` > 0 in the report.
 - Call ledger: `$CXV_RUNS_DIR/eval-gate/calls.json`, key
@@ -122,9 +120,8 @@ creating an MLflow run until `--extra-calls` covers the shortfall.
   digests): `ceil(1.1 x 3 x N)` real calls per judged side and judge across runs. A rubric or
   judge model change starts a new key with a fresh allowance; the same judge keeps its count.
   The ledger flock is held for the whole judging of a side (minutes to hours): any other gate run exits 1 with "another judge run holds the
-  call ledger" meanwhile. Wait and re-run. (`cxv eval select` uses its own `eval-select/`
-  ledger and does not contend; `cxv eval calibrate` judging into the gate store uses this same
-  `calls.json` and lock, so it does.)
+  call ledger" meanwhile. Wait and re-run. (`cxv eval select` and
+  `cxv eval calibrate` have their own ledgers and do not contend.)
 - Untraced verdicts: when a trace export fails, the verdicts stored without a trace are not in
   `traced.json`, so the next run judges and traces them again. Those calls count against the
   side's ledger ceiling like any other: if they pass it, see "Recovery past the ledger ceiling".

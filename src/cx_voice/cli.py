@@ -749,16 +749,17 @@ def eval_calibrate(
     store: Annotated[
         Path | None,
         typer.Option(
-            help="Judge store to read, read-only (e.g. an eval-select judge store). Default: the "
-            "gate store $CXV_RUNS_DIR/eval-gate/judge-<digest>/"
+            help="Judge store to read, read-only (e.g. the gate's eval-gate/judge-<digest>/). Only "
+            "verdicts its traced.json records count. Default: the calibration store "
+            "$CXV_RUNS_DIR/calibration/judge-<digest>/"
         ),
     ] = None,
     allow_judge_calls: Annotated[
         int,
         typer.Option(
             min=0,
-            help="Real judge calls this run may make for missing verdicts (gate store only). "
-            "Default 0: no call, missing verdicts are reported",
+            help="Real judge calls this run may make for missing or untraced verdicts "
+            "(calibration store only). Default 0: no call, missing verdicts are reported",
         ),
     ] = 0,
     out_dir: Annotated[

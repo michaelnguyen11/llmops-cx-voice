@@ -255,10 +255,10 @@ class GateJudgeStore(JudgeStore):
     Positive read guard (orchestrator ruling 2026-12-22): :meth:`get` returns a stored verdict
     only when ``traced.json`` records it (its id with the fingerprint of the exact stored row,
     :func:`verdict_fingerprint`) and its backend is the store's. Anything else
-    (a verdict ``cxv eval calibrate`` or any plain :class:`JudgeStore` wrote into this
-    directory, one whose trace export failed, a row of another backend or of none, a row
-    rewritten after it was traced) is a miss: judged again, traced, and counted against the
-    side's ledger ceiling like any other new call. :meth:`put` refuses another backend.
+    (a verdict any plain :class:`JudgeStore` wrote into this directory, one whose trace export
+    failed, a row of another backend or of none, a row rewritten after it was traced) is a miss:
+    judged again, traced, and counted against the side's ledger ceiling like any other new call.
+    :meth:`put` refuses another backend.
 
     ``traced.json`` (``{custom_id: fingerprint}``) is written only after the trace sink
     accepted the export (:class:`RecordingSink`), re-read and merged under an exclusive

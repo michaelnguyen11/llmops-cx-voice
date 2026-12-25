@@ -228,6 +228,7 @@ def _cal_doc(**over: Any) -> dict[str, Any]:
         "judge": {"backends": {"claude_cli": 200}},
         "n_pairs": 100,
         "n_missing": 0,
+        "n_untraced": 0,
         "label_agreement": {"alpha": 0.7, "ceiling_limited": False},
         "labels": {
             "kind": "ai",
@@ -1041,14 +1042,14 @@ def test_calibration_complete_tag_absent_refused(world: World) -> None:
     assert code == 3 and "complete" in out["error"]
 
 
-@pytest.mark.parametrize("over", [{"n_missing": 1}, {"n_pairs": 99}])
+@pytest.mark.parametrize("over", [{"n_missing": 1}, {"n_pairs": 99}, {"n_untraced": 1}])
 def test_calibration_counts_refused(world: World, over: dict[str, Any]) -> None:
     _cal(world, _cal_doc(**over))
     code, _ = run(world)
     assert code == 3
 
 
-@pytest.mark.parametrize("key", ["n_missing", "n_pairs"])
+@pytest.mark.parametrize("key", ["n_missing", "n_pairs", "n_untraced"])
 def test_calibration_counts_are_required(world: World, key: str) -> None:
     doc = _cal_doc()
     del doc[key]

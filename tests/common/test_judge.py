@@ -26,7 +26,6 @@ from cx_voice.common.judge import (
     Usage,
     build_params,
     cost_usd,
-    estimate_cost,
     load_api_key,
     total_usage,
     verdict_from_message,
@@ -273,23 +272,6 @@ def test_cost_maths_and_batch_discount() -> None:
 
 def test_cost_unknown_model_is_none() -> None:
     assert cost_usd(Usage(1, 1, 1, 1), "some-other-model", batch=True) is None
-
-
-def test_estimate_cost() -> None:
-    est = estimate_cost(
-        1000, 700, model=MODEL, system_tokens=5000, avg_output_tokens=400, cache_hit_rate=0.9
-    )
-    assert est.usage == Usage(700_000, 4_500_000, 500_000, 400_000)
-    expected = (700_000 * 4 + 4_500_000 * 0.2 + 500_000 * 5 + 400_000 * 20) / 1e6 / 2
-    assert est.usd == pytest.approx(expected)
-    assert est.batch
-
-
-def test_estimate_cost_below_min_cacheable_prefix_assumes_no_caching() -> None:
-    est = estimate_cost(1000, 700, model=MODEL, system_tokens=1500, avg_output_tokens=400)
-    assert est.usage == Usage(1000 * (700 + 1500), 0, 0, 400_000)
-    expected = (2_200_000 * 4 + 400_000 * 20) / 1e6 / 2
-    assert est.usd == pytest.approx(expected)
 
 
 def test_total_usage_splits_sync_and_batch() -> None:

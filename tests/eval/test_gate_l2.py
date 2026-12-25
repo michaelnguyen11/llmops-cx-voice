@@ -205,8 +205,8 @@ def test_gate_store_serves_a_verdict_only_once_traced(tmp_path: Path) -> None:
 
 
 def test_a_plain_store_verdict_is_a_miss_until_a_gate_run_traces_it(tmp_path: Path) -> None:
-    """What ``cxv eval calibrate`` writes into the gate store (a plain JudgeStore, no
-    trace record) is never reused by the gate; once a gate run judges and traces the item
+    """What a plain JudgeStore writes into the gate store (no trace record) is never reused by
+    the gate; once a gate run judges and traces the item
     it is a hit. A row rewritten after it was traced is a miss again."""
     from cx_voice.common.judge import JudgeStore
 
