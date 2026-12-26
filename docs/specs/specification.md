@@ -70,7 +70,7 @@ JSONL rows pushed to the dataset repo. Training files use **ms-swift's dataset f
 | Field | Type | Notes |
 |---|---|---|
 | `conversation_id`* | string | `<source>:<original id>` (`^[a-z0-9_]+:.+$`); the prefix must equal `source` |
-| `source`* | enum | `xlam`, `bitext`, `multidoc2dial` (grounded docs + dialogues, ADR-018), `jira` (public issue-tracker threads between customers and software-vendor staff, from the Public Jira Dataset, CC BY 4.0; task 1.1, owner-approved 2026-12-23), `written` (text written for this project and approved by the owner, not real conversations; no loader; task 1.6, owner-approved 2026-12-24), `feedback`, later `cx`. The retail, social-media and IRC sources are gone (owner decisions 2026-12-23 and 2026-12-25): a row of theirs in an old published dataset or eval set no longer validates |
+| `source`* | enum | `xlam`, `bitext`, `multidoc2dial` (grounded docs + dialogues, ADR-018), `jira` (public issue-tracker threads between customers and software-vendor staff, from the Public Jira Dataset, CC BY 4.0; task 1.1, owner-approved 2026-12-23), `written` (text written for this project and approved by the owner, not real conversations; no loader; task 1.6, owner-approved 2026-12-24), `opswat_docs` (customer messages and replies written by Claude from OPSWAT's public documentation, with the page in the prompt; not real conversations; task 1.6, ADR-023, owner-approved 2026-12-26), `feedback`, later `cx`. The retail, social-media and IRC sources are gone (owner decisions 2026-12-23 and 2026-12-25): a row of theirs in an old published dataset or eval set no longer validates |
 | `license`* | string | SPDX-style id or `unknown` |
 | `turns`* | list | At least one; `{role: customer\|agent\|tool, text, ts?, action?}` |
 | `intent` | string | Optional |
@@ -291,6 +291,7 @@ Fill-ins (`cx_voice.common.prompts.student_system_for(source, meta)`):
 | Source | Brand | Channel |
 |---|---|---|
 | `jira` | `meta.tracker` (set by the jira loader) mapped in `source_context.yaml` (exact match, then case-insensitive) to the vendor: `MongoDB`, `Jira` gives `Atlassian`, `JFrog`, `Sonatype` | a support ticket |
+| `opswat_docs` | `OPSWAT` | web chat (the same text as the served model) |
 | everything else (`multidoc2dial`, `xlam`, `bitext`, ...) | neutral prompt | |
 
 A Jira conversation whose tracker is missing or not in the map gets the **neutral** prompt.
@@ -317,7 +318,7 @@ Which rows use which prompt:
 | | |
 |---|---|
 | Loader | `cx_voice.common.prompts`: `student_system()` (neutral), `brand_template()`, `source_context()` (validated, cached), `student_system_for(source, meta)`, `serving_system()`. `.md` files go through `load_prompt`: leading UTF-8 BOM and all `<!-- ... -->` comments removed (single- or multi-line; a comment filling whole lines goes with its line break), then stripped; an unbalanced `<!--`/`-->` is an error. Standard library and `yaml` only (no `swift`, `vllm`, `trl`, `anthropic`), so data, eval, serve and UAT code can all use it |
-| Hash | `student_system_sha256()`: hex SHA-256 of the canonical JSON (`sort_keys`) of `{neutral text, brand template text, parsed source_context}`. One value per dataset. Comments, BOM, YAML order and quoting do not move it. Current value `419b4785b1570ee256875dc7aeca74b7ee8118d4ab5fe361a8d3f62ecbdcba43`. `neutral_system_sha256()` is the hash of the neutral text alone (`e8e8ea4132f25e02d64446874f79ecdf7f395b5682d2c4dc33276f421f17b1d9`), the `student_system_sha256` of datasets and models built before 2.6 |
+| Hash | `student_system_sha256()`: hex SHA-256 of the canonical JSON (`sort_keys`) of `{neutral text, brand template text, parsed source_context}`. One value per dataset. Comments, BOM, YAML order and quoting do not move it. Current value `db56b3103f956bb405d906cce88d5c661eae2efa0aaed185cc767a1ddf0b5195`. `neutral_system_sha256()` is the hash of the neutral text alone (`e8e8ea4132f25e02d64446874f79ecdf7f395b5682d2c4dc33276f421f17b1d9`), the `student_system_sha256` of datasets and models built before 2.6 |
 | Recorded | `manifest.json` key `student_system_sha256` (format, 1.6): the bundle hash. The grounded build's `grounded/manifest.json` records `neutral_system_sha256()` instead (`variants.py`): grounded rows keep the neutral prompt, so a grounded model is checked and served as `"neutral"`. Eval (4.x) and serve (5.x) log the hash they use with their MLflow run |
 | Mismatch | `check_student_system(expected_sha256)` returns `"brand"` when it equals the bundle hash, `"neutral"` when it equals the legacy neutral hash (a model trained before 2.6: serve and evaluate it with the neutral prompt), and otherwise raises `PromptMismatchError`. `serving_system_for(expected_sha256)` returns `serving_system()` or `student_system()` accordingly. Eval and serve call it with the hash from the model's training dataset manifest before generating; a mismatch is a refusal (exit 3), not a warning |
 

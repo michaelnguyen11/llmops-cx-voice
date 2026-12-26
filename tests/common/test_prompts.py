@@ -30,8 +30,8 @@ from cx_voice.common.prompts import (
 from cx_voice.data.loaders.jira import PROJECTS
 
 BRAND = "You are a customer support agent for {brand}, chatting with a customer on {channel}."
-# The bundle hash. Moved from 15b5f29d... when the retail sources gave way to the Jira vendors.
-BUNDLE_SHA = "419b4785b1570ee256875dc7aeca74b7ee8118d4ab5fe361a8d3f62ecbdcba43"
+# The bundle hash. Last moved from 419b4785... when `opswat_docs` was added (ADR-023).
+BUNDLE_SHA = "db56b3103f956bb405d906cce88d5c661eae2efa0aaed185cc767a1ddf0b5195"
 # The legacy hash of the neutral text alone (models trained before 2.6).
 NEUTRAL_SHA = "e8e8ea4132f25e02d64446874f79ecdf7f395b5682d2c4dc33276f421f17b1d9"
 
@@ -154,6 +154,7 @@ def test_bundle_hash_is_pinned_and_distinct_from_the_neutral_hash() -> None:
         ("jira", {"tracker": "MongoDB"}, "MongoDB on a support ticket"),
         ("jira", {"tracker": "Jira"}, "Atlassian on a support ticket"),
         ("jira", {"tracker": "sonatype"}, "Sonatype on a support ticket"),
+        ("opswat_docs", None, "OPSWAT on web chat"),  # what the served model is told
     ],
 )
 def test_student_system_for_brand_sources(
@@ -195,7 +196,9 @@ def test_render_refuses_unknown_or_missing_placeholders() -> None:
 def test_source_context_yaml_is_valid() -> None:
     ctx = source_context()
     brands = ctx["sources"]["jira"]["brands"]
-    assert set(ctx["sources"]) == {"jira"} and set(brands) == set(PROJECTS)  # every tracker we load
+    assert set(ctx["sources"]) == {"jira", "opswat_docs"}
+    assert ctx["sources"]["opswat_docs"] == ctx["serving"]
+    assert set(brands) == set(PROJECTS)  # every tracker we load
     # the display names the student is told: changing one needs a new dataset vN and eval version
     assert brands == {
         "MongoDB": "MongoDB",

@@ -15,3 +15,4 @@ sources:
       Jira: Atlassian
       JFrog: JFrog
       Sonatype: Sonatype
+  opswat_docs: {brand: OPSWAT, channel: web chat}  # ADR-023; the same text as `serving`
