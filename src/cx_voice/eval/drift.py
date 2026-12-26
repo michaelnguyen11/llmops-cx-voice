@@ -24,7 +24,7 @@ Roadmap step 1, item 3. Three steps, ``python -m cx_voice.eval.drift <step>``:
     ``<dir>/drift-plan.json`` (each name's adapter path, the run dir and its ``resolved.yaml``
     sha256), which ``score`` copies into the report and the MLflow run as lineage. It
     submits nothing: GPU jobs need the owner's go-ahead and go through ``cxv queue``. vLLM gets
-    half the unified memory, ``max_model_len`` 8192 and ``max_lora_rank`` from the run's
+    half the unified memory, ``max_model_len`` 65536 and ``max_lora_rank`` from the run's
     ``lora_rank``.
 
 ``score --input <dir> --replies name=path [--replies ...] --name <report>``
@@ -81,7 +81,10 @@ MAX_NEW_TOKENS = 512
 # (swift/pipelines/infer/infer.py:30-31), so max_lora_rank must cover the adapter's rank
 # (default 16; our configs use 64).
 VLLM_GPU_MEMORY_UTILIZATION = 0.5
-VLLM_MAX_MODEL_LEN = 8192
+# Prompt + reply. One longer prompt fails the whole `swift infer` job (ValueError,
+# swift/infer_engine/infer_engine.py:247). The longest held-out Jira prompts are about 44k tokens
+# (v4 selection set) and 37k (eval-v5). Serving keeps its own limit (configs/serve/serve.yaml).
+VLLM_MAX_MODEL_LEN = 65536
 # No vision tower: Qwen3.5 is multimodal, and with every limit 0 vLLM neither builds nor profiles
 # the vision encoder (its Conv3d is the sm_121 cuDNN problem; docs/runbooks/gb10-notes.md), as in
 # the OPSD configs (args_mixin.py:45).
