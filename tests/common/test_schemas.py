@@ -74,6 +74,21 @@ def test_written_is_a_source() -> None:
     )
 
 
+def test_opswat_docs_is_a_source() -> None:
+    """Replies Claude wrote from OPSWAT's public pages (ADR-023): never under a human source."""
+    row = {
+        "conversation_id": "opswat_docs:q01.1",
+        "source": "opswat_docs",
+        "license": "LicenseRef-opswat-docs-ai-written",
+        "language": "en",
+        "turns": [{"role": "customer", "text": "It loops"}, {"role": "agent", "text": "Relay."}],
+    }
+    assert Conversation.model_validate(row).source == "opswat_docs"
+    assert SFTRow.model_validate(_sft(id="opswat_docs:q01.1#1", source="opswat_docs"))
+    with pytest.raises(ValidationError):
+        Conversation.model_validate({**row, "source": "jira"})  # prefix != source
+
+
 @pytest.mark.parametrize(
     "patch",
     [

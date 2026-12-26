@@ -39,13 +39,16 @@ Source = Literal[
     "multidoc2dial",
     "jira",
     "written",
+    "opswat_docs",
     "feedback",
     "cx",
 ]
 """Data sources (spec 2.1). ``cx`` is real CX data, added after Phase -1. ``multidoc2dial`` is the
 grounded (docs + dialogues) pilot corpus (ADR-018). ``jira`` is public issue-tracker threads
 between customers and software-vendor staff (Public Jira Dataset). ``written`` is text written for
-this project and approved by the owner, not real conversations; it has no loader."""
+this project and approved by the owner, not real conversations; it has no loader. ``opswat_docs``
+is customer messages and replies written by Claude from OPSWAT's public documentation, with the
+page in the prompt (ADR-023); not real conversations either."""
 
 TurnRole = Literal["customer", "agent", "tool"]
 MessageRole = Literal["system", "user", "assistant", "tool", "tool_call"]

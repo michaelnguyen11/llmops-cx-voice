@@ -639,7 +639,7 @@ def test_b2b_support_config_hashes_and_store_keys_are_pinned() -> None:
     assert data_config_hash(cfg) == "8f663643c70e"
     assert config_hash(cfg) == "849f4504a93c"
     assert _sample_key("a" * 64, cfg) == (
-        "f722788257e635466cfad1dee912e16819d0165df407888c4cfac84b187ebdd7"
+        "4ef1a2835129eca2482f1435d67cc5b745e0d78ab79233bb66c729f1446b9699"
     )
     assert score_run_name(cfg) == "judge-d4828ac42a866e8a"
 
