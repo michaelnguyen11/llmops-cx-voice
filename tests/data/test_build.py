@@ -199,13 +199,14 @@ def test_unknown_context_source_warns_once_per_name(
     assert len(msgs) == 2 and "'writen'" in msgs[1]
 
 
-def test_shipped_context_names_only_sources_of_the_configs() -> None:
-    from cx_voice.common.config import load_data_config
+def test_shipped_context_names_only_real_sources() -> None:
+    """A config may leave out a source of the shared yaml; a name that is no source is a typo."""
+    from typing import get_args
 
-    root = Path(__file__).resolve().parents[2]
-    for name in ("b2b-support", "b2b-grounded"):
-        cfg = load_data_config(root / f"configs/data/{name}.yaml", env=ENV)
-        assert build_mod.unknown_context_sources(cfg) == [], name
+    from cx_voice.common.prompts import source_context
+    from cx_voice.common.schemas import Source
+
+    assert set(source_context()["sources"]) <= set(get_args(Source))
 
 
 def test_build_records_unknown_sources_and_leaves_rows_alone(
