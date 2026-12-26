@@ -47,8 +47,8 @@ so are Sonatype's templated repository requests (`OSSRH`).
   with "this project is for bugs only" is lost too. In
   threads the loader kept before this rule, 13.5% of these cuts are longer than 700 characters (25%
   for MongoDB). Links to one article or answer are ignored when matching.
-- **Numbered lists.** Jira writes every item as `#`, so the loader counts them (`1.`, `2.`, `3.`). In
-  builds up to `v6` every item was `1.`, in 586 of 11,711 conversations.
+- **Numbered lists.** Jira writes every item as `#`, so the loader counts them (`1.`, `2.`; sub-items `1.1.`).
+  In builds up to `v6` every item was `1.`, in 586 of 11,711 conversations.
 - **Names are in the text.** The source masks authors, not comment bodies. The loader removes
   greeting and sign-off names; redaction must handle the rest (about 10% of threads still contain a
   word that was greeted as a name in that ticket). The extracted `<tracker>.jsonl` files

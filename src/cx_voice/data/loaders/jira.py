@@ -322,21 +322,19 @@ def _code_block(m: re.Match[str]) -> str:
 
 
 def _number_items(piece: str, counts: list[int]) -> str:
-    """Jira ``#`` items to ``1.``, ``2.``, ``3.`` (``##`` items indented, counted per parent).
-    ``counts`` (the last number at each depth) carries a list on past a code block; text after a
-    blank line ends the list."""
+    """Jira ``#`` items to ``1.``, ``2.``, ``3.`` and ``##`` items to ``1.1.``, ``1.2.`` (cleaning
+    trims indentation). ``counts`` (the last number at each depth) carries a list on past a code
+    block; text after a blank line ends the list."""
     out: list[str] = []
     blank = False
-    for line in piece.split("\n"):
+    for n, line in enumerate(piece.split("\n")):
         if m := _LIST_ITEM.match(line):
-            depth = len(m[1])
-            del counts[depth:]
-            counts.extend([0] * (depth - len(counts)))
-            counts[-1] += 1
-            line = f"{'   ' * (depth - 1)}{counts[-1]}. {line[m.end() :]}"
+            depth = min(len(m[1]), len(counts) + 1)
+            counts[depth - 1 :] = [counts[depth - 1] + 1 if depth <= len(counts) else 1]
+            line = f"{'.'.join(map(str, counts))}. {line[m.end() :]}"
         elif blank and line.strip():
             counts.clear()
-        blank = not line.strip()
+        blank = n > 0 and not line.strip()  # line 0 is the rest of a {code} line
         out.append(line)
     return "\n".join(out)
 
@@ -352,10 +350,11 @@ def to_markdown(text: str) -> str:
     for i in range(0, len(pieces), 2):  # outside code blocks only
         s = _LEAD_MENTION.sub(lambda m: m[1] or "", pieces[i])
         s = _IMAGE.sub("(screenshot)", s)
+        s = _number_items(s, counts)  # before quotes, which add blank lines
         s = _QUOTE.sub(lambda m: "\n" + re.sub(r"^", "> ", m[1].strip(), flags=re.M) + "\n", s)
         for rx, new in _MARKUP:
             s = rx.sub(new, s)
-        pieces[i] = _number_items(s, counts)
+        pieces[i] = s
     return re.sub(r"\n{3,}", "\n\n", "".join(pieces)).strip()
 
 
