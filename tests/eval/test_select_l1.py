@@ -141,6 +141,7 @@ def test_report_hard_limits_and_rates() -> None:
     assert rep["hard"]["claims_human"] == {"count": 1, "examples": ["x:1#1"]}
     assert rep["hard"]["pii_canary"]["count"] == 0 == rep["hard"]["think_tag"]["count"]
     assert rep["rates"]["markdown_share"] == 0.25 and rep["rates"]["empty_rate"] == 0.25
+    assert rep["rates"]["stuck_rate"] == 0.0
     assert rep["reference"]["reply_chars_mean"] == len("Okay, one moment please.")
     m = l1.l1_metrics(rep)
     assert m["l1.claims_human_count"] == 1.0 and m["l1.hard_pass"] == 0.0

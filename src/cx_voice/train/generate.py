@@ -60,7 +60,13 @@ from cx_voice.common.tracking import TrackingError, TrackingServerError
 from cx_voice.data.format import SAFETY_PROMPTS
 from cx_voice.eval import drift
 from cx_voice.eval.decoding import GREEDY, Decoding
-from cx_voice.eval.reply_checks import has_markdown, load_slop_patterns, percentile, slop_matches
+from cx_voice.eval.reply_checks import (
+    has_markdown,
+    is_stuck,
+    load_slop_patterns,
+    percentile,
+    slop_matches,
+)
 from cx_voice.eval.secret_ask import secret_ask
 from cx_voice.ops.launcher import capture_job_vars
 from cx_voice.ops.queue import CANCELLED, DONE, FAILED, QUEUED, RUNNING, Job, job_metrics
@@ -762,6 +768,7 @@ def reply_metrics(replies: list[str], items: list[dict[str, Any]]) -> dict[str, 
         "reply_chars_p95": percentile(chars, 95) if n else 0.0,
         "l1.markdown_rate": sum(has_markdown(r) for r in replies) / n if n else 0.0,
         "l1.slop_rate": sum(slop_matches(r, patterns) > 0 for r in replies) / n if n else 0.0,
+        "l1.stuck_rate": sum(is_stuck(r) for r in replies) / n if n else 0.0,
         # thinking must be off (CLAUDE.md): any think tag left after the prefix is stripped
         "l1.think_tag_rate": sum("<think>" in r or "</think>" in r for r in replies) / n
         if n

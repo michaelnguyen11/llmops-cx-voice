@@ -374,11 +374,18 @@ def train_run(
 @train_app.command("finish")
 def train_finish(
     run_id: Annotated[str, typer.Argument(help="Train run id, e.g. sft-2026...")],
+    checkpoint: Annotated[
+        str | None,
+        typer.Option(
+            help="Keep this saved checkpoint (checkpoint-<N>) instead of the one with the lowest "
+            "validation loss; on a finished run it replaces the pushed adapter"
+        ),
+    ] = None,
 ) -> None:
     """Close a train run: log metrics, push the adapter, end the MLflow parent run (idempotent)."""
     from cx_voice.train import run as train
 
-    code, payload = train.finish_train(_train_deps(_settings()), run_id, _err)
+    code, payload = train.finish_train(_train_deps(_settings()), run_id, _err, checkpoint)
     _emit(payload, code)
 
 
