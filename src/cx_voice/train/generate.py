@@ -182,8 +182,8 @@ def safety_file(deps: RunDeps, state: Mapping[str, Any], run_dir: Path) -> tuple
 
 def find_adapter(run_dir: Path, override: Path | None, runs_dir: Path | None = None) -> Path:
     """``--adapter`` (a directory under ``runs_dir``, the only tree the container mounts), else
-    the run's final checkpoint (``find_checkpoint``), else the highest ``checkpoint-N`` of
-    ``output``.
+    the run's final checkpoint (``find_checkpoint``; refused when its folder is missing), else, for
+    a run without a final record, the highest ``checkpoint-N`` of ``output``.
     The caller checks the train job is done before using the fallbacks."""
     if override is not None:
         if not override.is_dir():
@@ -193,8 +193,11 @@ def find_adapter(run_dir: Path, override: Path | None, runs_dir: Path | None = N
             raise Refused(f"--adapter {path} is not under {runs_dir}: the job cannot see it")
         return path
     output = run_dir / "output"
+    rec = None
     with suppress(Refused):
-        return find_checkpoint(run_dir, last_record(output / "logging.jsonl"))
+        rec = last_record(output / "logging.jsonl")
+    if rec is not None:
+        return find_checkpoint(run_dir, rec)
     try:
         found = drift.checkpoints(run_dir)
     except drift.DriftError as exc:

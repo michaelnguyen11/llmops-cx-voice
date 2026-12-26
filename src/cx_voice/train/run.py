@@ -1418,17 +1418,19 @@ def train_metrics(rec: Mapping[str, Any], job: Job) -> dict[str, float]:
 
 
 def find_checkpoint(run_dir: Path, rec: Mapping[str, Any]) -> Path:
-    """The run's final checkpoint, the one ``finish`` pushes and every evaluation uses: the one
-    with the lowest validation loss (``best_model_checkpoint`` of the final record), else the last
-    one (no validation ran, or not at a saved step). ``finish`` records its name as ``checkpoint``
-    in ``train_run.json``; a run finished before that pushed its last checkpoint and keeps it.
+    """The run's final checkpoint, the one ``finish`` pushes and every evaluation uses:
+    ``best_model_checkpoint`` of the final record (the lowest validation loss when ``eval_steps``
+    equals ``save_steps``), else the last one. ``finish`` records its name as ``checkpoint`` in
+    ``train_run.json``; a run pushed or finished before that keeps its last checkpoint.
     Same absolute path in the container and on the host, else looked up by name. No guessing."""
     output_dir, path = run_dir / "output", _state_path(run_dir)
     state = json.loads(path.read_text()) if path.is_file() else {}
-    finished_on_last = state.get("finished") and not state.get("checkpoint")
-    use_best = rec.get("best_model_checkpoint") and not finished_on_last
-    key = "best_model_checkpoint" if use_best else "last_model_checkpoint"
-    named = state.get("checkpoint") or rec.get(key)
+    key = "best_model_checkpoint"
+    if state.get("finished") or state.get("adapter_ref") or not rec.get(key):
+        key = "last_model_checkpoint"
+    named = rec.get(key)
+    if state.get("checkpoint"):
+        key, named = "checkpoint", state["checkpoint"]
     if isinstance(named, str):
         for cand in (Path(named), output_dir / Path(named).name):
             if cand.is_dir() and cand.is_relative_to(output_dir):
@@ -1524,7 +1526,7 @@ def _finish_done(deps: RunDeps, state: dict[str, Any], run_dir: Path, job: Job, 
     if state.get("checkpoint") != checkpoint.name:
         state["checkpoint"] = checkpoint.name
         _save_state(run_dir, state)
-        deps.tracker.set_tags(parent, {"cxv.final_checkpoint": checkpoint.name})
+    deps.tracker.set_tags(parent, {"cxv.final_checkpoint": checkpoint.name})
     if state["push"] and not state["adapter_ref"]:
         push_dir = stage_push(checkpoint, run_dir)
         log(f"pushing {checkpoint.name} to {state['model_repo']}/runs/{state['run_id']}")

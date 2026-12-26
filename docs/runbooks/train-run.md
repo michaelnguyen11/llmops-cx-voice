@@ -130,10 +130,10 @@ revision instead, and the checkpoint on disk is left as PEFT wrote it. A pushed 
 `lineage.json`). After a failed upload `finish` can be re-run: metrics are not logged twice. It tags the
 parent `cxv.adapter_ref=runs/<run_id>@<sha>` and ends the parent FINISHED.
 The **final checkpoint** is the saved one with the lowest validation loss (`best_model_checkpoint`), or
-the last one when no validation ran. `finish` records it as `checkpoint` in `train_run.json` and as the
-parent tag `cxv.final_checkpoint`; `generate`, `eval` and `gate` use the same one. Runs finished before
+the last one when no validation ran. Don't delete it: `generate`, `eval` and `gate` refuse without it. `finish` records it as `checkpoint` in `train_run.json` and as the
+parent tag `cxv.final_checkpoint`; the evaluations use the same one. Runs finished before
 this rule pushed their last checkpoint and keep it. Set `eval_steps` equal to `save_steps`: only a saved
-step can be kept.
+step can be kept, so otherwise the lowest loss may be missed.
 Loss curves are in the child run (the ms-swift MLflow callback logs into `MLFLOW_RUN_ID`).
 State lives in `$CXV_RUNS_DIR/<run_id>/train_run.json`.
 

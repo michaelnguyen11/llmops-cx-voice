@@ -761,9 +761,16 @@ def test_finish_keeps_the_checkpoint_with_the_lowest_validation_loss(
     assert tags_of(tracker, sub["parent_run_id"])["cxv.final_checkpoint"] == "checkpoint-10"
     # the evaluations read the same checkpoint
     assert find_adapter(run_dir, None).name == "checkpoint-10"
+    # and refuse, never fall back to another one, when its folder is gone
+    shutil.rmtree(out_dir / "checkpoint-10")
+    with pytest.raises(tr.Refused, match="checkpoint-10"):
+        find_adapter(run_dir, None)
 
 
-def test_run_finished_before_the_best_checkpoint_rule_keeps_its_last(deps: RunDeps) -> None:
+@pytest.mark.parametrize("done", [{"finished": True}, {"adapter_ref": "runs/x@abc"}])
+def test_run_pushed_before_the_best_checkpoint_rule_keeps_its_last(
+    deps: RunDeps, done: dict[str, Any]
+) -> None:
     _, sub = run(deps)
     run_dir = deps.settings.cxv_runs_dir / sub["run_id"]
     complete_job(deps, run_dir, sub["job_id"])
@@ -774,7 +781,7 @@ def test_run_finished_before_the_best_checkpoint_rule_keeps_its_last(deps: RunDe
     assert tr.find_checkpoint(run_dir, rec).name == "checkpoint-10"  # not finished yet
     state = state_of(deps, sub["run_id"])
     del state["checkpoint"]
-    (run_dir / "train_run.json").write_text(json.dumps({**state, "finished": True}))
+    (run_dir / "train_run.json").write_text(json.dumps({**state, **done}))
     assert tr.find_checkpoint(run_dir, rec).name == "checkpoint-20"
 
 
@@ -788,6 +795,22 @@ def test_finish_refuses_missing_named_checkpoint(deps: RunDeps, key: str) -> Non
     log.write_text(json.dumps({**rec, key: str(run_dir / "output/nope")}))
     code, out = finish(deps, sub["run_id"])
     assert code == 3 and key in out["error"]
+
+
+def test_finish_retry_sets_the_checkpoint_tag_a_failed_call_missed(
+    deps: RunDeps, tracker: Tracker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, sub = run(deps)
+    complete_job(deps, deps.settings.cxv_runs_dir / sub["run_id"], sub["job_id"])
+    with monkeypatch.context() as m:
+
+        def down(*_a: Any, **_k: Any) -> None:
+            raise OSError("mlflow down")
+
+        m.setattr(tracker, "set_tags", down)
+        assert finish(deps, sub["run_id"])[0] == 1
+    assert finish(deps, sub["run_id"])[0] == 0
+    assert tags_of(tracker, sub["parent_run_id"])["cxv.final_checkpoint"] == "checkpoint-20"
 
 
 def test_gpu_memory_falls_back_to_log_history() -> None:
