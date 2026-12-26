@@ -98,7 +98,7 @@ def test_a_row_without_documents_is_refused(file: Path) -> None:
 @pytest.mark.parametrize("reply", ["See {{link:1}}.", "See https://www.opswat.com/docs."])
 def test_a_reply_with_a_link_is_refused(file: Path, reply: str) -> None:
     file.write_text(json.dumps(row(reply=reply)) + "\n")
-    with pytest.raises(LoaderError, match="holds a link"):
+    with pytest.raises(LoaderError, match="holds an OPSWAT link"):
         list(load_source("opswat_docs", cfg()))
 
 
@@ -116,6 +116,26 @@ def test_never_an_eval_reference(file: Path) -> None:
     assert voice_eval_items(conv, report) == []
     assert report.skipped["eval_ai_written"] == 1
     assert len(sft_rows(conv, report)) == 1
+
+
+@pytest.mark.parametrize(
+    ("text", "match"),
+    [
+        ("", "is empty"),
+        ("[]\n", "line 1 is not"),
+        ("{\n", "line 1 is not"),
+        ("{}\n", "line 1 has no"),
+    ],
+)
+def test_a_broken_file_names_the_line(file: Path, text: str, match: str) -> None:
+    file.write_text(text)
+    with pytest.raises(LoaderError, match=match):
+        list(load_source("opswat_docs", cfg()))
+
+
+def test_an_address_the_customer_needs_is_allowed(file: Path) -> None:
+    file.write_text(json.dumps(row(reply="Allow http://ocsp.example.com on the firewall.")) + "\n")
+    assert len(list(load_source("opswat_docs", cfg()))) == 1
 
 
 def test_a_missing_file_is_a_loader_error(monkeypatch: pytest.MonkeyPatch) -> None:

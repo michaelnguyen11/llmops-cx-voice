@@ -793,6 +793,20 @@ def test_a_raw_gold_state_never_judged_does_not_block_the_normalised_default(
     assert list(root.glob(f"sel-*/select-{CAND}-vs-human@gold-v1.json"))
 
 
+def test_human_reference_refuses_replies_claude_wrote(
+    deps: RunDeps, runs: tuple[Path, Path], selection: Path, tmp_path: Path
+) -> None:
+    row = {**json.loads(selection.read_text().splitlines()[0]), "source": "opswat_docs"}
+    test = tmp_path / "ai" / "test.jsonl"
+    test.parent.mkdir()
+    test.write_text(json.dumps(row) + "\n")
+    m = select_set.build(test, tmp_path / "sel-ai", DATASET, n=1, ai_written=True)
+    o = opts(tmp_path / "sel-ai" / m["file"])
+    code, out = run(deps, dataclasses.replace(o, reference=select.HUMAN_REFERENCE))
+    assert code == 3 and "Claude wrote 1 of" in out["error"], out
+    assert not jobs(deps)
+
+
 def test_gold_norm_refusals(deps: RunDeps, runs: tuple[Path, Path], selection: Path) -> None:
     code, out = run(deps, opts(selection, gold_norm="v1"))
     assert code == 3 and "--reference human only" in out["error"], out

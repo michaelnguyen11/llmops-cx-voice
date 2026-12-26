@@ -10,7 +10,8 @@ is one customer message, one reply and the documents shown with it::
 The documents go into the customer turn through :mod:`cx_voice.common.rag_prompt`, so scoring,
 review and training all see what the reply is based on. A turn longer than the scorer and the
 review read is refused: they would miss the question or part of the page. The documents are not
-linkable, and a reply that holds a link is refused. ``meta.dialogue_key`` is the page address, so
+linkable: a reply that holds a ``{{link}}`` or an ``opswat.com`` address is refused (an address the
+customer needs, such as a firewall rule's, is fine). ``meta.dialogue_key`` is the page address, so
 all examples of a page share a split.
 """
 
@@ -40,6 +41,7 @@ FILE = "sources/opswat-docs.jsonl"
 """Outside the directories a publish rewrites (``publish.DATA_DIRS``)."""
 MAX_CHARS = min(MAX_TURN_CHARS, DEFAULT_MAX_TURN_CHARS)
 META = ("url", "product", "kind", "read_on", "written_by", "human_reviewed")
+FIELDS = {"id", "customer", "reply", "documents", *META}
 
 
 def fetch_rows(cfg: SourceConfig) -> Iterator[dict[str, Any]]:
@@ -53,8 +55,18 @@ def fetch_rows(cfg: SourceConfig) -> Iterator[dict[str, Any]]:
         path = hf_hub_download(repo, FILE, repo_type="dataset", revision=cfg.revision)
     except (HfHubHTTPError, OSError) as e:
         raise LoaderError(f"cannot read {FILE} of '{repo}': {type(e).__name__}") from e
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
-        yield {**json.loads(line), "_hf_id": repo, "_hf_revision": cfg.revision}
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
+    if not lines:
+        raise LoaderError(f"{FILE} of '{repo}' is empty")
+    for n, line in enumerate(lines, 1):
+        try:
+            row = json.loads(line)
+            missing = FIELDS - row.keys()
+        except (ValueError, AttributeError) as e:
+            raise LoaderError(f"{FILE} line {n} is not a JSON object") from e
+        if missing:
+            raise LoaderError(f"{FILE} line {n} has no {', '.join(sorted(missing))}")
+        yield {**row, "_hf_id": repo, "_hf_revision": cfg.revision}
 
 
 def to_conversation(row: dict[str, Any], cfg: SourceConfig) -> Conversation | None:
@@ -70,7 +82,7 @@ def to_conversation(row: dict[str, Any], cfg: SourceConfig) -> Conversation | No
     if len(customer) > MAX_CHARS:
         raise LoaderError(f"{NAME} row {row['id']}: {len(customer)} characters, over {MAX_CHARS}")
     if LINK_LIKE_RE.search(reply) or "opswat.com" in reply.lower():
-        raise LoaderError(f"{NAME} row {row['id']}: the reply holds a link")
+        raise LoaderError(f"{NAME} row {row['id']}: the reply holds an OPSWAT link")
     turns = [Turn(role="customer", text=customer), Turn(role="agent", text=reply)]
     meta = {
         **{k: row[k] for k in META},

@@ -63,7 +63,8 @@ Customer messages and replies written by Claude from public pages of `www.opswat
 `human_reviewed: false` until someone at OPSWAT reads them. The row format is in the loader.
 
 - **The documents are in the customer message:** the page itself and a short page of the same product
-  about something else, in random order, rendered by `common/rag_prompt.py`.
+  about something else, in random order, rendered by `common/rag_prompt.py`. Where both would not
+  fit in 4,000 characters (27 of 172), the page is alone.
 - **About one in seven has no answer on the page**, and the reply says so.
 - **Pages the split would send to eval are not in the file,** and the format stage would drop them
   (`eval_ai_written`): the voice eval items are human replies. Those pages are kept on the build host to compare models on pages they never saw.

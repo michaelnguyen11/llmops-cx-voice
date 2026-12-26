@@ -220,6 +220,9 @@ def _scoring_lines(result: BuildResult) -> list[str]:
         "(`resources/reply_review_rubric.md`, `resources/reply_review_strict_rubric.md`, "
         "`resources/reply_review_sources_rubric.md`). These "
         "are AI answers; no person has checked every reply.",
+        "",
+        "Rows with `source: opswat_docs`, if any, are AI-written: Claude wrote the customer "
+        "message and the reply from a public OPSWAT page (ADR-023). They are not human replies.",
     ]
 
 

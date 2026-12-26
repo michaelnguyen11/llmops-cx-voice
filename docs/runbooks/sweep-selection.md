@@ -4,7 +4,7 @@ This runbook covers picking winners of the owner-delegated hyperparameter sweep.
 
 ## Rule: never select on the frozen eval
 
-Sweep selection uses its own prompt set, drawn from a dataset's `sft/test` split. The frozen eval (`eval/eval-vE.jsonl`) stays for the gate only. If we picked winners on it, the gate's numbers would be biased by that choice. `select_set build` refuses any path that looks like an eval file.
+Sweep selection uses its own prompt set, drawn from a dataset's `sft/test` split. The frozen eval (`eval/eval-vE.jsonl`) stays for the gate only. If we picked winners on it, the gate's numbers would be biased by that choice. `select_set build` refuses any path that looks like an eval file. It leaves out rows whose reply Claude wrote (`opswat_docs`, ADR-023); `--ai-written` keeps them, and `cxv eval select --reference human` refuses such a set.
 
 ## 1. Selection set (task 4.1)
 

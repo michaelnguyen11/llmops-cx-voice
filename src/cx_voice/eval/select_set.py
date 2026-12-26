@@ -43,6 +43,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from cx_voice.data.format import AI_WRITTEN_SOURCES
+
 DEFAULT_N = 300
 DEFAULT_SEED = 42
 SELECTION_PREFIX = "selection-"
@@ -147,9 +149,16 @@ def _looks_like_eval(path: Path) -> bool:
 
 
 def build(
-    test_path: Path, out_dir: Path, dataset: str, n: int = DEFAULT_N, seed: int = DEFAULT_SEED
+    test_path: Path,
+    out_dir: Path,
+    dataset: str,
+    n: int = DEFAULT_N,
+    seed: int = DEFAULT_SEED,
+    ai_written: bool = False,
 ) -> dict[str, Any]:
-    """Write ``selection-<sha12>.jsonl`` + ``.json`` under ``out_dir``; return the manifest."""
+    """Write ``selection-<sha12>.jsonl`` + ``.json`` under ``out_dir``; return the manifest.
+
+    Rows whose reply Claude wrote (ADR-023) are left out unless ``ai_written``."""
     if _looks_like_eval(test_path):
         raise SelectionError(
             f"{test_path} looks like the frozen eval: sweep selection never uses it"
@@ -159,6 +168,8 @@ def build(
     if n <= 0:
         raise SelectionError("--n must be positive")
     rows = _read(test_path)
+    if not ai_written:
+        rows = [r for r in rows if r.get("source") not in AI_WRITTEN_SOURCES]
     chosen = select(rows, n, seed)
     body = "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n" for r in chosen)
     sha = hashlib.sha256(body.encode()).hexdigest()
@@ -224,9 +235,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     b.add_argument("--seed", type=int, default=DEFAULT_SEED)
     cache = Path(os.environ.get("CXV_CACHE_DIR") or Path.home() / ".cache" / "cx-voice")
     b.add_argument("--out", type=Path, default=cache / "eval-select")
+    b.add_argument(
+        "--ai-written",
+        action="store_true",
+        help="keep rows whose reply Claude wrote (ADR-023); refused with --reference human",
+    )
     args = parser.parse_args(argv)
     try:
-        manifest = build(args.test, args.out, args.dataset, args.n, args.seed)
+        manifest = build(args.test, args.out, args.dataset, args.n, args.seed, args.ai_written)
     except SelectionError as exc:
         print(json.dumps({"status": "refused", "error": str(exc)}))
         return EXIT_REFUSED
