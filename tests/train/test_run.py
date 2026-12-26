@@ -863,6 +863,39 @@ def test_finish_replaces_the_pushed_checkpoint(
     assert find_adapter(run_dir, None).name == "checkpoint-10"
 
 
+def test_replacing_retry_repairs_the_adapter_tag(
+    deps: RunDeps, tracker: Tracker, hub: FakeHub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, sub = run(deps)
+    run_id, parent = sub["run_id"], sub["parent_run_id"]
+    _two_checkpoints(deps, sub)
+    finish(deps, run_id)
+    tracker.set_tags(parent, {"cxv.adapter_ref": "runs/old@rev"})  # the fake Hub reuses one sha
+    with monkeypatch.context() as m:
+
+        def down(*_a: Any, **_k: Any) -> None:
+            raise OSError("mlflow down")
+
+        m.setattr(tracker, "set_tags", down)
+        assert finish_with(deps, run_id, "checkpoint-10")[0] == 1
+    tags = tags_of(tracker, parent)  # both still name the old one
+    assert tags["cxv.final_checkpoint"] == "checkpoint-20"
+    assert tags["cxv.adapter_ref"] == "runs/old@rev"
+    assert finish(deps, run_id)[0] == 0 and len(hub.uploads) == 2
+    tags = tags_of(tracker, parent)
+    assert tags["cxv.final_checkpoint"] == "checkpoint-10"
+    assert tags["cxv.adapter_ref"] == state_of(deps, run_id)["adapter_ref"] != "runs/old@rev"
+
+
+def test_another_checkpoint_can_be_chosen_when_the_current_is_gone(deps: RunDeps) -> None:
+    _, sub = run(deps)
+    run_dir = _two_checkpoints(deps, sub)
+    finish(deps, sub["run_id"])
+    shutil.rmtree(run_dir / "output" / "checkpoint-20")
+    code, out = finish_with(deps, sub["run_id"], "checkpoint-10")
+    assert code == 0 and out["checkpoint"] == "checkpoint-10"
+
+
 @pytest.mark.parametrize("name", ["checkpoint-99", "../x", "checkpoint-10/.."])
 def test_finish_refuses_a_checkpoint_that_does_not_exist(deps: RunDeps, name: str) -> None:
     _, sub = run(deps)
@@ -881,6 +914,10 @@ def test_finish_refuses_a_checkpoint_that_does_not_exist(deps: RunDeps, name: st
         ("eval-ifeval/{run}", True),
         ("eval-select/sel-abc/{run}", True),
         ("eval-select/sel-abc/{run}@t0.7-p0.9-s42", True),
+        ("eval-select/sel-abc/select-{run}-vs-human@gold-v1.json", True),
+        ("eval-select/sel-abc/select-sft-other-vs-{run}.json", True),
+        ("eval-select/sel-abc/select-{run}@checkpoint-10-vs-{run}.json", True),
+        ("eval-select/sel-abc/select-{run}@checkpoint-10-vs-human@gold-v1.json", False),
         ("eval-select/sel-abc/{run}@checkpoint-10", False),
         ("{run}/generate-checkpoint-10", False),
     ],

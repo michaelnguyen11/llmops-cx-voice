@@ -1298,25 +1298,28 @@ def _choose_checkpoint(deps: RunDeps, state: dict[str, Any], run_dir: Path, name
     name, because they describe the other checkpoint."""
     if not re.fullmatch(r"checkpoint-\d+", name) or not (run_dir / "output" / name).is_dir():
         raise Refused(f"no checkpoint '{name}' under {run_dir / 'output'}")
-    current = find_checkpoint(run_dir, last_record(run_dir / "output" / "logging.jsonl")).name
+    rec = last_record(run_dir / "output" / "logging.jsonl")
+    current = None  # its folder is gone: another one can still be chosen
+    with suppress(Refused):
+        current = find_checkpoint(run_dir, rec).name
     if current == name and (state.get("finished") or state.get("adapter_ref")):
         return
     if current != name and (stored := _results_of_final(deps.settings.cxv_runs_dir, run_dir)):
-        raise Refused(f"{current} was already evaluated as the final checkpoint: {stored[0]}")
+        raise Refused(f"another checkpoint was already evaluated as the final one: {stored[0]}")
     state.update(checkpoint=name, adapter_ref=None, finished=False, result=None)
     _save_state(run_dir, state)
 
 
 def _results_of_final(runs_dir: Path, run_dir: Path) -> list[Path]:
     """Stored results named after the run alone, so after its final checkpoint. Gate L2 results are
-    not listed: they are named after the pushed revision."""
+    not listed: they are named after the pushed revision, and the gate refuses an unpushed run."""
     run_id = run_dir.name
-    selected = [
-        p
-        for p in sorted(runs_dir.glob(f"eval-select/sel-*/{run_id}*"))
-        if not p.name.startswith(f"{run_id}@checkpoint-")
-    ]
     own = [run_dir / "generate", run_dir / "safety", runs_dir / "eval-ifeval" / run_id]
+    selected = [  # replies dirs and comparison files, on either side
+        p
+        for p in sorted(runs_dir.glob(f"eval-select/sel-*/*{run_id}*"))
+        if run_id in p.name.replace(f"{run_id}@checkpoint-", "")
+    ]
     return [p for p in own if p.exists()] + selected
 
 
@@ -1558,7 +1561,6 @@ def _finish_done(deps: RunDeps, state: dict[str, Any], run_dir: Path, job: Job, 
     if state.get("checkpoint") != checkpoint.name:
         state["checkpoint"] = checkpoint.name
         _save_state(run_dir, state)
-    deps.tracker.set_tags(parent, {"cxv.final_checkpoint": checkpoint.name})
     if state["push"] and not state["adapter_ref"]:
         push_dir = stage_push(checkpoint, run_dir)
         log(f"pushing {checkpoint.name} to {state['model_repo']}/runs/{state['run_id']}")
@@ -1571,7 +1573,11 @@ def _finish_done(deps: RunDeps, state: dict[str, Any], run_dir: Path, job: Job, 
         )
         state["adapter_ref"] = f"runs/{state['run_id']}@{sha}"
         _save_state(run_dir, state)
-        deps.tracker.set_tags(parent, {"cxv.adapter_ref": state["adapter_ref"]})
+    # together and on every retry, so the tags never name two different checkpoints
+    tags = {"cxv.final_checkpoint": checkpoint.name}
+    if state["adapter_ref"]:
+        tags["cxv.adapter_ref"] = state["adapter_ref"]
+    deps.tracker.set_tags(parent, tags)
     deps.tracker.finish_run_if_running(parent)
     result = {
         "status": "finished",

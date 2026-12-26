@@ -135,8 +135,8 @@ the last one when no validation ran. Don't delete it: `generate`, `eval` and `ga
 parent tag `cxv.final_checkpoint`; the evaluations use the same one. Runs finished before
 this rule pushed their last checkpoint and keep it. Set `eval_steps` equal to `save_steps`: only a saved
 step can be kept, so otherwise the lowest loss may be missed.
-The lowest loss is not always the best model: on `v6` it came after one epoch (step 66), where 5.9% of
-greedy replies got stuck repeating a line, against 0.5% after two (step 132). Read `stuck_rate` in
+The lowest loss is not always the best model: on `v6` it came after one epoch (step 66), where 5.4% of
+greedy replies got stuck repeating a line, against 0.3% after two (step 132). Read `stuck_rate` in
 `eval select` before you keep a checkpoint, and pass `--checkpoint` to choose. On a finished run that
 pushes the chosen one in place of the old (the old Hub revision stays). It is refused once `generate`,
 `--safety`, `eval select` or `eval ifeval` results are stored under the run's plain name, because they
