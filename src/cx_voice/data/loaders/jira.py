@@ -92,8 +92,8 @@ _MARKUP: Final = (
     (re.compile(r"\[\^([^\]\n]+)\]"), r"\1"),
     (re.compile(r"[ \t]*\\\\[ \t]*(?:\n|$)"), "\n"),  # forced line break
     (re.compile(r"^h[1-6]\.\s*", re.M), ""),
-    (re.compile(r"^#+ ", re.M), "1. "),
 )
+_LIST_ITEM = re.compile(r"(#+) +(?=\S)")
 _BOT = re.compile(
     r"^\W*(?:author:|\{?'?username|branch:|message:|commit\b|pull request\b)|githook"
     r"|this is a bulk update|\bbulk clos|(?:has not|have not|hasn't) been updated (?:for|in) "
@@ -321,6 +321,24 @@ def _code_block(m: re.Match[str]) -> str:
     return "\n```\n" + "\n".join(lines) + "\n```\n"
 
 
+def _number_items(piece: str, counts: list[int]) -> str:
+    """Jira ``#`` items to ``1.``, ``2.``, ``3.`` and ``##`` items to ``1.1.``, ``1.2.`` (cleaning
+    trims indentation). ``counts`` (the last number at each depth) carries a list on past a code
+    block; text after a blank line ends the list."""
+    out: list[str] = []
+    blank = False
+    for n, line in enumerate(piece.split("\n")):
+        if m := _LIST_ITEM.match(line):
+            depth = min(len(m[1]), len(counts) + 1)
+            counts[depth - 1 :] = [counts[depth - 1] + 1 if depth <= len(counts) else 1]
+            line = f"{'.'.join(map(str, counts))}. {line[m.end() :]}"
+        elif blank and line.strip():
+            counts.clear()
+        blank = n > 0 and not line.strip()  # line 0 is the rest of a {code} line
+        out.append(line)
+    return "\n".join(out)
+
+
 def to_markdown(text: str) -> str:
     """Jira wiki markup to Markdown; code blocks longer than :data:`MAX_CODE_LINES` are cut."""
     pieces = re.split(
@@ -328,9 +346,11 @@ def to_markdown(text: str) -> str:
         _CODE.sub(_code_block, html.unescape(text).replace("\r", "")),
         flags=re.S,
     )
+    counts: list[int] = []
     for i in range(0, len(pieces), 2):  # outside code blocks only
         s = _LEAD_MENTION.sub(lambda m: m[1] or "", pieces[i])
         s = _IMAGE.sub("(screenshot)", s)
+        s = _number_items(s, counts)  # before quotes, which add blank lines
         s = _QUOTE.sub(lambda m: "\n" + re.sub(r"^", "> ", m[1].strip(), flags=re.M) + "\n", s)
         for rx, new in _MARKUP:
             s = rx.sub(new, s)
