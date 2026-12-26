@@ -1,7 +1,7 @@
 # Data loaders (task 1.1, FR-D1)
 
 `cx_voice.data.loaders.load_source(name, cfg, limit=None)` yields `Conversation` rows lazily for
-`jira`, `xlam`, `bitext` and `multidoc2dial`. `cfg` is the `SourceConfig` from
+`jira`, `opswat_docs`, `xlam`, `bitext` and `multidoc2dial`. `cfg` is the `SourceConfig` from
 `configs/data/*.yaml`. Needs the `data` extra (`uv sync --extra dev --extra data`); host code only,
 no swift/vllm imports.
 
@@ -19,6 +19,7 @@ for conv in load_source("bitext", cfg.sources["bitext"], limit=5): ...
 | bitext | HF `datasets` streaming | |
 | jira | Zenodo record 15719919 (5.8 GB zip, md5 checked), cached in `$HF_HOME/cx-voice/jira/` | Zenodo throttles one connection to about 1.5 MB/s, so the first download takes about an hour; extracting takes about 2 minutes, later runs about 10 seconds. Licence CC BY 4.0 (dataset) |
 | xlam | HF `datasets` streaming | **gated**: accept the terms on the dataset page with the `HF_TOKEN` account |
+| opswat_docs | `sources/opswat-docs.jsonl` in the private dataset repo, at the pinned `revision` | replies written by Claude from public OPSWAT pages (ADR-023) |
 | multidoc2dial | zip from doc2dial.github.io, sha256 checked | grounded build only (`grounded-retrieve.md`) |
 
 `HF_TOKEN` is read from the environment by `huggingface_hub`; it is never printed. `language` is
@@ -54,6 +55,24 @@ so are Sonatype's templated repository requests (`OSSRH`).
   word that was greeted as a name in that ticket). The extracted `<tracker>.jsonl` files
   in the cache are unredacted: keep them on this host.
 - **Rights.** CC BY 4.0 covers the dataset. The rights in individual comments are less clear.
+
+## OPSWAT documentation examples (`opswat_docs`)
+
+Customer messages and replies written by Claude from public pages of `www.opswat.com/docs`
+(ADR-023). A second Claude call checked each reply against its page, and the rows say
+`human_reviewed: false` until someone at OPSWAT reads them. The row format is in the loader.
+
+- **The documents are in the customer message:** the page itself and a short page of the same product
+  about something else, in random order, rendered by `common/rag_prompt.py`.
+- **About one in seven has no answer on the page**, and the reply says so.
+- **Pages the split would send to eval are not in the file,** and the format stage would drop them
+  (`eval_ai_written`): the voice eval items are human replies. Those pages are kept on the build host to compare models on pages they never saw.
+- **Left out:** examples whose message would pass 4,000 characters, which is what the scorer
+  and the review read (the second page is dropped first), and examples whose
+  technical text the redaction rewrites: it reads `$1::BIGINT` as an address and "Round Robin" as a
+  name.
+- **To change the examples,** upload a new file to the dataset repo, put the commit in `revision`
+  of `configs/data/b2b-support.yaml`, and build a new dataset version.
 
 ## Dropped rows
 

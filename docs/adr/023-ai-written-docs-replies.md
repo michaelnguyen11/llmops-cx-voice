@@ -13,9 +13,9 @@ Until now a target was real human text, or one of the 115 owner-approved replies
 ## Decision
 
 1. **New source `opswat_docs`**, role `voice`. A row is a customer message and a reply, both written by Claude from one page of OPSWAT's public knowledge base, and checked against that page by a second Claude call.
-2. **The page is in the prompt.** The customer message is rendered with `cx_voice.common.rag_prompt`: the page, and one page about something else, in seeded order. A small model trained to state product facts it cannot see learns to make them up. It must learn to read them instead, as it will when it is served with document search. The strict review (`data.review`) also refuses a reply whose facts are not in the prompt.
+2. **The page is in the prompt.** The customer message is rendered with `cx_voice.common.rag_prompt`: the page, and one page about something else, in seeded order. A small model trained to state product facts it cannot see learns to make them up. It must learn to read them instead, as it will when it is served with document search. The strict review (`data.review`) also refuses a reply whose facts are not in the prompt. It and the scorer read 4,000 characters of a turn, so the loader refuses a longer one.
 3. **Some questions have no answer on the page.** The reply then says so and does not guess.
-4. **The rows are marked as AI-written:** licence `LicenseRef-opswat-docs-ai-written`, source `opswat_docs`, and `written_by` and `human_reviewed` for each example in the source file. They are never described as human replies. A comparison against them measures agreement with Claude, not human-likeness.
+4. **The rows are marked as AI-written:** licence `LicenseRef-opswat-docs-ai-written`, source `opswat_docs`, and `written_by` and `human_reviewed` for each example in the source file. They are never described as human replies, and they never become voice items of the frozen eval set, whose references the L2 gate reads as human. A comparison against them measures agreement with Claude, not human-likeness.
 5. **Public pages only.** A page is used only when `www.opswat.com/docs` serves it without signing in.
 6. **The text is not in git.** The examples and page texts are one file in the private dataset repo (`sources/opswat-docs.jsonl`), read at a pinned commit.
 7. **All examples of a page share a split** (`meta.dialogue_key` is the page's address).
@@ -24,6 +24,8 @@ Until now a target was real human text, or one of the 115 owner-approved replies
 
 ## Consequences
 
+- The replies hold no link: the loader refuses one, because the plain rows carry no `rag_context` to check it against.
+- `check_student_system` refuses models trained on `v6` or earlier, although the serving prompt is the same text. They are trial models and are not served.
 - `student_system_sha256` changes, so the rows need a new dataset version and a new eval version, and models trained on `v6` or earlier are compared across datasets only with the explicit option for it.
 - Rows trained this way are for trial training. Someone at OPSWAT must read a sample before a model trained on them answers customers.
 - The documents hold the page's own "open a support case" paragraph, and the reply does not repeat it: the assistant is the support channel.

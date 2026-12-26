@@ -33,8 +33,8 @@ ROOT = Path(__file__).resolve().parents[2]
 ENV = {"HF_ORG": "acme", "CXV_JUDGE_MODEL": "claude-judge"}
 
 # data_config_hash of the repository configs (env above).
-B2B_SUPPORT_HASH = "88258b14f35d"
-B2B_GROUNDED_HASH = "ac2bce365aeb"
+B2B_SUPPORT_HASH = "26136bd41516"
+B2B_GROUNDED_HASH = "cd6ef8af3907"
 
 # sha256 of repr([(conv, turn, split initial), ...]) of ordered_pool(targets(), 42), computed
 # with the pre-rename code (the middle split was called "dev", shown as "d").

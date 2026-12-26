@@ -63,7 +63,7 @@ def test_repo_configs_load() -> None:
     data = load_data_config(ROOT / "configs/data/b2b-support.yaml", env=ENV)
     assert data.output_repo == "acme/cx-voice-data"
     assert data.score.judge.model == "claude-judge"
-    assert set(data.sources) == {"jira", "xlam", "bitext"}
+    assert set(data.sources) == {"jira", "opswat_docs", "xlam", "bitext"}
     gates = load_gates(ROOT / "configs/gates/thresholds.yaml", env=ENV)
     # both judge on the Claude subscription, no API key (ADR-016)
     assert gates.l2.judge.backend == data.score.judge.backend == "claude_cli"
@@ -616,9 +616,9 @@ def test_absent_revision_keeps_the_source_dump() -> None:
     assert src.revision is None and "revision" not in src.model_dump(mode="json")
 
 
-def test_b2b_support_config_has_one_voice_source() -> None:
+def test_b2b_support_config_voice_sources() -> None:
     cfg = load_data_config(ROOT / "configs/data/b2b-support.yaml", env=_GOLDEN_ENV)
-    assert [n for n, s in cfg.sources.items() if s.role == "voice"] == ["jira"]
+    assert [n for n, s in cfg.sources.items() if s.role == "voice"] == ["jira", "opswat_docs"]
     assert cfg.clean.min_agent_turns == 1 and cfg.clean.strip == ["signoffs"]
     assert (cfg.score.judge.batch_size, cfg.score.min_score) == (5, 0.6)
     assert cfg.score.max_turns is None
@@ -636,10 +636,10 @@ def test_b2b_support_config_hashes_and_store_keys_are_pinned() -> None:
     from cx_voice.data.format import data_config_hash
 
     cfg = load_data_config(ROOT / "configs/data/b2b-support.yaml", env=_GOLDEN_ENV)
-    assert data_config_hash(cfg) == "8f663643c70e"
-    assert config_hash(cfg) == "849f4504a93c"
+    assert data_config_hash(cfg) == "4526262091a2"
+    assert config_hash(cfg) == "8acd882326e1"
     assert _sample_key("a" * 64, cfg) == (
-        "4ef1a2835129eca2482f1435d67cc5b745e0d78ab79233bb66c729f1446b9699"
+        "1eec2f24dcbc3c1a7699ede6fc4fbafbf2e204bc02e2acf81cacdf93ea34afad"
     )
     assert score_run_name(cfg) == "judge-d4828ac42a866e8a"
 

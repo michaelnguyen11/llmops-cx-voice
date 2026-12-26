@@ -17,7 +17,7 @@ from cx_voice.data.format import data_config_hash
 ROOT = Path(__file__).resolve().parents[2]
 ENV = {"HF_ORG": "acme", "CXV_JUDGE_MODEL": "claude-judge"}
 S = Settings.model_construct(cxv_cache_dir=Path("/c"))
-B2B_SUPPORT_HASH = "88258b14f35d"  # as in tests/data/test_split_rename.py
+B2B_SUPPORT_HASH = "26136bd41516"  # as in tests/data/test_split_rename.py
 
 
 def _golden(name: str) -> str:
@@ -36,8 +36,8 @@ def test_plain_name_is_unchanged_for_b2b_support() -> None:
     cfg = load_data_config(ROOT / "configs/data/b2b-support.yaml", env=ENV)
     h = data_config_hash(cfg)
     assert h == B2B_SUPPORT_HASH
-    assert cli_ops.local_dir(S, _opts(), h, cfg).name == "88258b14f35d-e1-unscored"
-    assert cli_ops.local_dir(S, _opts(limit=5), h, cfg).name == "88258b14f35d-e1-unscored-limit5"
+    assert cli_ops.local_dir(S, _opts(), h, cfg).name == "26136bd41516-e1-unscored"
+    assert cli_ops.local_dir(S, _opts(limit=5), h, cfg).name == "26136bd41516-e1-unscored-limit5"
 
 
 def test_grounded_name_gets_a_short_safe_template_token() -> None:

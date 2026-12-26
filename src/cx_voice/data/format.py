@@ -490,10 +490,17 @@ def sft_rows(
     return rows
 
 
+AI_WRITTEN_SOURCES = frozenset({"opswat_docs"})
+
+
 def voice_eval_items(
     conv: Conversation, report: FormatReport, min_score: float | None = None
 ) -> list[EvalItem]:
-    """One ``voice`` item per agent turn that would be an SFT target."""
+    """One ``voice`` item per agent turn that would be an SFT target. None for a source whose
+    replies Claude wrote: the L2 gate reads the references as human replies (ADR-023)."""
+    if conv.source in AI_WRITTEN_SOURCES:
+        report.skipped["eval_ai_written"] += 1
+        return []
     targets = _voice_contexts(conv, report, min_score)
     items = [
         EvalItem(

@@ -1064,8 +1064,8 @@ def known_surnames() -> frozenset[str]:
 
 # --- technical text --------------------------------------------------------------------------
 
-TECHNICAL_SOURCES = frozenset({"jira"})
-"""Sources of software support tickets: stack traces, logs, ticket keys and product names."""
+TECHNICAL_SOURCES = frozenset({"jira", "opswat_docs"})
+"""Sources of software support text: stack traces, logs, ticket keys and product names."""
 
 
 def _words(text: str) -> frozenset[str]:
