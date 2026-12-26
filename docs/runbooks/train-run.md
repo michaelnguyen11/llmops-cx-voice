@@ -115,6 +115,7 @@ uv run cxv train run configs/swift/opsd-qwen35-4b.yaml --data v1 --adapter runs/
 
 ```bash
 uv run cxv train finish <run_id>
+uv run cxv train finish <run_id> --checkpoint checkpoint-132   # keep another saved checkpoint
 ```
 
 Idempotent. Job still queued or running: exit 1 "not_finished". Failed or cancelled: parent FAILED or
@@ -134,6 +135,12 @@ the last one when no validation ran. Don't delete it: `generate`, `eval` and `ga
 parent tag `cxv.final_checkpoint`; the evaluations use the same one. Runs finished before
 this rule pushed their last checkpoint and keep it. Set `eval_steps` equal to `save_steps`: only a saved
 step can be kept, so otherwise the lowest loss may be missed.
+The lowest loss is not always the best model: on `v6` it came after one epoch (step 66), where 5.9% of
+greedy replies got stuck repeating a line, against 0.5% after two (step 132). Read `stuck_rate` in
+`eval select` before you keep a checkpoint, and pass `--checkpoint` to choose. On a finished run that
+pushes the chosen one in place of the old (the old Hub revision stays). It is refused once `generate`,
+`--safety`, `eval select` or `eval ifeval` results are stored under the run's plain name, because they
+describe the old one.
 Loss curves are in the child run (the ms-swift MLflow callback logs into `MLFLOW_RUN_ID`).
 State lives in `$CXV_RUNS_DIR/<run_id>/train_run.json`.
 
@@ -182,7 +189,7 @@ The MLflow run `gen-<run_id>` nests under the training parent (`cxv.kind=eval_ge
 `cxv.parent_run`, `cxv.experiment_only` copied). It holds one trace per reply (inputs: the context
 messages; outputs: the reply; attributes: id, reference, reply_chars), the `replies.jsonl` artifact,
 `sample.json` (first 50 rows) and metrics: `n`, `n_empty`, `reply_chars_mean`, `reply_chars_p95`,
-`l1.markdown_rate`, `l1.slop_rate`, `l1.think_tag_rate`, `l1.secret_ask_rate` (hard limit, must be 0: replies asking for a password, PIN, OTP or security answer; `cx_voice.eval.secret_ask`), `gen.wall_time_s`, `queue.*`.
+`l1.markdown_rate`, `l1.slop_rate`, `l1.stuck_rate`, `l1.think_tag_rate`, `l1.secret_ask_rate` (hard limit, must be 0: replies asking for a password, PIN, OTP or security answer; `cx_voice.eval.secret_ask`), `gen.wall_time_s`, `queue.*`.
 Replies are logged without ms-swift's echoed non-thinking prefix `<think>\n\n</think>\n\n`:
 with thinking off the Qwen3.5 template puts it in the prompt and `decode_generate_ids` prepends it
 to the decoded text (`swift/template/base.py:865-867, 1623-1625` at 93e0f54), so it is not model

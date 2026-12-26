@@ -1270,9 +1270,11 @@ def _load_state(deps: RunDeps, run_id: str) -> dict[str, Any]:
     return state
 
 
-def finish_train(deps: RunDeps, run_id: str, log: Log) -> Result:
+def finish_train(deps: RunDeps, run_id: str, log: Log, checkpoint: str | None = None) -> Result:
+    """``checkpoint`` (``checkpoint-<N>``): keep this one instead of :func:`find_checkpoint`'s
+    choice; on a finished run it replaces the pushed adapter."""
     try:
-        return _finish(deps, run_id, log)
+        return _finish(deps, run_id, log, checkpoint)
     except Refused as exc:
         return EXIT_REFUSED, {"status": "refused", "error": str(exc)}
     except KeyError as exc:
@@ -1290,9 +1292,39 @@ def _ids(state: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _finish(deps: RunDeps, run_id: str, log: Log) -> Result:
+def _choose_checkpoint(deps: RunDeps, state: dict[str, Any], run_dir: Path, name: str) -> None:
+    """Record ``name`` as the run's final checkpoint. When another one was pushed or finished,
+    open the run again so that it is pushed; refused once results are stored under the run's plain
+    name, because they describe the other checkpoint."""
+    if not re.fullmatch(r"checkpoint-\d+", name) or not (run_dir / "output" / name).is_dir():
+        raise Refused(f"no checkpoint '{name}' under {run_dir / 'output'}")
+    current = find_checkpoint(run_dir, last_record(run_dir / "output" / "logging.jsonl")).name
+    if current == name and (state.get("finished") or state.get("adapter_ref")):
+        return
+    if current != name and (stored := _results_of_final(deps.settings.cxv_runs_dir, run_dir)):
+        raise Refused(f"{current} was already evaluated as the final checkpoint: {stored[0]}")
+    state.update(checkpoint=name, adapter_ref=None, finished=False, result=None)
+    _save_state(run_dir, state)
+
+
+def _results_of_final(runs_dir: Path, run_dir: Path) -> list[Path]:
+    """Stored results named after the run alone, so after its final checkpoint. Gate L2 results are
+    not listed: they are named after the pushed revision."""
+    run_id = run_dir.name
+    selected = [
+        p
+        for p in sorted(runs_dir.glob(f"eval-select/sel-*/{run_id}*"))
+        if not p.name.startswith(f"{run_id}@checkpoint-")
+    ]
+    own = [run_dir / "generate", run_dir / "safety", runs_dir / "eval-ifeval" / run_id]
+    return [p for p in own if p.exists()] + selected
+
+
+def _finish(deps: RunDeps, run_id: str, log: Log, checkpoint: str | None = None) -> Result:
     state = _load_state(deps, run_id)
     run_dir = deps.settings.cxv_runs_dir / run_id
+    if checkpoint is not None and deps.queue.status(state["job_id"]).status == DONE:
+        _choose_checkpoint(deps, state, run_dir, checkpoint)
     if state.get("finished"):
         return EXIT_OK, {**state["result"], "already_finished": True}
     job = deps.queue.status(state["job_id"])

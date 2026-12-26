@@ -116,3 +116,20 @@ def test_stdlib_only(module: str) -> None:
         elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
             roots.add(node.module.split(".")[0])
     assert roots - {"__future__"} <= set(sys.stdlib_module_names)
+
+
+@pytest.mark.parametrize(
+    ("text", "stuck"),
+    [
+        (
+            "Could you confirm:\n\n" + "1. Is this a local or a remote repository?\n" * 9 + "1. Is",
+            True,
+        ),
+        ("See git log" + " and a restart and a flush" * 20, True),
+        ("Could you attach the full mongod log?", False),
+        ("\n".join(f"{i}. Step {i}: open page {i * 7} and save it" for i in range(1, 12)), False),
+        ("", False),
+    ],
+)
+def test_is_stuck(text: str, stuck: bool) -> None:
+    assert rc.is_stuck(text) is stuck

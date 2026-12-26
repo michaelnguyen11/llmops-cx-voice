@@ -813,6 +813,91 @@ def test_finish_retry_sets_the_checkpoint_tag_a_failed_call_missed(
     assert tags_of(tracker, sub["parent_run_id"])["cxv.final_checkpoint"] == "checkpoint-20"
 
 
+def _two_checkpoints(deps: RunDeps, sub: dict[str, Any]) -> Path:
+    """The run's job done, with checkpoint-10 next to the final checkpoint-20."""
+    run_dir = deps.settings.cxv_runs_dir / sub["run_id"]
+    complete_job(deps, run_dir, sub["job_id"])
+    out = run_dir / "output"
+    shutil.copytree(out / "checkpoint-20", out / "checkpoint-10")
+    (out / "checkpoint-10" / "adapter_model.safetensors").write_text("ten")
+    return run_dir
+
+
+def finish_with(deps: RunDeps, run_id: str, name: str) -> tuple[int, dict[str, Any]]:
+    return tr.finish_train(deps, run_id, lambda _m: None, name)
+
+
+def test_finish_keeps_the_chosen_checkpoint(deps: RunDeps, hub: FakeHub) -> None:
+    _, sub = run(deps)
+    assert finish_with(deps, sub["run_id"], "checkpoint-10")[1]["status"] == "not_finished"
+    run_dir = _two_checkpoints(deps, sub)
+    code, out = finish_with(deps, sub["run_id"], "checkpoint-10")
+    assert code == 0 and out["checkpoint"] == "checkpoint-10"
+    assert hub.uploads[0]["files"]["adapter_model.safetensors"] == "ten"  # type: ignore[index]
+    assert find_adapter(run_dir, None).name == "checkpoint-10"
+
+
+def test_finish_replaces_the_pushed_checkpoint(
+    deps: RunDeps, tracker: Tracker, hub: FakeHub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, sub = run(deps)
+    run_id = sub["run_id"]
+    run_dir = _two_checkpoints(deps, sub)
+    assert finish(deps, run_id)[1]["checkpoint"] == "checkpoint-20"
+    assert finish_with(deps, run_id, "checkpoint-20")[1]["already_finished"]  # no second push
+    assert len(hub.uploads) == 1
+    with monkeypatch.context() as m:
+
+        def down(*_a: Any, **_k: Any) -> str:
+            raise OSError("hub down")
+
+        m.setattr(hub, "upload_folder", down)
+        assert finish_with(deps, run_id, "checkpoint-10")[0] == 1
+    state = state_of(deps, run_id)
+    assert not state["finished"] and state["adapter_ref"] is None  # the gate refuses it now
+    code, out = finish(deps, run_id)  # a plain retry completes the choice
+    assert code == 0 and out["checkpoint"] == "checkpoint-10" and len(hub.uploads) == 2
+    assert hub.uploads[1]["files"]["adapter_model.safetensors"] == "ten"  # type: ignore[index]
+    assert tags_of(tracker, sub["parent_run_id"])["cxv.final_checkpoint"] == "checkpoint-10"
+    assert run_status(tracker, sub["parent_run_id"]) == "FINISHED"
+    assert find_adapter(run_dir, None).name == "checkpoint-10"
+
+
+@pytest.mark.parametrize("name", ["checkpoint-99", "../x", "checkpoint-10/.."])
+def test_finish_refuses_a_checkpoint_that_does_not_exist(deps: RunDeps, name: str) -> None:
+    _, sub = run(deps)
+    _two_checkpoints(deps, sub)
+    assert finish(deps, sub["run_id"])[0] == 0
+    code, out = finish_with(deps, sub["run_id"], name)
+    assert code == 3 and "no checkpoint" in out["error"]
+    assert state_of(deps, sub["run_id"])["finished"]
+
+
+@pytest.mark.parametrize(
+    ("stored", "refused"),
+    [
+        ("{run}/generate", True),
+        ("{run}/safety", True),
+        ("eval-ifeval/{run}", True),
+        ("eval-select/sel-abc/{run}", True),
+        ("eval-select/sel-abc/{run}@t0.7-p0.9-s42", True),
+        ("eval-select/sel-abc/{run}@checkpoint-10", False),
+        ("{run}/generate-checkpoint-10", False),
+    ],
+)
+@pytest.mark.parametrize("finished", [True, False])
+def test_finish_keeps_an_evaluated_checkpoint(
+    deps: RunDeps, stored: str, refused: bool, finished: bool
+) -> None:
+    _, sub = run(deps)
+    _two_checkpoints(deps, sub)
+    if finished:
+        assert finish(deps, sub["run_id"])[0] == 0
+    (deps.settings.cxv_runs_dir / stored.format(run=sub["run_id"])).mkdir(parents=True)
+    code, out = finish_with(deps, sub["run_id"], "checkpoint-10")
+    assert (code == 3 and "already evaluated" in out["error"]) if refused else code == 0
+
+
 def test_gpu_memory_falls_back_to_log_history() -> None:
     from cx_voice.ops.queue import Job
 

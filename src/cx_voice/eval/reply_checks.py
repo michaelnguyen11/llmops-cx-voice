@@ -49,6 +49,12 @@ def slop_matches(text: str, patterns: Sequence[re.Pattern[str]]) -> int:
     return sum(len(p.findall(text)) for p in patterns)
 
 
+def is_stuck(text: str) -> bool:
+    """The reply ends in a loop: its last 60 characters occur at least three times in it."""
+    text = text.rstrip()
+    return len(text) > 180 and text.count(text[-60:]) >= 3
+
+
 def percentile(values: Sequence[float], q: float) -> float:
     """Linear-interpolated percentile (numpy's default method), ``q`` in [0, 100]."""
     if not values:
@@ -119,6 +125,7 @@ __all__ = [
     "SLOP_PHRASES_PATH",
     "ReplyStats",
     "has_markdown",
+    "is_stuck",
     "load_slop_patterns",
     "percentile",
     "reply_stats",

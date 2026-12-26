@@ -720,7 +720,9 @@ def summary_md(report: Mapping[str, Any]) -> str:
     lines.append(f"| hard limits pass | {l1c['hard_pass']} | {l1r['hard_pass']} |")
     for name in select_l1.HARD_LIMITS:
         lines.append(f"| {name} | {l1c['hard'][name]['count']} | {l1r['hard'][name]['count']} |")
-    for key in ("slop_rate", "markdown_share", "empty_rate", "pii_new_rate"):
+    for key in ("slop_rate", "stuck_rate", "markdown_share", "empty_rate", "pii_new_rate"):
+        if key not in l1c["rates"] or key not in l1r["rates"]:
+            continue  # a report from before the rate existed
         lines.append(f"| {key} | {_pct(l1c['rates'][key])} | {_pct(l1r['rates'][key])} |")
     for key in ("reply_chars_mean", "reply_chars_median", "reply_chars_p90"):
         if key in l1c["rates"] and key in l1r["rates"]:

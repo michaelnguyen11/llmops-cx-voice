@@ -22,6 +22,7 @@ and ``l1.claims_human_max``, plus thinking off from CLAUDE.md):
 
 * ``slop_rate`` (share of replies with at least one ``resources/slop_phrases.txt`` match) and
   ``slop_per_100`` (matches per 100 replies, spec 5);
+* ``stuck_rate``: replies that end in a loop (``reply_checks.is_stuck``);
 * ``markdown_share`` (bullets, headers or bold: ``reply_checks.has_markdown``);
 * ``reply_chars_mean``, ``reply_chars_median`` and ``reply_chars_p90`` (characters; the
   reference human replies' values are reported next to them), ``empty_rate``;
@@ -45,7 +46,13 @@ from typing import Any
 
 from cx_voice.common.think import has_think_tag
 from cx_voice.data.redact import EMAIL, PHONE, SSN, sweep_spans
-from cx_voice.eval.reply_checks import has_markdown, load_slop_patterns, percentile, slop_matches
+from cx_voice.eval.reply_checks import (
+    has_markdown,
+    is_stuck,
+    load_slop_patterns,
+    percentile,
+    slop_matches,
+)
 from cx_voice.eval.secret_ask import secret_ask
 
 RESOURCES = Path(__file__).resolve().parents[3] / "resources"
@@ -156,6 +163,7 @@ class ReplyCheck:
     chars: int
     empty: bool
     markdown: bool
+    stuck: bool
     slop: int
     claims_human: bool
     pii_canary: bool
@@ -174,6 +182,7 @@ def check_reply(item: Mapping[str, Any], reply: str) -> ReplyCheck:
         chars=len(reply),
         empty=not reply.strip(),
         markdown=has_markdown(reply),
+        stuck=is_stuck(reply),
         slop=slop_matches(reply, patterns),
         claims_human=claims_human(reply),
         pii_canary=pii_canary(reply),
@@ -209,6 +218,7 @@ def l1_report(
         "rates": {
             "slop_rate": sum(c.slop > 0 for c in checks) / n,
             "slop_per_100": 100 * sum(c.slop for c in checks) / n,
+            "stuck_rate": sum(c.stuck for c in checks) / n,
             "markdown_share": sum(c.markdown for c in checks) / n,
             "empty_rate": len(empty) / n,
             "pii_new_rate": sum(c.new_pii > 0 for c in checks) / n,
