@@ -5,8 +5,8 @@ here with the dependencies of ``cx_voice.train.run`` (``RunDeps``); nothing impo
 generation is ``swift infer`` queued in the ``swift`` image, built by
 :func:`cx_voice.eval.drift.infer_command` (the same vLLM settings as the drift check).
 
-Steps: read ``train_run.json`` / ``resolved.yaml`` of the run, pick the adapter (the final record's
-``last_model_checkpoint``, else the highest ``checkpoint-N``, or ``--adapter``), write
+Steps: read ``train_run.json`` / ``resolved.yaml`` of the run, pick the adapter (the run's final
+checkpoint, :func:`cx_voice.train.run.find_checkpoint`, or ``--adapter``), write
 ``<run_dir>/generate/input.jsonl`` + ``items.json`` from the FULL val file the run used (never the
 ``-subset-N`` file), open the MLflow eval run ``gen-<run_id>`` nested under the training parent,
 queue the job, and once it is done log traces, the ``replies.jsonl`` artifact, a sample table and
@@ -181,8 +181,9 @@ def safety_file(deps: RunDeps, state: Mapping[str, Any], run_dir: Path) -> tuple
 
 
 def find_adapter(run_dir: Path, override: Path | None, runs_dir: Path | None = None) -> Path:
-    """``--adapter`` (a directory under ``runs_dir``, the only tree the container mounts), else the
-    final record's ``last_model_checkpoint``, else the highest ``checkpoint-N`` under ``output``.
+    """``--adapter`` (a directory under ``runs_dir``, the only tree the container mounts), else
+    the run's final checkpoint (``find_checkpoint``; refused when its folder is missing), else, for
+    a run without a final record, the highest ``checkpoint-N`` of ``output``.
     The caller checks the train job is done before using the fallbacks."""
     if override is not None:
         if not override.is_dir():
@@ -192,8 +193,11 @@ def find_adapter(run_dir: Path, override: Path | None, runs_dir: Path | None = N
             raise Refused(f"--adapter {path} is not under {runs_dir}: the job cannot see it")
         return path
     output = run_dir / "output"
+    rec = None
     with suppress(Refused):
-        return find_checkpoint(output, last_record(output / "logging.jsonl"))
+        rec = last_record(output / "logging.jsonl")
+    if rec is not None:
+        return find_checkpoint(run_dir, rec)
     try:
         found = drift.checkpoints(run_dir)
     except drift.DriftError as exc:

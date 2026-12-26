@@ -120,7 +120,7 @@ uv run cxv train finish <run_id>
 Idempotent. Job still queued or running: exit 1 "not_finished". Failed or cancelled: parent FAILED or
 KILLED, exit 1. Done: logs `train.global_step`, `train.final_loss`, `train.final_eval_loss`,
 `train.gpu_mem_peak_gib`, `train.wall_time_s`, `train.queue_wait_s` and the `host.mem_*` values on the
-parent, stores `train_result.json` and `log_history.json`, pushes the last checkpoint (without
+parent, stores `train_result.json` and `log_history.json`, pushes the final checkpoint (without
 optimizer, scheduler, RNG or `global_step*` state, and without `args.json` / `training_args.bin`,
 which hold host paths) plus `lineage.json`, `resolved.yaml` and a generated model card to
 `runs/<run_id>`. PEFT writes the container's HF cache path as the base model; the card's `base_model`
@@ -129,6 +129,11 @@ revision instead, and the checkpoint on disk is left as PEFT wrote it. A pushed 
 `args.json`, so `swift infer`/`swift deploy` need `--model` and `--model_revision` (from
 `lineage.json`). After a failed upload `finish` can be re-run: metrics are not logged twice. It tags the
 parent `cxv.adapter_ref=runs/<run_id>@<sha>` and ends the parent FINISHED.
+The **final checkpoint** is the saved one with the lowest validation loss (`best_model_checkpoint`), or
+the last one when no validation ran. Don't delete it: `generate`, `eval` and `gate` refuse without it. `finish` records it as `checkpoint` in `train_run.json` and as the
+parent tag `cxv.final_checkpoint`; the evaluations use the same one. Runs finished before
+this rule pushed their last checkpoint and keep it. Set `eval_steps` equal to `save_steps`: only a saved
+step can be kept, so otherwise the lowest loss may be missed.
 Loss curves are in the child run (the ms-swift MLflow callback logs into `MLFLOW_RUN_ID`).
 State lives in `$CXV_RUNS_DIR/<run_id>/train_run.json`.
 
@@ -138,13 +143,13 @@ State lives in `$CXV_RUNS_DIR/<run_id>/train_run.json`.
 uv run cxv train generate <run_id>                 # queue swift infer, wait, log to MLflow
 uv run cxv train generate <run_id> --no-wait       # prints the job id and the eval run id
 uv run cxv train generate <run_id> --score-only    # log the replies once the job is done
-uv run cxv train generate <run_id> --adapter <dir> # another local adapter than the last checkpoint
+uv run cxv train generate <run_id> --adapter <dir> # another local adapter than the final checkpoint
 ```
 
 Needs a running queue worker (GPU job, one at a time; the queue stops `cx-voice-serve`). Inputs come
 from `$CXV_RUNS_DIR/<run_id>/`: the model and revision from `resolved.yaml`, the whole val file the
 run used (`val_file` in `train_run.json`, never the `-subset-N` file; an SFT run without one: exit 3), and the
-last checkpoint (final record of `output/logging.jsonl`, else the highest `checkpoint-N`).
+final checkpoint (see `finish` above; without a final record, the highest `checkpoint-N`).
 Files land in `<run_dir>/generate/` (`input.jsonl`, `items.json`, `replies.jsonl`, `state.json`).
 
 `--safety` generates on the dataset's safety prompts (`safety/prompts.jsonl`, spec 2.8) with the final
@@ -203,7 +208,7 @@ while queued in its next loop; `finish` then still adds the partial metrics. A j
 leaves the parent open for `finish`. If MLflow is down the worker notes it on the job and retries
 every 60 s.
 `finish` refuses (exit 3, parent FAILED) when `output/logging.jsonl` has no final ms-swift summary
-record or its `last_model_checkpoint` is missing: it never guesses a checkpoint.
+record or the checkpoint it names is missing: it never guesses a checkpoint.
 
 ## Experiment-only runs on an unapproved or partial dataset
 
