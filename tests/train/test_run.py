@@ -17,6 +17,7 @@ from cx_voice.data.cli_ops import DEFAULT_CONFIG
 from cx_voice.ops.queue import CANCELLED, FAILED
 from cx_voice.train import run as tr
 from cx_voice.train import swift_compat
+from cx_voice.train.generate import find_adapter
 from cx_voice.train.run import RunDeps, RunOptions
 
 SFT = REPO / "configs/swift/sft-qwen35-4b.yaml"
@@ -740,14 +741,53 @@ def test_finish_refuses_without_final_summary(deps: RunDeps, tracker: Tracker) -
     assert run_status(tracker, sub["parent_run_id"]) == "FAILED"
 
 
-def test_finish_refuses_missing_named_checkpoint(deps: RunDeps) -> None:
+def test_finish_keeps_the_checkpoint_with_the_lowest_validation_loss(
+    deps: RunDeps, tracker: Tracker, hub: FakeHub
+) -> None:
+    _, sub = run(deps)
+    run_id = sub["run_id"]
+    run_dir = deps.settings.cxv_runs_dir / run_id
+    complete_job(deps, run_dir, sub["job_id"])
+    out_dir = run_dir / "output"
+    shutil.copytree(out_dir / "checkpoint-20", out_dir / "checkpoint-10")
+    (out_dir / "checkpoint-10" / "adapter_model.safetensors").write_text("best")
+    log = out_dir / "logging.jsonl"
+    rec = json.loads(log.read_text().splitlines()[-1])
+    rec["best_model_checkpoint"] = f"/container/only/{run_id}/output/checkpoint-10"
+    log.write_text(json.dumps(rec) + "\n")
+    code, out = finish(deps, run_id)
+    assert code == 0 and out["checkpoint"] == "checkpoint-10"
+    assert hub.uploads[0]["files"]["adapter_model.safetensors"] == "best"  # type: ignore[index]
+    assert tags_of(tracker, sub["parent_run_id"])["cxv.final_checkpoint"] == "checkpoint-10"
+    # the evaluations read the same checkpoint
+    assert find_adapter(run_dir, None).name == "checkpoint-10"
+
+
+def test_run_finished_before_the_best_checkpoint_rule_keeps_its_last(deps: RunDeps) -> None:
     _, sub = run(deps)
     run_dir = deps.settings.cxv_runs_dir / sub["run_id"]
     complete_job(deps, run_dir, sub["job_id"])
-    (run_dir / "output" / "logging.jsonl").write_text(
-        json.dumps({"global_step": 5, "last_model_checkpoint": str(run_dir / "output/nope")})
-    )
-    assert finish(deps, sub["run_id"])[0] == 3
+    out_dir = run_dir / "output"
+    (out_dir / "checkpoint-10").mkdir()
+    rec = json.loads((out_dir / "logging.jsonl").read_text().splitlines()[-1])
+    rec["best_model_checkpoint"] = str(out_dir / "checkpoint-10")
+    assert tr.find_checkpoint(run_dir, rec).name == "checkpoint-10"  # not finished yet
+    state = state_of(deps, sub["run_id"])
+    del state["checkpoint"]
+    (run_dir / "train_run.json").write_text(json.dumps({**state, "finished": True}))
+    assert tr.find_checkpoint(run_dir, rec).name == "checkpoint-20"
+
+
+@pytest.mark.parametrize("key", ["last_model_checkpoint", "best_model_checkpoint"])
+def test_finish_refuses_missing_named_checkpoint(deps: RunDeps, key: str) -> None:
+    _, sub = run(deps)
+    run_dir = deps.settings.cxv_runs_dir / sub["run_id"]
+    complete_job(deps, run_dir, sub["job_id"])
+    log = run_dir / "output" / "logging.jsonl"
+    rec = json.loads(log.read_text().splitlines()[-1])
+    log.write_text(json.dumps({**rec, key: str(run_dir / "output/nope")}))
+    code, out = finish(deps, sub["run_id"])
+    assert code == 3 and key in out["error"]
 
 
 def test_gpu_memory_falls_back_to_log_history() -> None:

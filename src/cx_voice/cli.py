@@ -388,7 +388,7 @@ def train_generate(
     adapter: Annotated[
         Path | None,
         typer.Option(
-            help="Local adapter dir under $CXV_RUNS_DIR (default: the run's last checkpoint); "
+            help="Local adapter dir under $CXV_RUNS_DIR (default: the run's final checkpoint); "
             "another checkpoint is its own generation (gen-<run_id>@<dir name>)"
         ),
     ] = None,

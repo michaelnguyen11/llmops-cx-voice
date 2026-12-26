@@ -1229,6 +1229,7 @@ def _initial_state(
         "config_hash": prep.config_hash,
         "created_at": deps.now().astimezone(UTC).isoformat(),
         "metrics_logged": False,
+        "checkpoint": None,
         "adapter_ref": None,
         "finished": False,
         "result": None,
@@ -1416,15 +1417,23 @@ def train_metrics(rec: Mapping[str, Any], job: Job) -> dict[str, float]:
     return out
 
 
-def find_checkpoint(output_dir: Path, rec: Mapping[str, Any]) -> Path:
-    """The checkpoint named by the final record (same absolute path in the container and on the
-    host, else looked up by name in ``output_dir``). No guessing."""
-    named = rec.get("last_model_checkpoint")
+def find_checkpoint(run_dir: Path, rec: Mapping[str, Any]) -> Path:
+    """The run's final checkpoint, the one ``finish`` pushes and every evaluation uses: the one
+    with the lowest validation loss (``best_model_checkpoint`` of the final record), else the last
+    one (no validation ran, or not at a saved step). ``finish`` records its name as ``checkpoint``
+    in ``train_run.json``; a run finished before that pushed its last checkpoint and keeps it.
+    Same absolute path in the container and on the host, else looked up by name. No guessing."""
+    output_dir, path = run_dir / "output", _state_path(run_dir)
+    state = json.loads(path.read_text()) if path.is_file() else {}
+    finished_on_last = state.get("finished") and not state.get("checkpoint")
+    use_best = rec.get("best_model_checkpoint") and not finished_on_last
+    key = "best_model_checkpoint" if use_best else "last_model_checkpoint"
+    named = state.get("checkpoint") or rec.get(key)
     if isinstance(named, str):
         for cand in (Path(named), output_dir / Path(named).name):
             if cand.is_dir() and cand.is_relative_to(output_dir):
                 return cand
-    raise Refused(f"last_model_checkpoint {named!r} not found under {output_dir}")
+    raise Refused(f"{key} {named!r} not found under {output_dir}")
 
 
 def _skip_push(rel: Path) -> bool:
@@ -1511,8 +1520,12 @@ def _finish_done(deps: RunDeps, state: dict[str, Any], run_dir: Path, job: Job, 
         _log_results(deps, parent, rec, job)
         state["metrics_logged"] = True
         _save_state(run_dir, state)
+    checkpoint = find_checkpoint(run_dir, rec)
+    if state.get("checkpoint") != checkpoint.name:
+        state["checkpoint"] = checkpoint.name
+        _save_state(run_dir, state)
+        deps.tracker.set_tags(parent, {"cxv.final_checkpoint": checkpoint.name})
     if state["push"] and not state["adapter_ref"]:
-        checkpoint = find_checkpoint(run_dir / "output", rec)
         push_dir = stage_push(checkpoint, run_dir)
         log(f"pushing {checkpoint.name} to {state['model_repo']}/runs/{state['run_id']}")
         sha = deps.hub.upload_folder(
@@ -1529,6 +1542,7 @@ def _finish_done(deps: RunDeps, state: dict[str, Any], run_dir: Path, job: Job, 
     result = {
         "status": "finished",
         **_ids(state),
+        "checkpoint": state["checkpoint"],
         "adapter_ref": state["adapter_ref"],
         "pushed": state["adapter_ref"] is not None,
         "experiment_only": state["experiment_only"],
