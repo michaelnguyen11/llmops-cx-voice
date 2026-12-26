@@ -5,7 +5,7 @@
 grounded rows. Pins computed on origin/main bc55d8a; schemas and KEY moved on purpose in 1.6
 (tool calls in voice histories; the ``written`` source) 1.1 (the ``jira`` source) and
 4.4 (the retail sources removed; the safety prompts added). KEY moved again in 1.6 (``split.eval``
-0.05 -> 0.15).
+0.05 -> 0.15 -> 0.25).
 Offline, no build, no stage-cache read.
 """
 
@@ -39,7 +39,7 @@ FILES = {
     "cx_voice.data.stage_cache": "c867b0f951f791ba76bc0c51104351add6613d52155e802d1acdf3a90d099cdb",
     "cx_voice.data.grounded": "bb1f72bb7d9c83a8f211f124259514065793181e9e5229d2285d746010c2320e",
 }
-KEY = "350b7038becd6f02e1d45e8c2c6393edb41df307216374c00c076bfc59bfe064"
+KEY = "fbd5e0039dbb5f3c76927f44b80983f7d7a04722a6690504a4d8c123b005c3d5"
 
 
 def test_retrieve_code_hashes_are_pinned() -> None:

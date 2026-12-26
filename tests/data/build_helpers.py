@@ -15,7 +15,7 @@ from cx_voice.common.schemas import Conversation
 from cx_voice.data import build as build_mod
 from cx_voice.data.build import BuildResult, build_dataset
 from cx_voice.data.redact import Span
-from cx_voice.data.review import FIRST_QUESTIONS, Reviewer
+from cx_voice.data.review import FIRST_QUESTIONS, SOURCE_QUESTIONS, Reviewer
 
 FIXTURES = Path(__file__).parent / "fixtures"
 PERSONA = Path(__file__).resolve().parents[2] / "resources" / "persona.md"
@@ -77,14 +77,15 @@ class ReviewJudge:
         return {
             it.custom_id: Verdict(
                 it.custom_id,
-                {q: self.no.get(it.custom_id) != q for q in FIRST_QUESTIONS} | {"note": "ok"},
+                {q: self.no.get(it.custom_id) != q for q in (*FIRST_QUESTIONS, *SOURCE_QUESTIONS)}
+                | {"note": "ok"},
             )
             for it in items
         }
 
 
 def pass_all_reviewer() -> Reviewer:
-    return Reviewer(ReviewJudge(), ReviewJudge())
+    return Reviewer(ReviewJudge(), ReviewJudge(), ReviewJudge())
 
 
 def patch_loaders(monkeypatch: pytest.MonkeyPatch) -> None:

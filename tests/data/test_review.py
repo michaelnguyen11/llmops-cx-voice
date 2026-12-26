@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from build_helpers import ReviewJudge, StubJudge, build_result, patch_loaders
+from build_helpers import ReviewJudge, StubJudge, build_result, pass_all_reviewer, patch_loaders
 
 from cx_voice.common.config import ScoreConfig
 from cx_voice.common.judge import JudgeItem, JudgeStore, Usage, Verdict
@@ -44,10 +44,13 @@ def row(i: str, reply: str) -> SFTRow:
     )
 
 
-def test_store_names_of_the_v4_review_are_stable() -> None:
-    """These stores hold the answers of the 2026-12-25 review; a changed digest asks again."""
-    first, second = review_specs(SCORE)
-    assert (first.digest(), second.digest()) == ("54ba25db08f4d055", "df7ce7b1d7357859")
+def test_store_names_of_the_review_are_stable() -> None:
+    """These stores hold the answers of December 2026; a changed digest asks again."""
+    assert [spec.digest() for spec in review_specs(SCORE)] == [
+        "54ba25db08f4d055",
+        "df7ce7b1d7357859",
+        "37ca4f03e638d848",
+    ]
 
 
 def test_judge_text_hides_the_system_prompt_and_escapes_tags() -> None:
@@ -65,16 +68,24 @@ def test_long_context_keeps_the_latest_turns() -> None:
     assert "5" * 1000 in text and "1" * 1000 not in text and "[... cut ...]" in text
 
 
-def test_a_reply_needs_a_yes_to_every_question_of_both_rounds() -> None:
-    rows = [row(f"jira:{c}#1", "Restart it.") for c in "ABC"]
+def test_a_reply_needs_a_yes_to_every_question_of_every_round() -> None:
+    rows = [row(f"jira:{c}#1", "Restart it.") for c in "ABCDE"]
     first = ReviewJudge({custom_id_for("jira:A", 1): "clean_text"})
     second = ReviewJudge({custom_id_for("jira:B", 1): "grounded"})
-    assert Reviewer(first, second).outcomes(rows) == {
+    third = ReviewJudge(
+        {
+            custom_id_for("jira:C", 1): "details_from_ticket",
+            custom_id_for("jira:D", 1): "facts_from_ticket",
+        }
+    )
+    assert Reviewer(first, second, third).outcomes(rows) == {
         "jira:A#1": "clean_text",
         "jira:B#1": "grounded",
-        "jira:C#1": None,
+        "jira:C#1": "details_from_ticket",
+        "jira:D#1": "facts_from_ticket",
+        "jira:E#1": None,
     }
-    assert len(first.items) == 3 and len(second.items) == 2
+    assert [len(j.items) for j in (first, second, third)] == [5, 4, 3]
 
 
 def test_no_answer_is_not_a_pass() -> None:
@@ -82,22 +93,22 @@ def test_no_answer_is_not_a_pass() -> None:
         def run(self, items: list[JudgeItem], *, mode: str = "batch") -> dict[str, Verdict]:
             return {i.custom_id: Verdict(i.custom_id, None, "refusal", Usage()) for i in items}
 
-    out = Reviewer(Failing(), ReviewJudge()).outcomes([row("jira:A#1", "Restart it.")])
+    out = Reviewer(Failing(), ReviewJudge(), ReviewJudge()).outcomes(
+        [row("jira:A#1", "Restart it.")]
+    )
     assert out == {"jira:A#1": UNREVIEWED}
 
 
 def test_stored_only_never_asks(tmp_path: Path) -> None:
-    spec, _ = review_specs(SCORE)
+    spec, *_ = review_specs(SCORE)
     JudgeStore(tmp_path / "s", spec)
     stored = StoredOnlyJudge(JudgeStore(tmp_path / "s", spec, read_only=True))
-    out = Reviewer(stored, stored).outcomes([row("jira:A#1", "Restart it.")])
+    out = Reviewer(stored, stored, stored).outcomes([row("jira:A#1", "Restart it.")])
     assert out == {"jira:A#1": UNREVIEWED}
 
 
 def test_build_drops_rejected_replies_from_every_file(tmp_path: Path) -> None:
-    before = build_result(
-        tmp_path / "a", StubJudge(), reviewer=Reviewer(ReviewJudge(), ReviewJudge())
-    )
+    before = build_result(tmp_path / "a", StubJudge(), reviewer=pass_all_reviewer())
     target = before.dataset.sft_train[0].id
     prompt = before.dataset.opsd_voice[0].id
     ref = next(i.id for i in before.dataset.eval_items if i.kind == "voice")
@@ -107,7 +118,10 @@ def test_build_drops_rejected_replies_from_every_file(tmp_path: Path) -> None:
         c, t = bad.rsplit("#", 1)
         no[custom_id_for(c, int(t))] = "honest_for_ai"
     res = build_result(  # a limit: this small fixture is left without an OPSD voice prompt
-        tmp_path / "b", StubJudge(), reviewer=Reviewer(ReviewJudge(no), ReviewJudge()), limit=99
+        tmp_path / "b",
+        StubJudge(),
+        reviewer=Reviewer(ReviewJudge(no), ReviewJudge(), ReviewJudge()),
+        limit=99,
     )
     ds = res.dataset
     assert target not in {r.id for r in ds.sft_train}
@@ -125,11 +139,12 @@ def test_safety_prompts_do_not_need_a_reviewed_reply(tmp_path: Path) -> None:
             self.no = {i.custom_id: "helpful" for i in items}
             return super().run(items, mode=mode)
 
-    every = build_result(
-        tmp_path / "a", StubJudge(), reviewer=Reviewer(ReviewJudge(), ReviewJudge())
-    )
+    every = build_result(tmp_path / "a", StubJudge(), reviewer=pass_all_reviewer())
     none = build_result(
-        tmp_path / "b", StubJudge(), reviewer=Reviewer(RejectAll(), ReviewJudge()), limit=99
+        tmp_path / "b",
+        StubJudge(),
+        reviewer=Reviewer(RejectAll(), ReviewJudge(), ReviewJudge()),
+        limit=99,
     )
     assert none.dataset.sft_test == []
     assert not [i for i in none.dataset.eval_items if i.kind == "voice"]

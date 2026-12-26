@@ -29,5 +29,5 @@ data:
   split:
     by: conversation
     test: 0.05
-    eval: 0.15          # L2 needs 300 pairs (l2.min_pairs); after the strict review 5% left 118
+    eval: 0.25          # L2 needs 300 pairs (l2.min_pairs); after the strict review 15% left 194
     seed: 42

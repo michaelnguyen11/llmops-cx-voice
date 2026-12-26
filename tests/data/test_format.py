@@ -1455,6 +1455,6 @@ def test_real_config_hashes_do_not_move() -> None:
         )
     }
     assert got == {
-        "b2b-support.yaml": "4f5d79426039",
-        "b2b-grounded.yaml": "2041f8df26db",
+        "b2b-support.yaml": "8f663643c70e",
+        "b2b-grounded.yaml": "01284183d063",
     }

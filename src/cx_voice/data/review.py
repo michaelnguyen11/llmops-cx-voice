@@ -1,11 +1,16 @@
 """Strict review of the replies the dataset would hold (task 1.6; owner decision 2026-12-25).
 
 The scorer (:mod:`cx_voice.data.score`) rates a reply 0-1. This review then asks yes/no questions
-about every reply that would be an SFT target or a ``voice`` eval reference, in two rounds with the
-same judge settings: the first asks :data:`FIRST_QUESTIONS` (``resources/reply_review_rubric.md``),
-the second asks :data:`QUESTIONS` again with stricter wording
-(``resources/reply_review_strict_rubric.md``) about the replies that passed. A reply is kept only
-when every answer in both rounds is yes. A reply without an answer is not kept.
+about every reply that would be an SFT target or a ``voice`` eval reference, in three rounds with
+the same judge settings. Each round asks only about the replies that passed the one before:
+
+1. :data:`FIRST_QUESTIONS` (``resources/reply_review_rubric.md``);
+2. :data:`QUESTIONS` again with stricter wording (``resources/reply_review_strict_rubric.md``);
+3. :data:`SOURCE_QUESTIONS` (``resources/reply_review_sources_rubric.md``; owner decision
+   2026-12-26): every specific detail and every statement about the product comes from the ticket.
+   The first trial model had learned to invent links, ticket numbers and options.
+
+A reply is kept only when every answer is yes. A reply without an answer is not kept.
 
 Answers live in ``$CXV_RUNS_DIR/review/judge-<spec digest>/``, keyed by the text the judge saw, so a
 rebuild asks only about new or changed replies. The review never writes training text.
@@ -27,9 +32,14 @@ from cx_voice.common.schemas import EvalItem, Message, SFTRow
 from cx_voice.data.score import StoredOnlyJudge, custom_id_for
 
 _RESOURCES = Path(__file__).resolve().parents[3] / "resources"
-RUBRICS: Final = ("reply_review_rubric.md", "reply_review_strict_rubric.md")
+RUBRICS: Final = (
+    "reply_review_rubric.md",
+    "reply_review_strict_rubric.md",
+    "reply_review_sources_rubric.md",
+)
 QUESTIONS: Final = ("helpful", "grounded", "honest_for_ai", "professional", "self_contained")
 FIRST_QUESTIONS: Final = (*QUESTIONS, "clean_text")
+SOURCE_QUESTIONS: Final = ("details_from_ticket", "facts_from_ticket")
 UNREVIEWED: Final = "unreviewed"
 MAX_CONTEXT_CHARS: Final = 12_000
 MAX_TURN_CHARS: Final = 4_000
@@ -51,6 +61,14 @@ class FirstAnswers(StrictAnswers):
     clean_text: bool
 
 
+class SourceAnswers(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    details_from_ticket: bool
+    facts_from_ticket: bool
+    note: str
+
+
 def _schema(questions: Sequence[str]) -> dict[str, Any]:
     return {
         "type": "object",
@@ -60,8 +78,8 @@ def _schema(questions: Sequence[str]) -> dict[str, Any]:
     }
 
 
-def review_specs(cfg: ScoreConfig) -> tuple[JudgeSpec, JudgeSpec]:
-    """Judge settings of the two rounds: the scorer's model and batch size, one rubric each."""
+def review_specs(cfg: ScoreConfig) -> tuple[JudgeSpec, JudgeSpec, JudgeSpec]:
+    """Judge settings of the three rounds: the scorer's model and batch size, one rubric each."""
     size = cfg.judge.batch_size if cfg.judge.backend == CLI_BACKEND else 1
 
     def spec(rubric: str, questions: Sequence[str], answers: type[BaseModel]) -> JudgeSpec:
@@ -71,11 +89,12 @@ def review_specs(cfg: ScoreConfig) -> tuple[JudgeSpec, JudgeSpec]:
     return (
         spec(RUBRICS[0], FIRST_QUESTIONS, FirstAnswers),
         spec(RUBRICS[1], QUESTIONS, StrictAnswers),
+        spec(RUBRICS[2], SOURCE_QUESTIONS, SourceAnswers),
     )
 
 
 def review_rubrics() -> dict[str, str]:
-    """sha256 of the two rubric files, for the manifest."""
+    """sha256 of the three rubric files, for the manifest."""
     return {name: hashlib.sha256((_RESOURCES / name).read_bytes()).hexdigest() for name in RUBRICS}
 
 
@@ -116,14 +135,21 @@ def _item(row: SFTRow | EvalItem) -> JudgeItem:
 class Reviewer:
     first: Scorer
     second: Scorer
+    third: Scorer
 
     def outcomes(self, rows: Sequence[SFTRow | EvalItem]) -> dict[str, str | None]:
-        """Per row id: ``None`` when the reply passed both rounds, else the first question that
+        """Per row id: ``None`` when the reply passed every round, else the first question that
         got a no, or :data:`UNREVIEWED`."""
         items = {row.id: _item(row) for row in rows}
-        out = _ask(self.first, items, FIRST_QUESTIONS)
-        passed = {i: items[i] for i, reason in out.items() if reason is None}
-        return out | _ask(self.second, passed, QUESTIONS)
+        out: dict[str, str | None] = dict.fromkeys(items)
+        for judge, questions in (
+            (self.first, FIRST_QUESTIONS),
+            (self.second, QUESTIONS),
+            (self.third, SOURCE_QUESTIONS),
+        ):
+            passed = {i: items[i] for i, reason in out.items() if reason is None}
+            out |= _ask(judge, passed, questions)
+        return out
 
 
 def _ask(

@@ -216,8 +216,9 @@ def _scoring_lines(result: BuildResult) -> list[str]:
         "`claims_human` or `unsafe` are not used as training targets. `scored=true`.",
         "",
         "Every reply that is a target in `sft/train` or `sft/test` or a voice eval reference also "
-        "passed two rounds of yes/no questions by the same judge "
-        "(`resources/reply_review_rubric.md`, `resources/reply_review_strict_rubric.md`). These "
+        "passed three rounds of yes/no questions by the same judge "
+        "(`resources/reply_review_rubric.md`, `resources/reply_review_strict_rubric.md`, "
+        "`resources/reply_review_sources_rubric.md`). These "
         "are AI answers; no person has checked every reply.",
     ]
 
