@@ -85,6 +85,16 @@ def test_refuses_eval_files_and_tampering(tmp_path: Path) -> None:
         ss.load(path)
 
 
+def test_ai_written_replies_only_on_request(tmp_path: Path) -> None:
+    src = _write(
+        tmp_path / "sft" / "test.jsonl", [_row("j:1#1", "jira"), _row("o:1#1", "opswat_docs")]
+    )
+    out = tmp_path / "out"
+    assert ss.build(src, out, "v7", n=1)["per_source"] == {"jira": 1}
+    both = ss.build(src, out, "v7", n=2, ai_written=True)
+    assert both["per_source"] == {"jira": 1, "opswat_docs": 1}
+
+
 def test_cli_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     src = _data(tmp_path)
     assert ss.main(["build", "--test", str(src), "--dataset", "v3", "--n", "5",

@@ -45,6 +45,7 @@ from cx_voice.common.judge import CLI_BACKEND, JudgeError, Scorer
 from cx_voice.common.judge_cli import ClaudeCliJudge, JudgeAuthError, JudgeLimitReached
 from cx_voice.common.judge_trace import JudgeObserver
 from cx_voice.common.tracking import TrackingError, TrackingServerError
+from cx_voice.data.format import AI_WRITTEN_SOURCES
 from cx_voice.eval import drift as drift_mod
 from cx_voice.eval import gold_norm, select_l1, select_l2, select_set
 from cx_voice.eval.decoding import GREEDY, Decoding
@@ -988,7 +989,11 @@ def _run(
             "--judge-backend claude_cli is required for L2 (owner decision 2026-12-14: selection "
             "judges through the Claude subscription, never the paid API)"
         )
-    _, manifest = select_set.load(opts.selection)
+    rows, manifest = select_set.load(opts.selection)
+    if opts.reference == HUMAN_REFERENCE:
+        ai = sum(r.get("source") in AI_WRITTEN_SOURCES for r in rows)
+        if ai:
+            raise Refused(f"--reference human: Claude wrote {ai} of the selection's replies")
     root = sel_dir(deps.settings.cxv_runs_dir, manifest)
     cand = _side(deps, "candidate", opts.candidate, root, opts.decoding, opts.candidate_checkpoint)
     if opts.candidate == opts.reference and cand.checkpoint is None and opts.decoding.greedy:

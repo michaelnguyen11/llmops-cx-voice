@@ -5,6 +5,9 @@ data:
   output_repo: "${HF_ORG}/cx-voice-data"
   sources:
     jira:    {role: voice, url: "https://zenodo.org/records/15719919/files/2025-06-23%20ThePublicJiraDataset.zip", license: "CC-BY-4.0"}
+    # Replies Claude wrote from OPSWAT's public documentation (ADR-023): sources/opswat-docs.jsonl of
+    # the dataset repo at this commit. For trial training; not yet read by anyone at OPSWAT.
+    opswat_docs: {role: voice, hf_id: "${HF_ORG}/cx-voice-data", revision: "c71ad1dfefe80858fb142798d3e852130bbe8889", license: "LicenseRef-opswat-docs-ai-written"}
     xlam:    {role: base,  hf_id: "Salesforce/xlam-function-calling-60k", weight: 1.0, license: "CC-BY-4.0"}
     bitext:  {role: negative, hf_id: "bitext/Bitext-customer-support-llm-chatbot-training-dataset", license: "CDLA-Sharing-1.0"}
   clean:
